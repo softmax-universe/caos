@@ -283,7 +283,7 @@ are the kind of thing that is invisible until 29 clients arrive at once.
   carry `--required-nix=true`, which the root expression's `nix=v1` lines do),
   and 4.3 minutes for a Rust edit on a warm store, because the dependency builds
   are store hits. The dispatches run one after another, and the build's output
-  goes to the caosd runner's log, not the plain runnerd's. That is not a hang.
+  goes to the nix runner's log, not the plain runnerd's. That is not a hang.
   The store only grows; nothing collects it yet. What re-keys it: anything under `rust/`,
   `std/cargo`, `std/flake-builder`, the flake and its lock. What does NOT: edits
   to `tests/`, `dev/`, `design/`, `examples/`, `spec/`, `.github/` and the top-level

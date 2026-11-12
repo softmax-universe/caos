@@ -337,6 +337,33 @@ fn lock() -> std::sync::MutexGuard<'static, State> {
     state().lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// `GET /metrics`: the rendezvous state in Prometheus text format, for the
+/// host's Datadog agent to scrape. Counts only, nothing about what a job is.
+/// The server never counts workers (design/runner-protocol.md), so this is
+/// jobs by phase and the parked polls, which are the idle capacity.
+pub(crate) fn metrics() -> String {
+    let st = lock();
+    let (mut pending, mut queued, mut inflight) = (0, 0, 0);
+    for job in st.jobs.values() {
+        match job.phase {
+            Phase::Pending { .. } => pending += 1,
+            Phase::Queued => queued += 1,
+            Phase::Inflight => inflight += 1,
+        }
+    }
+    format!(
+        "# HELP caos_runner_jobs Dispatched jobs by phase: pending (no runner wants it yet), queued (waiting for a busy key owner), inflight (handed to a runner).\n\
+         # TYPE caos_runner_jobs gauge\n\
+         caos_runner_jobs{{phase=\"pending\"}} {pending}\n\
+         caos_runner_jobs{{phase=\"queued\"}} {queued}\n\
+         caos_runner_jobs{{phase=\"inflight\"}} {inflight}\n\
+         # HELP caos_runner_parked_polls Runner polls parked on the server: idle capacity.\n\
+         # TYPE caos_runner_parked_polls gauge\n\
+         caos_runner_parked_polls {}\n",
+        st.parked.len()
+    )
+}
+
 /// The configured runner token, if any.
 fn token() -> Option<String> {
     std::env::var(TOKEN_ENV).ok().filter(|t| !t.is_empty())
@@ -1396,6 +1423,72 @@ mod tests {
         assert_ne!(first, job_key(&runner));
     }
 
+<<<<<<< 92008635f9923f0901ea20976e998c2fbb4b9f8e
+=======
+    /// `/metrics` is what the Datadog agent's openmetrics check parses: a gauge
+    /// per phase and the parked-poll gauge, each declared with its TYPE.
+    #[test]
+    fn metrics_expose_every_phase_and_the_parked_polls() {
+        let text = metrics();
+        for phase in ["pending", "queued", "inflight"] {
+            assert!(
+                text.contains(&format!("caos_runner_jobs{{phase=\"{phase}\"}} ")),
+                "{text}"
+            );
+        }
+        assert!(text.contains("# TYPE caos_runner_jobs gauge"), "{text}");
+        assert!(
+            text.contains("# TYPE caos_runner_parked_polls gauge"),
+            "{text}"
+        );
+    }
+
+    /// The merge failure, in miniature: the seeder for `docker://seeded` (image
+    /// blob `sent`) answers `in=aaa`, and the caller formed `in=bbb`.
+    #[test]
+    fn a_parked_seeder_that_disagrees_is_a_verdict() {
+        let job = args(&[("base", "sent"), ("in", "bbb"), ("std", "s")]);
+        let seeder = args(&[("base", "sent"), ("in", "aaa")]);
+        let why = disagreeing_seeder(&job, [&seeder].into_iter()).expect("a verdict");
+        assert!(
+            why.contains("in: seeder answers aaa, the job asks bbb"),
+            "{why}"
+        );
+    }
+
+    /// No seeder for THIS sentinel is parked — another sentinel's seeder and a
+    /// generic runnerd poll are not evidence about this key, so keep waiting.
+    #[test]
+    fn only_the_same_sentinel_counts() {
+        let job = args(&[("base", "sent"), ("in", "bbb")]);
+        let other = args(&[("base", "other-sent"), ("in", "aaa")]);
+        let generic = args(&[]);
+        assert!(disagreeing_seeder(&job, [&other, &generic].into_iter()).is_none());
+        // …and with nothing parked at all.
+        assert!(disagreeing_seeder(&job, [].into_iter()).is_none());
+    }
+
+    /// `matches` is a SUBSET match, so a seeder pinning only what it cares
+    /// about (no `std`, no `salt` — build-builtins.sh omits them) matches, and
+    /// a matching poll is never a verdict.
+    #[test]
+    fn a_matching_seeder_is_not_a_verdict() {
+        let job = args(&[("base", "sent"), ("in", "aaa"), ("std", "s"), ("salt", "x")]);
+        let seeder = args(&[("base", "sent"), ("in", "aaa")]);
+        assert!(disagreeing_seeder(&job, [&seeder].into_iter()).is_none());
+    }
+
+    /// Two seeders disagree; the message names the one sharing more of the key.
+    #[test]
+    fn the_closest_disagreement_is_reported() {
+        let job = args(&[("base", "sent"), ("in", "bbb"), ("worker1", "w")]);
+        let far = args(&[("base", "sent"), ("in", "aaa"), ("worker1", "zzz")]);
+        let near = args(&[("base", "sent"), ("in", "aaa"), ("worker1", "w")]);
+        let why = disagreeing_seeder(&job, [&far, &near].into_iter()).expect("a verdict");
+        assert!(!why.contains("worker1"), "{why}");
+    }
+
+>>>>>>> aaaefd30e234714afb9ec5e2c9aea645da51742a
     /// A job that names a pool is invisible to the generic runner, which is the
     /// whole mechanism: without it, capping the general pool deadlocks the
     /// moment every slot holds a test waiting on a child.

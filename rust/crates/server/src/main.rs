@@ -745,8 +745,6 @@ fn handle(config: Arc<Config>, mut request: Request) -> std::io::Result<()> {
     if path == "/mcp" {
         return serve_mcp(&config, request);
     }
-<<<<<<< 5176a1b69d236d12a00e0fc2138da098824b1400
-=======
     // Prometheus text, so it sets its own content type like the two above.
     if path == "/metrics" && *request.method() == Method::Get {
         return request.respond(

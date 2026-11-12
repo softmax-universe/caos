@@ -86,7 +86,7 @@ var cases = []testCase{
 		name: "a merge queue is not a merge", stage: "merging", state: state(map[string]any{"k": 1, "until": 1, "merged": 1}),
 		answer: `[{"op":"api","ok":true,"status":202,"body":{"status":"enqueued","details":{}}}]`,
 		failed: true,
-		says:   []string{"PR #8 was added to the merge queue", "Next: run caos-std/stack-sync with remove-merged=true"},
+		says:   []string{"PR #8 was added to the merge queue", "Next: run caos-std/stack-sync to drop the merged layers"},
 	},
 }
 

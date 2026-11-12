@@ -745,6 +745,18 @@ fn handle(config: Arc<Config>, mut request: Request) -> std::io::Result<()> {
     if path == "/mcp" {
         return serve_mcp(&config, request);
     }
+    // Prometheus text, so it sets its own content type like the two above.
+    if path == "/metrics" && *request.method() == Method::Get {
+        return request.respond(
+            Response::from_string(runner::metrics()).with_header(
+                tiny_http::Header::from_bytes(
+                    &b"Content-Type"[..],
+                    &b"text/plain; version=0.0.4"[..],
+                )
+                .expect("static header"),
+            ),
+        );
+    }
     // `GET /run` answers with a receipt in its headers (README, "Run receipts"),
     // which the body-only `route` cannot carry.
     if *request.method() == Method::Get && path == "/run" {

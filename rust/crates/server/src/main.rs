@@ -748,7 +748,6 @@ fn handle(config: Arc<Config>, mut request: Request) -> std::io::Result<()> {
     if *request.method() == Method::Get && path == "/run" {
         return serve_run(&config, request);
     }
->>>>>>> 0c8794d4014000ebcf0f317f635dbebb61286566
     match route(&config, &mut request) {
         Ok(body) => request.respond(Response::from_data(body)),
         Err(err) => request.respond(

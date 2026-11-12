@@ -1,9 +1,0 @@
-100644 5cc4b6e3ac32187663f7b084d8cc7ade3f5cf481 1	stack/serve
-100644 92c359c2eee0b99ee2691f6b93079b981d2ab5f0 2	stack/serve
-100644 8bebf8834563c4bd7b7163feaeaf71c28b6c31ea 3	stack/serve
-
-Auto-merging dev/stack-up
-Auto-merging rust/crates/caos-world/src/lib.rs
-Auto-merging rust/crates/caos/src/runner.rs
-Auto-merging stack/serve
-CONFLICT (content): Merge conflict in stack/serve

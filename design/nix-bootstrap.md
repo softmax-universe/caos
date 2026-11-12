@@ -380,7 +380,7 @@ sketch, in the order they were found.
   workspace jobs became one (`caos-core-parts`, one output holding the caos and
   `/worker` layers and the two worker binaries, named by path in the root
   expression). And the `nix=v1` jobs now carry `--required-nix=true`, which
-  routes them to the caosd runner; the primitive's image declares
+  routes them to the nix runner; the primitive's image declares
   `/mounted-nix` and `CAOS_GRANT_SYS_ADMIN=1`, and `stack/nix-worker` seeds the
   shared store volume with what the image has that it lacks and binds it over
   `/nix`, the way `dev/devbox/worker` does. Measured as the time before the

@@ -35,6 +35,7 @@ mod diag;
 mod fork;
 mod serve;
 mod session_base;
+mod timings;
 
 use std::io::Read;
 
@@ -769,17 +770,26 @@ fn string_field<'a>(payload: &'a Value, key: &str) -> Result<&'a str, String> {
 /// unaffected: its result is recorded whenever it arrives.
 fn on_stop(config: &Config, payload: &Value) -> Result<(), String> {
     let id = recorded_session(payload)?;
+    let claude_session = string_field(payload, "session_id")?;
     let message = payload
         .get("last_assistant_message")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let recorded = record_event(
-        config,
-        &id,
-        "stop",
-        &[("text", message), ("model", CLAUDE_CODE_MODEL)],
-    )?;
-    announce(&format!("caos head {}", recorded.head))
+    let mut extra = vec![("text", message), ("model", CLAUDE_CODE_MODEL)];
+    // How long the turn's calls took ([`timings`]) rides on the stop: the step
+    // writes it as a system entry of its own, ahead of the closing message, in
+    // the same request. A stop that fails puts it back for the next one.
+    let timings_id = caos::fresh_entropy()?;
+    let timings = timings::take(claude_session);
+    if let Some(text) = &timings {
+        extra.push(("timings", text.as_str()));
+        extra.push(("timings-message-id", timings_id.as_str()));
+    }
+    let recorded = record_event(config, &id, "stop", &extra);
+    if let (Err(_), Some(text)) = (&recorded, &timings) {
+        timings::give_back(claude_session, text);
+    }
+    announce(&format!("caos head {}", recorded?.head))
 }
 
 /// Show the person running the session where it is recorded: the session's

@@ -25,8 +25,8 @@ mkdir -p /var/tmp
 fail() { echo "NIX PRIMITIVE FAIL: $*" >&2; exit 1; }
 
 # THE PERSISTENT STORE (dev/devbox/worker has the long account of why each step
-# is what it is). The caosd runner backs /mounted-nix with the host's shared nix
-# store, but only for a job that carries `--required-caosd=true`; anywhere else
+# is what it is). The nix runner backs /mounted-nix with the host's shared nix
+# store, but only for a job that carries `--required-nix=true`; anywhere else
 # the directory is absent and this is a cold, throwaway store, which is correct
 # and just slow. The seeding is serialized across containers because `cp` writes
 # in place, and a concurrent nix could read a half-copied store path. -n: the

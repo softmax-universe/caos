@@ -22,8 +22,8 @@
 EMPTY=graft --keep=x
 NIXIN=graft --in:@=. --tests=$EMPTY --dev=$EMPTY --design=$EMPTY --examples=$EMPTY --spec=$EMPTY --.github=$EMPTY --README.md=x --AGENTS.md=x --CLAUDE.md=x --SPEC.md=x
 
-# Every `nix=v1` job here carries `--required-caosd=true`, which routes it to the
-# caosd runner, the one that grants the persistent nix store (the primitive's
+# Every `nix=v1` job here carries `--required-nix=true`, which routes it to the
+# nix runner, the one that grants the persistent nix store (the primitive's
 # image declares it). So a derivation built by one of these jobs is a store hit
 # for the next, and for the next stack.
 
@@ -32,11 +32,11 @@ NIXIN=graft --in:@=. --tests=$EMPTY --dev=$EMPTY --design=$EMPTY --examples=$EMP
 # for these each built the workspace from scratch, serially (measured: ~31 of a
 # 46 minute cold core). The user db, /usr/bin/env and /tmp never move, so they
 # are checked in (stack/core-layers/static).
-PARTS=run --base:nix=v1 --in=$NIXIN --attr=caos-core-parts --required-caosd=true
+PARTS=run --base:nix=v1 --in=$NIXIN --attr=caos-core-parts --required-nix=true
 # The three images, built CLEAN: they depend on nothing in the workspace.
-CARGOCLEAN=run --base:nix=v1 --in=$NIXIN --attr=caos-worker-cargo-docker --required-caosd=true
-RUNNERCLEAN=run --base:nix=v1 --in=$NIXIN --attr=caos-worker-runner-docker --required-caosd=true
-FBCLEAN=run --base:nix=v1 --in=$NIXIN --attr=caos-worker-flake-builder-docker --required-caosd=true
+CARGOCLEAN=run --base:nix=v1 --in=$NIXIN --attr=caos-worker-cargo-docker --required-nix=true
+RUNNERCLEAN=run --base:nix=v1 --in=$NIXIN --attr=caos-worker-runner-docker --required-nix=true
+FBCLEAN=run --base:nix=v1 --in=$NIXIN --attr=caos-worker-flake-builder-docker --required-nix=true
 # Each image is the delta `build-builtins.sh` stages by hand, {base, config.json,
 # layer<NN>...}: the clean image with its layers grafted on.
 RUNNER=graft --in=$RUNNERCLEAN --layer00:@=stack/core-layers/static --layer01=$PARTS/caos-layer --layer02=$PARTS/worker-runner-layer

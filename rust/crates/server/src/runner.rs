@@ -337,6 +337,33 @@ fn lock() -> std::sync::MutexGuard<'static, State> {
     state().lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// `GET /metrics`: the rendezvous state in Prometheus text format, for the
+/// host's Datadog agent to scrape. Counts only, nothing about what a job is.
+/// The server never counts workers (design/runner-protocol.md), so this is
+/// jobs by phase and the parked polls, which are the idle capacity.
+pub(crate) fn metrics() -> String {
+    let st = lock();
+    let (mut pending, mut queued, mut inflight) = (0, 0, 0);
+    for job in st.jobs.values() {
+        match job.phase {
+            Phase::Pending { .. } => pending += 1,
+            Phase::Queued => queued += 1,
+            Phase::Inflight => inflight += 1,
+        }
+    }
+    format!(
+        "# HELP caos_runner_jobs Dispatched jobs by phase: pending (no runner wants it yet), queued (waiting for a busy key owner), inflight (handed to a runner).\n\
+         # TYPE caos_runner_jobs gauge\n\
+         caos_runner_jobs{{phase=\"pending\"}} {pending}\n\
+         caos_runner_jobs{{phase=\"queued\"}} {queued}\n\
+         caos_runner_jobs{{phase=\"inflight\"}} {inflight}\n\
+         # HELP caos_runner_parked_polls Runner polls parked on the server: idle capacity.\n\
+         # TYPE caos_runner_parked_polls gauge\n\
+         caos_runner_parked_polls {}\n",
+        st.parked.len()
+    )
+}
+
 /// The configured runner token, if any.
 fn token() -> Option<String> {
     std::env::var(TOKEN_ENV).ok().filter(|t| !t.is_empty())
@@ -1394,6 +1421,24 @@ mod tests {
         runner.insert("affinity".into(), "instance".into());
         runner.insert(NATIVE_IDENTITY_ARG.into(), pool_oid(&other));
         assert_ne!(first, job_key(&runner));
+    }
+
+    /// `/metrics` is what the Datadog agent's openmetrics check parses: a gauge
+    /// per phase and the parked-poll gauge, each declared with its TYPE.
+    #[test]
+    fn metrics_expose_every_phase_and_the_parked_polls() {
+        let text = metrics();
+        for phase in ["pending", "queued", "inflight"] {
+            assert!(
+                text.contains(&format!("caos_runner_jobs{{phase=\"{phase}\"}} ")),
+                "{text}"
+            );
+        }
+        assert!(text.contains("# TYPE caos_runner_jobs gauge"), "{text}");
+        assert!(
+            text.contains("# TYPE caos_runner_parked_polls gauge"),
+            "{text}"
+        );
     }
 
     /// A job that names a pool is invisible to the generic runner, which is the

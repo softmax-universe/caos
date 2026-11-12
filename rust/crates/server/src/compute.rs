@@ -4541,6 +4541,7 @@ mod receipt_tests {
             cache_namespace: "receipt-test".into(),
             git_dir: dir.to_str().unwrap().into(),
             secrets_git: dir.to_str().unwrap().into(),
+            trace_parents: false,
             repo: repo.into_sync(),
         };
         let answer = run_with(&config, &format!("req={arg_tree}"), |actual| {

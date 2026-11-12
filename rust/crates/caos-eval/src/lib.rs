@@ -30,13 +30,19 @@
 //! NAME=run   --base:<type>=<image> [--k=v | --k:@=path]
 //! NAME=curry --base:<type>=<image> [--k=v | --k:@=path]
 //! NAME=<<TERM … TERM                        # a here-string: NAME is a literal blob
-//! curry --base=$NAME --worker1:@=path       # the value (a run/curry, or a bare $NAME)
+//! NAME=graft [--in:<type>=<tree>] --name[:<type>]=value …
+//! NAME=mount [--in:<type>=<tree>] --name[:<type>]=value …
+//! curry --base=$NAME --worker1:@=path       # the value (any verb, or a bare $NAME)
 //! ```
 //!
-//! Variable names are `[A-Z][A-Z0-9_]*`; the verbs (`run`, `curry`) are
-//! lowercase, so a line is an assignment iff it starts `NAME=run`/`NAME=curry`.
-//! A `run` value evaluates to the run's result; a `curry` value to the curried
-//! ArgTree. `--base=$NAME` names the object a prior line produced.
+//! Variable names are `[A-Z][A-Z0-9_]*`; the verbs (`run`, `curry`, `graft`,
+//! `mount`) are lowercase, so a line is an assignment iff it starts
+//! `NAME=<verb>`. A `run` value evaluates to the run's result; a `curry` value
+//! to the curried ArgTree; a `graft` value to `--in` with the named entries set;
+//! a `mount` value to the same, with the names also recorded in `.caos-mounts`.
+//! `--base=$NAME` names the object a prior line produced, and `$NAME/<path>`
+//! (anywhere `$NAME` may appear) the object at `<path>` inside it, reached
+//! through evaluation like any other descent.
 //!
 //! `$CAOS_EXPR` is pre-bound to the `.caos-expr`'s OWN blob and is reserved: an
 //! expression cannot reach its own text by path (the directive is stripped from
@@ -67,6 +73,13 @@ pub const CURRY_MARKER: &str = ".caos-curry";
 pub const BASE_ARG: &str = "base";
 /// The reserved variable naming a `.caos-expr`'s OWN blob (see [`eval_path`]).
 pub const EXPR_VAR: &str = "CAOS_EXPR";
+/// `graft`'s reserved arg naming the tree it grafts into.
+pub const GRAFT_IN_ARG: &str = "in";
+/// The file, at a tree's root, listing the paths in it that were MOUNTED —
+/// grafted in as finished values (by the `mount` verb, or by
+/// `std/flake-input-loader`) rather than checked in. One path per line, relative to that root, sorted. A
+/// tree transform that rewrites a tree (deep-deps) treats each as opaque.
+pub const MOUNTS_FILE: &str = ".caos-mounts";
 
 /// The **type tag** of a `--name[:type]=value` argument — the operator's
 /// explicit choice of how the value is read (never sniffed from the value's
@@ -533,7 +546,7 @@ fn parse_assignment(line: &str) -> Option<(&str, &str)> {
         return None;
     }
     match rest.split_whitespace().next() {
-        Some("run") | Some("curry") => Some((name, rest)),
+        Some("run") | Some("curry") | Some("graft") | Some("mount") => Some((name, rest)),
         _ => None,
     }
 }
@@ -562,12 +575,52 @@ fn eval_value(
         if var.is_empty() || var.split_whitespace().count() != 1 {
             return Err(format!("eval-path: malformed variable reference {line:?}"));
         }
-        return env
-            .get(var)
-            .cloned()
-            .ok_or_else(|| format!("eval-path: undefined variable ${var}"));
+        return lookup_var(host, env, var);
     }
     eval_command(host, input_tree, line, env)
+}
+
+/// The object a `$VAR` or `$VAR/<path>` reference names (`reference` is what
+/// follows the `$`).
+///
+/// `$VAR/<path>` is the object at `<path>` inside `$VAR`'s result, reached by
+/// [`eval_path`] — so it descends THROUGH EVALUATION, exactly as a `:@@=`
+/// locator's `dir=` does: a `.caos-expr` met on the way is applied. This is what
+/// lets a line name something inside what an earlier line produced, without
+/// repeating how that was reached: a consumer that mounted caos names
+/// `$T/caos-core/deep-deps` instead of writing its pin a third time
+/// (design/nix-bootstrap.md).
+fn lookup_var(
+    host: &dyn EvalHost,
+    env: &HashMap<String, (String, String)>,
+    reference: &str,
+) -> Result<(String, String), String> {
+    let (var, path) = match reference.split_once('/') {
+        Some((var, path)) => (var, Some(path)),
+        None => (reference, None),
+    };
+    let (kind, oid) = env
+        .get(var)
+        .ok_or_else(|| format!("eval-path: undefined variable ${var}"))?;
+    let Some(path) = path else {
+        return Ok((kind.clone(), oid.clone()));
+    };
+    if path.split('/').any(|c| c == "..") {
+        return Err(format!(
+            "eval-path: ${reference} climbs out of ${var} with `..`; a path inside a \
+             variable names only what is in it"
+        ));
+    }
+    let tree = match kind.as_str() {
+        "tree" => oid.clone(),
+        "commit" => commit_tree(host, oid)?,
+        other => {
+            return Err(format!(
+                "eval-path: ${reference} looks inside ${var}, which is a {other}, not a tree"
+            ))
+        }
+    };
+    eval_path(host, &tree, path).map_err(|e| format!("eval-path: ${reference}: {e}"))
 }
 
 /// Evaluate a single `run --base:<t>=<image> …` or `curry --base:<t>=<image> …`
@@ -624,9 +677,12 @@ fn eval_command_args(
     env: &HashMap<String, (String, String)>,
     vars: bool,
 ) -> Result<(String, String), String> {
+    if verb == "graft" || verb == "mount" {
+        return eval_graft(host, input_tree, verb, tokens, env, vars);
+    }
     if verb != "run" && verb != "curry" {
         return Err(format!(
-            "eval-path: expected `run` or `curry`, got {verb:?}"
+            "eval-path: expected `run`, `curry`, `graft` or `mount`, got {verb:?}"
         ));
     }
     // No positional image and no `--`: every token after the verb is a
@@ -656,6 +712,101 @@ fn eval_command_args(
     host.dispatch(&image_ref, entries)
 }
 
+/// `graft|mount [--in:<t>=<tree>] --<name>[:<t>]=<value> …` — the tree `--in`
+/// (the empty tree when absent) with each `<name>` entry set to `<value>`,
+/// replacing an entry of that name. PURE TREE ASSEMBLY, like `curry`: it dispatches
+/// nothing of its own, so it is available before any worker exists. That is
+/// what the repo root needs to put a freshly built core into its own tree before
+/// anything can be built WITH that core (design/nix-bootstrap.md); a worker such
+/// as `std/flake-input-loader` cannot do it there, because it is built by the core.
+///
+/// Values resolve exactly like a command's args (`$VAR`, `:@=` — evaluated if
+/// it is an expression —, `:@@=`, `:hash=`, a literal blob), and `--in` like
+/// one too, so `--in:@=.` is the expression's own tree.
+///
+/// `mount` is `graft` that also RECORDS what it set: each name is added to
+/// [`MOUNTS_FILE`] at the result's root, saying the entry is a FINISHED value,
+/// already evaluated where it came from, so a later tree transform (deep-deps)
+/// must not descend into it. The two are separate verbs because assembling a
+/// tree (an image layer, the core itself) must not leave a `.caos-mounts` file
+/// in what it assembles.
+fn eval_graft(
+    host: &dyn EvalHost,
+    input_tree: &str,
+    verb: &str,
+    tokens: &[&str],
+    env: &HashMap<String, (String, String)>,
+    vars: bool,
+) -> Result<(String, String), String> {
+    let mut base: Option<&str> = None;
+    let mut toks: Vec<&str> = Vec::new();
+    for &tok in tokens {
+        let (name, _, _) = parse_arg(tok)?;
+        if name == GRAFT_IN_ARG {
+            if base.replace(tok).is_some() {
+                return Err(format!("eval-path: `{verb}` given --in twice"));
+            }
+            continue;
+        }
+        if name == "." || name == ".." || name == MOUNTS_FILE || name == ".caos-expr" {
+            return Err(format!("eval-path: `{verb}` cannot set the entry {name:?}"));
+        }
+        if toks
+            .iter()
+            .any(|t| parse_arg(t).map(|(n, _, _)| n == name).unwrap_or(false))
+        {
+            return Err(format!("eval-path: `{verb}` given --{name} twice"));
+        }
+        toks.push(tok);
+    }
+    if toks.is_empty() {
+        return Err(format!(
+            "eval-path: `{verb}` needs at least one --<name>=<value> entry"
+        ));
+    }
+    let mut entries = match base {
+        None => Vec::new(),
+        Some(tok) => {
+            let input = eval_expr_args(host, input_tree, &[tok], env, vars)?
+                .pop()
+                .ok_or("eval-path: --in resolved to nothing")?;
+            if !input.mode.is_tree() {
+                return Err(format!("eval-path: `{verb}` --in must name a tree"));
+            }
+            host.fetch_tree_entries(&input.oid.to_string())?
+                .ok_or("eval-path: --in is not a tree")?
+        }
+    };
+    let grafted = eval_expr_args(host, input_tree, &toks, env, vars)?;
+    entries.retain(|e| !grafted.iter().any(|g| g.filename == e.filename));
+    if verb == "mount" {
+        let mut mounts = std::collections::BTreeSet::new();
+        if let Some(existing) = entries
+            .iter()
+            .find(|e| entry_name(e) == MOUNTS_FILE.as_bytes())
+        {
+            for line in fetch_blob_string(host, &existing.oid.to_string())?.lines() {
+                let line = line.trim();
+                if !line.is_empty() {
+                    mounts.insert(line.to_string());
+                }
+            }
+        }
+        for g in &grafted {
+            mounts.insert(String::from_utf8_lossy(entry_name(g)).into_owned());
+        }
+        let list: String = mounts.iter().map(|m| format!("{m}\n")).collect();
+        entries.retain(|e| entry_name(e) != MOUNTS_FILE.as_bytes());
+        entries.push(Entry {
+            mode: EntryKind::Blob.into(),
+            filename: MOUNTS_FILE.as_bytes().to_vec().into(),
+            oid: host.post_object("blob", list.as_bytes())?,
+        });
+    }
+    entries.extend(grafted);
+    Ok(("tree".to_string(), host.post_tree(entries)?.to_string()))
+}
+
 /// Resolve a command's `--base` arg to an image ref string, dispatched on its
 /// explicit type (never sniffed from the value's shape): `$VAR` (an object a
 /// prior line produced), `:@=<path>` (a path naming an image tree in
@@ -675,17 +826,15 @@ fn eval_expr_base(
     // A `$VAR` base names an object a prior assignment produced, whatever its
     // declared type — matched first, exactly as `eval_expr_args` does.
     if let Some(var) = value.strip_prefix('$').filter(|_| vars) {
-        let (kind, oid) = env
-            .get(var)
-            .ok_or_else(|| format!("eval-path: undefined variable ${var}"))?;
+        let (kind, oid) = lookup_var(host, env, var)?;
         // A here-string is bytes, not a worker: naming one as the base would
         // form an ArgTree whose image is a text blob.
         if kind == "blob" {
             return Err(format!(
-                "eval-path: ${var} is a here-string (a blob), not an image"
+                "eval-path: ${var} is a blob (a here-string or a file), not an image"
             ));
         }
-        return Ok(oid.clone());
+        return Ok(oid);
     }
     match ty {
         // `:docker=<ref>` — a registry image, carried as the blob
@@ -803,10 +952,9 @@ fn eval_expr_args(
         let (mode, oid) = if let Some(var) = value.strip_prefix('$').filter(|_| vars) {
             // `$VAR` names an object a prior assignment produced (or a
             // here-string's blob), whatever the declared type — matched first.
-            let (kind, oid) = env
-                .get(var)
-                .ok_or_else(|| format!("eval-path: undefined variable ${var}"))?;
-            (mode_of_kind(kind), parse_oid(oid)?)
+            // `$VAR/<path>` names one inside it.
+            let (kind, oid) = lookup_var(host, env, var)?;
+            (mode_of_kind(&kind), parse_oid(&oid)?)
         } else {
             match ty {
                 ArgType::Literal => (
@@ -1292,5 +1440,175 @@ mod evaluated_tests {
         eval_path(&host, &tool.to_string(), "").unwrap();
         let seen = host.seen.borrow();
         assert_eq!(seen.as_slice(), &[tool.to_string(), tool.to_string()]);
+    }
+
+    /// Evaluate `expr` as the `.caos-expr` of a tree holding `files` (blobs).
+    fn eval_in(host: &Memory, files: &[(&str, &str)], expr: &str) -> Result<String, String> {
+        let mut entries = vec![(
+            ".caos-expr",
+            false,
+            host.put(gix::objs::Kind::Blob, expr.as_bytes().to_vec()),
+        )];
+        for &(name, body) in files {
+            entries.push((
+                name,
+                false,
+                host.put(gix::objs::Kind::Blob, body.as_bytes().to_vec()),
+            ));
+        }
+        let root = host.tree(entries);
+        let (kind, oid) = eval_path(host, &root.to_string(), "")?;
+        assert_eq!(kind, "tree");
+        Ok(oid)
+    }
+
+    /// `name -> blob text` (or `"<tree>"`) for each entry of `tree`.
+    fn listing(host: &Memory, tree: &str) -> Vec<(String, String)> {
+        host.fetch_tree_entries(tree)
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|e| {
+                let name = String::from_utf8_lossy(e.filename.as_ref()).into_owned();
+                let body = if e.mode.is_tree() {
+                    "<tree>".to_string()
+                } else {
+                    String::from_utf8(host.get_object(&e.oid.to_string()).unwrap().1).unwrap()
+                };
+                (name, body)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn graft_assembles_and_records_nothing() {
+        let host = Memory::default();
+        let out = eval_in(&host, &[("a", "A")], "graft --in:@=. --b=B\n").unwrap();
+        assert_eq!(
+            listing(&host, &out),
+            [
+                ("a".to_string(), "A".to_string()),
+                ("b".to_string(), "B".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn mount_adds_entries_to_the_expressions_own_tree_and_records_them() {
+        let host = Memory::default();
+        let out = eval_in(
+            &host,
+            &[("a", "A")],
+            "C=curry --base:docker=img@sha256:00 --x=1\nmount --in:@=. --core=$C --note=hi\n",
+        )
+        .unwrap();
+        let got = listing(&host, &out);
+        let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, [".caos-mounts", "a", "core", "note"]);
+        assert_eq!(got[0].1, "core\nnote\n");
+        assert_eq!(got[1].1, "A");
+        assert_eq!(got[2].1, "<tree>");
+        assert_eq!(got[3].1, "hi");
+    }
+
+    #[test]
+    fn mount_without_in_starts_from_the_empty_tree() {
+        let host = Memory::default();
+        let out = eval_in(&host, &[("a", "A")], "mount --y=2 --x=1\n").unwrap();
+        let got = listing(&host, &out);
+        assert_eq!(
+            got,
+            [
+                (".caos-mounts".to_string(), "x\ny\n".to_string()),
+                ("x".to_string(), "1".to_string()),
+                ("y".to_string(), "2".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn mount_replaces_an_entry_and_keeps_earlier_mounts() {
+        let host = Memory::default();
+        let out = eval_in(
+            &host,
+            &[("a", "old"), (".caos-mounts", "m\n")],
+            "mount --in:@=. --a=new\n",
+        )
+        .unwrap();
+        let got = listing(&host, &out);
+        assert_eq!(
+            got,
+            [
+                (".caos-mounts".to_string(), "a\nm\n".to_string()),
+                ("a".to_string(), "new".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_path_inside_a_variable_descends_through_evaluation() {
+        let host = Memory::default();
+        let tool_expr = host.put(
+            gix::objs::Kind::Blob,
+            b"curry --base:docker=img@sha256:00 --x=1\n".to_vec(),
+        );
+        let tool = host.tree(vec![(".caos-expr", false, tool_expr)]);
+        let f = host.put(gix::objs::Kind::Blob, b"F".to_vec());
+        let sub = host.tree(vec![("f", false, f)]);
+        let expr = host.put(
+            gix::objs::Kind::Blob,
+            b"T=graft --in:@=. --z=1\ngraft --file=$T/sub/f --got=$T/tool --want:@=tool\n".to_vec(),
+        );
+        let root = host.tree(vec![
+            (".caos-expr", false, expr),
+            ("sub", true, sub),
+            ("tool", true, tool),
+        ]);
+        let (_, out) = eval_path(&host, &root.to_string(), "").unwrap();
+        let got = listing(&host, &out);
+        let by_name = |n: &str| got.iter().find(|(name, _)| name == n).unwrap().1.clone();
+        assert_eq!(by_name("file"), "F");
+        let oid_of = |n: &str| {
+            host.fetch_tree_entries(&out)
+                .unwrap()
+                .unwrap()
+                .into_iter()
+                .find(|e| e.filename == n.as_bytes())
+                .unwrap()
+                .oid
+        };
+        // `$T/tool` was EVALUATED on the way down, like `:@=tool`: both are the
+        // curry node, not the source directory.
+        assert_eq!(oid_of("got"), oid_of("want"));
+        assert_ne!(oid_of("got"), tool);
+    }
+
+    #[test]
+    fn a_path_inside_a_variable_refuses_what_it_cannot_mean() {
+        let host = Memory::default();
+        for (expr, why) in [
+            ("T=graft --x=1\ngraft --y=$T/../a\n", "`..`"),
+            ("B=<<END\nhi\nEND\ngraft --y=$B/x\n", "not a tree"),
+            ("T=graft --x=1\ngraft --y=$T/nope\n", "no such path"),
+            ("graft --y=$NOPE/x\n", "undefined variable $NOPE"),
+        ] {
+            let err = eval_in(&host, &[("a", "A")], expr).unwrap_err();
+            assert!(err.contains(why), "{expr:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn graft_refuses_what_it_cannot_mean() {
+        let host = Memory::default();
+        for (expr, why) in [
+            ("graft --in:@=.\n", "at least one"),
+            ("graft --x=1 --x=2\n", "twice"),
+            ("graft --in:@=. --in:@=. --x=1\n", "twice"),
+            ("mount --.caos-mounts=x\n", "cannot set"),
+            ("graft --in:@=a --x=1\n", "must name a tree"),
+        ] {
+            let err = eval_in(&host, &[("a", "A")], expr).unwrap_err();
+            assert!(err.contains(why), "{expr:?}: {err}");
+        }
     }
 }

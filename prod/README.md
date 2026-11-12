@@ -37,27 +37,27 @@ branch deploy itself.
 ### Rolling out a revision
 
 A push to `main` is live in four places. Do them in this order, with one
-revision (`REV=$(git rev-parse origin/main)`) used in every step. The server
-restart drops everything in flight, so a runner switched right after it loses
-nothing; a runner restarted alone can strand a claimed job, which has no
-execution deadline.
+revision (`REV=$(git rev-parse origin/main)`) used in every step.
+
+**caosd is stopped while the runners switch.** A claimed job has no execution
+deadline and the server keeps no record of which runner holds it. If a runner is
+restarted while it holds a claim, the server waits on that claim forever, and
+every later request for the same arg tree waits with it: recording hangs for
+240 s and the session hook refuses the prompt (2026-11-27, after a rollout that
+switched the server first and a runner 30 s later; a `systemctl restart caosd`
+cleared it). With the server stopped, a runner has nothing to claim, and the
+new caosd starts with no claims.
 
 1. **Wait for the `release` workflow on that commit.** It fills the binary
    cache. Until it finishes, a host deploy builds instead of substituting.
-2. **The server.** The driver reads the host's own facts, so run it on
-   caosd-prod, over SSM, pinned to `REV`. `systemd-run` keeps it alive through
-   the caosd restart, but gives it no PATH:
+2. **Stop caosd**, on caosd-prod over SSM. This drops everything in flight.
+   Note `readlink -f /run/current-system` first: that is the rollback target.
 
    ```sh
-   systemd-run --unit=caos-deploy --collect --setenv=HOME=/root \
-     --setenv=PATH=/run/wrappers/bin:/run/current-system/sw/bin \
-     --setenv=NIX_CONFIG='experimental-features = nix-command flakes' \
-     nix run "github:Metta-AI/caos/$REV#deploy-caosd-prod" --refresh
+   readlink -f /run/current-system
+   systemctl stop caosd
    ```
 
-   About 45 s; `caosd` restarts. Note `readlink -f /run/current-system` first:
-   that is the rollback target. The runner iroh endpoints, and so the tickets,
-   survive the restart.
 3. **Each runner**, over SSM, on every instance of the `caos-runner`
    autoscaling group (a host that booted since the last rollout started at
    whatever `main` was then):
@@ -69,9 +69,29 @@ execution deadline.
        --flake "github:softmax-universe/caos/$REV#runner-prod"
    ```
 
-   Then `systemctl is-active caos-runner` and the three `iroh-vhost` lines in
-   `journalctl -u caos-runner`.
-4. **The session environment.** Sessions install the caos that the
+   Then `systemctl is-active caos-runner`. The `iroh-vhost` lines in
+   `journalctl -u caos-runner` will report a lost connection until caosd is
+   back; the runner iroh endpoints, and so the tickets, survive.
+4. **The server, which starts caosd.** The driver reads the host's own facts,
+   so run it on caosd-prod, over SSM, pinned to `REV`. `systemd-run` keeps it
+   alive through the switch, but gives it no PATH:
+
+   ```sh
+   systemd-run --unit=caos-deploy --collect --setenv=HOME=/root \
+     --setenv=PATH=/run/wrappers/bin:/run/current-system/sw/bin \
+     --setenv=NIX_CONFIG='experimental-features = nix-command flakes' \
+     nix run "github:Metta-AI/caos/$REV#deploy-caosd-prod" --refresh
+   ```
+
+   About 45 s. If `systemctl is-active caosd` is not `active` afterwards,
+   `systemctl start caosd`. Then check that the three `iroh-vhost` lines in
+   each runner's `journalctl -u caos-runner` are current.
+
+   Stopping caosd first and letting the driver start it was run on 2026-12-01
+   (one runner, whose system did not change, so it did not restart): the driver
+   ran with caosd stopped, switched in 36 s and left caosd `active`. A rollout
+   that changes the runner config has not been run in this order.
+5. **The session environment.** Sessions install the caos that the
    `caos-session` repo pins, not `main`. Move the pin there (its README,
    "Moving the pin": `nix flake update caos`, then both `rev=` values in
    `.caos-expr`), land it, then bump the first-line date of the `Caos`
@@ -79,6 +99,41 @@ execution deadline.
    (`integrations/claude-code/drive`), which takes the whole script. Change
    only that line. `drive env-show` and `env-update` print the setup line, which
    holds the server ticket and the reader key: redact the output.
+
+   Run `drive` from a scratch worktree of `REV` that can reach the server,
+   with a locally built client. Do not mint a ticket for this (`caosd ticket`
+   over SSM writes a bearer credential into SSM command history):
+
+   ```sh
+   git worktree add --detach ../rollout-$REV $REV && cd ../rollout-$REV
+   git remote add caos <the caos:// remote of an existing checkout>  # ticket
+   git config caos.secret-readers "$CAOS_READER_KEY"
+   nix build github:softmax-universe/caos/$REV#caos-cli -o /tmp/caos-cli
+   export PATH=/tmp/caos-cli/bin:$PATH
+   drive() { caos-cli run --base:@=integrations/claude-code/drive \
+               --at="$(date +%s)" "$@"; }
+
+   drive --verb=env-show --env=Caos > /tmp/show.out
+   ```
+
+   Worktrees share one git config, so `git remote add` fails if the remote
+   exists and `git config caos.secret-readers` overwrites the key every
+   checkout of that repo uses. `env-show` prints a header, then the script
+   after the `--- setup / init script ---` line. Copy that script, replace
+   only its first line (`echo <date>`), and check the rest is identical.
+
+   `caos-cli` ingests only git-tracked paths inside the worktree, so stage the
+   file, run, and remove it. It holds the ticket and key: never commit it.
+
+   ```sh
+   git add init-script.tmp
+   drive --verb=env-update --env=Caos --init-script:@=init-script.tmp
+   git rm -qf init-script.tmp
+   ```
+
+   The reply prints `mcp=<nil>` even though the setting is kept; run
+   `env-show` again and confirm `mcp=true`, the new first line, and an
+   unchanged server and reader key.
 
    `caos-session` has no branch protections, so the pin commit can go straight
    to `main` instead of through a PR: it is `nix flake update caos` plus both
@@ -88,8 +143,9 @@ execution deadline.
 
 Check it with a fresh session: `drive start --env=Caos
 --repo=softmax-universe/caos-session` asking for the `caos_status` tool.
-It should report the pin as `REV`, with no `STALE INSTALL`. Archive it after
-(`drive archive`).
+It should report the pin as `REV`, with no `STALE INSTALL`. `drive info` shows
+only provisioning (look for "Setup script completed"); read the reply at the
+session's `view:` URL. Archive it after (`drive archive`).
 
 Tried once, on one runner. Several runners, and a revision whose runner
 protocol changed, have not been tried.

@@ -18,8 +18,10 @@ WHAT IS NOT IN THE RECORD. The hooks record only the user's prompts, the calls t
 tools with their results, and each turn's final assistant message. The model's own
 text and reasoning between tool calls are not recorded, nor are calls to tools that
 are not caos's, nor calls that never reached one (a misnamed tool, a denied call).
-Commit timestamps are fixed, so there are no timings. A gap in the story usually
-means an unrecorded step, not a missing one. The known gaps are listed in this tool's
+Commit timestamps are fixed, so a call's timing is recorded as its own entry, by the
+Stop hook at the end of the turn, and printed as a `timing:` line under the call: when
+the client got it, how long it waited, and the server's split (a session recorded before
+that has none). A gap in the story usually means an unrecorded step, not a missing one. The known gaps are listed in this tool's
 recording-gaps.md.
 @param hash The full 40-character hash of the session's tip commit.
 @param [call-id] Print only this tool call (its `toolu_...` id, as this tool prints it), untruncated.

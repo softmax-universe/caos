@@ -44,9 +44,31 @@ permissions:
   # account (metta: devops/tf/caos/ci.tf). No AWS credential is stored here.
   id-token: write
 
+# ONE RUN PER REF, AND A NEWER PUSH TO A BRANCH SUPERSEDES THE OLDER ONE. Every run's
+# `test` job runs the whole suite on the prod server, so a branch pushed five times in
+# ten minutes was five suites there, four of them for commits nobody will merge.
+# Cancelled here, the superseded run's suite is abandoned, not stopped: the server
+# finishes the test stack it already started, so this saves the ones not started yet.
+#
+# NOT CANCELLED: main and tags (each builds the nix cache and publishes a release, and
+# every commit must have its own), and merge_group (a cancelled queue entry drops its
+# PR from the queue). Those never group with a branch run: the group is the ref.
+#
+# THERE IS NO CAP ON HOW MANY REFS RUN AT ONCE, ON PURPOSE. A group holds one running
+# and one pending run and cancels an older pending run when a newer one arrives, so a
+# lane shared by all branches would cancel all but two of a stack of thirteen pushes
+# (2026-12-02), and a cancelled required check fails the PR. Concurrent suites queue on
+# the nix runner's slots instead; prod lets a job wait two hours for one
+# (CAOS_PENDING_TIMEOUT_SECS, prod/caosd/configuration.nix).
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' && github.ref != 'refs/heads/main' && github.event_name != 'merge_group' }}
+
 jobs:
   client:
     runs-on: ubuntu-latest
+    # A cold nix cache builds ~176 crates; warm runs take under 5 minutes.
+    timeout-minutes: 60
     outputs:
       tag: ${{ steps.stage.outputs.tag }}
     steps:
@@ -419,6 +441,9 @@ jobs:
   test:
     needs: client
     runs-on: ubuntu-latest
+    # Runs queued behind other suites on the nix runner took up to 74 minutes
+    # (2026-12-02); a hung one would hold a shared runner for GitHub's 6 h default.
+    timeout-minutes: 90
     steps:
       # Full history: the client negotiates a git push of this tree with the
       # server, and a shallow clone is not something to find out about in CI.

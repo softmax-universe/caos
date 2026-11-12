@@ -34,9 +34,9 @@
   #                             is which and what each one broke before it moved.
   #
   #                             DECLARING IS NOT ENOUGH. Volumes are the host's
-  #                             storage, so only the caosd runner grants
+  #                             storage, so only a nix runner grants
   #                             them, and a job is run there only when it
-  #                             carries `--required-caosd=true`
+  #                             carries `--required-nix=true`
   #                             (dev/test-stack does). Anywhere else this image
   #                             runs with none of the three, which ./worker
   #                             tolerates for /mounted-nix and dev/stack-up

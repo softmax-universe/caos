@@ -1,0 +1,14 @@
+100644 6953998488e11cde6e4bf5710a4d6ec40449f1da 1	rust/crates/server/src/main.rs
+100644 a7094b98cf52d6683242ef2136a8bb7f1bde1c0d 2	rust/crates/server/src/main.rs
+100644 ade092d142767c330a7ae32e5ebfa4e759b037f0 3	rust/crates/server/src/main.rs
+100644 8bebf8834563c4bd7b7163feaeaf71c28b6c31ea 1	stack/serve
+100644 a4f8b0a29d4770e84f4828502cb02f9e8f7b1450 2	stack/serve
+100644 942a5416f0df26f07243142d91bb49c72337b299 3	stack/serve
+
+Auto-merging dev/stack-up
+Auto-merging rust/crates/server/src/compute.rs
+Auto-merging rust/crates/server/src/main.rs
+CONFLICT (content): Merge conflict in rust/crates/server/src/main.rs
+Auto-merging rust/crates/server/src/native_identity_tests.rs
+Auto-merging stack/serve
+CONFLICT (content): Merge conflict in stack/serve

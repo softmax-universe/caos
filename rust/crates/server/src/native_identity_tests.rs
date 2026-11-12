@@ -87,6 +87,7 @@ impl Fixture {
             registry_pull_host: "unused".into(),
             redis_addr: addr,
             cache_namespace: dir.display().to_string(),
+            trace_root: String::new(),
             git_dir: dir.display().to_string(),
             secrets_git: dir.display().to_string(),
             trace_parents: false,

@@ -222,6 +222,26 @@ else
 fi
 flock -s 8
 
+# ---- the outer job's trace -------------------------------------------------
+#
+# WHEN THIS RUNS INSIDE A WORKER (dev/test-stack), THE OUTER JOB'S TRACE SHOULD SHOW
+# WHAT THE STACK DOES FROM THE FIRST SECOND. The suite's own request is linked to the
+# job only once it exists (dev/test-stack, `caos trace-child suite`), after the stack
+# is up and the test store is pushed, so a stack that takes ten minutes to start has
+# no children in the job's trace for ten minutes. So name a trace root now, from the
+# job's own nonce (a one-way hash; the nonce is the job's authority and stays out of
+# the trace), link it to the job, and have this stack's server hang every top-level
+# request off it. Best effort, like every trace write: a failure here costs the view,
+# not the stack.
+trace_root=
+if [ -r /cas/nonce ] && command -v caos >/dev/null 2>&1; then
+  trace_root=$(printf 'dev-stack/%s' "$(cat /cas/nonce)" | git hash-object --stdin)
+  if ! caos trace-child "dev-stack-${namespace:0:8}" "$trace_root" >&2; then
+    echo "==> warning: could not link this stack's trace to the job; the job will show no children until the suite starts" >&2
+    trace_root=
+  fi
+fi
+
 # ---- serve -----------------------------------------------------------------
 #
 # NO COMMENTS INSIDE THE BLOCK BELOW. Every line ends in a backslash, and a
@@ -253,6 +273,7 @@ CAOS_STACK_REGISTRY=no \
 CAOS_STACK_RUNNERD=yes \
 CAOS_STACK_TRACE_PARENTS=yes \
 CAOS_CACHE_NAMESPACE="$namespace" \
+CAOS_TRACE_ROOT="$trace_root" \
 CAOS_RUNNER_SLOTS="${CAOS_RUNNER_SLOTS:-48}" \
 CAOS_PENDING_TIMEOUT_SECS="${CAOS_PENDING_TIMEOUT_SECS:-900}" \
 CAOS_DOCKER_BIN=podman \

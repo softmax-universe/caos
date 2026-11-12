@@ -40,13 +40,9 @@
 //! `NAME=<verb>`. A `run` value evaluates to the run's result; a `curry` value
 //! to the curried ArgTree; a `graft` value to `--in` with the named entries set;
 //! a `mount` value to the same, with the names also recorded in `.caos-mounts`.
-<<<<<<< 8547b50b11f1a102a759a828f2f8de94551c74bf
-//! `--base=$NAME` names the object a prior line produced.
-=======
 //! `--base=$NAME` names the object a prior line produced, and `$NAME/<path>`
 //! (anywhere `$NAME` may appear) the object at `<path>` inside it, reached
 //! through evaluation like any other descent.
->>>>>>> 3a5063f9c5190f386032549e3d7c477b88bd2f8b
 //!
 //! `$CAOS_EXPR` is pre-bound to the `.caos-expr`'s OWN blob and is reserved: an
 //! expression cannot reach its own text by path (the directive is stripped from
@@ -1550,8 +1546,6 @@ mod evaluated_tests {
     }
 
     #[test]
-<<<<<<< 8547b50b11f1a102a759a828f2f8de94551c74bf
-=======
     fn a_path_inside_a_variable_descends_through_evaluation() {
         let host = Memory::default();
         let tool_expr = host.put(
@@ -1604,7 +1598,6 @@ mod evaluated_tests {
     }
 
     #[test]
->>>>>>> 3a5063f9c5190f386032549e3d7c477b88bd2f8b
     fn graft_refuses_what_it_cannot_mean() {
         let host = Memory::default();
         for (expr, why) in [

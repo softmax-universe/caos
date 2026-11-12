@@ -8,6 +8,7 @@ A machine here is a **role**, named `<daemon>-<environment>`, defined as a
 | `caosd-prod` | `caosd/configuration.nix` | `caosd up --iroh` as a systemd unit |
 | `watchdog-prod` | `watchdog/configuration.nix` | `caos-watchdog`: probes caosd-prod, responds to its Datadog alerts |
 | `runner-prod` | `runner/configuration.nix` | `caos-runnerd` on another machine, reaching caosd-prod by iroh |
+| `nix-prod` | `nix/configuration.nix` | runner-prod with `required-nix=true` and a persistent data volume: the only runner for test stacks and flake builds |
 
 All import `base.nix`: the EC2 base (SSM shell, amazon-init off, the dhcpcd
 guard), secrets from AWS Secrets Manager, and the Datadog agent.
@@ -34,10 +35,30 @@ the driver and the host config it applies are always the same revision. Passing
 a ref means only "build from somewhere else" — it is not needed to make a
 branch deploy itself.
 
+### The nix runner
+
+caosd-prod runs no runners. Jobs that carry `required-nix=true` (`dev/test-stack`
+and every flake-builder build) run on `nix-prod`, one machine whose persistent
+`/data` volume holds the warm nix store, the dev stacks' repo and their image
+store. It is a single machine on purpose: a second would start with a cold
+store. With it down those jobs wait for a runner and fail at the pending
+deadline (900 s), and caosd's bring-up waits too, since it builds through it.
+
+It is an instance plus a separate EBS volume (metta `devops/tf/caos/nix_runner.tf`),
+so the instance can be replaced and keep the volume. On first boot the volume is
+formatted by label `caos-data` (`caos-data-disk.service`); after that the label
+is what finds it. `caos-runner` is the unit, as on runner-prod, and the first
+boot switches to this flake's `nix-prod` the same way.
+
 ### Rolling out a revision
 
 A push to `main` is live in four places. Do them in this order, with one
-revision (`REV=$(git rev-parse origin/main)`) used in every step.
+revision (`REV=$(git rev-parse origin/main)`) used in every step. **All four are
+part of the rollout, and whoever runs it does all four, in the same sitting,
+including step 5.** A rollout that stops after the server leaves every new
+session on the previous client: when an arg or a protocol changed (2026-12-02,
+`required-caosd` to `required-nix`) those sessions build jobs no runner takes
+and fail. It is not finished until step 5's fresh-session check passes.
 
 **caosd is stopped while the runners switch.** A claimed job has no execution
 deadline and the server keeps no record of which runner holds it. If a runner is
@@ -60,7 +81,8 @@ new caosd starts with no claims.
 
 3. **Each runner**, over SSM, on every instance of the `caos-runner`
    autoscaling group (a host that booted since the last rollout started at
-   whatever `main` was then):
+   whatever `main` was then), and on `nix-prod` with `#nix-prod` in place of
+   `#runner-prod`:
 
    ```sh
    systemd-run --wait --collect --setenv=HOME=/root \
@@ -133,13 +155,21 @@ new caosd starts with no claims.
 
    The reply prints `mcp=<nil>` even though the setting is kept; run
    `env-show` again and confirm `mcp=true`, the new first line, and an
-   unchanged server and reader key.
+   unchanged server and reader key. The stored script gains one trailing blank
+   line; compare everything after the first line ignoring trailing blank lines.
 
-   `caos-session` has no branch protections, so the pin commit can go straight
-   to `main` instead of through a PR: it is `nix flake update caos` plus both
+   To inspect a session you were given as a `claude.ai/code/cshk_…` link, take
+   its id from `drive --verb=list` (`cse_` plus the first 24 characters): `drive`
+   rejects the longer share form.
+
+   `caos-session` has no branch protections, so push the pin commit straight to
+   `main` instead of opening a PR: it is `nix flake update caos` plus both
    `rev=` edits, and earlier pin commits there were pushed that way. A direct
    push skips review, so pin only a commit whose release build succeeded
-   (step 1).
+   (step 1). Land it BEFORE the `env-update`: an environment reruns its setup
+   only when the script text changes, so a bump made first installs the old
+   client again, and the pin that lands afterwards leaves sessions on
+   `STALE INSTALL` until a second bump.
 
 Check it with a fresh session: `drive start --env=Caos
 --repo=softmax-universe/caos-session` asking for the `caos_status` tool.

@@ -754,7 +754,7 @@ func finish(s *State, problem string) {
 	}
 	switch {
 	case s.Merged > 0:
-		out.WriteString("Next: run caos-std/stack-sync with remove-merged=true to drop the merged layers and adopt GitHub's rebase of the ones above, then caos-std/stack-publish.\n")
+		out.WriteString("Next: run caos-std/stack-sync to drop the merged layers and adopt GitHub's rebase of the ones above, then caos-std/stack-publish.\n")
 	case problem == "":
 		out.WriteString("Nothing to merge: every selected layer's pull request is already merged.\n")
 	}

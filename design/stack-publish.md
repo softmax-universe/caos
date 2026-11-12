@@ -200,7 +200,6 @@ the stack's gitlinks in one append. It pushes nothing.
 run_tool(path="caos-std/stack-sync", arguments={
   "stack": "sources/repo",
   "branch-prefix": "malcolm/",       # the same value stack-publish is given
-  "remove-merged": "true",          # optional: drop layers whose PR merged
   "dry-run": "true"})               # optional: report, change nothing
 ```
 
@@ -228,9 +227,16 @@ Bottom to top:
      merged from their common ancestor. Identical changes on both sides merge
      cleanly, which is what a rebase plus a moved trunk produces; a real
      conflict stops the sync here (below).
-   - A layer whose PR is merged is reported, and with `remove-merged=true`
-     removed with its `.pr.md`. Left in place it is harmless: the trunk holds
-     its content, and restacking it merges the same changes.
+   - A layer whose PR is merged is removed with its `.pr.md` once everything
+     it holds is on the trunk: merging it into the trunk's head changes
+     nothing, it has no commit of its own beyond what it published, or what
+     it changes over the layer below is what its PR's merge commit changed
+     (compared by patch id, which sees through a squash merge whose lines the
+     trunk has since changed again). Left in
+     place it is not harmless: `stack-publish` finds no open PR on its branch
+     and would open a new one for work that already merged. A merged layer
+     that still holds changes the trunk lacks is kept and flagged, and
+     `stack-publish` refuses it.
    - **Restack.** If the layer does not contain the layer below it (or the new
      `00-base`), the one below is merged in from their common ancestor. The
      undescribed layers on top (`99-dirty`) are restacked too.

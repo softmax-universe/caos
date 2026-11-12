@@ -219,4 +219,340 @@ if [ -n "${CAOS_NIX_IMAGE_FILE:-}" ]; then
   mv "$CAOS_NIX_IMAGE_FILE.tmp" "$CAOS_NIX_IMAGE_FILE"
   echo "nix primitive: $nix_delta" >&2
 fi
+<<<<<<< 91a0997eefa8f33ab478f8a4b5e9f39e1b4b7fff
 bts "pushed the nix image"
+=======
+
+# Map each worker binary to the store path that CONTAINS it (bin/worker-<b>) —
+# every worker binary shares one workspace store path, so existence of
+# bin/worker-<b> is the honest test.
+declare -A bin_path
+if [ -n "$runner_delta" ]; then
+  # shellcheck disable=SC2086
+  for p in $bin_paths; do
+    for b in "${bin_names[@]}"; do
+      if [ -x "$p/bin/worker-$b" ]; then
+        bin_path[$b]=$p
+      fi
+    done
+  done
+fi
+
+declare -A undeepened staged_sources is_file_dep
+
+# Stage a checked-in source into CLIENT and record it by dependency name. Most
+# are std/<name> directories; a DEPS path may point at source elsewhere, and
+# since deep-deps mounts a FILE dependency as-is (crates/worker-deep-deps), it
+# may also point at a file — the shared `flake.lock` every flake entry now
+# names instead of carrying a copy.
+#
+# `cp -RL`/`cp -L`: PROJECT may be an image layout of SYMLINKS into the nix
+# store (the test stack); dereference so what is published is the content.
+stage_source() { # <name> <source>
+  local name=$1 source=$2
+  rm -rf "${CLIENT:?}/$name"
+  if [ -d "$source" ]; then
+    cp -RL "$source" "$CLIENT/$name"
+    chmod -R u+w "$CLIENT/$name" # PROJECT may be a read-only store copy (caosd)
+    git -C "$CLIENT" add "$name"
+    undeepened[$name]=$(git -C "$CLIENT" write-tree --prefix="$name/")
+  else
+    # A FILE dep is a blob, not a tree: there is no `write-tree --prefix` for
+    # one, and nothing under it to deepen. Recorded as its blob oid, and
+    # emitted by deepen_entry as `100644 blob` — which is what the worker's
+    # `link()` + `caos put` produces for the same file.
+    cp -L "$source" "$CLIENT/$name"
+    chmod u+w "$CLIENT/$name"
+    undeepened[$name]=$(git -C "$CLIENT" hash-object -w "$CLIENT/$name")
+    is_file_dep[$name]=1
+  fi
+  staged_sources[$name]=1
+}
+
+# DEPS may also name source that is not itself a builtin. Its tree still
+# participates in the caller's deepened cache key, so bootstrap must stage it
+# before deepen_entry recurses into it. Follow paths from the declaring source
+# directory, like deep-deps, instead of maintaining a second name list.
+stage_source_closure() { # <name> <source>
+  local name=$1 source=$2 dep_path mount
+  if [ -n "${staged_sources[$name]:-}" ]; then return; fi
+  stage_source "$name" "$source"
+  # A file has no DEPS to follow.
+  if [ -f "$source/DEPS" ]; then
+    while read -r dep_path mount; do
+      if [ -n "$dep_path" ]; then
+        case "$dep_path" in
+          \#*) ;;
+          *) stage_source_closure "$(basename "$dep_path")" "$source/$dep_path" ;;
+        esac
+      fi
+    done < "$source/DEPS"
+  fi
+}
+
+for name in "${names[@]}"; do
+  # EVERY entry is a checked-in source dir, `runner` included: `std/rustc/DEPS`
+  # says `../runner`, and a tree cannot be self-resolving when a declared
+  # dependency is not IN it. Publishing runner as a bare delta would leave
+  # `std/runner` a name with no directory behind it; it is a `{.caos-expr}`
+  # sentinel, seeded like flake-builder (below).
+  stage_source_closure "$name" "$PROJECT/std/$name"
+done
+bts "staged ${#staged_sources[@]} local sources"
+
+# The hand-deepen — SEED KEYS ONLY, never published (see the block header).
+# deepen_entry(name) replaces the entry's top-level DEPS with a DEEP-DEPS/
+# subtree of its deepened local dependencies, recursively and memoized — so a
+# dep reached twice is ONE shared tree (git dedups the identical hash, matching
+# the deep-deps worker's
+# absolute-path sharing). An entry with no DEPS is identity (its subtrees are
+# DEPS-free, which the worker reproduces unchanged — so this matches byte for
+# byte). Divergence from the worker is not silent: the seeded key stops matching
+# the key resolution forms, the job falls through to the generic runner and dies
+# on a sentinel image, and every test that resolves the item goes red.
+declare -A deepened
+deepen_entry() { # <name> -> deepened tree hash (stdout)
+  local name=$1
+  if [ -n "${deepened[$name]:-}" ]; then echo "${deepened[$name]}"; return; fi
+  local tree=${undeepened[$name]} deps_oid="" meta file
+  while IFS=$'\t' read -r meta file; do
+    if [ "$file" = DEPS ]; then deps_oid=${meta##* }; fi
+  done < <(git -C "$CLIENT" ls-tree "$tree")
+
+  local result
+  if [ -z "$deps_oid" ]; then
+    result=$tree
+  else
+    # DEEP-DEPS/<mount> = deepened(declared path). DEPS lines are
+    # `<path> <name>`; comments/blank lines skipped. mktree sorts.
+    local dd_lines="" dep_path mount dep_name
+    while read -r dep_path mount; do
+      if [ -n "$dep_path" ]; then
+        case "$dep_path" in
+          \#*) ;;
+          # A FILE dep is mounted as-is, matching the worker: there is nothing
+          # under it to deepen. `100644 blob` is what `link()` + `caos put`
+          # record for a plain file, and a mode disagreement here would be a
+          # seed key that no caller ever forms.
+          *)
+            dep_name=$(basename "$dep_path")
+            if [ -n "${is_file_dep[$dep_name]:-}" ]; then
+              dd_lines+="100644 blob ${undeepened[$dep_name]}"$'\t'"$mount"$'\n'
+            else
+              dd_lines+="040000 tree $(deepen_entry "$dep_name")"$'\t'"$mount"$'\n'
+            fi
+            ;;
+        esac
+      fi
+    done < <(git -C "$CLIENT" cat-file blob "$deps_oid")
+    local dd_tree
+    dd_tree=$(printf '%s' "$dd_lines" | git -C "$CLIENT" mktree)
+    # The entry's own tree minus DEPS, plus the DEEP-DEPS subtree.
+    result=$(
+      {
+        git -C "$CLIENT" ls-tree "$tree" | while IFS=$'\t' read -r meta file; do
+          if [ "$file" != DEPS ]; then printf '%s\t%s\n' "$meta" "$file"; fi
+        done
+        printf '040000 tree %s\tDEEP-DEPS\n' "$dd_tree"
+      } | git -C "$CLIENT" mktree
+    )
+  fi
+  deepened[$name]=$result
+  echo "$result"
+}
+
+for name in "${names[@]}"; do
+  hash_of[$name]=$(deepen_entry "$name")
+  echo "$name: deepened entry (seed key) ${hash_of[$name]}" >&2
+done
+bts "hand-deepened ${#names[@]} entries"
+
+# What a caller's `--in:@=.` actually resolves to: the entry MINUS its own
+# `.caos-expr`. eval-path hands an expression its directory excluding the
+# directive (crates/caos/src/eval.rs `strip_caos_expr`), so every seeded item —
+# each of whose expressions is `run --base:<t>=<builder> --in:@=.` — forms an `in` that
+# is the stripped tree. Strip here too or the seeder registers a key no caller
+# ever forms, and the job falls through to the generic runner and dies on a
+# sentinel image.
+#
+# For the sentinel entries (`runner`, `rustc`, `deep-deps`) the whole directory
+# IS the `.caos-expr`, so this is the empty tree — honest: there is no source,
+# which is why they are seeded. Their sentinels differ, so their keys still do.
+strip_caos_expr() { # <tree> -> tree hash (stdout)
+  git -C "$CLIENT" ls-tree "$1" | while IFS=$'\t' read -r meta file; do
+    if [ "$file" != .caos-expr ]; then printf '%s\t%s\n' "$meta" "$file"; fi
+  done | git -C "$CLIENT" mktree
+}
+
+declare -A in_of
+for name in "${names[@]}"; do
+  in_of[$name]=$(strip_caos_expr "${hash_of[$name]}")
+done
+
+# ---- seed records (design/caos-expr.md, Phase 3) ----------------------------
+# The irreducible core can't be built by the machinery it IS, so bootstrap
+# hand-builds each core artifact and publishes a SEED RECORD per item; the
+# core-seeder-runner registers one poll per record and answers the arg-tree key
+# a caller forms, spawning no container.
+#
+#   <seed tree> -> { <name> -> { required: <JSON name→oid>, result: <obj> } }
+#
+# THE TREE IS THIS SCRIPT'S RETURN VALUE — printed on stdout, and the caller
+# (`stack/serve`) hands it straight to the seeder it then starts. NOT a ref, and
+# not because a ref was inconvenient: a record is keyed by NAME, so a ref is a
+# channel a second publisher can take over, and both ways that goes wrong are
+# silent.
+#
+#   different `required` — the two publishers' trees differ, so the loser's keys
+#     simply vanish. Its jobs then park unanswered and the eventual 503 blames
+#     capacity, the one thing that is not wrong (CLAUDE.md, "an idle machine
+#     mid-run means a job is waiting").
+#   same `required`, different `result` — the publishers' sources are identical
+#     but their BINARIES are not, which is precisely two builds of caos. The
+#     loser's seeder answers with the WINNER's binaries and nothing disagrees.
+#
+# Reproduced, both of them, with two dev stacks against one host. Passing the
+# tree by value removes the name they fought over, and with it the seeder's
+# rescan, its stale-answer window, and the 0-5s gap on every bring-up where a
+# freshly published core had no registered answerer.
+#
+# bootstrap HAND-ASSEMBLES each `required` from the deltas it already built —
+# NOT by running the evaluator — so it needs no live answerer and no seeder
+# during publish (the deltas are known; the key a caller's eval forms is
+# reproduced here). `required` OMITS `salt`: a core item's output depends only on
+# its `image`+`in`, and the server matches a required set as a SUBSET of the
+# job's arg entries (runner::matches) — so ONE record answers the whole family of
+# keys a caller can form, whatever salt the run carries and whatever else it
+# binds. That subset match is the thing a cache entry could not do: a cache is
+# keyed on one exact ArgTree, and `CAOS_SALT` moves that key on every run.
+#
+# (This used to say `std`/`salt`. There is no `std` arg any more — a
+# dependency rides inside `in` as a `DEEP-DEPS/<name>` mount — so `salt` is the
+# whole of what is omitted.)
+#
+# EVERY RECORD REQUIRES `required-pool=seeded`, and each seeded entry's
+# `.caos-expr` binds the same pair — which is what keeps the generic runner away
+# from a job only a seeder can answer (caos_world::SEEDED_POOL). Before it, the
+# seeder won only by being more specific among the polls parked at that instant,
+# so whenever it was between polls runnerd took the job and really tried to
+# build it. For `cargo` that meant `nix build` on a flake that deliberately
+# exposes no `caosImage`, reported as a nix error three layers from the cause.
+seeded_pool_oid=$(printf 'seeded' | git -C "$CLIENT" hash-object -w --stdin)
+seed_entries=""
+# The key a caller forms, as JSON — `base` and `in` plus the pool every seeded
+# entry declares. It OMITS `std`/`salt` (and cargo's `lock`): the server matches
+# a required set as a SUBSET of the job's arg entries, so a core item's answer
+# does not depend on what else the caller bound.
+seed_required() { # <base-oid> <in-oid> -> the required JSON
+  printf '{"base":"%s","in":"%s","required-pool":"%s"}' "$1" "$2" "$seeded_pool_oid"
+}
+add_seed_record() { # <name> <required-json> <result-tree>
+  local reqblob record
+  reqblob=$(printf '%s' "$2" | git -C "$CLIENT" hash-object -w --stdin)
+  record=$(printf '100644 blob %s\trequired\n040000 tree %s\tresult\n' \
+    "$reqblob" "$3" | git -C "$CLIENT" mktree)
+  seed_entries+="040000 tree $record"$'\t'"$1"$'\n'
+  echo "seed: $1 -> $3" >&2
+}
+
+if [ -n "$fb_delta" ] && [ -n "${hash_of[flake-builder]:-}" ]; then
+  # flake-builder: `run --base:docker=seeded --in:@=.`. The `base` a caller forms
+  # for a `docker://` ref is a BLOB naming it (base_arg_entry stores the bytes),
+  # so required `base` is that blob's oid; `in` is the (deepened, but DEPS-free
+  # so identity) flake-builder source entry.
+  seeded_blob=$(printf 'docker://seeded' | git -C "$CLIENT" hash-object -w --stdin)
+  add_seed_record flake-builder \
+    "$(seed_required "$seeded_blob" "${in_of[flake-builder]}")" "$fb_delta"
+fi
+
+if [ -n "$cargo_delta" ] && [ -n "${hash_of[cargo]:-}" ] && [ -n "$fb_delta" ]; then
+  # cargo: `run --base:@=DEEP-DEPS/flake-builder --in:@=.`. Resolving the mount yields
+  # the flake-builder image (fb_delta) curried with `required-nix=true`, and a
+  # curried base FLATTENS into the job's arg tree: `base` is still fb_delta,
+  # `in` is the deepened cargo entry, and `required-nix` rides alongside.
+  #
+  # So the record must require `required-nix` too. A `required*` arg is the
+  # JOB saying which runners it accepts (server runner::matches), and a
+  # record that lacks it is a seeder the job refuses — cargo would then wait
+  # out its pending deadline in silence with the seeder parked right there.
+  nix_oid=$(printf 'true' | git -C "$CLIENT" hash-object -w --stdin)
+  cargo_required=$(seed_required "$fb_delta" "${in_of[cargo]}")
+  cargo_required="${cargo_required%\}},\"required-nix\":\"$nix_oid\"}"
+  add_seed_record cargo "$cargo_required" "$cargo_delta"
+fi
+
+# rustc/deep-deps: SEEDED core. Their `.caos-expr` is a distinct sentinel
+# (`run --base:docker=seeded-{rustc,deep-deps} --in:@=.`), so the caller's key is
+# `{ image: <blob of that sentinel>, in: <the {.caos-expr} entry> }`. The RESULT
+# is the hand-built curry over the runner pool: a binary bound onto the runner,
+# which is what the entry would have resolved to if it could build itself.
+if [ -n "$runner_delta" ] && [ -n "${bin_path[deep-deps]:-}" ] && [ -n "${hash_of[deep-deps]:-}" ]; then
+  install -m 755 "${bin_path[deep-deps]}/bin/worker-deep-deps" "$CLIENT/seed-deep-deps"
+  git -C "$CLIENT" add seed-deep-deps
+  bts "staged deep-deps seed inputs"
+  dd_curry=$(cd "$CLIENT" && "$caos" curry \
+    "--base:hash=$runner_delta" "--worker1:@=seed-deep-deps")
+  bts "curried deep-deps"
+  dd_blob=$(printf 'docker://seeded-deep-deps' | git -C "$CLIENT" hash-object -w --stdin)
+  add_seed_record deep-deps \
+    "$(seed_required "$dd_blob" "${in_of[deep-deps]}")" "$dd_curry"
+fi
+
+if [ -n "$runner_delta" ] && [ -n "$cargo_delta" ] && [ -n "${bin_path[rustc]:-}" ] && [ -n "${hash_of[rustc]:-}" ]; then
+  install -m 755 "${bin_path[rustc]}/bin/worker-rustc" "$CLIENT/seed-rustc"
+  git -C "$CLIENT" add seed-rustc
+  rm -rf "${CLIENT:?}/seed-rustc-wc"
+  cp -RL "$PROJECT/rust/crates/worker-common" "$CLIENT/seed-rustc-wc"
+  chmod -R u+w "$CLIENT/seed-rustc-wc"
+  git -C "$CLIENT" add seed-rustc-wc
+  # curry(runner, worker1=<rustc bin>, cargo=<cargo image, a literal hash blob>,
+  # runner=<the same, for what rustc CURRIES ONTO>, worker-common=<tree>) — the
+  # worker factory's ready-to-run form.
+  #
+  # `--runner` is bootstrap REALIZING std/rustc/DEPS: rustc depends on the runner
+  # pool and curries every built binary onto it, so no caller passes one. A hash
+  # literal like `--cargo`, because that is what a seed result can bind — when
+  # rustc stops being seeded its expression binds DEEP-DEPS/runner instead.
+  bts "staged rustc seed inputs"
+  rustc_curry=$(cd "$CLIENT" && "$caos" curry \
+    "--base:hash=$runner_delta" \
+    "--worker1:@=seed-rustc" "--cargo=$cargo_delta" "--runner=$runner_delta" \
+    "--worker-common:@=seed-rustc-wc")
+  bts "curried rustc"
+  rustc_blob=$(printf 'docker://seeded-rustc' | git -C "$CLIENT" hash-object -w --stdin)
+  add_seed_record rustc \
+    "$(seed_required "$rustc_blob" "${in_of[rustc]}")" "$rustc_curry"
+fi
+
+# runner: the pooled interpreter, a self-contained nix closure with no source to
+# build from — so it is seeded exactly like flake-builder. Its checked-in entry
+# is the `docker://seeded-runner` sentinel and the host-built delta is the seed
+# RESULT. This is what gives `std/rustc/DEPS`'s `../runner` a directory to point
+# at, and so what lets the tree deepen itself.
+if [ -n "$runner_delta" ] && [ -n "${hash_of[runner]:-}" ]; then
+  runner_blob=$(printf 'docker://seeded-runner' | git -C "$CLIENT" hash-object -w --stdin)
+  add_seed_record runner \
+    "$(seed_required "$runner_blob" "${in_of[runner]}")" "$runner_delta"
+fi
+
+if [ -n "$seed_entries" ]; then
+  seed_tree=$(printf '%s' "$seed_entries" | git -C "$CLIENT" mktree)
+  bts "mktree"
+  # PUSHED UNDER `refs/caos/req/<hash>`, which is where every other pushed
+  # object in this system lands (`ensure_pushed`, crates/caos/src/lib.rs). The
+  # objects have to reach the server — the seeder opens the server's repo to
+  # read them — and a push needs a refspec; naming it by the tree's own hash
+  # makes it content-addressed, so two publishers into one repo cannot collide
+  # on it. Reusing the existing namespace rather than inventing one also means
+  # the server's request-ref pruner already sweeps it, and deleting it is safe
+  # for the reason that pruner gives: these refs anchor nothing, because GC is
+  # off here and almost every object is unreachable from any ref anyway.
+  git -C "$CLIENT" push -q --force caos "$seed_tree:refs/caos/req/$seed_tree"
+  echo "seed tree $seed_tree" >&2
+fi
+bts "pushed seed records"
+
+# THE RETURN VALUE, on stdout and alone there — everything else this script says
+# goes to stderr. `stack/serve` captures it and starts the seeder with it.
+echo "$seed_tree"
+>>>>>>> ea89457af9766d90de34714eaf4fa93148c1eb95

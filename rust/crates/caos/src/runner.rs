@@ -243,7 +243,7 @@ struct Runner {
     /// The first job's `required*` args (`required_entries`), carried into
     /// every follow-up poll's required args AND its lineage. The runnerd that
     /// started us required them, so they say which runner we came from: a
-    /// container the caosd runner started (with the host's volumes mounted)
+    /// container the nix runner started (with the host's volumes mounted)
     /// must take only jobs that asked for that host, and a pending job that
     /// names that runner must be able to evict us toward it. Empty when a plain
     /// runnerd started us, which is what both used to hard-code.
@@ -1149,7 +1149,7 @@ fn next_job(
 /// The job's runner-selection args — every top-level entry of `args` named with
 /// `caos_world::REQUIRED_ARG_PREFIX` — as name → oid, read off the placeholders
 /// the way `base` is. These name the runner the job was sent to
-/// (`required-caosd`, `required-pool`); an entry whose hash cannot be read is
+/// (`required-nix`, `required-pool`); an entry whose hash cannot be read is
 /// left out, which only costs the follow-up poll its specificity.
 fn required_entries(args: &std::path::Path) -> std::collections::BTreeMap<String, String> {
     let mut out = std::collections::BTreeMap::new();

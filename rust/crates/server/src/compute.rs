@@ -918,8 +918,6 @@ fn run_dispatch_inner(
     // (the set of parked polls), so there's no server-side slot to hold.
     let result = {
         let arg_entries = args_entries(config, arg_tree).map_err(fail)?;
-<<<<<<< 43a3d29d095e59858374870333badd295ef86d78
-=======
         let image_ref = if crate::runner::is_native_base(image) {
             let oid = arg_entries
                 .get(crate::runner::NATIVE_IDENTITY_ARG)

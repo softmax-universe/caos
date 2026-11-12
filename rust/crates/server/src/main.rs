@@ -261,6 +261,8 @@ fn main() {
     // Clear what a previous crash left behind BEFORE opening the repo: gix
     // answers "is this object stored?" for a loose object with a path-exists
     // check, so an empty file has to be gone from disk before anything asks.
+    // Only temporaries old enough to be a crash's: other servers share this
+    // store and may be mid-write (see `loose::TEMP_GRACE`).
     let temporaries = loose::sweep_temporaries(&std::path::Path::new(&git_dir).join("objects"));
     if temporaries > 0 {
         eprintln!(

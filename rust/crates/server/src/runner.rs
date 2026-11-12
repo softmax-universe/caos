@@ -1423,8 +1423,6 @@ mod tests {
         assert_ne!(first, job_key(&runner));
     }
 
-<<<<<<< 92008635f9923f0901ea20976e998c2fbb4b9f8e
-=======
     /// `/metrics` is what the Datadog agent's openmetrics check parses: a gauge
     /// per phase and the parked-poll gauge, each declared with its TYPE.
     #[test]

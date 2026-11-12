@@ -271,15 +271,16 @@ Worker-running knobs (network, docker binary, slots) live on `caos-runnerd`.
 A plain `caos-runnerd` (no `CAOS_RUNNER_REQUIRE`) runs whatever it is asked
 to that does not name a runner, and mounts none of its host's persistent
 volumes into any worker, so it can run on any machine that reaches the server.
-Jobs that must run on the central host carry `--required-caosd=true`:
-dev/test-stack (the host's volumes, redis and registry) and every flake-builder
-build (the registry, by name; std/flake-builder curries the arg onto its
-image). Only the caosd runner — a runnerd on the central host started with
-`CAOS_RUNNER_REQUIRE=required-caosd=true` — runs them, and it is the only
-runner that grants volumes. `stack/serve` starts both runners on the central
-host and splits `CAOS_RUNNER_SLOTS` between them, half each by default
-(`CAOS_STACK_CAOSD_SLOTS` sets the caosd runner's share; give it all of them
-and there is no plain runner).
+Jobs that need a warm nix store carry `--required-nix=true`: dev/test-stack
+(persistent volumes, plus the server's redis and registry) and every
+flake-builder build (the registry, by name; std/flake-builder curries the arg
+onto its image). Only a nix runner — a runnerd started with
+`CAOS_RUNNER_REQUIRE=required-nix=true` — runs them, and it is the only kind of
+runner that grants volumes. A dev stack's `stack/serve` starts both kinds and
+splits `CAOS_RUNNER_SLOTS` between them, half each by default
+(`CAOS_STACK_NIX_SLOTS` sets the nix runner's share; give it all of them
+and there is no plain runner). Production runs the nix runner on a machine of
+its own, `nix-prod` (prod/README.md).
 
 ### Compute
 

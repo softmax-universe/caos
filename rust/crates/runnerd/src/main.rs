@@ -34,7 +34,7 @@
 //! `CAOS_RUNNER_SOCKET` (an engine socket, granted only to images that declare
 //! `CAOS_GRANT_ENGINE_SOCKET=1` in their own config env; `CAOS_GRANT_VOLUMES`
 //! is declared the same way and backs the listed mountpoints with persistent
-//! named volumes — but ONLY by the caosd runner, see below), and
+//! named volumes — but ONLY by the nix runner, see below), and
 //! `CAOS_WORKER_REDIS_ADDR` (a redis a worker may use for its own caching,
 //! injected into the containers; unset means none is offered).
 //!
@@ -43,15 +43,15 @@
 //! they get their own netns on a bridge it has to be a name that resolves
 //! there. `stack/serve` supplies whichever the placement needs.
 //!
-//! PERSISTENT VOLUMES ARE GRANTED BY THE CAOSD RUNNER ALONE. Named volumes are
-//! the central host's storage — the shared nix store above all — so a runnerd
-//! grants them only when it is the caosd runner: started on that host with
-//! `CAOS_RUNNER_REQUIRE=required-caosd=true`. A job that must run there
-//! carries the same arg (`--required-caosd=true`, caos_world
-//! `REQUIRED_CAOSD_ARG`), and because the arg is `required*` the server never
-//! offers it to any other runner. So a plain runnerd — on this machine or any
-//! other — mounts no volumes into anything and is safe to run anywhere, while
-//! the jobs that need the central host run there.
+//! PERSISTENT VOLUMES ARE GRANTED BY THE NIX RUNNER ALONE. Named volumes are
+//! the host's storage — the shared nix store above all — so a runnerd grants
+//! them only when it is a nix runner: started with
+//! `CAOS_RUNNER_REQUIRE=required-nix=true`. A job that needs them carries the
+//! same arg (`--required-nix=true`, caos_world `REQUIRED_NIX_ARG`), and
+//! because the arg is `required*` the server never offers it to any other
+//! runner. So a plain runnerd — on this machine or any other — mounts no
+//! volumes into anything and is safe to run anywhere, while the jobs that need
+//! the nix store run on the nix runner.
 
 use std::collections::HashMap;
 use std::process::Command;
@@ -141,7 +141,7 @@ struct Config {
     /// which is the point.
     required: std::collections::BTreeMap<String, String>,
     /// Whether this runnerd honors `CAOS_GRANT_VOLUMES` at all: true exactly
-    /// when it is the caosd runner (`grants_volumes`). Derived from
+    /// when it is the nix runner (`grants_volumes`). Derived from
     /// `required` rather than configured beside it, so the two cannot disagree
     /// — a runner that grants volumes is one the server only ever hands jobs
     /// that asked for them.
@@ -347,7 +347,7 @@ fn main() {
         config.network,
         config.required,
         if config.volumes {
-            "granting persistent volumes (the caosd runner)"
+            "granting persistent volumes (the nix runner)"
         } else {
             "granting no persistent volumes"
         }
@@ -438,7 +438,7 @@ fn image_grants(config: &Config, image_ref: &str) -> ImageGrants {
     }
     if !grants.volumes.is_empty() {
         eprintln!(
-            "caos-runnerd: {image_ref} declares {VOLUME_GRANT_ENV}={} (granted by the caosd runner only)",
+            "caos-runnerd: {image_ref} declares {VOLUME_GRANT_ENV}={} (granted by the nix runner only)",
             grants.volumes.join(" ")
         );
     }
@@ -478,7 +478,7 @@ struct Job {
 
 /// A git blob's object id: sha1 over `blob <len>\0` then the content. The
 /// server's rendezvous compares OIDS, and a job's arg value reaches it as the
-/// blob of that value — so a runner requiring `required-caosd=true` has to
+/// blob of that value — so a runner requiring `required-nix=true` has to
 /// name the same object the ArgTree does, not the string.
 fn blob_oid(value: &str) -> String {
     use sha1::{Digest, Sha1};
@@ -509,14 +509,13 @@ fn required_args(spec: &str) -> std::collections::BTreeMap<String, String> {
     out
 }
 
-/// Is a runnerd with this required set the caosd runner — the one runner that
+/// Is a runnerd with this required set the nix runner — the one runner that
 /// grants persistent volumes? Exactly when it requires
-/// `required-caosd=true`: the server then hands it ONLY jobs carrying that
+/// `required-nix=true`: the server then hands it ONLY jobs carrying that
 /// arg, and no other runner gets those jobs, so "this runner grants volumes"
 /// and "this job asked for them" are the same statement.
 fn grants_volumes(required: &std::collections::BTreeMap<String, String>) -> bool {
-    required.get(caos_world::REQUIRED_CAOSD_ARG)
-        == Some(&blob_oid(caos_world::REQUIRED_CAOSD_VALUE))
+    required.get(caos_world::REQUIRED_NIX_ARG) == Some(&blob_oid(caos_world::REQUIRED_NIX_VALUE))
 }
 
 /// One long-poll. `Some(job)` to run; `None` on idle/evicted.
@@ -648,10 +647,10 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
     for dev in &grants.devices {
         command.args(["--device", dev]);
     }
-    // Only by the caosd runner (`grants_volumes`). Anywhere else an image's
+    // Only by the nix runner (`grants_volumes`). Anywhere else an image's
     // request is refused rather than half-honored: these volumes are THIS
     // host's storage, and a job that needs them has to say so with
-    // `--required-caosd=true` so it is routed to the host that has them.
+    // `--required-nix=true` so it is routed to the host that has them.
     // The worker sees the mountpoints absent, and says what it is missing.
     if config.volumes {
         for path in &grants.volumes {
@@ -660,11 +659,11 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
     } else if !grants.volumes.is_empty() {
         eprintln!(
             "runnerd slot {slot}: {} declares {VOLUME_GRANT_ENV}={}, but this runner is not \
-             the caosd runner; granting none (the job must carry --{}={})",
+             the nix runner; granting none (the job must carry --{}={})",
             job.image_ref,
             grants.volumes.join(" "),
-            caos_world::REQUIRED_CAOSD_ARG,
-            caos_world::REQUIRED_CAOSD_VALUE,
+            caos_world::REQUIRED_NIX_ARG,
+            caos_world::REQUIRED_NIX_VALUE,
         );
     }
     // A worker's own scratch cache, when this deployment offers one. Passed
@@ -811,17 +810,17 @@ mod tests {
     use super::{grants_volumes, required_args};
 
     #[test]
-    fn only_the_caosd_runner_grants_volumes() {
+    fn only_a_nix_runner_grants_volumes() {
         // A plain runnerd, here or on any other machine.
         assert!(!grants_volumes(&required_args("")));
         // A runner that requires something else entirely.
         assert!(!grants_volumes(&required_args("required-pool=x")));
         // The right name with the wrong value names a runner no job asks for.
-        assert!(!grants_volumes(&required_args("required-caosd=yes")));
-        // The caosd runner, alone or alongside another requirement.
-        assert!(grants_volumes(&required_args("required-caosd=true")));
+        assert!(!grants_volumes(&required_args("required-nix=yes")));
+        // The nix runner, alone or alongside another requirement.
+        assert!(grants_volumes(&required_args("required-nix=true")));
         assert!(grants_volumes(&required_args(
-            "required-pool=x,required-caosd=true"
+            "required-pool=x,required-nix=true"
         )));
     }
 }

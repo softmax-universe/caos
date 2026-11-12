@@ -90,7 +90,9 @@ let
         "CAOS_DOCKER_NETWORK=caos-net"
         "CAOS_RUNNER_SOCKET=/var/run/docker.sock"
         "CAOS_RUNNER_SLOTS=${toString cfg.slots}"
-      ];
+      ]
+      # Only when set, so a plain runner's image (and its hash) is unchanged.
+      ++ lib.optional (cfg.require != "") "CAOS_RUNNER_REQUIRE=${cfg.require}";
     };
   };
   imageRef = "${image.imageName}:${image.imageTag}";
@@ -140,7 +142,25 @@ in
     slots = lib.mkOption {
       type = lib.types.ints.positive;
       default = 8;
-      description = "Concurrent workers on this host (CAOS_RUNNER_SLOTS); caosd-prod's own pool is 8.";
+      description = "Concurrent workers on this host (CAOS_RUNNER_SLOTS).";
+    };
+    namePrefix = lib.mkOption {
+      type = lib.types.str;
+      default = "runner";
+      description = ''
+        Prefix of this host's `name:` Datadog tag, which is `<prefix>-<8 hex of
+        its instance id>` (runner-0f17cdcf). The host itself stays named by its
+        instance id, so metric history and monitors are unchanged.
+      '';
+    };
+    require = lib.mkOption {
+      type = lib.types.str;
+      default = "";
+      description = ''
+        Args a job must carry to run here (CAOS_RUNNER_REQUIRE). Empty is a plain
+        runner. `required-nix=true` makes this a nix runner, the only kind that
+        grants persistent volumes (prod/nix).
+      '';
     };
   };
 
@@ -174,8 +194,15 @@ in
           -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
         curl -sf -H "X-aws-ec2-metadata-token: $token" \
           http://169.254.169.254/latest/meta-data/instance-id > /run/caos-instance-id
+        # The agent's tags are this host's static ones plus a name made from the
+        # instance id. DD_TAGS carries all of them, so it is right whether the
+        # agent lets the variable replace the config's tags or add to them.
+        printf 'DD_TAGS="%s name:%s-%s"\n' '${lib.concatStringsSep " " config.services.datadog-agent.tags}' \
+          '${cfg.namePrefix}' "$(cut -c3-10 /run/caos-instance-id)" > /run/caos-instance-tags
       '';
     };
+    systemd.services.datadog-agent.serviceConfig.EnvironmentFile = "/run/caos-instance-tags";
+    caos.datadog.dynamicName = true;
 
     caos.datadog.units = [
       "caos-runner.service"

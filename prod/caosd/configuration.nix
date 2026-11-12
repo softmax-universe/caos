@@ -314,12 +314,20 @@ in
         # `caosd runner-ticket <server|registry|redis>`, copied by hand into
         # Secrets Manager once (prod/README.md).
         CAOS_RUNNER_TICKETS = "yes";
-        # Only the caosd runner (the jobs pinned to this host: test stacks and
-        # flake-builder builds), two at a time, and no generic runner. On
+        # No runners here: the server only serves. Generic jobs run on runner-prod
+        # and the nix jobs (test stacks, flake-builder builds) on nix-prod. On
         # 2026-12-02 four test stacks at once drove this 16-core host to load
-        # 19-40 and std/hello from 0.7 s to 57 s; generic jobs run on runner-prod.
-        CAOS_RUNNER_SLOTS = "2";
-        CAOS_STACK_CAOSD_SLOTS = "2";
+        # 19-40 and std/hello from 0.7 s to 57 s. With nix-prod down those jobs
+        # wait for a runner and fail at the pending deadline.
+        CAOS_RUNNER_SLOTS = "0";
+        CAOS_STACK_NIX_SLOTS = "0";
+        # How long a job waits for a runner before it fails. This is the queue in
+        # front of nix-prod's slots: a restack that pushes thirteen branches starts
+        # thirteen suites at once, six run and the rest wait here, oldest first. The
+        # default (900 s) failed the ones that waited longer than a quarter of an hour.
+        # The cost: a job no runner will ever take (a retired arg, nix-prod down)
+        # now takes this long to fail, so CI says so after two hours, not fifteen minutes.
+        CAOS_PENDING_TIMEOUT_SECS = "7200";
       };
       serviceConfig = {
         # `notify`, so a start still waits for the stack to be ready (as the

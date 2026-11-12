@@ -1,0 +1,13 @@
+100644 ccf3a6e769369c1ed26d43e9e98f6dab228713dc 1	rust/crates/server/src/compute.rs
+100644 3fb3aa44b6f8f3ce7e056387a76f167317d0b04c 2	rust/crates/server/src/compute.rs
+100644 3a18acd5cd706b3ed129a329afde6d313ab5bf11 3	rust/crates/server/src/compute.rs
+100644 9c1bb7919ad411379dadf772cef5ad6ac1015d44 1	rust/crates/server/src/runner.rs
+100644 ea2b6bf3f58a8eefeb9baba5cdab9624cdd2a615 2	rust/crates/server/src/runner.rs
+100644 ec10eb55d24ec200b8c9a737baece4c28d6242ca 3	rust/crates/server/src/runner.rs
+
+Auto-merging rust/crates/caos/src/lib.rs
+Auto-merging rust/crates/server/src/compute.rs
+CONFLICT (content): Merge conflict in rust/crates/server/src/compute.rs
+Auto-merging rust/crates/server/src/main.rs
+Auto-merging rust/crates/server/src/runner.rs
+CONFLICT (content): Merge conflict in rust/crates/server/src/runner.rs

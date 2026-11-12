@@ -1,0 +1,7 @@
+100644 c2331000fa8fea7b297878c0d0eaf3aa7a47bacc 1	flake.nix
+100644 a0cccf8f1729e7c5ef9fe33a314105d55a683378 2	flake.nix
+100644 787f1a0d93ccac5667980e06a66808a58d073c98 3	flake.nix
+
+Auto-merging flake.nix
+CONFLICT (content): Merge conflict in flake.nix
+Auto-merging stack/serve

@@ -53,32 +53,57 @@ pub fn session_trace_material(session: &str) -> Vec<u8> {
 /// example: it keeps host-only jobs off the generic runnerd.
 pub const REQUIRED_ARG_PREFIX: &str = "required";
 
+<<<<<<< 39364b413c4b26585f225372b3eada7146c3372b
 /// The arg a job carries when it must run ON THE CENTRAL SERVER (the caosd
 /// host): it needs something that only exists there. Bound as
 /// `--required-caosd=true`. Today that is two workers:
+=======
+/// The one such arg in use: which runner POOL may answer this job.
+pub const REQUIRED_POOL_ARG: &str = "required-pool";
+
+/// The pool the core-seeder-runner serves. A seeded entry's `.caos-expr` binds
+/// `--required-pool=seeded` and `build-builtins.sh` puts the same pair in the
+/// record's `required`, so the seeder satisfies the demand and the generic pool
+/// cannot.
 ///
-/// - dev/test-stack, the devbox daemon, which needs the host's persistent
+/// Before this, the seeder won only by being MORE SPECIFIC: the server hands a
+/// job to the parked poll with the longest `required` (`offer_job`'s
+/// `max_by_key`), and a full arg-tree match beats runnerd's empty one. That is a
+/// preference among polls parked AT THAT INSTANT — so whenever the seeder was
+/// between polls (it rescans every 5s and its TTL turns over every 20s) the only
+/// match was the generic runner, which took a job nothing but a seeder can
+/// answer. Intermittent, and it presented as a nix error about a missing flake
+/// attribute. An exclusion cannot race; a preference can.
+pub const SEEDED_POOL: &str = "seeded";
+
+/// The arg a job carries when it needs a NIX RUNNER: one machine whose
+/// persistent volumes hold a warm nix store. Bound as `--required-nix=true`.
+/// Today that is two workers:
+>>>>>>> 72e089bea37bf554e1eaaadaf3aa41296ce97178
+///
+/// - dev/test-stack, the devbox daemon, which needs the runner's persistent
 ///   volumes (`CAOS_GRANT_VOLUMES`: the shared nix store, the dev stacks' git
-///   repo, their podman store) and reaches the host's redis and registry by name;
+///   repo, their podman store) and reaches the server's redis and registry by
+///   name;
 /// - every flake-builder build, which pushes to the registry as
 ///   `caos-registry:5000`. std/flake-builder curries the arg onto its image, so
 ///   a `run --base:@=DEEP-DEPS/flake-builder` carries it without saying so. The
 ///   IMAGE such a build produces runs anywhere.
 ///
 /// It is a `required*` arg on purpose, so the rendezvous does the routing: a
-/// plain runnerd requires nothing and so never runs such a job, and only the
-/// caosd runner — a runnerd on the central host started with
-/// `CAOS_RUNNER_REQUIRE=required-caosd=true`, which `stack/serve` starts beside
-/// the plain one — can. That runnerd is also the ONLY one that grants volumes
-/// at all, so a runner on any other machine mounts nothing of the host's into
-/// anything, whatever an image asks for. Being `required*`, it is also
+/// plain runnerd requires nothing and so never runs such a job, and only a
+/// nix runner — a runnerd started with `CAOS_RUNNER_REQUIRE=required-nix=true`
+/// — can. `stack/serve` starts one beside the plain one on a dev stack; prod
+/// runs it on its own machine (prod/nix). That runnerd is also the ONLY kind
+/// that grants volumes at all, so any other runner mounts nothing of its host's
+/// into anything, whatever an image asks for. Being `required*`, it is also
 /// inherited by a job's continuations (server `inherited_pool_entries`).
-pub const REQUIRED_CAOSD_ARG: &str = "required-caosd";
+pub const REQUIRED_NIX_ARG: &str = "required-nix";
 
-/// The value [`REQUIRED_CAOSD_ARG`] is bound to. One spelling, because the
+/// The value [`REQUIRED_NIX_ARG`] is bound to. One spelling, because the
 /// rendezvous compares blob oids: `yes` or `1` would name a runner that does
 /// not exist.
-pub const REQUIRED_CAOSD_VALUE: &str = "true";
+pub const REQUIRED_NIX_VALUE: &str = "true";
 
 /// The reserved ArgTree entry that names an INSTANCE (design/daemons.md). A job
 /// with one is keyed by `(base, affinity)`: the server gives that key a single

@@ -1,0 +1,7 @@
+100644 f9b29e84cf8dd700b5510e86825d50127fd9b349 1	rust/crates/caos-world/src/lib.rs
+100644 befb3fbf213657dd411b87dece7a6fb18d106e08 2	rust/crates/caos-world/src/lib.rs
+100644 8696d63e4ba77a8824d3b931e4bf6081b1982081 3	rust/crates/caos-world/src/lib.rs
+
+Auto-merging rust/crates/caos-world/src/lib.rs
+CONFLICT (content): Merge conflict in rust/crates/caos-world/src/lib.rs
+Auto-merging rust/crates/runnerd/src/main.rs

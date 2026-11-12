@@ -1586,7 +1586,7 @@ sandbox = false''
                 -e CAOS_REGISTRY_PULL_HOST="$REGISTRY" \
                 -e CAOS_DOCKER_NETWORK="$NET" \
                 -e "CAOS_RUNNER_SOCKET=$engine_socket" \
-                -e CAOS_PENDING_TIMEOUT_SECS=900 \
+                -e CAOS_PENDING_TIMEOUT_SECS="''${CAOS_PENDING_TIMEOUT_SECS:-900}" \
                 caos-stack:latest >/dev/null
 
               # WAIT FOR THE READY FILE, not for :9090. The server answering is
@@ -2019,6 +2019,23 @@ sandbox = false''
             networking.hostName = "runner-prod";
             caos.runner.runnerd = self.packages.x86_64-linux.runnerd;
             caos.runner.irohVhost = self.packages.x86_64-linux.iroh-vhost;
+          }
+        ];
+      };
+
+      # The nix runner: a runner-prod with `required-nix=true` and a persistent
+      # data volume (prod/nix). One machine, not a fleet: its nix store is the
+      # point.
+      nixosConfigurations.nix-prod = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          "${nixpkgs}/nixos/modules/virtualisation/amazon-image.nix"
+          ./prod/nix/configuration.nix
+          {
+            networking.hostName = "nix-prod";
+            caos.runner.runnerd = self.packages.x86_64-linux.runnerd;
+            caos.runner.irohVhost = self.packages.x86_64-linux.iroh-vhost;
+            caos.runner.slots = 6;
           }
         ];
       };

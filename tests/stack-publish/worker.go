@@ -225,28 +225,40 @@ func main() {
 		// images at caos-std/bash-tool and caos-std/stack-publish.
 		title1 := "Add the feature (" + salt + ")"
 		title2 := "Test the feature (" + salt + ")"
-		respond(1,
-			write("tu_sh", "tools/sh/.caos-expr", "curry --base:hash="+caos("hash", "/cas/args/bash-tool")),
-			write("tu_px", "tools/stack-publish/.caos-expr", "curry --base:hash="+caos("hash", "/cas/args/stack-publish")),
+		// llm-step runs a response's tool calls one at a time, and each call is at
+		// least two jobs, so the setup is three calls, not twenty: the shell is
+		// staged, then one script builds the stacks and writes every description,
+		// then one more adds the layers that must descend from the first script's.
+		quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+		file := func(path, text string) string { return "printf %s " + quote(text) + " > " + path }
+		setup := strings.Join([]string{
+			"set -e",
+			"mkdir -p tools/stack-publish",
+			file("tools/stack-publish/.caos-expr", "curry --base:hash="+caos("hash", "/cas/args/stack-publish")),
 			// The good stack: each layer copied from the one below, then edited,
 			// so each descends from the one below; 99-dirty on top, undescribed.
-			shell("tu_l1", "mkdir -p mystack && cp -a main mystack/00-base && cp -a main mystack/01-feature && echo feature > mystack/01-feature/feature.txt", "main"))
-		respond(2,
-			shell("tu_l2", "cp -a mystack/01-feature mystack/02-tests && echo tests > mystack/02-tests/tests.txt && cp -a mystack/02-tests mystack/99-dirty && echo scratch > mystack/99-dirty/scratch.txt", "mystack"),
-			write("tu_d1", "mystack/01-feature.pr.md", title1+"\n\nWhy it exists,\nover two lines.\n"),
-			write("tu_d2", "mystack/02-tests.pr.md", "# "+title2+"\n"),
+			"mkdir -p mystack && cp -a main mystack/00-base && cp -a main mystack/01-feature && echo feature > mystack/01-feature/feature.txt",
+			file("mystack/01-feature.pr.md", title1+"\n\nWhy it exists,\nover two lines.\n"),
+			file("mystack/02-tests.pr.md", "# "+title2+"\n"),
 			// The refusals' stacks. `gap`: a described layer above an undescribed
 			// one. `unmerged`: 02-b from main, not from 01-a. `orphan`: a
 			// description with no gitlink. `bare`: no descriptions at all.
-			shell("tu_l3", "for s in gap unmerged orphan bare; do mkdir -p $s && cp -a main $s/00-base && cp -a main $s/01-a && echo a > $s/01-a/a.txt; done"+
-				" && cp -a gap/01-a gap/02-b && echo b > gap/02-b/b.txt"+
-				" && cp -a main unmerged/02-b && echo b > unmerged/02-b/b.txt", "main"),
-			write("tu_d3", "gap/02-b.pr.md", "B\n"),
-			write("tu_d4", "unmerged/01-a.pr.md", "A\n"),
-			write("tu_d5", "unmerged/02-b.pr.md", "B\n"),
-			write("tu_d6", "orphan/01-a.pr.md", "A\n"),
-			write("tu_d7", "orphan/03-c.pr.md", "C\n"))
-		respond(3,
+			"for s in gap unmerged orphan bare; do mkdir -p $s && cp -a main $s/00-base && cp -a main $s/01-a && echo a > $s/01-a/a.txt; done",
+			"cp -a gap/01-a gap/02-b && echo b > gap/02-b/b.txt",
+			"cp -a main unmerged/02-b && echo b > unmerged/02-b/b.txt",
+			file("gap/02-b.pr.md", "B\n"),
+			file("unmerged/01-a.pr.md", "A\n"),
+			file("unmerged/02-b.pr.md", "B\n"),
+			file("orphan/01-a.pr.md", "A\n"),
+			file("orphan/03-c.pr.md", "C\n"),
+		}, "\n")
+		respond(1,
+			write("tu_sh", "tools/sh/.caos-expr", "curry --base:hash="+caos("hash", "/cas/args/bash-tool")),
+			shell("tu_setup", setup, "main", "tools"),
+			// 02-tests must descend from 01-feature, which is a commit of its own
+			// only once the call that made it is over: so it is copied in the next.
+			shell("tu_l2", "cp -a mystack/01-feature mystack/02-tests && echo tests > mystack/02-tests/tests.txt && cp -a mystack/02-tests mystack/99-dirty && echo scratch > mystack/99-dirty/scratch.txt", "mystack"))
+		respond(2,
 			publish("tu_dry", map[string]any{"root": "mystack", "repository": invalid, "trunk": "main", "dry-run": "true"}),
 			publish("tu_prefix", map[string]any{"root": "mystack", "repository": invalid, "trunk": "main", "dry-run": "true", "branch-prefix": "me/"}),
 			publish("tu_pub", map[string]any{"root": "mystack", "repository": invalid, "trunk": "main"}),
@@ -258,7 +270,7 @@ func main() {
 			publish("tu_bare", map[string]any{"root": "bare", "repository": invalid, "trunk": "main"}),
 			publish("tu_nowhere", map[string]any{"root": "nowhere", "repository": invalid, "trunk": "main"}),
 			publish("tu_badarg", map[string]any{"root": "mystack", "repository": invalid, "trunk": "main", "squash": "true"}))
-		respond(4, map[string]any{"type": "text", "text": "published"})
+		respond(3, map[string]any{"type": "text", "text": "published"})
 
 		w.Step("the turn")
 		admitted := fields(run(tool, "turn", "--repo", repo, "--id", conv, "--user", "tester", "--title", conv,
@@ -271,27 +283,24 @@ func main() {
 		w.True(done["status"] == "idle", "the turn ended with status %q", done["status"])
 
 		w.Step("the stacks were built")
-		for _, c := range []struct {
-			n  int
-			id string
-		}{{2, "tu_l1"}, {3, "tu_l2"}, {3, "tu_d1"}, {3, "tu_d2"}, {3, "tu_l3"}, {3, "tu_d3"}, {3, "tu_d7"}} {
-			out := seen(c.n, c.id)
-			w.True(!strings.HasPrefix(out, "ERROR:"), "call %s failed: %s", c.id, out)
+		for _, id := range []string{"tu_sh", "tu_setup", "tu_l2"} {
+			out := seen(2, id)
+			w.True(!strings.HasPrefix(out, "ERROR:"), "call %s failed: %s", id, out)
 		}
 
 		w.Step("a dry run reports the plan")
-		dry := seen(4, "tu_dry")
+		dry := seen(3, "tu_dry")
 		note("stack-publish dry-run, as the model saw it:\n%s", dry)
 		w.True(!strings.HasPrefix(dry, "ERROR:"), "the dry run was refused: %s", dry)
 		says("dry run", dry, "dry run", "repository "+invalid, "trunk main", "the remote heads were not read",
 			"01-feature  feature  ", "  base main  PR title: "+title1,
 			"02-tests  tests  ", "  base feature  PR title: "+title2)
 		w.True(!strings.Contains(dry, "99-dirty"), "the undescribed 99-dirty was planned: %s", dry)
-		prefixed := seen(4, "tu_prefix")
+		prefixed := seen(3, "tu_prefix")
 		says("prefixed dry run", prefixed, "01-feature  me/feature  ", "  base main  ", "02-tests  me/tests  ", "  base me/feature  ")
 
 		w.Step("a publish gets through every check and stops at the remote")
-		pub := seen(4, "tu_pub")
+		pub := seen(3, "tu_pub")
 		note("stack-publish against an unreachable remote: %s", pub)
 		w.True(strings.HasPrefix(pub, "ERROR:"), "an unreachable remote was not an error: %s", pub)
 		says("publish", pub, "reading the refs of "+invalid, "for branch feature", "nothing was pushed")
@@ -310,7 +319,7 @@ func main() {
 			{"tu_nowhere", []string{"nothing is at the root path"}},
 			{"tu_badarg", []string{"takes no \"squash\" argument"}},
 		} {
-			out := seen(4, c.id)
+			out := seen(3, c.id)
 			note("%s: %s", c.id, out)
 			w.True(strings.HasPrefix(out, "ERROR:"), "%s was not refused: %s", c.id, out)
 			w.True(!strings.Contains(out, "reading the refs"), "%s reached the remote before refusing: %s", c.id, out)

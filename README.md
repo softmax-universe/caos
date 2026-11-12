@@ -368,6 +368,89 @@ the same per-key pattern. A request runs independently only when the waits-for
 graph proves that joining would form a cycle. Losing an owner fails and wakes
 its waiters so a later arrival can become the new owner.
 
+#### Run receipts
+
+`GET /run` says, in response headers, what THIS invocation did. The body is
+unchanged (`"<type> <hash>"`), so existing clients are unaffected.
+
+| Header | Value |
+|---|---|
+| `X-Caos-Cache` | `miss` — this invocation executed the worker. `hit` — it did not: the result came from the cache, or it waited on an identical in-flight invocation that executed. |
+| `X-Caos-Image` | The resolved worker image reference the result was produced on, e.g. `registry:5000/caos/<name>@sha256:…`. |
+
+- **Per invocation, not per result.** The headers describe the call they are
+  on. A result executed once and read ten times is `miss` once and `hit` nine
+  times.
+- **Single-flight.** When identical calls overlap, exactly one owns the run and
+  reports `miss`; every call that parks on it reports `hit`, and receives the
+  same result (and image reference when available). A call that re-reads the cache after
+  claiming the flight and finds the result there also reports `hit`.
+  The one exception is the cycle-breaking duplicate (design/map-then.md), which
+  really does run the worker again and so reports `miss`.
+- **Not cacheable / no-cache.** CAOS has no per-call "skip cache" switch: a call
+  is re-run by changing its ArgTree (a new `salt`), and a result that must not
+  be memoized (a `catch` that folded in a sub-run failure) is never stored.
+  Both execute on every call, so both report `miss`. `hit` always means the
+  worker did not run for this call.
+- **Image.** The reference is the one the server resolves for the ArgTree's
+  `base`: a git image is converted and pushed, giving a digest reference; a
+  `docker://` base must already be digest-pinned (`name@sha256:…`; the server
+  refuses a mutable tag with a 400) and is reported as given. CAOS does no
+  tag-to-digest resolution; that is the caller's job. The internal `seeded*`
+  rendezvous sentinels have no digest and are reported as written. The image is
+  part of the cache key, so a `hit` reports the image that produced the cached
+  result. Receipt reporting only reads the image conversion memo; it never
+  converts an image or pushes to a registry. If that independently evictable
+  memo is absent (or Redis is unavailable), `X-Caos-Image` is omitted, even
+  though the result is still returned. Git images passed through by
+  `CAOS_IMAGE_RESOLVE=none` likewise omit it: their raw git hash is not a
+  resolved container digest. Pinned `docker://` bases need no memo.
+  `X-Caos-Cache` is always present on success.
+- **Errors** carry neither header. Promise sub-runs and `/eval/*` / `/wait`
+  tickets report nothing; only a top-level `GET /run` does.
+
+### Native Unforged identity
+
+An `unforged@sha256:…` base (also accepted with a `docker://` prefix) is
+**only a rendezvous sentinel**, never the hash of an executable. A native runner
+advertises `worker_image: "native@sha256:<64 lowercase hex digits>"` on
+`POST /runner/poll` and repeats that exact value on `/runner/result`. Unforged
+computes it by hashing its running executable. Like other runner claims, this is
+trusted runner-supplied provenance, not remote attestation; configure
+`CAOS_RUNNER_TOKEN` outside a trusted single-tenant stack.
+
+Before **any result-cache lookup or single-flight join**, CAOS selects a matching
+known native identity and forms a new ArgTree with the digest in the reserved
+`required-native-worker-image` blob. Caller-supplied values of this reserved arg
+are replaced by discovery. This bound tree is the cache key and dispatch `req`;
+the original base remains available in its `base` entry. The selected digest is
+also the job's `image_ref`. Poll matching adds this capability from `worker_image`
+server-side; a generic runner or a different binary cannot claim it. Native
+affinity ownership is digest-scoped. A result missing or disagreeing with the
+bound digest fails the flight and is not cached (HTTP 409 to the producer).
+
+Advertisements are retained per required-argument set and digest. Selection is
+most-specific required set first, then most recently advertised. Multiple
+binaries may coexist; the latest matching advertisement wins, so deployments
+wanting one stable identity should keep only that binary polling. Each poll
+renews its identity for `max(ttl_ms, 30000)` milliseconds, and a matching in-flight
+job keeps its capability scope live while busy. Its result renews that scope for
+at least 30 seconds. An unknown poll does not erase another worker's identity.
+Expired advertisements are not eligible. With **no known matching identity**,
+`/run` and `/resolve-image?image=<sentinel>` return 503, even if an old sentinel
+cache entry exists: there is no sentinel fallback. Resolve-image checks base-only
+requirements; `/run` uses the complete request for capability selection.
+
+Cold and warm `X-Caos-Image` headers always report the **bound native executable
+digest**, not the sentinel or a later advertisement. A binary change makes a
+different bound tree and cannot reuse the former binary's result. Identical
+concurrent calls binding the same digest share the existing server single-flight:
+one executed `miss`, the others `hit`. Flights and caches are separate for
+different digests. Promise handlers bind their own identity; the parent's native
+identity is not inherited by a Docker/Git handler. Docker/Git receipts are
+unchanged. Native identity discovery is in-process; after a server restart workers
+must advertise again before native requests can be served.
+
 ### Git images
 
 A non-`docker://` image is the git hash of an image in **git-docker form** — a

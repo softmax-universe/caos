@@ -137,16 +137,29 @@ jobs:
           role-to-assume: arn:aws:iam::109251245574:role/caos-github-nix-cache
           aws-region: us-east-1
 
+      # nix's progress ("building", "copying path") is on stderr, and stdout
+      # is the list of output paths that `tee` writes to `paths`. So only
+      # stderr goes through `stamp`, which prefixes each line with the clock
+      # time and the seconds since the step started. With them a long
+      # derivation, or a run of downloads, can be read off the log without
+      # "Show timestamps".
       - name: Build
         run: |
           set -euo pipefail
+          stamp() {
+            while IFS= read -r line || [ -n "$line" ]; do
+              printf '%(%H:%M:%S)T +%ss %s\n' -1 "$SECONDS" "$line"
+            done
+          }
           nix build --no-link --print-out-paths \
             .#caos-cli .#caos-tools .#deploy-caosd-prod \
             .#nixosConfigurations.watchdog-prod.config.system.build.toplevel \
             .#nixosConfigurations.runner-prod.config.system.build.toplevel \
-            | tee paths
+            2> >(stamp >&2) | tee paths
           # `result` is what the staging step below reads.
-          nix build .#caos-cli
+          nix build .#caos-cli 2> >(stamp >&2)
+          # Let `stamp` print its last lines before the step ends.
+          wait
 
       # The signing key touches disk for the length of one command and is
       # removed whether or not the push succeeds. Nothing prints it.
@@ -175,7 +188,12 @@ jobs:
             done
           } | grep -v '\.drv$' | sort -u > closure
           echo "$(wc -l < closure) paths to push"
-          xargs -a closure nix copy --to "$CACHE&secret-key=$key"
+          # Stamped like the build above (nix copy reports on stderr).
+          xargs -a closure nix copy --to "$CACHE&secret-key=$key" \
+            2> >(while IFS= read -r line || [ -n "$line" ]; do
+                   printf '%(%H:%M:%S)T +%ss %s\n' -1 "$SECONDS" "$line"
+                 done >&2)
+          wait
           echo "pushed:"; cat paths
 
       # `result/bin/caos-cli` is a WRAPPER script that sets CAOS_REV and execs

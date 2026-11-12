@@ -364,6 +364,27 @@ fn new_nonce(id: u64) -> String {
     digest[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The git blob oid of a name — what a native identity arg's entry is. Memoized
+/// per name: the set is tiny and this is read under the dispatch path.
+pub(crate) fn pool_oid(name: &str) -> String {
+    static MEMO: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(known) = memo.lock().expect("pool oid memo").get(name) {
+        return known.clone();
+    }
+    let oid = gix::objs::compute_hash(
+        gix::hash::Kind::Sha1,
+        gix::objs::Kind::Blob,
+        name.as_bytes(),
+    )
+    .expect("hashing a name")
+    .to_string();
+    memo.lock()
+        .expect("pool oid memo")
+        .insert(name.to_string(), oid.clone());
+    oid
+}
+
 /// Does `required` match a job with `arg_entries`? The rendezvous is SYMMETRIC,
 /// and both halves are pure oid equality:
 ///

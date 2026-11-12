@@ -591,7 +591,7 @@ fn run_with(
 
 fn receipt_image(image: &str, lookup: impl FnOnce(&str) -> Option<String>) -> Option<String> {
     if let Some(reference) = image.strip_prefix(DOCKER_SCHEME) {
-        return validate_docker_reference(reference, true)
+        return validate_docker_reference(reference)
             .ok()
             .map(|_| reference.to_string());
     }

@@ -53,33 +53,9 @@ pub fn session_trace_material(session: &str) -> Vec<u8> {
 /// example: it keeps host-only jobs off the generic runnerd.
 pub const REQUIRED_ARG_PREFIX: &str = "required";
 
-<<<<<<< 39364b413c4b26585f225372b3eada7146c3372b
-/// The arg a job carries when it must run ON THE CENTRAL SERVER (the caosd
-/// host): it needs something that only exists there. Bound as
-/// `--required-caosd=true`. Today that is two workers:
-=======
-/// The one such arg in use: which runner POOL may answer this job.
-pub const REQUIRED_POOL_ARG: &str = "required-pool";
-
-/// The pool the core-seeder-runner serves. A seeded entry's `.caos-expr` binds
-/// `--required-pool=seeded` and `build-builtins.sh` puts the same pair in the
-/// record's `required`, so the seeder satisfies the demand and the generic pool
-/// cannot.
-///
-/// Before this, the seeder won only by being MORE SPECIFIC: the server hands a
-/// job to the parked poll with the longest `required` (`offer_job`'s
-/// `max_by_key`), and a full arg-tree match beats runnerd's empty one. That is a
-/// preference among polls parked AT THAT INSTANT — so whenever the seeder was
-/// between polls (it rescans every 5s and its TTL turns over every 20s) the only
-/// match was the generic runner, which took a job nothing but a seeder can
-/// answer. Intermittent, and it presented as a nix error about a missing flake
-/// attribute. An exclusion cannot race; a preference can.
-pub const SEEDED_POOL: &str = "seeded";
-
 /// The arg a job carries when it needs a NIX RUNNER: one machine whose
 /// persistent volumes hold a warm nix store. Bound as `--required-nix=true`.
 /// Today that is two workers:
->>>>>>> 72e089bea37bf554e1eaaadaf3aa41296ce97178
 ///
 /// - dev/test-stack, the devbox daemon, which needs the runner's persistent
 ///   volumes (`CAOS_GRANT_VOLUMES`: the shared nix store, the dev stacks' git

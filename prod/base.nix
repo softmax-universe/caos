@@ -69,6 +69,16 @@ in
       default = [ ];
       description = "Extra host-level Datadog tags beyond service:caos and env:production.";
     };
+
+    datadog.dynamicName = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Every host carries a `name:` tag for dashboards to group by. By default
+        it is the host name. A fleet that shares one host name (runner-prod)
+        sets this and writes a per-instance `name:` at boot instead.
+      '';
+    };
   };
 
   config = {
@@ -215,7 +225,7 @@ in
         "service:caos"
         "env:production"
         "role:${config.networking.hostName}"
-      ] ++ cfg.datadog.tags;
+      ] ++ lib.optional (!cfg.datadog.dynamicName) "name:${config.networking.hostName}" ++ cfg.datadog.tags;
       # Tag disk metrics by mount point (device:/data) rather than by the
       # kernel's device name, which EBS does not keep stable across reboots.
       diskCheck = {

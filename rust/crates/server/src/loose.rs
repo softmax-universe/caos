@@ -153,17 +153,38 @@ pub(crate) fn write_durable(objects: &Path, kind: Kind, data: &[u8]) -> io::Resu
     Ok(id)
 }
 
-/// Remove the temporary files a crash left in `objects/`. Called at startup,
-/// before anything writes.
+/// How old a temporary file must be before [`sweep_temporaries`] treats it as a
+/// crash's leftover. Several servers share one store (every test stack shares
+/// its host's), so a younger file may belong to a live writer between its
+/// create and its rename; deleting that makes the writer's rename fail with
+/// ENOENT ("writing tree: No such file or directory"). A write takes
+/// milliseconds, so this is generous.
+const TEMP_GRACE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Remove the temporary files a crash left in `objects/`. Called at startup.
+/// Files younger than [`TEMP_GRACE`] are left alone: another server sharing
+/// this store may be writing them right now.
 pub(crate) fn sweep_temporaries(objects: &Path) -> usize {
+    sweep_temporaries_older_than(objects, TEMP_GRACE)
+}
+
+fn sweep_temporaries_older_than(objects: &Path, grace: std::time::Duration) -> usize {
     let Ok(entries) = fs::read_dir(objects) else {
         return 0;
     };
     let mut removed = 0;
     for entry in entries.filter_map(Result::ok) {
         let name = entry.file_name();
-        if name.to_string_lossy().starts_with(TEMP_PREFIX) && fs::remove_file(entry.path()).is_ok()
-        {
+        if !name.to_string_lossy().starts_with(TEMP_PREFIX) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= grace);
+        if stale && fs::remove_file(entry.path()).is_ok() {
             removed += 1;
         }
     }
@@ -559,6 +580,23 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&fsck.stderr)
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sweep_spares_a_live_writers_temporary() {
+        let dir = scratch("sweep");
+        let objects = dir.join("objects");
+        let live = write_temp(&objects, b"x", false).unwrap();
+        // Fresh: another server may be about to rename it.
+        assert_eq!(sweep_temporaries(&objects), 0);
+        assert!(live.exists());
+        // Past the grace period it is a crash's leftover.
+        assert_eq!(
+            sweep_temporaries_older_than(&objects, std::time::Duration::ZERO),
+            1
+        );
+        assert!(!live.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -80,8 +80,10 @@
 #                             the caosd runner below, half each by default
 #   CAOS_STACK_CAOSD_SLOTS    the caosd runner's share of CAOS_RUNNER_SLOTS
 #                             (default: half, rounded down, at least one; 0
-#                             starts no caosd runner); the plain runnerd gets
-#                             the rest, at least one. The caosd runner is a second runnerd,
+#                             starts no caosd runner, and a value of
+#                             CAOS_RUNNER_SLOTS or more starts no plain
+#                             runnerd); the plain runnerd gets the rest. The
+#                             caosd runner is a second runnerd,
 #                             started only when
 #                             RUNNERD=yes, requiring `required-caosd=true`: it
 #                             alone runs the jobs that must run on this host
@@ -364,14 +366,24 @@ if [ "$CAOS_STACK_RUNNERD" = yes ]; then
   # CAOS_RUNNER_SLOTS is this host's TOTAL, shared by the two runnerds, so
   # starting the caosd runner does not raise how many containers the host runs
   # at once. Half each by default; the plain runnerd gets whatever the caosd
-  # runner does not, and never fewer than one.
+  # runner does not, and by default never fewer than one.
   total_slots=${CAOS_RUNNER_SLOTS:-8}
   half=$((total_slots / 2))
   if [ "$half" -lt 1 ]; then half=1; fi
   caosd_slots=${CAOS_STACK_CAOSD_SLOTS:-$half}
+  if [ "$caosd_slots" -gt "$total_slots" ]; then caosd_slots=$total_slots; fi
   plain_slots=$((total_slots - caosd_slots))
-  if [ "$plain_slots" -lt 1 ]; then plain_slots=1; fi
-  start_runnerd runnerd "$plain_slots" ""
+  # Without CAOS_STACK_CAOSD_SLOTS the plain runnerd keeps at least one slot,
+  # so a one-slot dev stack still runs generic jobs. Asking for the caosd
+  # runner's share explicitly is how a host opts out of generic jobs
+  # (caosd-prod, where they compete with the pinned ones for the same cores):
+  # they go to the runners on other machines.
+  if [ -z "${CAOS_STACK_CAOSD_SLOTS:-}" ] && [ "$plain_slots" -lt 1 ]; then
+    plain_slots=1
+  fi
+  if [ "$plain_slots" -gt 0 ]; then
+    start_runnerd runnerd "$plain_slots" ""
+  fi
   # The caosd runner: it runs the jobs that must run on this host
   # (`--required-caosd=true`: dev/test-stack, every flake-builder build) and
   # only those. Without it they match no runner and fail at their pending

@@ -1253,8 +1253,6 @@ mod tests {
             .collect()
     }
 
-<<<<<<< 43a3d29d095e59858374870333badd295ef86d78
-=======
     #[test]
     fn native_identity_owner_admission_precedes_publication_and_renewal() {
         let required = args(&[("base", &"9".repeat(40))]);

@@ -478,7 +478,7 @@ struct Job {
 
 /// A git blob's object id: sha1 over `blob <len>\0` then the content. The
 /// server's rendezvous compares OIDS, and a job's arg value reaches it as the
-/// blob of that value — so a runner requiring `required-caosd=true` has to
+/// blob of that value — so a runner requiring `required-nix=true` has to
 /// name the same object the ArgTree does, not the string.
 fn blob_oid(value: &str) -> String {
     use sha1::{Digest, Sha1};

@@ -1809,7 +1809,18 @@ sandbox = false''
             meta.mainProgram = "caos-deploy";
             # Bake in the flake this driver came from, so `nix run <ref>#...`
             # applies the host config from <ref> rather than from main.
-            ldflags = [ "-X main.defaultFlake=path:${self}" ];
+            #
+            # A `path:` flake carries no git revision, so a host built from one
+            # has `self.rev` unset, `caosRev` falls to "unknown", and the server
+            # answers GET /version with it (CI's caos-test refuses that). When
+            # this flake has a revision, name it as a github flake, which keeps
+            # `rev` and fetches the same tree. A dirty checkout has no revision
+            # and stays `path:`.
+            ldflags = [
+              "-X main.defaultFlake=${
+                if self ? rev then "github:softmax-universe/caos/${self.rev}" else "path:${self}"
+              }"
+            ];
             # NOTE: the vendor tree includes caos/w through the `replace`, so this
             # hash moves whenever std/go/prelude changes, not only go.mod. The
             # cache workflow builds this on every push and is what notices.

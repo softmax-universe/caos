@@ -1,0 +1,9 @@
+100644 2c980227b42be8cee83e4491874c0e9edc20ad11 1	.caos-expr
+100644 8b5bac96fb9e78f39f4a466a025fe2e5c3e4dd38 2	.caos-expr
+100644 439bc85bc0d878daf200cbbd0299ac90cb13b3ca 3	.caos-expr
+
+Auto-merging .caos-expr
+CONFLICT (content): Merge conflict in .caos-expr
+Auto-merging dev/stack-up
+Auto-merging flake.nix
+Auto-merging stack/serve

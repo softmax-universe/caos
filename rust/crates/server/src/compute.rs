@@ -3677,7 +3677,8 @@ fn begin_expression(
     let expression = parse_expression(verb, params)?;
     let ticket = ticket_of(config, &expression, secrets)?;
     let secrets = secrets.clone();
-    start_work(config, &ticket, move |config, ticket| {
+    let label = trace_label(verb, expression.args.iter().map(String::as_str));
+    start_work(config, &ticket, label, move |config, ticket| {
         eval_expression(config, &expression, ticket, &secrets)
     })?;
     Ok(ticket)
@@ -3697,7 +3698,13 @@ pub(crate) fn start_bundle(
     let json = parse_bundle_body(body)?;
     let ticket = bundle_ticket(config, &json, secrets)?;
     let (secrets, token) = (secrets.clone(), token.map(str::to_string));
-    start_work(config, &ticket, move |config, ticket| {
+    let label = trace_label(
+        "run",
+        [&json["base"]["type"], &json["base"]["value"]]
+            .into_iter()
+            .filter_map(serde_json::Value::as_str),
+    );
+    start_work(config, &ticket, label, move |config, ticket| {
         let (arg_tree, _granted) =
             form_bundle(config, &json, &secrets, token.as_deref(), Some(ticket))?;
         crate::status::child(config, ticket, "request", "request", &arg_tree);
@@ -3748,6 +3755,22 @@ fn bundle_ticket(
         .map_err(|e| HttpError::new(500, e))
 }
 
+/// What a started request is called in the live view of `Config::trace_root`: its
+/// verb and the start of its arguments, cut short so a long locator does not fill
+/// a line.
+fn trace_label<'a>(verb: &str, args: impl IntoIterator<Item = &'a str>) -> String {
+    const LABEL_CHARS: usize = 80;
+    let mut label = verb.to_string();
+    for arg in args {
+        label.push(' ');
+        label.push_str(arg);
+    }
+    match label.char_indices().nth(LABEL_CHARS) {
+        Some((end, _)) => format!("{}…", &label[..end]),
+        None => label,
+    }
+}
+
 /// Stack for a thread that evaluates: a request, a ticket, a map child. Rust's
 /// default is 2 MiB, and the evaluator recurses by the depth of the tree it
 /// walks. A ticket thread overflowed it on caosd-prod, which aborts the whole
@@ -3768,6 +3791,7 @@ pub(crate) const EVAL_STACK_BYTES: usize = 64 * 1024 * 1024;
 fn start_work(
     config: &std::sync::Arc<Config>,
     ticket: &str,
+    label: String,
     work: impl FnOnce(&std::sync::Arc<Config>, &str) -> Result<String, HttpError> + Send + 'static,
 ) -> Result<(), HttpError> {
     let key = ticket_key(config, ticket);
@@ -3810,6 +3834,14 @@ fn start_work(
         .spawn(move || {
             crate::status::requested(&guard.config, &guard.ticket);
             crate::status::started(&guard.config, &guard.ticket);
+            if !guard.config.trace_root.is_empty() {
+                crate::status::session_call(
+                    &guard.config,
+                    &guard.config.trace_root,
+                    &label,
+                    &guard.ticket,
+                );
+            }
             let outcome = work(&guard.config, &guard.ticket);
             crate::status::ended(&guard.config, &guard.ticket, outcome.is_ok());
             guard.finish(match outcome {
@@ -4556,6 +4588,7 @@ mod receipt_tests {
             registry_pull_host: "registry:5000".into(),
             redis_addr: "127.0.0.1:1".into(),
             cache_namespace: "receipt-test".into(),
+            trace_root: String::new(),
             git_dir: dir.to_str().unwrap().into(),
             secrets_git: dir.to_str().unwrap().into(),
             repo: repo.into_sync(),
@@ -4700,5 +4733,26 @@ mod receipt_tests {
         assert_eq!(header(&response, "X-Caos-Cache"), Some("miss"));
         assert_eq!(header(&response, "X-Caos-Image"), None);
         assert_eq!(response.body, b"tree x\n");
+    }
+}
+
+#[cfg(test)]
+mod trace_label_tests {
+    use super::trace_label;
+
+    #[test]
+    fn a_label_is_the_verb_then_its_arguments() {
+        assert_eq!(
+            trace_label("run", ["path", "dev/run-tests"]),
+            "run path dev/run-tests"
+        );
+    }
+
+    #[test]
+    fn a_long_label_is_cut_on_a_character_boundary() {
+        let long = "é".repeat(200);
+        let label = trace_label("eval", [long.as_str()]);
+        assert_eq!(label.chars().count(), 81);
+        assert!(label.ends_with('…'));
     }
 }

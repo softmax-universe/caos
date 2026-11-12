@@ -49,7 +49,7 @@ pub fn session_trace_material(session: &str) -> Vec<u8> {
 /// It makes the rendezvous symmetric. A runner's `required` set says which jobs
 /// it will accept; a `required*` arg says which runners the JOB will accept —
 /// so the generic pool, which requires nothing and therefore matches everything,
-/// is excluded from a job that names one. `required-caosd` (below) is the live
+/// is excluded from a job that names one. `required-nix` (below) is the live
 /// example: it keeps host-only jobs off the generic runnerd.
 pub const REQUIRED_ARG_PREFIX: &str = "required";
 

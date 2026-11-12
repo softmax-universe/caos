@@ -267,7 +267,77 @@ func indent(s string) {
 	}
 }
 
+// timingHeader opens the text of the system entry `caos mcp hook` writes at
+// the end of a turn (std/llm-step `--record=timing`): one line per call that
+// turn, `call-id TAB tool TAB received TAB round-trip TAB server`, the server's
+// own timing line, which says how much of the time was the step. The calls'
+// own records stay what the tools said; their timings are only here.
+const timingHeader = "caos-timings v1\n"
+
+type timing struct{ tool, received, roundTrip, server string }
+
+var (
+	// timings by call id; timingEntries are the entries that held them, which
+	// are not printed as entries: each timing is shown under its call.
+	timings       = map[string]timing{}
+	timingEntries = map[int]bool{}
+)
+
+// entryText is the text of an entry's text and payload blocks.
+func entryText(e entry) string {
+	var parts []string
+	for _, b := range e.Blocks {
+		switch b.Type {
+		case "text":
+			parts = append(parts, b.Text)
+		case "payload":
+			if text, err := os.ReadFile(filepath.Join("/cas/tree", b.Path)); err == nil {
+				parts = append(parts, string(text))
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// loadTimings finds the timing entries among the transcript's files.
+func loadTimings(files []string) {
+	for _, f := range files {
+		var e entry
+		if json.Unmarshal(w.Check(os.ReadFile(f)), &e) != nil || e.Role != "system" {
+			continue
+		}
+		rest, ok := strings.CutPrefix(entryText(e), timingHeader)
+		if !ok {
+			continue
+		}
+		ord, _, _ := strings.Cut(filepath.Base(f), "-")
+		n, _ := strconv.Atoi(ord)
+		timingEntries[n] = true
+		for _, line := range strings.Split(rest, "\n") {
+			fields := strings.SplitN(line, "\t", 5)
+			if len(fields) == 5 {
+				timings[fields[0]] = timing{fields[1], fields[2], fields[3], fields[4]}
+			}
+		}
+	}
+}
+
+// renderTiming prints a call's timing, if the session has one: when the client
+// got the call and how long it waited, then the server's line.
+func renderTiming(id string) {
+	t, ok := timings[id]
+	if !ok {
+		return
+	}
+	line := fmt.Sprintf("round trip %s (received %s)", t.roundTrip, t.received)
+	if t.server != "" {
+		line += "; " + t.server
+	}
+	say("    timing: %s", line)
+}
+
 func renderCall(b block, width int) {
+	defer renderTiming(b.ID)
 	status := "no result recorded"
 	c, ok := calls[b.ID]
 	if ok {
@@ -316,6 +386,9 @@ func renderEntries(files []string, width int, only string, o opts) (shown int) {
 		}
 		ord, _, _ := strings.Cut(filepath.Base(f), "-")
 		idx := int(w.Check(strconv.ParseUint(ord, 10, 64)))
+		if timingEntries[idx] {
+			continue
+		}
 		if only == "" && !o.wants(idx, e) {
 			continue
 		}
@@ -526,6 +599,7 @@ func read() {
 	}
 	files, _ := filepath.Glob("/cas/tree/.caos/transcript/*.json")
 	sort.Strings(files)
+	loadTimings(files)
 
 	if want != "" {
 		if _, ok := calls[want]; ok {
@@ -559,9 +633,14 @@ func read() {
 		say("entries with a failed call: %s", failed)
 	}
 	say("")
-	say("NOT RECORDED: the model's text and reasoning between tool calls, calls to tools")
-	say("that are not caos's (and calls that never reached one), and timings. Gaps in the")
-	say("story below may be unrecorded steps.")
+	say("NOT RECORDED: the model's text and reasoning between tool calls, and calls to tools")
+	say("that are not caos's (and calls that never reached one). Gaps in the story below may")
+	say("be unrecorded steps.")
+	if len(timings) > 0 {
+		say("Timings: %d of the calls below carry a `timing:` line.", len(timings))
+	} else {
+		say("Timings: none recorded (a session from before the Stop hook wrote them).")
+	}
 	say("")
 	if len(notes) > 0 {
 		say("Commits skipped while reading the history:")

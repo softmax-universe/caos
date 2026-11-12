@@ -57,6 +57,10 @@ type layer struct {
 	Branch string `json:"branch"`
 	Commit string `json:"commit"`
 	Remote string `json:"remote"`
+	Merged int64  `json:"merged"`
+
+	// MergeCommit is the trunk commit that PR made, as GitHub reports it.
+	MergeCommit string `json:"merge_commit"`
 }
 
 // stack puts a stack directory: 00-base, the layers, and the files beside.
@@ -164,7 +168,9 @@ func main() {
 		got := func(name string) string { return w.Caos("hash", r+"/root/"+name) }
 		w.True(got("00-base") == want["trunk"], "00-base is %s, not the trunk's head:\n%s", got("00-base"), out)
 		w.True(strings.Contains(w.Read(r+"/root/00-base.source.json"), want["trunk"]), "00-base.source.json does not name the new base")
-		w.True(w.Exists(r+"/root/01-feature.pr.md"), "the description was dropped")
+		if want["gone"] == "" {
+			w.True(w.Exists(r+"/root/01-feature.pr.md"), "the description was dropped")
+		}
 		switch stage := strings.TrimSpace(w.Read("/cas/args/stage")); stage {
 		case "0":
 			for _, phrase := range []string{"the trunk moved", "01-feature  feature: in sync, restacked onto 00-base",
@@ -186,6 +192,85 @@ func main() {
 				w.True(strings.Contains(out, phrase), "case 1 does not say %q:\n%s", phrase, out)
 			}
 			w.True(got("01-feature") == want["feature"], "the conflicting layer was changed")
+
+			// 01's PR merged and the trunk holds its content (the squash), so it
+			// is removed with its .pr.md, and the unpublished 02 above it is
+			// restacked onto the new 00-base.
+			base := commit(map[string]string{"a.txt": "one\ntwo\n"}, "base 3")
+			feature := commit(map[string]string{"a.txt": "one\ntwo\n", "feature.txt": "feature\n"}, "feature 3", base)
+			tests := commit(map[string]string{"a.txt": "one\ntwo\n", "feature.txt": "feature\n", "tests.txt": "tests\n"}, "tests 3", feature)
+			trunk := commit(map[string]string{"a.txt": "one\ntwo\n", "feature.txt": "feature\n", "trunk.txt": "trunk\n"}, "squash 3", base)
+			launch(2, base, trunk, []layer{
+				{Name: "01-feature", Branch: "feature", Commit: feature, Remote: feature, Merged: 7},
+				{Name: "02-tests", Commit: tests},
+			}, map[string]string{"trunk": trunk, "gone": "01-feature"})
+		case "2":
+			for _, phrase := range []string{"01-feature  PR #7 is merged, everything it holds is on main, removed with its .pr.md",
+				"02-tests  restacked onto 00-base", "Next: run caos-std/stack-publish"} {
+				w.True(strings.Contains(out, phrase), "case 2 does not say %q:\n%s", phrase, out)
+			}
+			w.True(!w.Exists(r+"/root/01-feature"), "the merged layer was not removed")
+			w.True(!w.Exists(r+"/root/01-feature.pr.md"), "the merged layer's .pr.md was not removed")
+			t := files(got("02-tests"))
+			w.True(keys(t) == "a.txt feature.txt tests.txt trunk.txt", "02-tests after the removal holds %s", keys(t))
+
+			// 01's PR merged, but the layer holds a commit of its own that the
+			// trunk lacks: it is kept, flagged, and the sync does not say to publish.
+			base := commit(map[string]string{"a.txt": "one\ntwo\n"}, "base 4")
+			feature := commit(map[string]string{"a.txt": "one\ntwo\n", "feature.txt": "feature\n"}, "feature 4", base)
+			extra := commit(map[string]string{"a.txt": "one\ntwo\n", "feature.txt": "feature\n", "extra.txt": "extra\n"}, "extra 4", feature)
+			trunk := commit(map[string]string{"a.txt": "one\ntwo\n", "feature.txt": "feature\n", "trunk.txt": "trunk\n"}, "squash 4", base)
+			launch(3, base, trunk, []layer{
+				{Name: "01-feature", Branch: "feature", Commit: extra, Remote: feature, Merged: 8},
+			}, map[string]string{"trunk": trunk, "feature": extra})
+		case "3":
+			for _, phrase := range []string{"PR #8 is merged, but it holds changes that are not on main, so it is kept",
+				"ATTENTION: the pull request of 01-feature is merged", "stack-publish refuses it"} {
+				w.True(strings.Contains(out, phrase), "case 3 does not say %q:\n%s", phrase, out)
+			}
+			w.True(!strings.Contains(out, "Next: run caos-std/stack-publish"), "case 3 says to publish a merged layer:\n%s", out)
+			f := files(got("01-feature"))
+			w.True(keys(f) == "a.txt extra.txt feature.txt trunk.txt", "the kept layer holds %s", keys(f))
+
+			// 01's PR merged and the trunk has since changed the same lines, so
+			// merging the layer into the trunk conflicts; the layer has nothing of
+			// its own beyond what it published, so it is still removed.
+			base := commit(map[string]string{"a.txt": "one\ntwo\n"}, "base 5")
+			feature := commit(map[string]string{"a.txt": "one\nFEATURE\n"}, "feature 5", base)
+			trunk := commit(map[string]string{"a.txt": "one\nLATER\n"}, "trunk 5", base)
+			launch(4, base, trunk, []layer{
+				{Name: "01-feature", Branch: "feature", Commit: feature, Remote: feature, Merged: 9},
+			}, map[string]string{"trunk": trunk, "gone": "01-feature"})
+		case "4":
+			says := "01-feature  PR #9 is merged, everything it holds is on main, removed with its .pr.md"
+			w.True(strings.Contains(out, says), "case 4 does not say %q:\n%s", says, out)
+			w.True(!w.Exists(r+"/root/01-feature"), "the merged layer was not removed")
+
+			// A stack of two layers, both squash-merged one after the other, and
+			// then the trunk changed the lines both touched. The squashes are
+			// commits of their own, so neither layer is in the trunk's history,
+			// and merging a layer into the trunk conflicts. Layer 2's published
+			// head is GitHub's rebase of it onto the first squash, so its local
+			// commits, and layer 1's, are on no remote branch either. What each
+			// layer changes over the one below is what its squash commit changed.
+			base := commit(map[string]string{"a.txt": "one\ntwo\nthree\n"}, "base 6")
+			one := commit(map[string]string{"a.txt": "one\nL1\nthree\n"}, "layer 1", base)
+			two := commit(map[string]string{"a.txt": "one\nL1\nL2\n"}, "layer 2", one)
+			squash1 := commit(map[string]string{"a.txt": "one\nL1\nthree\n"}, "squash 1", base)
+			squash2 := commit(map[string]string{"a.txt": "one\nL1\nL2\n"}, "squash 2", squash1)
+			rebased := commit(map[string]string{"a.txt": "one\nL1\nL2\n"}, "layer 2 rebased", squash1)
+			trunk := commit(map[string]string{"a.txt": "one\nL1 later\nL2 later\n"}, "trunk 6", squash2)
+			launch(5, base, trunk, []layer{
+				{Name: "01-feature", Branch: "feature", Commit: one, Remote: one, Merged: 11, MergeCommit: squash1},
+				{Name: "02-tests", Branch: "tests", Commit: two, Remote: rebased, Merged: 12, MergeCommit: squash2},
+			}, map[string]string{"trunk": trunk, "gone": "01-feature"})
+		case "5":
+			for _, says := range []string{
+				"01-feature  PR #11 is merged, everything it holds is on main, removed with its .pr.md",
+				"02-tests  PR #12 is merged, everything it holds is on main, removed with its .pr.md"} {
+				w.True(strings.Contains(out, says), "case 5 does not say %q:\n%s", says, out)
+			}
+			w.True(!w.Exists(r+"/root/01-feature") && !w.Exists(r+"/root/02-tests"), "a squash-merged layer was not removed")
 			w.Report("stack-sync-merge: ALL PASS\n")
 		default:
 			w.True(false, "unknown stage %q", stage)

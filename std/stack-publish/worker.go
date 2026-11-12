@@ -13,7 +13,8 @@
 // stage of this worker, which carries what it has learnt as `state`:
 //
 //	start  check the stack and plan every layer; read the repository's
-//	       current name and every branch's head
+//	       current name, every branch's head and its pull requests, and
+//	       refuse a layer whose PR has merged with none open
 //	push   push every layer, bottom to top, leased on the head just read (or,
 //	       with force, on the caller's `expected`); the batch stops at the
 //	       first push that does not land
@@ -446,21 +447,30 @@ func heads(s *State) []map[string]any {
 	for _, l := range s.Layers {
 		ops = append(ops, map[string]any{"op": "head", "repository": s.Repository, "branch": l.Branch})
 	}
+	if s.Owner != "" {
+		// Each branch's pull requests, open and closed: a layer whose PR has
+		// merged and none is open is refused before anything is pushed.
+		for _, l := range s.Layers {
+			ops = append(ops, map[string]any{"op": "api", "method": "GET",
+				"path": fmt.Sprintf("/repos/%s/%s/pulls?head=%s:%s&state=all&per_page=30", s.Owner, s.Repo, s.Owner, l.Branch)})
+		}
+	}
 	return ops
 }
 
-// observe reads the answer to `heads`: the repository's name, then the heads.
-// It returns the first problem instead, if any.
-func observe(s *State) ([]string, string) {
+// observe reads the answer to `heads`: the repository's name, the heads, and
+// each branch's pull requests. It returns the heads, a line for each layer
+// whose PR has merged with none open, or the first problem instead, if any.
+func observe(s *State) ([]string, []string, string) {
 	n := len(s.Layers)
 	skip := 0
 	if s.Owner != "" {
 		skip = 1
 	}
-	rs := results(n + skip)
+	rs := results(n + skip + skip*n)
 	if skip == 1 {
 		if rs[0]["ok"] != true {
-			return nil, "reading the repository: " + why(rs[0])
+			return nil, nil, "reading the repository: " + why(rs[0])
 		}
 		if body, ok := rs[0]["body"].(map[string]any); ok {
 			owner, _ := body["owner"].(map[string]any)
@@ -470,9 +480,9 @@ func observe(s *State) ([]string, string) {
 		}
 	}
 	var out []string
-	for i, r := range rs[skip:] {
+	for i, r := range rs[skip : skip+n] {
 		if r["ok"] != true {
-			return nil, why(r) + " for branch " + s.Layers[i].Branch
+			return nil, nil, why(r) + " for branch " + s.Layers[i].Branch
 		}
 		head := str(r["head"])
 		if head == "" {
@@ -480,7 +490,33 @@ func observe(s *State) ([]string, string) {
 		}
 		out = append(out, head)
 	}
-	return out, ""
+	var merged []string
+	for i, r := range rs[skip+n:] {
+		if r["ok"] != true {
+			return nil, nil, why(r) + " for branch " + s.Layers[i].Branch
+		}
+		open, number := false, int64(0)
+		found, _ := r["body"].([]any)
+		for _, raw := range found {
+			pr, _ := raw.(map[string]any)
+			switch {
+			case str(pr["state"]) == "open":
+				open = true
+			case pr["merged_at"] != nil && number == 0:
+				number = num(pr["number"])
+			}
+		}
+		if !open && number != 0 {
+			merged = append(merged, fmt.Sprintf("%s (branch %s): PR #%d is merged and none is open", s.Layers[i].Name, s.Layers[i].Branch, number))
+		}
+	}
+	return out, merged, ""
+}
+
+// mergedRefusal says why a layer whose PR has merged, with none open, is not
+// published: a push and a new PR would redo work that is already on the trunk.
+func mergedRefusal(merged []string) string {
+	return strings.Join(merged, "; ") + ". Publishing would open a new pull request for work that is already on the trunk. Run caos-std/stack-sync, which removes a layer whose PR merged once the trunk holds what it holds; if the layer has changes of its own that the trunk lacks, rename it (caos-std/move-sed) so that it gets a branch of its own."
 }
 
 func start() {
@@ -502,7 +538,7 @@ func header(s *State) string {
 }
 
 func dry(s *State) {
-	observed, problem := observe(s)
+	observed, merged, problem := observe(s)
 	var out strings.Builder
 	out.WriteString("dry run: nothing pushed or changed.\n" + header(s))
 	for _, l := range s.Layers {
@@ -516,14 +552,20 @@ func dry(s *State) {
 			fmt.Fprintf(&out, "%s %s\n", l.Branch, observed[i])
 		}
 	}
+	if len(merged) > 0 {
+		out.WriteString("stack-publish would refuse: " + mergedRefusal(merged) + "\n")
+	}
 	answer(out.String(), false)
 }
 
 func push(s *State) {
-	observed, problem := observe(s)
+	observed, merged, problem := observe(s)
 	if problem != "" {
 		answer("stack-publish: "+problem+"; nothing was pushed\n", true)
 		return
+	}
+	if len(merged) > 0 {
+		refuse("%s", mergedRefusal(merged))
 	}
 	if !s.Force {
 		s.Expected = observed

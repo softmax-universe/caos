@@ -314,6 +314,12 @@ in
         # `caosd runner-ticket <server|registry|redis>`, copied by hand into
         # Secrets Manager once (prod/README.md).
         CAOS_RUNNER_TICKETS = "yes";
+        # Only the caosd runner (the jobs pinned to this host: test stacks and
+        # flake-builder builds), two at a time, and no generic runner. On
+        # 2026-12-02 four test stacks at once drove this 16-core host to load
+        # 19-40 and std/hello from 0.7 s to 57 s; generic jobs run on runner-prod.
+        CAOS_RUNNER_SLOTS = "2";
+        CAOS_STACK_CAOSD_SLOTS = "2";
       };
       serviceConfig = {
         # `notify`, so a start still waits for the stack to be ready (as the

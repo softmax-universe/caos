@@ -48,6 +48,10 @@
 #   CAOS_CACHE_NAMESPACE      prefix for this stack's cache keys, so sharing a
 #                             redis does not mean sharing answers. Identifies
 #                             the BUILD: see server Config::cache_namespace.
+#   CAOS_TRACE_ROOT           a trace id the server hangs every top-level request
+#                             off (server Config::trace_root), so the OUTER job
+#                             that started this stack can watch it from the
+#                             start. dev/stack-up sets it; empty joins nothing.
 #   CAOS_STACK_RUNNERD        "yes" to run runnerd, "no" for a placement that
 #                             dispatches no jobs. The seed is the "no": it only
 #                             PUBLISHES, and build-builtins.sh runs no workers,
@@ -302,6 +306,7 @@ start server env \
   CAOS_NIX_IMAGE_FILE="$CAOS_NIX_IMAGE_FILE" \
   CAOS_REDIS_ADDR="$REDIS_ADDR" \
   CAOS_CACHE_NAMESPACE="${CAOS_CACHE_NAMESPACE:-}" \
+  CAOS_TRACE_ROOT="${CAOS_TRACE_ROOT:-}" \
   CAOS_REV="${CAOS_REV:-}" \
   CAOS_PENDING_TIMEOUT_SECS="${CAOS_PENDING_TIMEOUT_SECS:-900}" \
   "$CAOS_STACK_BIN/server"

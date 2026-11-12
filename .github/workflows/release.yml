@@ -28,11 +28,14 @@ name: release
 #
 # `caos/**` is excluded deliberately: the tui publishes each session to
 # `caos/<session-id>` (rust/crates/caos-cli/TUI.md), so building those
-# would fire a job per published session.
+# would fire a job per published session. `gh-readonly-queue/**` is excluded
+# from `push` so a GitHub Merge Queue entry runs once via `merge_group` rather
+# than firing both `push` and `merge_group`.
 on:
   push:
-    branches-ignore: ["caos/**"]
+    branches-ignore: ["caos/**", "gh-readonly-queue/**"]
     tags: ["*"]
+  merge_group:
   workflow_dispatch:
 
 permissions:
@@ -285,7 +288,14 @@ jobs:
       # which is nothing, and a re-run of the job finds that draft and
       # finishes it. Uploads go one at a time: the concurrent burst was what
       # met the failing endpoint, and 60 MB in series is seconds.
+      #
+      # Skipped on `merge_group`: queue validation commits are throwaway
+      # pre-merge commits, and `test` reads the Actions artifact uploaded
+      # above. Once the queue lands the commit on `main`, the `push` run
+      # publishes `build-<main_sha>` (reusing the nix cache closures pushed
+      # here).
       - name: Publish the release
+        if: github.event_name != 'merge_group'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

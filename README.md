@@ -278,7 +278,8 @@ image). Only the caosd runner — a runnerd on the central host started with
 `CAOS_RUNNER_REQUIRE=required-caosd=true` — runs them, and it is the only
 runner that grants volumes. `stack/serve` starts both runners on the central
 host and splits `CAOS_RUNNER_SLOTS` between them, half each by default
-(`CAOS_STACK_CAOSD_SLOTS` sets the caosd runner's share).
+(`CAOS_STACK_CAOSD_SLOTS` sets the caosd runner's share; give it all of them
+and there is no plain runner).
 
 ### Compute
 

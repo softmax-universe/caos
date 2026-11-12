@@ -486,11 +486,11 @@
                 # to start with the image's own /nix and rebuild the toolchain,
                 # the ~176 crate dependencies and the workspace from nothing, so
                 # a cold core took ~48 minutes (measured, design/nix-bootstrap.md).
-                # The caosd runner backs /mounted-nix with the host's shared nix
+                # The nix runner backs /mounted-nix with the host's shared nix
                 # store volume, and stack/nix-worker seeds it with whatever the
                 # image has that it lacks and binds it over /nix (that bind is why
-                # the SYS_ADMIN grant). Only the caosd runner grants either, and
-                # only to jobs carrying `--required-caosd=true`, which the root
+                # the SYS_ADMIN grant). Only the nix runner grants either, and
+                # only to jobs carrying `--required-nix=true`, which the root
                 # expression's `nix=v1` lines do. A derivation built once is then
                 # a store hit for the next job and the next stack, and nix
                 # serializes concurrent builds in one store with its own locks.

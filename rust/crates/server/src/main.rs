@@ -133,6 +133,13 @@ struct Config {
     /// Empty (the default) means no prefix at all, so a deployment that sets
     /// nothing keeps exactly the keys it has today.
     cache_namespace: String,
+    /// A trace id this server hangs every top-level request off, so an OUTER job
+    /// that started this stack can watch what the stack does from the first second
+    /// (dev/stack-up derives it from the outer job and links it to that job).
+    /// Each ticketed request the server starts (`/eval`, `/start`) joins this root's
+    /// trace as a child, the way a Claude Code session's tool calls join the
+    /// session's. Empty (the default) joins nothing.
+    trace_root: String,
     /// Filesystem path to the git object database, passed to `git http-backend`
     /// as `GIT_PROJECT_ROOT` for the smart-HTTP transport (see [`mod git`]).
     git_dir: String,
@@ -317,6 +324,7 @@ fn main() {
         registry_pull_host: env_or("CAOS_REGISTRY_PULL_HOST", DEFAULT_REGISTRY_PULL_HOST),
         redis_addr: env_or("CAOS_REDIS_ADDR", DEFAULT_REDIS_ADDR),
         cache_namespace: env_or("CAOS_CACHE_NAMESPACE", ""),
+        trace_root: env_or("CAOS_TRACE_ROOT", ""),
         git_dir,
         secrets_git,
         repo,

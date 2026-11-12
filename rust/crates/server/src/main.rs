@@ -133,13 +133,11 @@ struct Config {
     /// Empty (the default) means no prefix at all, so a deployment that sets
     /// nothing keeps exactly the keys it has today.
     cache_namespace: String,
-<<<<<<< fb9aeb8ff349437fac6b8ab67c6673bd79b81577
     /// Whether a request may name its own trace parent (`X-Caos-Trace-Parent`),
     /// from `CAOS_TRACE_PARENTS=yes`. Off by default: it lets a caller hang an
     /// evaluation's dispatches under ANY trace node, which only a dev stack,
     /// whose evaluations belong to a job on another server, has a reason to allow.
     trace_parents: bool,
-=======
     /// A trace id this server hangs every top-level request off, so an OUTER job
     /// that started this stack can watch what the stack does from the first second
     /// (dev/stack-up derives it from the outer job and links it to that job).
@@ -147,7 +145,6 @@ struct Config {
     /// trace as a child, the way a Claude Code session's tool calls join the
     /// session's. Empty (the default) joins nothing.
     trace_root: String,
->>>>>>> 019ea12b94d89b0f6565692b126bd99ad531b0f2
     /// Filesystem path to the git object database, passed to `git http-backend`
     /// as `GIT_PROJECT_ROOT` for the smart-HTTP transport (see [`mod git`]).
     git_dir: String,
@@ -332,11 +329,8 @@ fn main() {
         registry_pull_host: env_or("CAOS_REGISTRY_PULL_HOST", DEFAULT_REGISTRY_PULL_HOST),
         redis_addr: env_or("CAOS_REDIS_ADDR", DEFAULT_REDIS_ADDR),
         cache_namespace: env_or("CAOS_CACHE_NAMESPACE", ""),
-<<<<<<< fb9aeb8ff349437fac6b8ab67c6673bd79b81577
         trace_parents: env_or("CAOS_TRACE_PARENTS", "") == "yes",
-=======
         trace_root: env_or("CAOS_TRACE_ROOT", ""),
->>>>>>> 019ea12b94d89b0f6565692b126bd99ad531b0f2
         git_dir,
         secrets_git,
         repo,

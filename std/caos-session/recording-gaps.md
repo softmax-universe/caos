@@ -21,8 +21,14 @@ are candidates for fixing in `rust/crates/caos-cli/src/mcp/`.
    transcript and call arguments, but not results. Each result is a `payload`
    event whose bytes are a JSON array of numbers, so reading one takes a walk of
    the whole first-parent history (one `get-hash` per commit) and a decode step.
-5. **No timings.** Every commit in the sample has the same timestamp, so there
-   are no durations and no way to spot a slow call or a long wait.
+5. **Timings: fixed for new sessions.** Every commit has the same timestamp, so
+   commit times say nothing. The server's and the client's `timing:` lines
+   reached only the model, in the call's result. Now the tool server notes each
+   call's timing and the `Stop` hook records a turn's as one system entry
+   (`caos-timings v1`, one line per call), which `caos-session` prints under the
+   call. Still missing: sessions recorded before that; a turn that never reaches
+   its `Stop` (the timings wait for the next one); and calls made without the
+   PreToolUse hook, which cannot be attributed.
 6. **The model is recorded as `claude-code`.** No model name or version, so
    sessions cannot be compared by model.
 7. **A closing message can be dropped.** `on_stop` skips the final assistant

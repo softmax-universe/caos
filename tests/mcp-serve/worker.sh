@@ -346,11 +346,13 @@ esac
 hook "{\"hook_event_name\":\"UserPromptSubmit\",\"session_id\":\"$held\",\"prompt\":\"the result arrived\"}"
 hook "{\"hook_event_name\":\"Stop\",\"session_id\":\"$held\",\"last_assistant_message\":\"done\"}"
 sync_held
-# Newest first: the second Stop and prompt, the call's completion, the first
-# Stop (which came while the call ran), the call's start, and its declaration.
+# Newest first: the second Stop, the timing of the call (which finished after
+# the first Stop, so its timing waited for this one), the second prompt, the
+# call's completion, the first Stop (which came while the call ran), the call's
+# start, and its declaration.
 subjects=$(git log --format=%s "$held_ref" | tr '\n' ' ')
 case "$subjects" in
-  "message.append message.append tool.complete message.append tool.start message.append message.append session.root "*) ;;
+  "message.append message.append message.append tool.complete message.append tool.start message.append message.append session.root "*) ;;
   *) fail "the backgrounded call was not recorded as it happened: $subjects" ;;
 esac
 

@@ -2,7 +2,10 @@
 //!
 //! A harness that drives the model itself (Claude Code, Hermes) reports three
 //! things to a session: the prompt a person typed, the message that ended
-//! a turn, and a turn that ended badly. Each is one fact appended to the
+//! a turn, and a turn that ended badly. A stop can also carry how long the
+//! turn's calls took (`--timings`), which is written as a system entry of its
+//! own, so a call's record stays byte for byte what the tool said. Each is one
+//! fact appended to the
 //! transcript, and nothing else: the session keeps no turn, round or
 //! request state, so there is nothing to open, hold or close. A harness that
 //! backgrounds a slow call and carries on is recorded the same way as one that
@@ -65,6 +68,12 @@ pub(crate) struct Request {
     /// session is then made as a fork of it, as it stands, rather than as
     /// a root.
     from: Option<Oid>,
+    /// With a stop: how long the turn's calls took, as the harness measured it,
+    /// and the id of the system entry that records it. The harness's own format
+    /// (`caos-session` reads it); nothing here interprets it. A system entry of
+    /// its own, so the calls' records stay what the tools said, byte for byte,
+    /// and written before the closing message, so that stays the turn's last.
+    timings: Option<(String, String)>,
 }
 
 impl Request {
@@ -88,6 +97,18 @@ impl Request {
             Some(hash) => Some(Oid::parse(hash.trim(), "--from")?),
             None => None,
         };
+        let timings = match read_arg_opt("timings")? {
+            Some(text) if !text.trim().is_empty() => {
+                if kind != Kind::Stop {
+                    return Err("--timings goes with --record=stop".to_string());
+                }
+                let id = read_arg("timings-message-id")?.trim().to_string();
+                session_protocol::v3::ids::validate_client_key(&id)
+                    .map_err(|error| format!("--timings-message-id: {error}"))?;
+                Some((id, text))
+            }
+            _ => None,
+        };
         Ok(Some(Self {
             kind,
             message_id,
@@ -96,6 +117,7 @@ impl Request {
             model: read_arg_opt("model")?.unwrap_or_default().trim().to_string(),
             content,
             from,
+            timings,
         }))
     }
 }
@@ -469,8 +491,24 @@ fn prompt(session: &str, state: &mut State, request: &Request) -> Result<&'stati
 /// ends its turn with that call still running; its result is a fact recorded
 /// whenever it arrives, so nothing here waits for it or keeps anything open.
 fn stop(session: &str, state: &mut State, request: &Request) -> Result<&'static str, String> {
+    // The turn's call timings first, as an entry of their own, so the closing
+    // message stays the last entry of the turn. They are written even when
+    // there is no closing message: they are about the calls, not about it.
+    let timed = match &request.timings {
+        Some((message_id, text)) => {
+            let timings = Request {
+                message_id: message_id.clone(),
+                text: text.clone(),
+                timings: None,
+                ..request.clone()
+            };
+            append(session, state, &timings, Role::System, "timings")?;
+            true
+        }
+        None => false,
+    };
     if request.text.trim().is_empty() {
-        return Ok("nothing");
+        return Ok(if timed { "recorded" } else { "nothing" });
     }
     append(session, state, request, Role::Assistant, "stop")
 }

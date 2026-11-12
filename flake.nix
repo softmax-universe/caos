@@ -399,6 +399,7 @@
           };
         };
 
+<<<<<<< 3846012e75d8df370f0dcf827319e2079da6feba
         # The core's FAST-MOVING parts, one tiny derivation each
         # (design/nix-bootstrap.md, "The core images carry caos"). The core
         # images above are CLEAN: they depend on nothing in the workspace and
@@ -426,6 +427,8 @@
             install -m 755 ${workspaceBins}/bin/${name} $out/worker
           '';
 
+=======
+>>>>>>> a1e817e4620300a155040cb2df15f2feaea11858
         # The `nix=v1` PRIMITIVE's image (design/nix-bootstrap.md): nix and
         # the one script that builds a flake attribute and adds nothing to it.
         # HOST-BUILT and streamed like the runner, and deliberately NOT a std
@@ -1905,10 +1908,13 @@ sandbox = false''
           caos-worker-cargo-docker = workerCargoImage;
           # The nix primitive's image (design/nix-bootstrap.md).
           caos-worker-nix-docker = workerNixImage;
+<<<<<<< 3846012e75d8df370f0dcf827319e2079da6feba
           # The core's fast-moving layers (see `coreLayerCaos`).
           caos-core-layer-caos = coreLayerCaos;
           caos-core-layer-worker-runner = coreLayerWorker "worker-runner";
           caos-core-layer-worker-cargo = coreLayerWorker "worker-cargo";
+=======
+>>>>>>> a1e817e4620300a155040cb2df15f2feaea11858
 
           # The flake-builder contract (design/flake-images.md): handed a tree,
           # the builder builds `#caosImage`. What this flake defines under that

@@ -1,0 +1,9 @@
+100644 3392ddc51f38c151cdad0706c02fa98dea1cc753 1	rust/crates/server/src/main.rs
+100644 8f9956c2bf63fb80da4f733898a8c3911901bef9 2	rust/crates/server/src/main.rs
+100644 51e1e8ac179d3467587103a133e8f1c8f5e30cd1 3	rust/crates/server/src/main.rs
+
+Auto-merging SPEC.md
+Auto-merging flake.nix
+Auto-merging rust/crates/caos/src/lib.rs
+Auto-merging rust/crates/server/src/main.rs
+CONFLICT (content): Merge conflict in rust/crates/server/src/main.rs

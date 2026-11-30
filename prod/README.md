@@ -80,6 +80,41 @@ execution deadline.
    only that line. `drive env-show` and `env-update` print the setup line, which
    holds the server ticket and the reader key: redact the output.
 
+   Run `drive` from a scratch worktree of `REV` that can reach the server,
+   with a locally built client. Do not mint a ticket for this (`caosd ticket`
+   over SSM writes a bearer credential into SSM command history):
+
+   ```sh
+   git worktree add --detach ../rollout-$REV $REV && cd ../rollout-$REV
+   git remote add caos <the caos:// remote of an existing checkout>  # ticket
+   git config caos.secret-readers "$CAOS_READER_KEY"
+   nix build github:softmax-universe/caos/$REV#caos-cli -o /tmp/caos-cli
+   export PATH=/tmp/caos-cli/bin:$PATH
+   drive() { caos-cli run --base:@=integrations/claude-code/drive \
+               --at="$(date +%s)" "$@"; }
+
+   drive --verb=env-show --env=Caos > /tmp/show.out
+   ```
+
+   Worktrees share one git config, so `git remote add` fails if the remote
+   exists and `git config caos.secret-readers` overwrites the key every
+   checkout of that repo uses. `env-show` prints a header, then the script
+   after the `--- setup / init script ---` line. Copy that script, replace
+   only its first line (`echo <date>`), and check the rest is identical.
+
+   `caos-cli` ingests only git-tracked paths inside the worktree, so stage the
+   file, run, and remove it. It holds the ticket and key: never commit it.
+
+   ```sh
+   git add init-script.tmp
+   drive --verb=env-update --env=Caos --init-script:@=init-script.tmp
+   git rm -qf init-script.tmp
+   ```
+
+   The reply prints `mcp=<nil>` even though the setting is kept; run
+   `env-show` again and confirm `mcp=true`, the new first line, and an
+   unchanged server and reader key.
+
    `caos-session` has no branch protections, so the pin commit can go straight
    to `main` instead of through a PR: it is `nix flake update caos` plus both
    `rev=` edits, and earlier pin commits there were pushed that way. A direct
@@ -88,8 +123,9 @@ execution deadline.
 
 Check it with a fresh session: `drive start --env=Caos
 --repo=softmax-universe/caos-session` asking for the `caos_status` tool.
-It should report the pin as `REV`, with no `STALE INSTALL`. Archive it after
-(`drive archive`).
+It should report the pin as `REV`, with no `STALE INSTALL`. `drive info` shows
+only provisioning (look for "Setup script completed"); read the reply at the
+session's `view:` URL. Archive it after (`drive archive`).
 
 Tried once, on one runner. Several runners, and a revision whose runner
 protocol changed, have not been tried.

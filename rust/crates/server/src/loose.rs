@@ -584,6 +584,23 @@ mod tests {
     }
 
     #[test]
+    fn sweep_spares_a_live_writers_temporary() {
+        let dir = scratch("sweep");
+        let objects = dir.join("objects");
+        let live = write_temp(&objects, b"x", false).unwrap();
+        // Fresh: another server may be about to rename it.
+        assert_eq!(sweep_temporaries(&objects), 0);
+        assert!(live.exists());
+        // Past the grace period it is a crash's leftover.
+        assert_eq!(
+            sweep_temporaries_older_than(&objects, std::time::Duration::ZERO),
+            1
+        );
+        assert!(!live.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn ids_match_git() {
         let dir = scratch("ids");
         let id = write_durable(&dir.join("objects"), Kind::Blob, b"hello\n").unwrap();

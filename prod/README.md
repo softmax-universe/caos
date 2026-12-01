@@ -87,9 +87,10 @@ new caosd starts with no claims.
    `systemctl start caosd`. Then check that the three `iroh-vhost` lines in
    each runner's `journalctl -u caos-runner` are current.
 
-   Stopping caosd first and letting the driver start it is the order from
-   2026-12-01. It has not been run end to end; if the driver refuses to run
-   while caosd is stopped, say so here.
+   Stopping caosd first and letting the driver start it was run on 2026-12-01
+   (one runner, whose system did not change, so it did not restart): the driver
+   ran with caosd stopped, switched in 36 s and left caosd `active`. A rollout
+   that changes the runner config has not been run in this order.
 5. **The session environment.** Sessions install the caos that the
    `caos-session` repo pins, not `main`. Move the pin there (its README,
    "Moving the pin": `nix flake update caos`, then both `rev=` values in

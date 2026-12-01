@@ -37,27 +37,27 @@ branch deploy itself.
 ### Rolling out a revision
 
 A push to `main` is live in four places. Do them in this order, with one
-revision (`REV=$(git rev-parse origin/main)`) used in every step. The server
-restart drops everything in flight, so a runner switched right after it loses
-nothing; a runner restarted alone can strand a claimed job, which has no
-execution deadline.
+revision (`REV=$(git rev-parse origin/main)`) used in every step.
+
+**caosd is stopped while the runners switch.** A claimed job has no execution
+deadline and the server keeps no record of which runner holds it. If a runner is
+restarted while it holds a claim, the server waits on that claim forever, and
+every later request for the same arg tree waits with it: recording hangs for
+240 s and the session hook refuses the prompt (2026-11-27, after a rollout that
+switched the server first and a runner 30 s later; a `systemctl restart caosd`
+cleared it). With the server stopped, a runner has nothing to claim, and the
+new caosd starts with no claims.
 
 1. **Wait for the `release` workflow on that commit.** It fills the binary
    cache. Until it finishes, a host deploy builds instead of substituting.
-2. **The server.** The driver reads the host's own facts, so run it on
-   caosd-prod, over SSM, pinned to `REV`. `systemd-run` keeps it alive through
-   the caosd restart, but gives it no PATH:
+2. **Stop caosd**, on caosd-prod over SSM. This drops everything in flight.
+   Note `readlink -f /run/current-system` first: that is the rollback target.
 
    ```sh
-   systemd-run --unit=caos-deploy --collect --setenv=HOME=/root \
-     --setenv=PATH=/run/wrappers/bin:/run/current-system/sw/bin \
-     --setenv=NIX_CONFIG='experimental-features = nix-command flakes' \
-     nix run "github:Metta-AI/caos/$REV#deploy-caosd-prod" --refresh
+   readlink -f /run/current-system
+   systemctl stop caosd
    ```
 
-   About 45 s; `caosd` restarts. Note `readlink -f /run/current-system` first:
-   that is the rollback target. The runner iroh endpoints, and so the tickets,
-   survive the restart.
 3. **Each runner**, over SSM, on every instance of the `caos-runner`
    autoscaling group (a host that booted since the last rollout started at
    whatever `main` was then):
@@ -69,9 +69,28 @@ execution deadline.
        --flake "github:softmax-universe/caos/$REV#runner-prod"
    ```
 
-   Then `systemctl is-active caos-runner` and the three `iroh-vhost` lines in
-   `journalctl -u caos-runner`.
-4. **The session environment.** Sessions install the caos that the
+   Then `systemctl is-active caos-runner`. The `iroh-vhost` lines in
+   `journalctl -u caos-runner` will report a lost connection until caosd is
+   back; the runner iroh endpoints, and so the tickets, survive.
+4. **The server, which starts caosd.** The driver reads the host's own facts,
+   so run it on caosd-prod, over SSM, pinned to `REV`. `systemd-run` keeps it
+   alive through the switch, but gives it no PATH:
+
+   ```sh
+   systemd-run --unit=caos-deploy --collect --setenv=HOME=/root \
+     --setenv=PATH=/run/wrappers/bin:/run/current-system/sw/bin \
+     --setenv=NIX_CONFIG='experimental-features = nix-command flakes' \
+     nix run "github:Metta-AI/caos/$REV#deploy-caosd-prod" --refresh
+   ```
+
+   About 45 s. If `systemctl is-active caosd` is not `active` afterwards,
+   `systemctl start caosd`. Then check that the three `iroh-vhost` lines in
+   each runner's `journalctl -u caos-runner` are current.
+
+   Stopping caosd first and letting the driver start it is the order from
+   2026-12-01. It has not been run end to end; if the driver refuses to run
+   while caosd is stopped, say so here.
+5. **The session environment.** Sessions install the caos that the
    `caos-session` repo pins, not `main`. Move the pin there (its README,
    "Moving the pin": `nix flake update caos`, then both `rev=` values in
    `.caos-expr`), land it, then bump the first-line date of the `Caos`

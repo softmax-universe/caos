@@ -25,6 +25,12 @@ set -euo pipefail
 # skopeo (and nix) resolve $HOME; the worker runs as root in a minimal container
 # where a uid-0 lookup can fail, so set it to the world-writable /tmp it owns.
 export HOME=/tmp
+# Out-of-band secret: provision only to approved flake-builder trees.
+registry_pull=caos-registry:5000
+registry_push=caos-registry:5001
+if [ -s /secret/registry-auth ]; then
+  export REGISTRY_AUTH_FILE=/secret/registry-auth
+fi
 # skopeo stages PULLED blobs on disk under /var/tmp, which this minimal
 # image does not have — the push direction streams and never needed it, so
 # this only shows up on a deps-<D> hit. This containers/image build ignores
@@ -33,6 +39,9 @@ export HOME=/tmp
 mkdir -p /var/tmp
 
 fail() { echo "FLAKE BUILDER FAIL: $*" >&2; exit 1; }
+require_registry_writer() {
+  [ -s /secret/registry-auth ] || fail "missing /secret/registry-auth; approve this published flake-builder tree with caos-cli secrets-push"
+}
 
 # Args are lazy placeholders — fetch before reading. The initial (orchestrate)
 # invocation carries no --stage, so the fetch fails and we default to it.
@@ -53,11 +62,18 @@ orchestrate)
   # `--lock` is FORWARDED, not inherited: /cas/args/base is the reserved base
   # entry — this image — not this job's ArgTree, so a curry onto it carries none
   # of what the caller bound alongside it.
+  # Keep the approved image's routing constraint and grant marker on BOTH
+  # self-invocations. /cas/args/base alone loses these curry bindings, so a
+  # cold build would otherwise run ungranted (or on a remote pull-only runner).
+  self=(--required-caosd=true)
+  if [ -e /cas/args/secret-hash ]; then
+    self+=(--secret-hash:@=/cas/args/secret-hash)
+  fi
   fwd=()
   if [ -e /cas/args/lock ]; then fwd+=(--lock:@=/cas/args/lock); fi
-  build=$(caos curry --base:@=/cas/args/base --stage=build "${fwd[@]}") \
+  build=$(caos curry --base:@=/cas/args/base "${self[@]}" --stage=build "${fwd[@]}") \
     || fail "currying build"
-  stack=$(caos curry --base:@=/cas/args/base --stage=stack) || fail "currying stack"
+  stack=$(caos curry --base:@=/cas/args/base "${self[@]}" --stage=stack) || fail "currying stack"
   caos run-then /cas/args/in --run:hash="$build" --then:hash="$stack"
   ;;
 
@@ -89,7 +105,7 @@ build)
   fi
   [ -e /tmp/ws/flake.lock ] \
     || fail "no flake.lock: the flake tree carries none and no --lock was bound"
-  tag="caos-registry:5000/caos:flake-$H"
+  tag="$registry_pull/caos:flake-$H"
   # Single-user, unsandboxed nix: root in a container with no nixbld group and
   # no privilege to build a sandbox.
   nixf() {
@@ -162,14 +178,15 @@ build)
     fi
     D=$(basename "$drv")
     D=${D%%-*}
-    dtag="caos-registry:5000/caos:deps-$D"
+    dtag="$registry_pull/caos:deps-$D"
 
     if ! sk inspect --tls-verify=false "docker://$dtag" >/dev/null 2>&1; then
       echo "flake-build: deps miss for $dtag; building it here" >&2
       nix_build_flake depsImage /tmp/deps \
         || fail "nix build of path:/tmp/ws#depsImage"
       gunzip -c "$(readlink -f /tmp/deps)" > /tmp/deps.tar
-      sk copy --dest-tls-verify=false "docker-archive:/tmp/deps.tar" "docker://$dtag" >&2 \
+      require_registry_writer
+      sk copy --dest-tls-verify=false "docker-archive:/tmp/deps.tar" "docker://${registry_push}/${dtag#*/}" >&2 \
         || fail "pushing $dtag"
       # Built in THIS container: the paths are already valid here, and the
       # cold path is today's single build plus one push.
@@ -202,7 +219,8 @@ build)
     nix_build_flake caosImage /tmp/img \
       || fail "nix build of path:/tmp/ws#caosImage (does the flake expose packages.<system>.caosImage?)"
     gunzip -c "$(readlink -f /tmp/img)" > /tmp/img.tar
-    sk copy --dest-tls-verify=false "docker-archive:/tmp/img.tar" "docker://$tag" >&2 \
+    require_registry_writer
+    sk copy --dest-tls-verify=false "docker-archive:/tmp/img.tar" "docker://${registry_push}/${tag#*/}" >&2 \
       || fail "push to the registry"
     digest=$(sk inspect --tls-verify=false --format '{{.Digest}}' "docker://$tag") \
       || fail "reading the pushed digest"

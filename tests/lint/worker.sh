@@ -24,6 +24,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 caos get -r /cas/args/in || fail "materializing this test's dependencies"
 caos get /cas/args/src-lint || fail "reading lint-flake-src.sh"
 caos get /cas/args/bake-lint || fail "reading lint-bake-anchor.sh"
+caos get /cas/args/registry-lint || fail "reading lint-registry-isolation.sh"
 root=/cas/args/in/DEEP-DEPS
 # BOTH LINTS PASS VACUOUSLY ON AN EMPTY TREE — one walks `crates/**/*.rs`, the
 # other `std/*/Cargo.toml`, and neither has anything to say about a glob that
@@ -48,6 +49,9 @@ bash /cas/args/src-lint "$root" \
 echo "== lint-bake-anchor.sh: every std tool's crates.io deps are anchored ==" >&2
 bash /cas/args/bake-lint "$root" \
   || fail "a std tool's crates.io dep is missing from bake-anchor (see above)"
+
+echo "== lint-registry-isolation.sh: authenticated server state and read-only worker registry ==" >&2
+bash /cas/args/registry-lint "$root" || fail "storage isolation wiring"
 
 printf 'lint: ALL PASS (%s std Cargo.toml files checked)\n' "${#tomls[@]}" > /tmp/report
 cat /tmp/report >&2

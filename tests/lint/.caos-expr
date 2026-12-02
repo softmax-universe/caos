@@ -10,4 +10,4 @@
 # three Cargo.toml files. The deepened tree arrives anyway: dev/run-test runs a
 # test with `run-then <the test's own tree>`, so `/cas/args/in/DEEP-DEPS` is
 # exactly these mounts, unevaluated.
-curry --base:@=DEEP-DEPS/bash --worker1:@=worker.sh --src-lint:@=lint-flake-src.sh --bake-lint:@=lint-bake-anchor.sh
+curry --base:@=DEEP-DEPS/bash --worker1:@=worker.sh --src-lint:@=lint-flake-src.sh --bake-lint:@=lint-bake-anchor.sh --registry-lint:@=lint-registry-isolation.sh

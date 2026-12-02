@@ -8,6 +8,7 @@ A machine here is a **role**, named `<daemon>-<environment>`, defined as a
 | `caosd-prod` | `caosd/configuration.nix` | `caosd up --iroh` as a systemd unit |
 | `watchdog-prod` | `watchdog/configuration.nix` | `caos-watchdog`: probes caosd-prod, responds to its Datadog alerts |
 | `runner-prod` | `runner/configuration.nix` | `caos-runnerd` on another machine, reaching caosd-prod by iroh |
+| `nix-prod` | `nix/configuration.nix` | runner-prod with `required-nix=true` and a persistent data volume: the only runner for test stacks and flake builds |
 
 All import `base.nix`: the EC2 base (SSM shell, amazon-init off, the dhcpcd
 guard), secrets from AWS Secrets Manager, and the Datadog agent.
@@ -33,6 +34,21 @@ The driver bakes in its own source (`-X main.defaultFlake=path:${self}`), so
 the driver and the host config it applies are always the same revision. Passing
 a ref means only "build from somewhere else" — it is not needed to make a
 branch deploy itself.
+
+### The nix runner
+
+caosd-prod runs no runners. Jobs that carry `required-nix=true` (`dev/test-stack`
+and every flake-builder build) run on `nix-prod`, one machine whose persistent
+`/data` volume holds the warm nix store, the dev stacks' repo and their image
+store. It is a single machine on purpose: a second would start with a cold
+store. With it down those jobs wait for a runner and fail at the pending
+deadline (900 s), and caosd's bring-up waits too, since it builds through it.
+
+It is an instance plus a separate EBS volume (metta `devops/tf/caos/nix_runner.tf`),
+so the instance can be replaced and keep the volume. On first boot the volume is
+formatted by label `caos-data` (`caos-data-disk.service`); after that the label
+is what finds it. `caos-runner` is the unit, as on runner-prod, and the first
+boot switches to this flake's `nix-prod` the same way.
 
 ### Rolling out a revision
 
@@ -60,7 +76,8 @@ new caosd starts with no claims.
 
 3. **Each runner**, over SSM, on every instance of the `caos-runner`
    autoscaling group (a host that booted since the last rollout started at
-   whatever `main` was then):
+   whatever `main` was then), and on `nix-prod` with `#nix-prod` in place of
+   `#runner-prod`:
 
    ```sh
    systemd-run --wait --collect --setenv=HOME=/root \

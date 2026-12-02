@@ -1226,6 +1226,22 @@ fn drive_call(
     if path_is_scoped(&call.name) {
         scoped_call.input["path"] = json!(tool_path_in_scope(call, name.as_deref())?);
     }
+    // `tool_help` reads the tool's own `.caos-expr` and builds nothing. Only a
+    // path that is not in the tree (a mount such as caos-std/) falls through to
+    // `prepare_compute`, which evaluates it.
+    if call.name == "tool_help" {
+        let relative = scoped_call.input["path"].as_str().unwrap_or("");
+        let display = call.input["path"].as_str().unwrap_or(relative);
+        let block = match tools::static_tool(&ws, relative, display) {
+            Ok(None) => None,
+            Ok(Some(tool)) => Some(result_block(&call.id, &tools::describe(&tool, display), false)),
+            Err(error) => Some(error_block(&call.id, &error)),
+        };
+        if let Some(block) = block {
+            site.complete(state, block, name.map(|name| (name, commit)), None, None)?;
+            return Ok(true);
+        }
+    }
     let session = state.session()?.tree().clone();
     match prepare_compute(
         &scoped,

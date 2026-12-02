@@ -42,9 +42,31 @@ hanging polls and answers them.
 
 ## Wire protocol
 
-Two endpoints. Both take `Authorization: Bearer <CAOS_RUNNER_TOKEN>` (shared
-secret from env; the job payload carries the token so children inherit it —
-closes "anyone can poll jobs containing curried creds").
+Every `/runner/*` endpoint takes `Authorization: Bearer <token>`, and auth is
+REQUIRED: a server with no `CAOS_RUNNER_TOKEN` refuses the runner protocol
+(503) unless the operator says `CAOS_RUNNER_AUTH=disabled`. A poll answer
+carries the job's secrets, so an open poll is a secret leak to whoever asks.
+`stack/serve` generates a token into the stack state when none is given.
+
+Two kinds of token:
+
+- the SHARED token (`CAOS_RUNNER_TOKEN`), held by runnerd, the seeder and
+  native pools: may poll for anything.
+- a SCOPED token, `s1.<hex HMAC-SHA256(shared, "caos-runner-scope:v1:" + base)>`,
+  which is what a job payload carries to the `caos runner` inside the worker
+  container. It is valid only for work whose image is that `base`: a poll
+  must name `required.base` equal to it (and may not advertise a
+  `worker_image`), a result must be for a job with that base. A worker image
+  is arbitrary code, so it must never hold the shared token; with the scoped
+  one it can only reach jobs that would run in it anyway.
+
+Nonces and tenures are capabilities (a nonce posts a result, a tenure renews
+an ownership): 128 bits from the OS CSPRNG.
+
+The server answers the runner protocol on its main listener only. Its
+client-facing listener (`CAOS_PUBLIC_ADDR`, where the `caos://` endpoint
+splices) refuses `/runner/*` with 403, so holding the org's client ticket does
+not reach it at all.
 
 ### `POST /runner/poll`
 
@@ -175,7 +197,8 @@ Details:
 **Host agent** (`caos-runnerd` — the one new daemon; config via env: server
 URL, token, `CAOS_RUNNER_SLOTS`, docker bin/network). N independent loops:
 poll `{}` → `docker run --name caos-worker-<nonce> … --entrypoint /bin/caos
-<image_ref> runner --job=<json>` → wait for container exit → `docker rm -f` it →
+<image_ref> runner --job-stdin`, the job JSON on stdin (never argv: it
+carries secrets) → wait for container exit → `docker rm -f` it →
 post error on nonzero exit. Always polls again; generic runners never idle out.
 Not `--rm`: an attached `--rm` run waits on `condition=removed`, which podman
 services by spinning a core until the container is actually gone (and it

@@ -24,6 +24,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 caos get -r /cas/args/in || fail "materializing this test's dependencies"
 caos get /cas/args/src-lint || fail "reading lint-flake-src.sh"
 caos get /cas/args/bake-lint || fail "reading lint-bake-anchor.sh"
+caos get /cas/args/auth-lint || fail "reading lint-runner-auth.sh"
 root=/cas/args/in/DEEP-DEPS
 # BOTH LINTS PASS VACUOUSLY ON AN EMPTY TREE — one walks `crates/**/*.rs`, the
 # other `std/*/Cargo.toml`, and neither has anything to say about a glob that
@@ -31,6 +32,7 @@ root=/cas/args/in/DEEP-DEPS
 # loud failure rather than a green run that checked nothing.
 [ -d "$root/rust/crates" ] || fail "no rust/crates under $root — DEPS did not mount"
 [ -e "$root/flake.nix" ]   || fail "no flake.nix under $root — DEPS did not mount"
+[ -f "$root/stack/serve" ] || fail "no stack/serve under $root — DEPS did not mount"
 tomls=("$root"/std/*/Cargo.toml)
 [ -e "${tomls[0]}" ] || fail "no std/*/Cargo.toml under $root — DEPS did not mount"
 echo "checking ${#tomls[@]} std Cargo.toml file(s) under $root" >&2
@@ -48,6 +50,12 @@ bash /cas/args/src-lint "$root" \
 echo "== lint-bake-anchor.sh: every std tool's crates.io deps are anchored ==" >&2
 bash /cas/args/bake-lint "$root" \
   || fail "a std tool's crates.io dep is missing from bake-anchor (see above)"
+
+# The runner protocol's secret: generated, held only by the members that speak
+# it, and unreachable through the client ticket (design/runner-protocol.md).
+echo "== lint-runner-auth.sh: stack/serve wires the runner token and public port ==" >&2
+bash /cas/args/auth-lint "$root" \
+  || fail "stack/serve's runner auth wiring (see above)"
 
 printf 'lint: ALL PASS (%s std Cargo.toml files checked)\n' "${#tomls[@]}" > /tmp/report
 cat /tmp/report >&2

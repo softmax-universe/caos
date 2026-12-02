@@ -201,7 +201,7 @@ loop, but the "container" is a **chroot slot** (built as implemented —
 `/bin/caos`, the runner-pool trampoline as `/worker`, a `/tmp`, and a
 `/dev/null` (a plain file — the one thing a bare chroot lacked that docker
 gave for free: Command stdio opens it *before* exec, and its absence
-masquerades as "worker not found"). A job runs `caos runner --job=…`
+masquerades as "worker not found"). A job runs `caos runner --job-stdin`
 chrooted into its slot — the whole existing lifecycle unchanged, warm
 follow-up polling included. Every runnable worker is a `curry(_, bin=…)`;
 the server pairs with `CAOS_IMAGE_RESOLVE=none` (images pass through

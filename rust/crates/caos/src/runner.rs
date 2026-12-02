@@ -250,7 +250,35 @@ struct Runner {
     requires: std::collections::BTreeMap<String, String>,
 }
 
-/// `runner --job=<json>` — run the handed-in job through the staged lifecycle,
+/// The cap on a job payload read from stdin. A payload is a few hashes plus the
+/// job's secrets; anything near this is not a job.
+const MAX_JOB_BYTES: u64 = 16 << 20;
+
+/// `runner --job-stdin`: the job JSON, read to EOF from stdin. This is the only
+/// way a job reaches the runner: on the command line it would sit in
+/// `/proc/1/cmdline`, readable by the uid-1000 worker for as long as a warm
+/// container lives, and in the host's `ps`/`docker inspect`.
+pub fn read_job_stdin() -> Result<String, String> {
+    read_job(std::io::stdin().lock())
+}
+
+fn read_job(input: impl std::io::Read) -> Result<String, String> {
+    use std::io::Read;
+    let mut json = String::new();
+    input
+        .take(MAX_JOB_BYTES + 1)
+        .read_to_string(&mut json)
+        .map_err(|e| format!("reading the job from stdin: {e}"))?;
+    if json.len() as u64 > MAX_JOB_BYTES {
+        return Err(format!("job on stdin exceeds {MAX_JOB_BYTES} bytes"));
+    }
+    if json.trim().is_empty() {
+        return Err("no job on stdin (runnerd passes it with `docker run -i`)".to_string());
+    }
+    Ok(json)
+}
+
+/// `runner --job-stdin` — run the handed-in job through the staged lifecycle,
 /// post its result to the server, then long-poll for more work for this image
 /// (required args `{base: <oid>}`, learned from our own materialization of the
 /// first job's args) until a poll comes back empty (`idle`), the server evicts us
@@ -1364,6 +1392,16 @@ fn drop_privileges(uid: u32, gid: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_job_comes_from_stdin_whole_and_bounded() {
+        let json = r#"{"arg_tree":"t","secrets":{"k":"v"}}"#;
+        assert_eq!(read_job(json.as_bytes()).unwrap(), json);
+        assert!(read_job(&b""[..]).unwrap_err().contains("no job on stdin"));
+        assert!(read_job(&b" \n"[..]).is_err());
+        let huge = std::io::repeat(b' ').take(MAX_JOB_BYTES + 2);
+        assert!(read_job(huge).unwrap_err().contains("exceeds"));
+    }
 
     #[test]
     fn masks_longest_secret_first_and_ignores_empty() {

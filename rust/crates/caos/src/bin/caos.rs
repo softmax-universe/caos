@@ -173,13 +173,26 @@ fn run(args: &[String]) -> Result<(), String> {
         // ArgTree (run/curry it like any other). `--unbind` releases a bound arg
         // so it can be rebound.
         Some("curry") => caos::caos_curry(&http()?, &args[2..]),
-        // `runner --job=<json>` — run the handed-in job, then poll for more; see
-        // `caos::runner::run`.
+        // `runner --job-stdin` — read the job JSON from stdin, run it, then
+        // poll for more; see `caos::runner::run`. NEVER `--job=<json>` on the
+        // command line: the payload carries the job's secrets and its runner
+        // token, and argv is world-readable (`ps` on the host, `docker
+        // inspect`, and `/proc/1/cmdline` inside the container, which the
+        // uid-1000 worker can read for as long as a warm container lives).
         Some("runner") => match &args[2..] {
-            [flag] => match flag.strip_prefix("--job=") {
-                Some(json) => caos::runner::run(json),
-                None => Err(usage(args)),
-            },
+            [flag] if flag == "--job-stdin" => {
+                caos::runner::read_job_stdin().and_then(|json| caos::runner::run(&json))
+            }
+            // DEPRECATED, for the rollout window only: a runnerd from before
+            // `--job-stdin` still launches new images this way (runner-prod is
+            // deployed after caosd-prod). Remove once every runnerd is new.
+            [flag] if flag.starts_with("--job=") => {
+                eprintln!(
+                    "caos runner: WARNING: --job=<json> puts the job's secrets in argv; \
+                     this runnerd is out of date (it should pass --job-stdin)"
+                );
+                caos::runner::run(&flag["--job=".len()..])
+            }
             _ => Err(usage(args)),
         },
         _ => Err(usage(args)),

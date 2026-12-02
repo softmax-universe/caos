@@ -43,6 +43,7 @@ let
     "redis"
   ];
   secretFile = service: "/run/caos-secrets/runner-ticket-${service}";
+  runnerTokenFile = "/run/caos-secrets/runner-token";
 
   # PID 1 of the container. Either member exiting takes the container down, and
   # the unit's Restart= brings it back: a runner whose gateway has died would
@@ -90,6 +91,11 @@ let
         "CAOS_DOCKER_NETWORK=caos-net"
         "CAOS_RUNNER_SOCKET=/var/run/docker.sock"
         "CAOS_RUNNER_SLOTS=${toString cfg.slots}"
+        # The runner protocol's bearer token: caosd-prod's, copied into
+        # Secrets Manager once (prod/README.md). A file, never an env value
+        # in this image or on the `docker run` line, both of which
+        # `docker inspect` shows.
+        "CAOS_RUNNER_TOKEN_FILE=/secrets/runner-token"
       ];
     };
   };
@@ -119,6 +125,7 @@ let
       -p 127.0.0.1:5000:5000 \
       -v /var/run/docker.sock:/var/run/docker.sock \
       ${lib.concatMapStringsSep " " (s: "-v ${secretFile s}:/tickets/${s}:ro") services} \
+      -v ${runnerTokenFile}:/secrets/runner-token:ro \
       ${imageRef}
   '';
 in
@@ -147,9 +154,14 @@ in
   config = {
     # The tickets, from `caosd runner-ticket <service>` on the server, put in
     # Secrets Manager by hand once (prod/README.md).
-    caos.secrets = lib.listToAttrs (
-      map (s: lib.nameValuePair "runner-ticket-${s}" { secretId = "caos/runner-ticket/${s}"; }) services
-    );
+    caos.secrets =
+      lib.listToAttrs (
+        map (s: lib.nameValuePair "runner-ticket-${s}" { secretId = "caos/runner-ticket/${s}"; }) services
+      )
+      // {
+        # The server refuses every /runner/* request without it.
+        runner-token.secretId = "caos/runner-token";
+      };
 
     # EVERY RUNNER HOST IS NAMED runner-prod (one config), so the agent must
     # not report that name, or Datadog folds all of them into one host and

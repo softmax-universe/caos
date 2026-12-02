@@ -254,7 +254,7 @@ func main() {
 		}, "\n")
 		respond(1,
 			write("tu_sh", "tools/sh/.caos-expr", "curry --base:hash="+caos("hash", "/cas/args/bash-tool")),
-			shell("tu_setup", setup, "main"))
+			shell("tu_setup", setup, "main", "tools"))
 		respond(2,
 			publish("tu_dry", map[string]any{"root": "mystack", "repository": invalid, "trunk": "main", "dry-run": "true"}),
 			publish("tu_prefix", map[string]any{"root": "mystack", "repository": invalid, "trunk": "main", "dry-run": "true", "branch-prefix": "me/"}),

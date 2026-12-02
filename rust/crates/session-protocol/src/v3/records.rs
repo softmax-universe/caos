@@ -211,7 +211,9 @@ impl Identity {
         let mut value = self.to_value();
         let object = value.as_object_mut().expect("identity object");
         object.remove("kind");
-        object.remove("source");
+        // Null marks a new root identity: no history lookup needed.
+        let source = object.remove("source").unwrap_or(Value::Null);
+        object.insert("fork_source".into(), source);
         encode_record(value)
     }
 }
@@ -571,7 +573,7 @@ impl From<CallRecord> for RawCallRecord {
 }
 
 impl CallRecord {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         if let Some(source_tree_name) = &self.source_tree_name {
             paths::validate_source_tree_name(source_tree_name)?;
         }
@@ -846,7 +848,7 @@ impl From<PublicationRecord> for RawPublicationRecord {
 }
 
 impl PublicationRecord {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         paths::validate_source_tree_name(&self.source_tree_name)?;
         self.descriptor.validate()?;
         match self.status {
@@ -868,13 +870,13 @@ impl PublicationRecord {
 impl_record!(PublicationRecord);
 
 impl Owner {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         Ok(())
     }
 }
 
 impl Identity {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         if self.owner.is_some() && !matches!(self.kind, IdentityKind::Root) {
             return Err("identity owner is only allowed for root".to_string());
         }
@@ -886,7 +888,7 @@ impl Identity {
 }
 
 impl Block {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         match self {
             Block::Text { .. } => Ok(()),
             Block::Payload { path: value } => path(value, "payload path"),
@@ -898,13 +900,13 @@ impl Block {
 }
 
 impl Proposal {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         paths::validate_source_tree_name(&self.source_tree_name)
     }
 }
 
 impl MergeInfo {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         if self.output.is_some() == self.conflict_paths.is_some() {
             return Err("merge requires exactly one of output or conflict_paths".to_string());
         }
@@ -918,7 +920,7 @@ impl MergeInfo {
 }
 
 impl SourceTreeResolution {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         match self {
             SourceTreeResolution::Merged { merge, .. }
             | SourceTreeResolution::Conflict {
@@ -930,7 +932,7 @@ impl SourceTreeResolution {
 }
 
 impl TranscriptEntry {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         for block in &self.blocks {
             block.validate()?;
         }
@@ -945,7 +947,7 @@ impl TranscriptEntry {
 }
 
 impl ToolResult {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         match self {
             ToolResult::Complete { observation, .. } => path(observation, "tool observation path"),
             ToolResult::Failed { error } => path(error, "tool error path"),
@@ -955,7 +957,7 @@ impl ToolResult {
 }
 
 impl FilesOutcome {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         for item in self.applied.iter().chain(&self.conflicted) {
             relative_path(item, "files outcome path")?;
         }
@@ -964,7 +966,7 @@ impl FilesOutcome {
 }
 
 impl AsyncRecord {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         let valid = match self.status {
             TaskStatus::Pending => self.result.is_none() && self.reason.is_none(),
             TaskStatus::Complete | TaskStatus::Failed => {
@@ -980,7 +982,7 @@ impl AsyncRecord {
 }
 
 impl SpawnIntent {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         path(&self.prompt, "spawn prompt path")?;
         if self.configuration.is_empty() {
             return Err("spawn configuration must not be empty".to_string());
@@ -990,7 +992,7 @@ impl SpawnIntent {
 }
 
 impl ChildRecord {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         if self.status == TaskStatus::Pending {
             if self.terminal_head.is_some() {
                 return Err("running child forbids terminal fields".to_string());
@@ -1004,7 +1006,7 @@ impl ChildRecord {
 }
 
 impl Descriptor {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         if !matches!(self.policy.as_str(), "squash" | "preserve" | "force") {
             return Err(format!("invalid descriptor policy {:?}", self.policy));
         }
@@ -1013,7 +1015,7 @@ impl Descriptor {
 }
 
 impl Evidence {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         if !matches!(
             self.kind.as_str(),
             "push-success"

@@ -32,6 +32,7 @@ pub enum HistoryQuery {
 
 pub struct GitStore {
     dir: PathBuf,
+    scratch_dir: Option<tempfile::TempDir>,
     git_dir: PathBuf,
     remote: Option<String>,
     remote_tip: RefCell<Option<Oid>>,
@@ -143,12 +144,11 @@ enum BatchResult {
 
 impl GitStore {
     pub fn scratch(name: &str, remote_url: &str) -> Result<GitStore, String> {
-        let dir = PathBuf::from(format!("/tmp/{name}"));
-        if let Err(error) = fs::remove_dir_all(&dir) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                return Err(format!("clearing {}: {error}", dir.display()));
-            }
-        }
+        let scratch = tempfile::Builder::new()
+            .prefix(name)
+            .tempdir()
+            .map_err(|error| format!("creating scratch repository: {error}"))?;
+        let dir = scratch.path();
         fs::create_dir_all(dir.join("objects"))
             .map_err(|error| format!("creating scratch object directory: {error}"))?;
         fs::create_dir_all(dir.join("refs"))
@@ -166,7 +166,9 @@ impl GitStore {
         );
         fs::write(dir.join("config"), config)
             .map_err(|error| format!("writing scratch config: {error}"))?;
-        GitStore::open(&dir, Some("origin"))
+        let mut store = GitStore::open(dir, Some("origin"))?;
+        store.scratch_dir = Some(scratch);
+        Ok(store)
     }
 
     pub fn open(dir: &Path, remote: Option<&str>) -> Result<GitStore, String> {
@@ -174,6 +176,7 @@ impl GitStore {
             .map_err(|error| format!("resolving Git repository {}: {error}", dir.display()))?;
         let mut store = GitStore {
             git_dir: dir.clone(),
+            scratch_dir: None,
             dir,
             remote: remote.map(str::to_string),
             remote_tip: RefCell::new(None),
@@ -400,22 +403,20 @@ impl GitStore {
     }
 
     pub fn has_local(&self, oid: &Oid) -> Result<bool, String> {
-        let object = format!("{oid}^{{object}}");
-        let output = self
-            .command()
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .args(["cat-file", "-e", &object])
-            .output()
-            .map_err(|error| format!("failed to run git: {error}"))?;
-        if output.status.success() {
-            return Ok(true);
+        if self.batch_dirty.replace(false) {
+            self.reset_batch();
         }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if matches!(output.status.code(), Some(1)) || stderr.contains("Not a valid object name") {
-            Ok(false)
-        } else {
-            Err(self.output_error("git cat-file", &output))
+        for attempt in 0..2 {
+            match self.read_batch_once(oid, false).map_err(String::from)? {
+                BatchResult::Object { .. } => return Ok(true),
+                BatchResult::Missing => return Ok(false),
+                BatchResult::Dead(_) if attempt == 0 => self.reset_batch(),
+                BatchResult::Dead(error) => {
+                    return Err(format!("git cat-file batch reader died: {error}"))
+                }
+            }
         }
+        unreachable!("batch reader is retried once")
     }
 
     /// Make `oid` and everything git walks from it local: what a command that
@@ -820,7 +821,7 @@ impl GitStore {
         let mut child = self
             .command()
             .env("GIT_NO_LAZY_FETCH", "1")
-            .args(["cat-file", "--batch"])
+            .args(["cat-file", "--batch-command"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -848,13 +849,19 @@ impl GitStore {
         }
     }
 
-    fn read_batch_once(&self, oid: &Oid) -> Result<BatchResult, StoreError> {
+    fn read_batch_once(&self, oid: &Oid, contents: bool) -> Result<BatchResult, StoreError> {
         let mut batch_slot = self.batch.borrow_mut();
         if batch_slot.is_none() {
             *batch_slot = Some(self.spawn_batch()?);
         }
         let batch = batch_slot.as_mut().expect("batch reader was initialized");
-        if let Err(error) = writeln!(batch.stdin, "{oid}").and_then(|_| batch.stdin.flush()) {
+        if let Err(error) = writeln!(
+            batch.stdin,
+            "{} {oid}",
+            if contents { "contents" } else { "info" }
+        )
+        .and_then(|_| batch.stdin.flush())
+        {
             return Ok(BatchResult::Dead(error.to_string()));
         }
         let mut header = String::new();
@@ -876,6 +883,12 @@ impl GitStore {
         let size = fields[2]
             .parse::<usize>()
             .map_err(|_| StoreError::Other(format!("invalid git cat-file response {header:?}")))?;
+        if !contents {
+            return Ok(BatchResult::Object {
+                kind: fields[1].to_string(),
+                bytes: Vec::new(),
+            });
+        }
         let mut bytes = vec![0; size];
         if let Err(error) = batch.stdout.read_exact(&mut bytes) {
             return Ok(BatchResult::Dead(error.to_string()));
@@ -902,7 +915,7 @@ impl GitStore {
         let mut restarted = false;
         let mut fetched = false;
         loop {
-            match self.read_batch_once(oid)? {
+            match self.read_batch_once(oid, true)? {
                 BatchResult::Object { kind, bytes } => {
                     if kind != expected {
                         return Err(StoreError::WrongType {
@@ -1224,6 +1237,60 @@ mod tests {
     use crate::v3::records::SourceTreeResolution;
     use crate::v3::tree::{canonical_tree_order, Mode, Snapshot, TreeBuilder};
     use crate::v3::validate_spine;
+
+    #[test]
+    fn scratch_names_are_isolated_and_lifetime_owned() {
+        let mut first = GitStore::scratch("same-name", "unused").unwrap();
+        let second = GitStore::scratch("same-name", "unused").unwrap();
+        let first_path = first.dir.clone();
+        let second_path = second.dir.clone();
+        assert_ne!(first_path, second_path);
+        let oid = first.write_blob(b"retained").unwrap();
+        assert_eq!(first.read_blob(&oid).unwrap(), b"retained");
+        drop(second);
+        assert!(!second_path.exists());
+        assert!(first_path.exists());
+        assert_eq!(first.read_blob(&oid).unwrap(), b"retained");
+        drop(first);
+        assert!(!first_path.exists());
+    }
+
+    #[test]
+    fn local_presence_reuses_batch_and_recovers_after_writes_and_death() {
+        let mut store = GitStore::scratch("presence", "unused").unwrap();
+        let oid = store.write_blob(&vec![42; 1_000_000]).unwrap();
+        let missing = Oid::parse(&"a".repeat(40), "test").unwrap();
+        let before = store.command_count.get();
+        assert!(store.has_local(&oid).unwrap());
+        let pid = store.batch.borrow().as_ref().unwrap().child.id();
+        for _ in 0..20 {
+            assert!(!store.has_local(&missing).unwrap());
+            assert!(store.has_local(&oid).unwrap());
+        }
+        assert_eq!(store.command_count.get(), before + 1);
+        assert_eq!(store.batch.borrow().as_ref().unwrap().child.id(), pid);
+        // Interleaved contents reads must not desynchronize the info stream.
+        assert_eq!(store.read_blob(&oid).unwrap(), vec![42; 1_000_000]);
+        let added = store.write_blob(b"new").unwrap();
+        assert!(store.has_local(&added).unwrap());
+        store
+            .batch
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .child
+            .kill()
+            .unwrap();
+        store
+            .batch
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .child
+            .wait()
+            .unwrap();
+        assert!(store.has_local(&oid).unwrap());
+    }
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(1);
 
@@ -1562,7 +1629,7 @@ mod tests {
         // Git builds differ on whether an existing batch process sees a newly
         // installed loose object. Probe that process directly, then verify the
         // public read conservatively restarts it once in either case.
-        match store.read_batch_once(&second).unwrap() {
+        match store.read_batch_once(&second, true).unwrap() {
             BatchResult::Object { kind, bytes } => {
                 assert_eq!(kind, "blob");
                 assert_eq!(bytes, b"second\n");
@@ -1911,10 +1978,10 @@ mod tests {
             std::process::id(),
             NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
         );
-        let scratch_path = PathBuf::from(format!("/tmp/{scratch_name}"));
         let remote_url = format!("file://{}", remote.display());
         let scratch =
             GitStore::scratch(&scratch_name, &remote_url).expect("create handwritten scratch");
+        let scratch_path = scratch.dir.clone();
         assert_eq!(scratch.command_count.get(), 0);
         assert_eq!(
             git_stdout(&scratch_path, &["rev-parse", "--git-dir"]),
@@ -1944,7 +2011,7 @@ mod tests {
         );
 
         drop(scratch);
-        fs::remove_dir_all(&scratch_path).expect("remove handwritten scratch");
+        assert!(!scratch_path.exists());
     }
 
     #[test]

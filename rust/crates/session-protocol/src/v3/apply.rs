@@ -169,6 +169,13 @@ pub fn apply(
             if !matches!(identity.kind, IdentityKind::Fork { .. }) {
                 return Err("session fork identity must have fork kind".to_string());
             }
+            if identity.kind
+                != (IdentityKind::Fork {
+                    source: parent_head.expect("fork parent").clone(),
+                })
+            {
+                return Err("session fork identity does not name its source".into());
+            }
             if identity.id == session.identity()?.id {
                 return Err("session fork identity id must differ from its source".to_string());
             }

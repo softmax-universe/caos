@@ -146,9 +146,9 @@ Details:
   against it — nothing killed the old container, so duplicate long jobs
   (20-core toolchain bakes) compounded until the machine thrashed.
   "Spurious re-runs are wasteful, never wrong" is only survivable when the
-  waste is small. Dead-worker detection is future work, likely leases
-  (liveness from the worker's own server traffic, never inferred from
-  slowness). The *voluntary* requeue (`requeue: true` — the provisioning
+  waste is small. A dead runner is detected by its HOLDER's lease instead
+  (see [Holders](#holders-leases-over-every-claimed-job)): liveness from the
+  runner's own traffic, never inferred from slowness. The *voluntary* requeue (`requeue: true` — the provisioning
   handoff) is unaffected.
 - **Pending deadline**: a job no poll and no lineage can serve waits for new
   capacity, then fails 503 after a dispatch timeout (~60s; a stack sets 900s).
@@ -249,6 +249,43 @@ can reach, and between jobs does a NARROW reset: `/cas/args`, `/cas/out`,
 the scratch directories and every process stay. Its output is relayed line by
 line as it is written, masked, with a bounded tail kept to explain a failure.
 `caos next` exits 0 with the next job's args at `/cas/args`, or 10 to say leave.
+
+## Holders: leases over every claimed job
+
+A tenure covers a KEYED job only. Every other claimed job used to have nothing:
+a runnerd that crashed or was restarted mid-job left its jobs `Inflight`
+forever, and every caller waiting on one (and every flight joined behind it)
+waited with them. A HOLDER is the same lease, over whatever a runner claims.
+
+- **`holder`** is a 32-hex id the RUNNER mints: runnerd, one per container it
+  starts. It names it in `POST /runner/poll … "holder": <id>`, and every job
+  handed to that poll is held under it. The server echoes it in the job's
+  payload; the container's own follow-up polls (`caos runner`'s warm poll,
+  `caos next`) name it too, so a container's whole life is one lease.
+- **`POST /runner/lease {holder}`** renews it, from runnerd's renewal thread,
+  every `CAOS_LEASE_RENEW_MS` while the container lives. A lease lasts
+  `CAOS_LEASE_SECS` after the last renewal (or the claim). **A lapse FAILS every
+  job held under it** (never cached, so callers retry), releases any owner such
+  a job made, and answers later polls naming it `exit` and renewals 410.
+- **`{holder, release: true, error?}`** ends it at once: runnerd sends it when
+  the container exits, so a container that died without posting fails its job
+  in the same second, with the exit as the reason, not after a lease.
+- **`{holder, drain: true}`** keeps renewing but closes it: parked polls naming
+  it are answered `exit` and new ones are not parked. runnerd sends it to every
+  slot's holder on `SIGTERM` (see below).
+- **Compatibility.** A poll without `holder` claims exactly as before, with no
+  lease. runnerd renews only a job whose payload echoes its holder, because a
+  server that predates holders would read the renewal as an unknown tenure and
+  answer 410 — which runnerd takes as "stop the container".
+
+**Draining.** runnerd's first `SIGTERM` stops every slot polling, drains each
+slot's holder (so a slot parked in a long-poll is answered at once), and waits
+up to `CAOS_RUNNER_DRAIN_SECS` (600s) for the containers in hand to finish and
+post; then it releases whatever is left, which fails it cleanly. A second
+signal exits at once (the leases then lapse). The server's `SIGTERM` likewise
+keeps serving while any job is `Inflight` — results, object fetches and the
+sub-runs those jobs dispatch — and exits when none is, or after
+`CAOS_SERVER_DRAIN_SECS` (60s); `SIGINT` or a second `SIGTERM` exits at once.
 
 ## Fly (sequenced last)
 

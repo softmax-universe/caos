@@ -42,6 +42,8 @@ let
     "registry"
     "redis"
   ];
+  # Seconds `docker stop` waits for the drain before it kills the container.
+  stopGrace = 600;
   secretFile = service: "/run/caos-secrets/runner-ticket-${service}";
 
   # PID 1 of the container. Either member exiting takes the container down, and
@@ -56,7 +58,18 @@ let
     gateway=$!
     ${cfg.runnerd}/bin/runnerd &
     runner=$!
-    trap 'kill "$gateway" "$runner" 2>/dev/null; wait; exit 0' TERM INT
+    # A stop DRAINS runnerd (its slots take no more work; the jobs in hand
+    # finish and post their results, under leases it keeps renewing), so the
+    # gateway it posts through must outlive it: signal runnerd, wait for it,
+    # and only then take the gateway down. `stopGrace` below bounds the whole.
+    stop() {
+      kill -TERM "$runner" 2>/dev/null || true
+      wait "$runner" || true
+      kill "$gateway" 2>/dev/null || true
+      wait || true
+      exit 0
+    }
+    trap stop TERM INT
     status=0
     wait -n || status=$?
     echo "caos-runner: a member exited ($status); taking the container down" >&2
@@ -199,7 +212,11 @@ in
       path = [ config.virtualisation.docker.package ];
       serviceConfig = {
         ExecStart = start;
-        ExecStop = "${config.virtualisation.docker.package}/bin/docker stop caos-runner";
+        # Long enough for runnerd's drain (CAOS_RUNNER_DRAIN_SECS, 600s by
+        # default) to let the jobs in hand finish. Jobs still running after it
+        # are failed by their leases lapsing on the server, and are retried.
+        ExecStop = "${config.virtualisation.docker.package}/bin/docker stop -t ${toString stopGrace} caos-runner";
+        TimeoutStopSec = stopGrace + 30;
         Restart = "always";
         RestartSec = 10;
         # The first start loads the image.

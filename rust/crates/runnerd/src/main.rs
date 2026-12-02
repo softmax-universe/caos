@@ -58,6 +58,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod lease;
+
 /// The caos binary inside every compute image, forced as the entrypoint.
 const CAOS_BIN: &str = "/bin/caos";
 
@@ -238,12 +240,21 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
-/// Install handlers so the process terminates on `SIGINT`/`SIGTERM` — as PID 1
-/// in a container the kernel applies no default disposition, so without these
-/// `docker stop` would hang until the 10s `SIGKILL`.
+/// Install handlers for `SIGINT`/`SIGTERM` — as PID 1 in a container the
+/// kernel applies no default disposition, so without these `docker stop` would
+/// hang until the 10s `SIGKILL`.
+///
+/// The first signal starts a DRAIN (see `lease`): `main` notices the flag,
+/// stops every slot taking work, and exits once the jobs in hand are done or
+/// `CAOS_RUNNER_DRAIN_SECS` is up. A second signal exits at once — the leases
+/// then lapse and the server fails what they held, which is still a clean end
+/// for every caller. Only an atomic store and `_exit` here: both are
+/// async-signal-safe.
 fn install_termination_handlers() {
     extern "C" fn terminate(_signum: std::ffi::c_int) {
-        unsafe { exit_now(0) }
+        if lease::DRAINING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            unsafe { exit_now(0) }
+        }
     }
     extern "C" {
         fn signal(signum: std::ffi::c_int, handler: extern "C" fn(std::ffi::c_int)) -> usize;
@@ -353,12 +364,46 @@ fn main() {
         }
     );
     reap_leftovers(&config);
-    let mut threads = Vec::new();
-    for slot in 1..config.slots {
+    let leases = {
         let config = Arc::clone(&config);
-        threads.push(std::thread::spawn(move || slot_loop(&config, slot)));
+        lease::Leases::new(
+            &config.server_url.clone(),
+            config.token.clone(),
+            Box::new(move |name| remove_container(&config, name)),
+        )
+    };
+    let mut threads = Vec::new();
+    for slot in 0..config.slots.max(1) {
+        let config = Arc::clone(&config);
+        let leases = Arc::clone(&leases);
+        threads.push(std::thread::spawn(move || {
+            slot_loop(&config, &leases, slot)
+        }));
     }
-    slot_loop(&config, 0);
+    while !lease::draining() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let limit = Duration::from_secs(
+        env_or("CAOS_RUNNER_DRAIN_SECS", "600")
+            .parse()
+            .unwrap_or(600),
+    );
+    eprintln!(
+        "caos-runnerd: draining — taking no more work, waiting up to {}s for the \
+         jobs in hand (signal again to stop now)",
+        limit.as_secs()
+    );
+    leases.drain_all();
+    let deadline = std::time::Instant::now() + limit;
+    while threads.iter().any(|t| !t.is_finished()) {
+        if std::time::Instant::now() >= deadline {
+            eprintln!("caos-runnerd: drain timed out; failing the jobs still in hand");
+            leases.release_all();
+            std::process::exit(0);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!("caos-runnerd: drained");
 }
 
 /// Does this image ASK for the engine socket (`SOCKET_GRANT_ENV` in its config
@@ -453,10 +498,33 @@ fn image_grants(config: &Config, image_ref: &str) -> ImageGrants {
 /// One slot: poll for a job, run its container, wait for the container to die,
 /// poll again. The container (a warm runner) may serve many jobs before dying;
 /// this slot stays parked on `wait` the whole time — one poll per slot lineage.
-fn slot_loop(config: &Config, slot: u32) {
-    loop {
-        match poll(config) {
-            Ok(Some(job)) => run_container(config, slot, &job),
+///
+/// Each claim is held under a fresh holder (see `lease`), renewed for as long
+/// as the container lives and released when it exits. A slot returns once the
+/// runner is draining and it has nothing in hand.
+fn slot_loop(config: &Config, leases: &Arc<lease::Leases>, slot: u32) {
+    let mut holder = lease::new_holder();
+    leases.set_slot(slot, &holder);
+    while !lease::draining() {
+        match poll(config, &holder) {
+            Ok(Some(job)) => {
+                let name = container_name(&job);
+                // Lease only what the server says it holds under our holder:
+                // an older server does not know holders (see `Job::holder`).
+                let held = job.holder.as_deref() == Some(holder.as_str());
+                if held {
+                    leases.start(&holder, &name);
+                }
+                let failure = run_container(config, slot, &job, &name);
+                if held {
+                    leases.finish(&holder, failure.as_deref());
+                }
+                // A holder is spent with its container: the server failed
+                // anything still under it, and a later poll naming it is told
+                // to exit.
+                holder = lease::new_holder();
+                leases.set_slot(slot, &holder);
+            }
             Ok(None) => {} // idle (or evicted, which we ignore): poll again
             Err(e) => {
                 eprintln!("runnerd slot {slot}: poll failed: {e}");
@@ -464,6 +532,10 @@ fn slot_loop(config: &Config, slot: u32) {
             }
         }
     }
+}
+
+fn container_name(job: &Job) -> String {
+    format!("caos-worker-{}", job.nonce)
 }
 
 /// A claimed job: the fields runnerd itself needs, plus the payload verbatim to
@@ -474,6 +546,10 @@ struct Job {
     nonce: String,
     image_ref: String,
     payload: String,
+    /// The holder the server says it holds this job under. Absent from a
+    /// server that predates holders — which would answer a holder renewal
+    /// 410 as an unknown tenure — so a job without it is run unleased.
+    holder: Option<String>,
 }
 
 /// A git blob's object id: sha1 over `blob <len>\0` then the content. The
@@ -520,11 +596,12 @@ fn grants_volumes(required: &std::collections::BTreeMap<String, String>) -> bool
 }
 
 /// One long-poll. `Some(job)` to run; `None` on idle/evicted.
-fn poll(config: &Config) -> Result<Option<Job>, String> {
+fn poll(config: &Config, holder: &str) -> Result<Option<Job>, String> {
     let body = serde_json::json!({
         "required": config.required,
         "lineage": [],
         "ttl_ms": POLL_TTL.as_millis() as u64,
+        "holder": holder,
     });
     let url = format!("{}/runner/poll", config.server_url.trim_end_matches('/'));
     let mut req = minreq::post(&url)
@@ -554,6 +631,7 @@ fn poll(config: &Config) -> Result<Option<Job>, String> {
         nonce: field("nonce"),
         image_ref: field("image_ref"),
         payload: job.to_string(),
+        holder: job["holder"].as_str().map(str::to_string),
     };
     if parsed.arg_tree.is_empty() || parsed.nonce.is_empty() || parsed.image_ref.is_empty() {
         return Err(format!(
@@ -576,17 +654,18 @@ fn poll(config: &Config) -> Result<Option<Job>, String> {
 /// turns that spin into a permanent one. So we take exit-wait only — which the
 /// engine answers from an event, not a poll — and delete the container
 /// ourselves afterwards.
-fn run_container(config: &Config, slot: u32, job: &Job) {
+///
+/// Returns the failure, if the container did not exit cleanly.
+fn run_container(config: &Config, slot: u32, job: &Job, name: &str) -> Option<String> {
     eprintln!(
         "runnerd slot {slot}: arg_tree {} -> container ({})",
         job.arg_tree, job.image_ref
     );
-    let name = format!("caos-worker-{}", job.nonce);
     let mut command = Command::new(&config.docker_bin);
     command
         .args(&config.docker_args) // global flags (e.g. --remote --url …) precede `run`
         .arg("run")
-        .args(["--name", &name])
+        .args(["--name", name])
         // Our mark for the crash reaper — see `reap_leftovers`. Scoped to this
         // runnerd, because an INNER runnerd delegating to the outer engine
         // (`--remote --url …`) shares a container namespace with the outer one,
@@ -684,7 +763,7 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
     // Delete it ourselves, now that we hold its exit status and its log. A
     // plain `rm -f` is one DELETE the engine answers synchronously — none of
     // the auto-remove machinery, and nothing polls.
-    remove_container(config, &name);
+    remove_container(config, name);
     let failure = match out {
         Ok(out) => {
             // Relay the container's log (the runner relays its workers' output
@@ -706,7 +785,9 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
         if let Err(e) = post_failure(config, job, &error, &log) {
             eprintln!("runnerd slot {slot}: reporting failure: {e}");
         }
+        return Some(error);
     }
+    None
 }
 
 /// Delete one worker container. Best-effort and quiet: a container that is

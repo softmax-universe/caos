@@ -98,6 +98,11 @@ struct RunnerJob {
     /// runner holds for the job's instance. It names the lease to renew and the
     /// queue a resident worker's `caos next` polls.
     tenure: Option<String>,
+    /// The runner lease this job is held under (design/runner-protocol.md):
+    /// minted and renewed by the runnerd that started this container. Named in
+    /// every poll this container makes, so whatever it takes next is held
+    /// under the same lease and fails, rather than wedging, if runnerd dies.
+    holder: Option<String>,
     /// Secrets the server granted this job (design/secrets.md): name → value.
     /// Dropped at `/secret/<name>` for the worker, out of band from its args.
     secrets: Vec<(String, String)>,
@@ -134,6 +139,7 @@ impl RunnerJob {
             nonce,
             token: field("token").map(str::to_string),
             tenure: field("tenure").map(str::to_string),
+            holder: field("holder").map(str::to_string),
             secrets,
         })
     }
@@ -275,6 +281,7 @@ pub fn run(job_json: &str) -> Result<(), String> {
     let mut job = RunnerJob::parse(job_json)?;
     loop {
         let token = job.token.clone();
+        let holder = job.holder.clone();
         let (after, failure) = runner.life(job)?;
         // A failed job doesn't kill a warm runner — but never having learned
         // our image's oid (setup failed before /cas/args existed) means we have
@@ -285,7 +292,7 @@ pub fn run(job_json: &str) -> Result<(), String> {
         if matches!(after, After::Done) {
             return Ok(());
         }
-        match next_job(&runner.t, &oid, &runner.requires, &token)? {
+        match next_job(&runner.t, &oid, &runner.requires, &token, &holder)? {
             Some(next) => job = next,
             None => return Ok(()),
         }
@@ -463,7 +470,7 @@ impl Runner {
             }
             let outcome = match leave {
                 Some(leave) => Polled::Leave(leave),
-                None => self.poll_owner(&tenure, job.token.clone())?,
+                None => self.poll_owner(&tenure, job.token.clone(), job.holder.as_deref())?,
             };
             match outcome {
                 Polled::Idle => {}
@@ -511,7 +518,12 @@ impl Runner {
     }
 
     /// One long-poll for the instance's next job, on the tenure.
-    fn poll_owner(&self, tenure: &str, token: Option<String>) -> Result<Polled, String> {
+    fn poll_owner(
+        &self,
+        tenure: &str,
+        token: Option<String>,
+        holder: Option<&str>,
+    ) -> Result<Polled, String> {
         let (Some(image), Some(affinity)) = (&self.image_oid, &self.affinity_oid) else {
             return Err("a resident job's args name no base or affinity".to_string());
         };
@@ -519,7 +531,7 @@ impl Runner {
         let mut required = self.requires.clone();
         required.insert("base".to_string(), image.clone());
         required.insert("affinity".to_string(), affinity.clone());
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "required": required,
             "tenure": tenure,
             // Our parent is the runnerd that started us — it polls with just the
@@ -528,6 +540,9 @@ impl Runner {
             "lineage": [ &self.requires ],
             "ttl_ms": ttl_ms,
         });
+        if let Some(holder) = holder {
+            body["holder"] = serde_json::Value::String(holder.to_string());
+        }
         let url = runner_url(&self.t, "poll")?;
         let resp = runner_post(
             &url,
@@ -1110,11 +1125,12 @@ fn next_job(
     image_oid: &str,
     requires: &std::collections::BTreeMap<String, String>,
     token: &Option<String>,
+    holder: &Option<String>,
 ) -> Result<Option<RunnerJob>, String> {
     let ttl_ms = crate::env_u32(RUNNER_TTL_ENV).unwrap_or(DEFAULT_RUNNER_TTL_MS);
     let mut required = requires.clone();
     required.insert("base".to_string(), image_oid.to_string());
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "required": required,
         // Our parent is the runnerd that started us (`Runner::requires`; a
         // plain runnerd when that is empty) — it polls with just those args
@@ -1122,6 +1138,9 @@ fn next_job(
         "lineage": [ requires ],
         "ttl_ms": ttl_ms,
     });
+    if let Some(holder) = holder {
+        body["holder"] = serde_json::Value::String(holder.clone());
+    }
     let url = runner_url(t, "poll")?;
     // The HTTP timeout only backstops a dead server; the poll itself hangs for
     // the TTL server-side, so pad well past it (seconds granularity).

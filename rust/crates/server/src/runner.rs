@@ -13,9 +13,19 @@
 //! [`dispatch`] is the compute pipeline's entry: it enqueues the job, waits on
 //! a per-dispatch channel, and handles the two timeouts — a job no runner
 //! claims fails 503 after [`pending_timeout`]. A claimed job has NO execution
-//! deadline: it runs until its result arrives (a forced requeue would race a
-//! fresh worker against the still-running one; dead-worker detection is
-//! future work).
+//! deadline: it runs until its result arrives, for however long that takes (a
+//! forced requeue would race a fresh worker against the still-running one).
+//!
+//! What a claimed job does have is a HOLDER (design/runner-protocol.md): a poll
+//! may name the lease it claims under (`holder`), and every job handed to that
+//! poll is held under it. runnerd mints one per container and renews it from a
+//! thread of its own for as long as the container lives; the container's own
+//! follow-up polls carry it too. A holder that stops renewing (its runnerd
+//! crashed or was restarted) or is released (its container died) FAILS every job
+//! held under it — a failure is never cached, so callers retry — instead of
+//! leaving the flight waiting on a result nobody will ever post. Liveness is
+//! the runner's own traffic, never inferred from a job being slow. A poll that
+//! names no holder (an older runner) claims exactly as before, with no lease.
 //!
 //! A job carrying the reserved `affinity` entry is KEYED (design/daemons.md): the
 //! first one claimed makes its runner the key's OWNER, and every other job for
@@ -194,6 +204,8 @@ enum PollReply {
     Job(String),
     /// Eviction: exit so your parent resumes polling.
     Exit,
+    /// Superseded: answered `idle` because a newer poll took this one's place.
+    Idle,
 }
 
 /// What a dispatch is answered with (over its per-dispatch channel).
@@ -259,6 +271,9 @@ struct ParkedPoll {
     /// Set on the poll of a key's OWNER: the tenure it polls on behalf of. Such
     /// a poll is answered only from that owner's queue.
     tenure: Option<String>,
+    /// The lease a job handed to this poll is held under, if the runner named
+    /// one (see [`Holder`]).
+    holder: Option<String>,
 }
 
 /// A dispatched job's lifecycle phase.
@@ -277,8 +292,8 @@ enum Phase {
     /// Handed to a runner; runs until its result arrives. No execution
     /// deadline: a deadline + forced requeue races a fresh worker against the
     /// still-running one (nothing kills the old container), and duplicate
-    /// 20-core bakes ground the machine — dead-worker detection is future
-    /// work, likely leases.
+    /// 20-core bakes ground the machine. A dead runner is noticed by its
+    /// HOLDER's lease instead (see [`Holder`]).
     Inflight,
 }
 
@@ -303,6 +318,23 @@ struct Job {
     key: Option<String>,
     /// The tenure whose owner this job was handed to, once it has been.
     tenure: Option<String>,
+    /// The lease the runner running this job holds it under, once claimed by
+    /// a poll that named one.
+    holder: Option<String>,
+}
+
+/// A runner's lease over the jobs it claims (design/runner-protocol.md).
+///
+/// Minted by the RUNNER (runnerd: one per container it starts), named in its
+/// polls, renewed by `POST /runner/lease {holder}`. The server learns a holder
+/// when a poll naming it claims a job, or when it is first renewed — so a
+/// restarted server that has never heard of a live runnerd's holder simply
+/// adopts it on the next renewal.
+struct Holder {
+    lease_until: Instant,
+    /// The runner is shutting down: polls naming this holder are told to exit,
+    /// but the jobs it already holds run to completion while it keeps renewing.
+    draining: bool,
 }
 
 /// The runner that owns one key: the only one that is ever handed a job for it.
@@ -336,7 +368,18 @@ struct State {
     owners: HashMap<String, Owner>,
     /// Key → tenure. A key has at most one owner.
     by_key: HashMap<String, String>,
+    /// Live runner leases, by holder id.
+    holders: HashMap<String, Holder>,
+    /// Holders that lapsed or were released, and when. A poll that names one
+    /// is told to exit and a renewal is answered 410: whatever it held has
+    /// been failed, and the runner must not take more work under it. Pruned
+    /// after [`GONE_HOLDER_KEEP`].
+    gone_holders: HashMap<String, Instant>,
 }
+
+/// How long a released or lapsed holder is remembered, so a straggling poll
+/// naming it is refused rather than adopted.
+const GONE_HOLDER_KEEP: Duration = Duration::from_secs(3600);
 
 /// The key of a keyed job: its image and its `affinity`, by oid. `None` for
 /// every job that names no instance.
@@ -522,6 +565,11 @@ fn payload(job: &Job) -> String {
     if let Some(token) = token() {
         body["token"] = serde_json::Value::String(token);
     }
+    if let Some(holder) = &job.holder {
+        // Echoed so the container the job lands in names the same lease in
+        // its own follow-up polls, and the jobs it takes are held under it.
+        body["holder"] = serde_json::Value::String(holder.clone());
+    }
     if let Some(tenure) = &job.tenure {
         // Present on a keyed job only. A runner that sees one renews the lease
         // on it for as long as it holds it, and a resident worker's `caos next`
@@ -593,6 +641,7 @@ pub(crate) fn dispatch(
                 events: event_tx,
                 key,
                 tenure: None,
+                holder: None,
             },
         );
         offer_job(&mut st, id);
@@ -622,8 +671,8 @@ pub(crate) fn dispatch(
                 // A claimed job runs until its result arrives, however long
                 // (an execution deadline + requeue spawns a RACER against the
                 // still-running worker — duplicate 20-core bakes ground this
-                // machine to a halt; dead-worker detection is future work,
-                // likely leases).
+                // machine to a halt). A dead runner is noticed by its holder's
+                // lease, which fails the job through this same channel.
                 Some(Phase::Inflight | Phase::Queued) => Duration::from_secs(3600),
                 // Job already resolved and removed: the outcome is in the channel.
                 None => Duration::ZERO,
@@ -853,6 +902,7 @@ fn requeue(st: &mut State, id: u64, defer_generic: Option<Duration>) {
     let old = {
         let job = st.jobs.get_mut(&id).expect("job present under lock");
         let old = std::mem::replace(&mut job.nonce, nonce.clone());
+        job.holder = None;
         job.phase = Phase::Pending {
             deadline: Instant::now() + pending_timeout(),
             defer_generic_until: defer_generic.map(|d| Instant::now() + d),
@@ -900,13 +950,19 @@ fn offer_job(st: &mut State, id: u64) {
         .parked
         .iter()
         .enumerate()
+        // An OWNER's parked poll is answered from its own queue and nothing
+        // else (see `owner_poll`): its required set names the key's base and
+        // affinity, so an unrelated job carrying the same base and affinity
+        // values would otherwise match it, and the owner would be handed
+        // work it does not own while its `parked` still names this poll.
+        .filter(|(_, p)| p.tenure.is_none())
         .filter(|(_, p)| live(p) && matches(&p.required, &arg_entries))
         .filter(|(_, p)| !(defer_generic && p.required.is_empty()))
         .max_by_key(|(_, p)| (p.required.len(), p.id))
         .map(|(i, _)| i);
     if let Some(i) = best {
         let poll = st.parked.remove(i);
-        claim(st, id, &poll.reply);
+        claim(st, id, &poll.reply, poll.holder.as_deref());
         return;
     }
     // No match: kick the deepest poll whose lineage covers the job. One kick
@@ -933,14 +989,26 @@ fn offer_job(st: &mut State, id: u64) {
 /// keyed and its key has no owner yet, the poll's runner becomes the owner in
 /// this same step, under the one lock that every offer takes — so two first
 /// messages cannot both claim, and the second finds an owner and queues.
-fn claim(st: &mut State, id: u64, reply: &mpsc::Sender<PollReply>) {
+fn claim(st: &mut State, id: u64, reply: &mpsc::Sender<PollReply>, holder: Option<&str>) {
     let key = st.jobs.get(&id).and_then(|job| job.key.clone());
     if let Some(key) = key {
         if !st.by_key.contains_key(&key) {
             create_owner(st, id, key);
         }
     }
+    if let Some(holder) = holder {
+        // The claim is the lease's first renewal: the runner renews from the
+        // moment its poll returns, so one lease period covers the gap.
+        let until = Instant::now() + lease_ttl();
+        let entry = st.holders.entry(holder.to_string()).or_insert(Holder {
+            lease_until: until,
+            draining: false,
+        });
+        entry.lease_until = entry.lease_until.max(until);
+        spawn_sweeper();
+    }
     let job = st.jobs.get_mut(&id).expect("job present under lock");
+    job.holder = holder.map(str::to_string);
     job.phase = Phase::Inflight;
     let _ = job.events.send(DispatchEvent::Note(Note::Started));
     let body = payload(job);
@@ -1022,7 +1090,7 @@ fn drain_owner(st: &mut State, tenure: &str) {
     let id = owner.queue.pop_front().expect("queue checked non-empty");
     owner.current = Some(id);
     st.jobs.get_mut(&id).expect("job present under lock").tenure = Some(tenure.to_string());
-    claim(st, id, &poll.reply);
+    claim(st, id, &poll.reply, poll.holder.as_deref());
 }
 
 /// The owner's job has finished. With `keep` the runner stays the owner and is
@@ -1104,8 +1172,96 @@ fn spawn_sweeper() {
                 eprintln!("caos-server: owner {tenure}'s lease lapsed; releasing its key");
                 lapse_owner(&mut st, &tenure);
             }
+            sweep_holders(&mut st, now);
         });
     });
+}
+
+/// Lapse every holder whose lease ran out, and forget gone holders old enough
+/// that no poll naming them can still be in flight.
+fn sweep_holders(st: &mut State, now: Instant) {
+    let lapsed: Vec<String> = st
+        .holders
+        .iter()
+        .filter(|(_, holder)| holder.lease_until < now)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for holder in lapsed {
+        let failed = end_holder(
+            st,
+            &holder,
+            "the runner holding this job stopped renewing its lease (its runnerd \
+             crashed, was restarted or lost the server); the job was failed so \
+             a retry can run it elsewhere",
+        );
+        eprintln!("caos-server: runner lease {holder} lapsed; failed {failed} job(s) it held");
+    }
+    st.gone_holders
+        .retain(|_, at| now.saturating_duration_since(*at) < GONE_HOLDER_KEEP);
+}
+
+/// End holder `holder`'s lease: every job still in flight under it FAILS with
+/// `why` (a failure is never cached, so the caller can retry), its parked polls
+/// are told to exit, and it is remembered as gone so nothing more is handed to
+/// it. Returns how many jobs were failed.
+fn end_holder(st: &mut State, holder: &str, why: &str) -> usize {
+    st.holders.remove(holder);
+    st.gone_holders.insert(holder.to_string(), Instant::now());
+    evict_holder_polls(st, holder);
+    let held: Vec<u64> = st
+        .jobs
+        .iter()
+        .filter(|(_, job)| {
+            job.holder.as_deref() == Some(holder) && matches!(job.phase, Phase::Inflight)
+        })
+        .map(|(&id, _)| id)
+        .collect();
+    for &id in &held {
+        let Some(job) = st.jobs.get(&id) else {
+            continue;
+        };
+        let arg_tree = job.arg_tree.clone();
+        // A keyed job's owner goes with it: its runner is the one that died.
+        if let Some(tenure) = job.tenure.clone() {
+            release_owner(st, &tenure);
+        }
+        if st.jobs.contains_key(&id) {
+            let job = remove_job(st, id);
+            let _ = job
+                .events
+                .send(DispatchEvent::Outcome(Outcome::Failed(format!(
+                    "{why} (job {arg_tree})"
+                ))));
+        }
+    }
+    held.len()
+}
+
+/// Answer every parked poll naming `holder` with `exit`.
+fn evict_holder_polls(st: &mut State, holder: &str) {
+    let mut kept = Vec::with_capacity(st.parked.len());
+    for poll in std::mem::take(&mut st.parked) {
+        if poll.holder.as_deref() == Some(holder) {
+            if let Some(owner) = poll.tenure.as_ref().and_then(|t| st.owners.get_mut(t)) {
+                if owner.parked == Some(poll.id) {
+                    owner.parked = None;
+                }
+            }
+            let _ = poll.reply.send(PollReply::Exit);
+        } else {
+            kept.push(poll);
+        }
+    }
+    st.parked = kept;
+}
+
+/// Whether a poll naming `holder` must be told to exit rather than parked: the
+/// holder lapsed, was released, or is draining.
+fn holder_closed(st: &State, holder: Option<&str>) -> bool {
+    let Some(holder) = holder else {
+        return false;
+    };
+    st.gone_holders.contains_key(holder) || st.holders.get(holder).is_some_and(|h| h.draining)
 }
 
 /// `POST /runner/lease` — an owner's runner renewing its lease (or, with
@@ -1115,8 +1271,11 @@ pub(crate) fn lease(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, 
     check_auth(authorization)?;
     let v: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| HttpError::new(400, format!("invalid lease json: {e}")))?;
-    let tenure = v["tenure"].as_str().unwrap_or_default();
     let mut st = lock();
+    if let Some(holder) = v["holder"].as_str() {
+        return holder_lease(&mut st, holder, &v);
+    }
+    let tenure = v["tenure"].as_str().unwrap_or_default();
     if v["release"].as_bool() == Some(true) {
         release_owner(&mut st, tenure);
         return Ok(b"{}".to_vec());
@@ -1128,6 +1287,61 @@ pub(crate) fn lease(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, 
         }
         None => Err(HttpError::new(410, "unknown or lapsed tenure")),
     }
+}
+
+/// `POST /runner/lease {holder, …}`: renew a runner's lease over the jobs it
+/// holds; with `drain`, stop handing it work but let what it holds finish; with
+/// `release`, end it now, failing whatever it still holds (with `error` as the
+/// reason, when the runner gives one).
+fn holder_lease(st: &mut State, holder: &str, v: &serde_json::Value) -> Result<Vec<u8>, HttpError> {
+    if !valid_hex(holder, 32) {
+        return Err(HttpError::new(
+            400,
+            "holder must be 32 lowercase hex digits",
+        ));
+    }
+    if v["release"].as_bool() == Some(true) {
+        let why = v["error"]
+            .as_str()
+            .filter(|e| !e.is_empty())
+            .unwrap_or("the runner holding this job released it without posting a result");
+        let failed = end_holder(st, holder, why);
+        if failed > 0 {
+            eprintln!(
+                "caos-server: runner lease {holder} released; failed {failed} job(s) it held"
+            );
+        }
+        return Ok(b"{}".to_vec());
+    }
+    if st.gone_holders.contains_key(holder) {
+        return Err(HttpError::new(410, "unknown or lapsed holder"));
+    }
+    let until = Instant::now() + lease_ttl();
+    let entry = st.holders.entry(holder.to_string()).or_insert(Holder {
+        lease_until: until,
+        draining: false,
+    });
+    entry.lease_until = until;
+    if v["drain"].as_bool() == Some(true) {
+        entry.draining = true;
+        evict_holder_polls(st, holder);
+    }
+    spawn_sweeper();
+    Ok(b"{}".to_vec())
+}
+
+/// How many jobs are running on some runner right now. A draining server
+/// (`main`) waits for this to reach zero before it exits, so the work it has
+/// started finishes and is recorded instead of being thrown away with the
+/// process. A pending job is not counted: nothing has been spent on it, and
+/// its caller retries. A sub-run a running job dispatches is still accepted
+/// and served — the job in hand needs it to finish, and it keeps counting.
+pub(crate) fn jobs_in_hand() -> usize {
+    lock()
+        .jobs
+        .values()
+        .filter(|job| matches!(job.phase, Phase::Inflight))
+        .count()
 }
 
 /// `POST /runner/poll` — hang until a matching job, eviction, or TTL.
@@ -1157,10 +1371,25 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
     let margin = (ttl / 5).min(MAX_POLL_MARGIN);
 
     let tenure = v["tenure"].as_str().map(str::to_string);
+    let holder = match &v["holder"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(h) if valid_hex(h, 32) => Some(h.clone()),
+        _ => {
+            return Err(HttpError::new(
+                400,
+                "holder must be 32 lowercase hex digits",
+            ))
+        }
+    };
 
     let (reply_tx, reply_rx) = mpsc::channel();
     let poll_id = {
         let mut st = lock();
+        // A runner whose lease is gone (its jobs were failed) or that is
+        // shutting down takes nothing more under it.
+        if holder_closed(&st, holder.as_deref()) {
+            return Ok(br#"{"exit":true}"#.to_vec());
+        }
         // Keep the unbound scope for discovery, but publish it only after
         // admission succeeds, under this same lock. Rejected owner polls must
         // neither replace nor renew a selectable executable identity.
@@ -1212,6 +1441,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
                 matchable_until: Instant::now() + ttl - margin,
                 reply: reply_tx,
                 tenure: Some(tenure.clone()),
+                holder: holder.clone(),
             };
             let parked = owner_poll(&mut st, tenure, poll)?;
             publish(&mut st);
@@ -1227,7 +1457,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
             publish(&mut st);
             // A pending job may already be waiting for exactly this runner.
             if let Some(id) = best_pending(&st, &required) {
-                claim(&mut st, id, &reply_tx);
+                claim(&mut st, id, &reply_tx, holder.as_deref());
                 match reply_rx.recv() {
                     Ok(PollReply::Job(payload)) => return reply_job(&payload),
                     _ => return Err(HttpError::new(500, "poll reply lost")),
@@ -1242,6 +1472,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
                 matchable_until: Instant::now() + ttl - margin,
                 reply: reply_tx,
                 tenure: None,
+                holder,
             });
             id
         }
@@ -1250,6 +1481,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
     match reply_rx.recv_timeout(ttl) {
         Ok(PollReply::Job(payload)) => reply_job(&payload),
         Ok(PollReply::Exit) => Ok(br#"{"exit":true}"#.to_vec()),
+        Ok(PollReply::Idle) => Ok(br#"{"idle":true}"#.to_vec()),
         Err(_) => {
             // TTL expired — but a matcher may have claimed us in the race window:
             // if we're no longer parked, a reply is (about to be) in the channel.
@@ -1258,9 +1490,12 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
                 let poll = st.parked.remove(i);
                 // An idle owner KEEPS its key: it polls again, and a job that
                 // arrived in between waited in its queue. Only eviction,
-                // a release or a lapse ends an ownership.
+                // a release or a lapse ends an ownership. Cleared only if it
+                // still names THIS poll: a newer one may have replaced it.
                 if let Some(owner) = poll.tenure.as_ref().and_then(|t| st.owners.get_mut(t)) {
-                    owner.parked = None;
+                    if owner.parked == Some(poll_id) {
+                        owner.parked = None;
+                    }
                 }
                 Ok(br#"{"idle":true}"#.to_vec())
             } else {
@@ -1268,6 +1503,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
                 match reply_rx.recv() {
                     Ok(PollReply::Job(payload)) => reply_job(&payload),
                     Ok(PollReply::Exit) => Ok(br#"{"exit":true}"#.to_vec()),
+                    Ok(PollReply::Idle) => Ok(br#"{"idle":true}"#.to_vec()),
                     Err(_) => Err(HttpError::new(500, "poll reply lost")),
                 }
             }
@@ -1301,10 +1537,21 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
         return Err(HttpError::new(409, "tenure has a job in flight"));
     }
     owner.lease_until = Instant::now() + lease_ttl();
+    // One parked poll per owner. A second means the runner gave up on the
+    // first (its connection timed out and it polled again): answer the old one
+    // `idle` and drop it now, so it can neither be handed a job nobody reads
+    // nor, when its TTL expires, clear the `parked` that names the new one.
+    if let Some(stale) = owner.parked.take() {
+        if let Some(i) = st.parked.iter().position(|p| p.id == stale) {
+            let old = st.parked.remove(i);
+            let _ = old.reply.send(PollReply::Idle);
+        }
+    }
+    let owner = st.owners.get_mut(tenure).expect("owner present under lock");
     if let Some(id) = owner.queue.pop_front() {
         owner.current = Some(id);
         st.jobs.get_mut(&id).expect("job present under lock").tenure = Some(tenure.to_string());
-        claim(st, id, &poll.reply);
+        claim(st, id, &poll.reply, poll.holder.as_deref());
         return Ok(false);
     }
     owner.parked = Some(poll.id);
@@ -1685,6 +1932,7 @@ mod tests {
                 enqueued: Instant::now(),
                 events,
                 tenure: None,
+                holder: None,
             },
         );
         offer_job(st, id);
@@ -1703,6 +1951,7 @@ mod tests {
             matchable_until: Instant::now() + Duration::from_secs(60),
             reply,
             tenure: None,
+            holder: None,
         });
         rx
     }
@@ -1719,6 +1968,7 @@ mod tests {
             matchable_until: Instant::now() + Duration::from_secs(60),
             reply,
             tenure: Some(tenure.to_string()),
+            holder: None,
         };
         let Ok(parked) = owner_poll(st, tenure, poll) else {
             panic!("the tenure is not live");
@@ -1881,6 +2131,7 @@ mod tests {
             matchable_until: Instant::now() + Duration::from_secs(60),
             reply,
             tenure: Some(tenure.clone()),
+            holder: None,
         };
         assert!(owner_poll(&mut st, &tenure, poll).is_err());
     }
@@ -1917,5 +2168,255 @@ mod tests {
         let b = answered_job(&first);
         assert_ne!(a["tenure"], b["tenure"]);
         assert_eq!(st.owners.len(), 2);
+    }
+
+    // ---- unkeyed theft and stale owner polls ----
+
+    /// A parked OWNER poll is answered from its owner's queue and nothing
+    /// else, whatever its required set. Today's `caos next` names base and
+    /// affinity, which no other key's job can satisfy, so this guards the
+    /// invariant rather than a live path: an owner poll with a broader required
+    /// set (an older or different client) must not be handed an unkeyed job
+    /// while its owner's `parked` still names it.
+    #[test]
+    fn an_owner_poll_takes_only_its_own_queue() {
+        let mut st = State::default();
+        let first = park_generic(&mut st);
+        let (j1, _r1) = submit(&mut st, keyed("a"), "one");
+        let tenure = answered_job(&first)["tenure"].as_str().unwrap().to_string();
+        st.jobs.remove(&j1);
+        settle_owner(&mut st, &tenure, true);
+        let (reply, owner_rx) = mpsc::channel();
+        let poll = ParkedPoll {
+            id: 1000,
+            required: args(&[("base", "image")]),
+            lineage: Vec::new(),
+            matchable_until: Instant::now() + Duration::from_secs(60),
+            reply,
+            tenure: Some(tenure.clone()),
+            holder: None,
+        };
+        assert!(matches!(owner_poll(&mut st, &tenure, poll), Ok(true)));
+        let spare = park_generic(&mut st);
+        let (_j2, _r2) = submit(&mut st, args(&[("base", "image")]), "unkeyed");
+        assert!(
+            owner_rx.try_recv().is_err(),
+            "the owner was handed an unkeyed job"
+        );
+        assert_eq!(answered_job(&spare)["req"], "unkeyed");
+        assert_eq!(st.owners[&tenure].parked, Some(1000));
+    }
+
+    /// An owner that polls again while its previous poll is still parked
+    /// replaces it: the old one is answered `idle` and dropped, and `parked`
+    /// names the new one — so the old poll's TTL expiry cannot clear it.
+    #[test]
+    fn a_new_owner_poll_replaces_a_stale_one() {
+        let mut st = State::default();
+        let first = park_generic(&mut st);
+        let (j1, _r1) = submit(&mut st, keyed("a"), "one");
+        let tenure = answered_job(&first)["tenure"].as_str().unwrap().to_string();
+        st.jobs.remove(&j1);
+        settle_owner(&mut st, &tenure, true);
+        let (parked, stale) = owner_polls(&mut st, &tenure);
+        assert!(parked);
+        let stale_id = st.owners[&tenure].parked.unwrap();
+        let (parked, fresh) = owner_polls(&mut st, &tenure);
+        assert!(parked);
+        assert!(matches!(stale.try_recv(), Ok(PollReply::Idle)));
+        assert!(st.parked.iter().all(|p| p.id != stale_id));
+        let fresh_id = st.owners[&tenure].parked.unwrap();
+        assert_ne!(fresh_id, stale_id);
+        // The next job for the key reaches the fresh poll.
+        let (_j2, _r2) = submit(&mut st, keyed("a"), "two");
+        assert_eq!(answered_job(&fresh)["req"], "two");
+    }
+
+    // ---- holders: leases over every claimed job ----
+
+    const H: &str = "0123456789abcdef0123456789abcdef";
+
+    fn park_held(st: &mut State, holder: &str) -> mpsc::Receiver<PollReply> {
+        let (reply, rx) = mpsc::channel();
+        let id = st.next_id;
+        st.next_id += 1;
+        st.parked.push(ParkedPoll {
+            id,
+            required: ArgTree::new(),
+            lineage: Vec::new(),
+            matchable_until: Instant::now() + Duration::from_secs(60),
+            reply,
+            tenure: None,
+            holder: Some(holder.to_string()),
+        });
+        rx
+    }
+
+    fn failure(rx: &mpsc::Receiver<DispatchEvent>) -> Option<String> {
+        rx.try_iter().find_map(|event| match event {
+            DispatchEvent::Outcome(Outcome::Failed(message)) => Some(message),
+            _ => None,
+        })
+    }
+
+    /// An ordinary (unkeyed) job claimed under a holder is held: its payload
+    /// names the holder, and when the holder's lease lapses the job FAILS
+    /// instead of waiting forever for a result its dead runner will never post.
+    #[test]
+    fn a_lapsed_holder_fails_what_it_held() {
+        let mut st = State::default();
+        let poll = park_held(&mut st, H);
+        let (j1, events) = submit(&mut st, args(&[("base", "image")]), "one");
+        assert_eq!(answered_job(&poll)["holder"], H);
+        assert_eq!(st.jobs[&j1].holder.as_deref(), Some(H));
+        // Still renewed: nothing happens.
+        sweep_holders(&mut st, Instant::now());
+        assert!(st.jobs.contains_key(&j1));
+        // Renewals stopped and the lease ran out.
+        st.holders.get_mut(H).unwrap().lease_until = Instant::now() - Duration::from_secs(1);
+        sweep_holders(&mut st, Instant::now());
+        let message = failure(&events).expect("the held job failed");
+        assert!(message.contains("lease"), "{message}");
+        assert!(st.jobs.is_empty());
+        // The holder is gone: a straggling poll naming it is not parked, and
+        // a renewal is refused.
+        assert!(holder_closed(&st, Some(H)));
+        let refused = holder_lease(&mut st, H, &serde_json::json!({ "holder": H }));
+        assert_eq!(refused.err().map(|e| e.status), Some(410));
+    }
+
+    /// A runner whose container died releases the holder at once, failing
+    /// whatever it still held with the runner's reason.
+    #[test]
+    fn a_released_holder_fails_at_once() {
+        let mut st = State::default();
+        let poll = park_held(&mut st, H);
+        let (_j1, events) = submit(&mut st, args(&[("base", "image")]), "one");
+        answered_job(&poll);
+        let body = serde_json::json!({
+            "holder": H, "release": true, "error": "worker container exited with 137",
+        });
+        assert!(holder_lease(&mut st, H, &body).is_ok());
+        assert!(failure(&events).unwrap().contains("exited with 137"));
+        assert!(st.jobs.is_empty() && st.holders.is_empty());
+    }
+
+    /// A keyed job's owner goes with its holder: the key is free for a retry.
+    #[test]
+    fn a_lapsed_holder_releases_its_owner() {
+        let mut st = State::default();
+        let poll = park_held(&mut st, H);
+        let (_j1, events) = submit(&mut st, keyed("a"), "one");
+        answered_job(&poll);
+        assert_eq!(st.owners.len(), 1);
+        st.holders.get_mut(H).unwrap().lease_until = Instant::now() - Duration::from_secs(1);
+        sweep_holders(&mut st, Instant::now());
+        assert!(failure(&events).is_some());
+        assert!(st.owners.is_empty() && st.by_key.is_empty());
+    }
+
+    /// Draining a holder answers its parked polls `exit` and refuses its next
+    /// ones, while the job it already holds keeps running and renewing.
+    #[test]
+    fn a_draining_holder_finishes_but_takes_nothing_more() {
+        let mut st = State::default();
+        let poll = park_held(&mut st, H);
+        let (j1, _events) = submit(&mut st, args(&[("base", "image")]), "one");
+        answered_job(&poll);
+        let follow_up = park_held(&mut st, H);
+        let drain = serde_json::json!({ "holder": H, "drain": true });
+        assert!(holder_lease(&mut st, H, &drain).is_ok());
+        assert!(matches!(follow_up.try_recv(), Ok(PollReply::Exit)));
+        assert!(holder_closed(&st, Some(H)));
+        assert!(matches!(st.jobs[&j1].phase, Phase::Inflight));
+        assert_eq!(jobs_in_hand_of(&st), 1);
+        // Renewing a draining holder still works.
+        assert!(holder_lease(&mut st, H, &serde_json::json!({ "holder": H })).is_ok());
+        // A new job is not handed to it.
+        let (j2, _r2) = submit(&mut st, args(&[("base", "image")]), "two");
+        assert!(matches!(st.jobs[&j2].phase, Phase::Pending { .. }));
+    }
+
+    /// A poll that names no holder (an older runner) claims as before, and the
+    /// holder sweep never touches what it claimed.
+    #[test]
+    fn an_unheld_claim_is_unchanged() {
+        let mut st = State::default();
+        let poll = park_generic(&mut st);
+        let (j1, _events) = submit(&mut st, args(&[("base", "image")]), "one");
+        assert!(answered_job(&poll).get("holder").is_none());
+        sweep_holders(&mut st, Instant::now() + Duration::from_secs(3600));
+        assert!(matches!(st.jobs[&j1].phase, Phase::Inflight));
+    }
+
+    #[test]
+    fn holder_ids_are_validated() {
+        let mut st = State::default();
+        let bad = holder_lease(&mut st, "not-hex", &serde_json::json!({}));
+        assert_eq!(bad.err().map(|e| e.status), Some(400));
+    }
+
+    fn jobs_in_hand_of(st: &State) -> usize {
+        st.jobs
+            .values()
+            .filter(|job| matches!(job.phase, Phase::Inflight))
+            .count()
+    }
+
+    /// Bench/evidence for PR #518: a runner claims an ordinary job and dies
+    /// without posting. Measures how long the caller's `dispatch` waits. On
+    /// main it never returns (this reports "still waiting" at the bound);
+    /// with holders it fails once the lease (`CAOS_LEASE_SECS`, 15s) lapses.
+    /// Run: `cargo test --release -p server dead_runner_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn dead_runner_bench() {
+        let unique = format!("{:040x}", std::process::id() as u128 * 7919 + 12345);
+        let entries = args(&[("base", "bench-image-dead-runner")]);
+        let started = Instant::now();
+        let (done_tx, done_rx) = mpsc::channel();
+        {
+            let unique = unique.clone();
+            std::thread::spawn(move || {
+                let r = dispatch(
+                    &unique,
+                    entries,
+                    "img",
+                    false,
+                    Vec::new(),
+                    |_| Ok(()),
+                    |_| {},
+                );
+                let _ = done_tx.send(r.map(|_| ()).map_err(|e| e.message));
+            });
+        }
+        // A runnerd slot claims it under a holder, then its process is killed:
+        // no renewal, no release, no result.
+        let body = serde_json::json!({
+            "required": {"base": "bench-image-dead-runner"},
+            "lineage": [], "ttl_ms": 5000, "holder": "feedfacefeedfacefeedfacefeedface",
+        });
+        let claimed = poll(None, &body.to_string()).expect("poll");
+        assert!(
+            String::from_utf8_lossy(&claimed).contains(&unique),
+            "the poll claimed the job"
+        );
+        let bound = Duration::from_secs(
+            std::env::var("BENCH_BOUND_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60),
+        );
+        match done_rx.recv_timeout(bound) {
+            Ok(Err(message)) => println!(
+                "BENCH dead_runner: caller failed after {:.1}s: {message}",
+                started.elapsed().as_secs_f64()
+            ),
+            Ok(Ok(())) => panic!("a dead runner's job succeeded"),
+            Err(_) => println!(
+                "BENCH dead_runner: caller STILL WAITING after {:.1}s (wedged)",
+                started.elapsed().as_secs_f64()
+            ),
+        }
     }
 }

@@ -178,14 +178,27 @@ fn set_stack_limit(bytes: u64) -> std::io::Result<u64> {
     Ok(limit.current)
 }
 
-/// Install handlers so the process terminates on `SIGINT`/`SIGTERM`. This matters
-/// in a container, where the daemon is PID 1: the kernel applies no default
-/// disposition for these signals to PID 1, so without an explicit handler
-/// `docker stop` (and `caosd down`'s Ctrl-C) would hang until the 10s `SIGKILL`.
+/// Install handlers for `SIGINT`/`SIGTERM`. This matters in a container, where
+/// the daemon is PID 1: the kernel applies no default disposition for these
+/// signals to PID 1, so without an explicit handler `docker stop` (and `caosd
+/// down`'s Ctrl-C) would hang until the 10s `SIGKILL`.
+///
+/// `SIGTERM` DRAINS: the server keeps serving — runners post results, workers
+/// fetch objects and run their sub-jobs — and exits once the rendezvous holds
+/// no job, or after `CAOS_SERVER_DRAIN_SECS` (default 60; 0 exits at once).
+/// That is what lets a stop of the stack let the work in hand finish instead of
+/// discarding it mid-flight, with runnerd draining alongside (its slots stop
+/// polling, its containers finish the job in hand). `SIGINT`, or a second
+/// `SIGTERM`, exits at once. The handler only stores an atomic or calls `_exit`,
+/// both async-signal-safe; `watch_for_drain` does the rest.
 fn install_termination_handlers() {
-    // Async-signal-safe: we hold no state that needs flushing, so just exit.
     extern "C" fn terminate(_signum: std::ffi::c_int) {
         unsafe { exit_now(0) }
+    }
+    extern "C" fn drain(_signum: std::ffi::c_int) {
+        if DRAINING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            unsafe { exit_now(0) }
+        }
     }
     extern "C" {
         // libc, resolved against what std already links.
@@ -197,7 +210,49 @@ fn install_termination_handlers() {
     const SIGTERM: std::ffi::c_int = 15;
     unsafe {
         signal(SIGINT, terminate);
-        signal(SIGTERM, terminate);
+        signal(SIGTERM, drain);
+    }
+    std::thread::spawn(watch_for_drain);
+}
+
+/// Set by the first `SIGTERM`.
+static DRAINING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Wait for a drain to begin, then exit once no job is in hand or the drain
+/// limit is up.
+fn watch_for_drain() {
+    while !DRAINING.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let limit = std::time::Duration::from_secs(
+        std::env::var("CAOS_SERVER_DRAIN_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60),
+    );
+    let deadline = std::time::Instant::now() + limit;
+    let mut announced = false;
+    loop {
+        let jobs = runner::jobs_in_hand();
+        if jobs == 0 {
+            eprintln!("caos-server: drained; exiting");
+            std::process::exit(0);
+        }
+        if std::time::Instant::now() >= deadline {
+            eprintln!(
+                "caos-server: drain limit ({}s) reached with {jobs} job(s) in hand; exiting",
+                limit.as_secs()
+            );
+            std::process::exit(0);
+        }
+        if !announced {
+            eprintln!(
+                "caos-server: draining {jobs} job(s), up to {}s (signal again to stop now)",
+                limit.as_secs()
+            );
+            announced = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 

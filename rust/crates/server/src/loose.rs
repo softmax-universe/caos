@@ -479,9 +479,22 @@ fn list_loose(objects: &Path) -> io::Result<Vec<Id>> {
 ///
 /// Returns the process exit code: non-zero declines the push.
 pub(crate) fn publish_quarantine() -> i32 {
-    // git writes the ref updates to our stdin; read them so it never sees a
-    // closed pipe.
-    let _ = io::copy(&mut io::stdin(), &mut io::sink());
+    // git writes the ref updates to our stdin, one `<old> <new> <ref>` line
+    // each. Read them all (so git never sees a closed pipe) and refuse the
+    // whole push if any one touches a ref a push may not (`refs::push_refusal`)
+    // — BEFORE publishing anything, so a refused push leaves no objects behind
+    // either. git relays this stderr to the pusher as `remote:` lines.
+    let mut commands = String::new();
+    if let Err(error) = io::Read::read_to_string(&mut io::stdin(), &mut commands) {
+        eprintln!("caos: cannot read the push's ref updates: {error}");
+        return 1;
+    }
+    if let Some(refusals) = refuse_commands(&commands) {
+        for refusal in refusals {
+            eprintln!("caos: refused: {refusal}");
+        }
+        return 1;
+    }
     // No quarantine: the push carried no objects (a ref-only update).
     let Some(quarantine) = std::env::var_os("GIT_QUARANTINE_PATH") else {
         return 0;
@@ -498,6 +511,26 @@ pub(crate) fn publish_quarantine() -> i32 {
             1
         }
     }
+}
+
+/// Every refusal `refs::push_refusal` makes of a pre-receive command list, or
+/// `None` if the push may go ahead. A line git would never write is refused
+/// rather than skipped: the hook cannot judge what it cannot read.
+fn refuse_commands(commands: &str) -> Option<Vec<String>> {
+    let refusals: Vec<String> = commands
+        .lines()
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, ' ');
+            match (fields.next(), fields.next(), fields.next()) {
+                (Some(old), Some(new), Some(refname)) => {
+                    crate::refs::push_refusal(old, new, refname)
+                }
+                _ => Some(format!("unreadable ref update {line:?}")),
+            }
+        })
+        .collect();
+    (!refusals.is_empty()).then_some(refusals)
 }
 
 /// Publish the loose objects in `quarantine` into `objects`, reading them

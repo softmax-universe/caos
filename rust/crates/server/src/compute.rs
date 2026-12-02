@@ -24,8 +24,6 @@
 //! lives runner-side (the set of parked polls), not in a server semaphore.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -36,6 +34,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use crate::redis::{cache_get, cache_set, cache_set_ex};
 use crate::storage::{fetch_blob, fetch_object, fetch_tree, store_git_blob, store_git_tree};
 use crate::{Config, HttpError};
 
@@ -62,9 +61,6 @@ type ManifestLayer = (String, String, u64);
 /// config `diff_id`s (the uncompressed layer digests) — the lower part of the
 /// stack our delta layers sit on. Returned by [`fetch_base`].
 type BaseLayers = (Vec<ManifestLayer>, Vec<String>);
-
-/// How long to wait on Redis before giving up and running uncached.
-const REDIS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Result type a worker reports when its output is a map-then continuation to
 /// resolve rather than a final value (the hash names the continuation tree).
@@ -3078,214 +3074,6 @@ fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-/// `GET key` from Redis, returning the value or None if the key is absent.
-fn cache_get(addr: &str, key: &str) -> Result<Option<String>, String> {
-    let mut stream = redis_connect(addr)?;
-    stream
-        .write_all(&resp_command(&["GET", key]))
-        .map_err(|e| format!("write: {e}"))?;
-    read_bulk_reply(&mut BufReader::new(stream))
-}
-
-/// `SET key value` in Redis.
-fn cache_set(addr: &str, key: &str, value: &str) -> Result<(), String> {
-    let mut stream = redis_connect(addr)?;
-    stream
-        .write_all(&resp_command(&["SET", key, value]))
-        .map_err(|e| format!("write: {e}"))?;
-    read_status_reply(&mut BufReader::new(stream))
-}
-
-/// `SET key value EX secs` in Redis: a value that expires unless set again.
-fn cache_set_ex(addr: &str, key: &str, value: &str, secs: u64) -> Result<(), String> {
-    let mut stream = redis_connect(addr)?;
-    let secs = secs.to_string();
-    stream
-        .write_all(&resp_command(&["SET", key, value, "EX", &secs]))
-        .map_err(|e| format!("write: {e}"))?;
-    read_status_reply(&mut BufReader::new(stream))
-}
-
-/// `RPUSH key value` — append one element to a Redis list.
-///
-/// The trace record ([`crate::status`]) is a list rather than a rewritten blob
-/// precisely so this is an APPEND: a read-modify-write of a growing JSON value
-/// would be check-then-act across the threads a map fans out onto, and would
-/// re-serialize the whole record once per child. Redis serializes concurrent
-/// pushes to one key itself, so the map's threads need no coordination — and
-/// since every event carries its own timestamp, list order is not load-bearing.
-pub(crate) fn list_append(addr: &str, key: &str, value: &str) -> Result<(), String> {
-    let mut stream = redis_connect(addr)?;
-    stream
-        .write_all(&resp_command(&["RPUSH", key, value]))
-        .map_err(|e| format!("write: {e}"))?;
-    read_integer_reply(&mut BufReader::new(stream)).map(|_| ())
-}
-
-/// `RPUSH key value` for every pair, over one connection: one write, then
-/// every reply. Indexing a tree appends thousands, and a connection each would
-/// cost more than the walk.
-pub(crate) fn list_append_many(addr: &str, pairs: &[(String, String)]) -> Result<(), String> {
-    if pairs.is_empty() {
-        return Ok(());
-    }
-    let mut stream = redis_connect(addr)?;
-    let mut buf = Vec::new();
-    for (key, value) in pairs {
-        buf.extend_from_slice(&resp_command(&["RPUSH", key, value]));
-    }
-    stream.write_all(&buf).map_err(|e| format!("write: {e}"))?;
-    let mut reader = BufReader::new(stream);
-    for _ in pairs {
-        read_integer_reply(&mut reader)?;
-    }
-    Ok(())
-}
-
-/// `HVALS key` — every value of a hash, in no particular order.
-pub(crate) fn hash_values(addr: &str, key: &str) -> Result<Vec<String>, String> {
-    let mut stream = redis_connect(addr)?;
-    stream
-        .write_all(&resp_command(&["HVALS", key]))
-        .map_err(|e| format!("write: {e}"))?;
-    read_array_reply(&mut BufReader::new(stream))
-}
-
-/// `HGET key field` — one field of a hash, or None when the key or the field
-/// is absent.
-pub(crate) fn hash_get(addr: &str, key: &str, field: &str) -> Result<Option<String>, String> {
-    let mut stream = redis_connect(addr)?;
-    stream
-        .write_all(&resp_command(&["HGET", key, field]))
-        .map_err(|e| format!("write: {e}"))?;
-    read_bulk_reply(&mut BufReader::new(stream))
-}
-
-/// `HSET key field value` — set one field of a hash, creating the hash.
-pub(crate) fn hash_set(addr: &str, key: &str, field: &str, value: &str) -> Result<(), String> {
-    let mut stream = redis_connect(addr)?;
-    stream
-        .write_all(&resp_command(&["HSET", key, field, value]))
-        .map_err(|e| format!("write: {e}"))?;
-    read_integer_reply(&mut BufReader::new(stream)).map(|_| ())
-}
-
-/// `LRANGE key 0 -1` — the whole list, in insertion order.
-pub(crate) fn list_read(addr: &str, key: &str) -> Result<Vec<String>, String> {
-    let mut stream = redis_connect(addr)?;
-    stream
-        .write_all(&resp_command(&["LRANGE", key, "0", "-1"]))
-        .map_err(|e| format!("write: {e}"))?;
-    read_array_reply(&mut BufReader::new(stream))
-}
-
-/// Connect to Redis with read/write timeouts so a stuck server can't hang us.
-fn redis_connect(addr: &str) -> Result<TcpStream, String> {
-    let stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(REDIS_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(REDIS_TIMEOUT));
-    Ok(stream)
-}
-
-/// Encode a Redis command as a RESP array of bulk strings (binary-safe, so the
-/// NUL in our cache key is fine).
-fn resp_command(args: &[&str]) -> Vec<u8> {
-    let mut buf = format!("*{}\r\n", args.len()).into_bytes();
-    for arg in args {
-        buf.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
-        buf.extend_from_slice(arg.as_bytes());
-        buf.extend_from_slice(b"\r\n");
-    }
-    buf
-}
-
-/// Read a RESP bulk-string reply (`$<len>\r\n<data>\r\n`); a nil reply (`$-1`)
-/// becomes None and an error reply (`-...`) becomes Err.
-fn read_bulk_reply(reader: &mut impl BufRead) -> Result<Option<String>, String> {
-    let header = read_reply_line(reader)?;
-    match header.as_bytes().first() {
-        Some(b'$') => {
-            let len: i64 = header[1..]
-                .parse()
-                .map_err(|e| format!("bad bulk length: {e}"))?;
-            if len < 0 {
-                return Ok(None); // nil
-            }
-            let mut buf = vec![0u8; len as usize + 2]; // data + trailing CRLF
-            reader
-                .read_exact(&mut buf)
-                .map_err(|e| format!("read: {e}"))?;
-            buf.truncate(len as usize);
-            String::from_utf8(buf)
-                .map(Some)
-                .map_err(|e| format!("non-utf8 value: {e}"))
-        }
-        Some(b'-') => Err(format!("redis error: {}", &header[1..])),
-        _ => Err(format!("unexpected reply: {header:?}")),
-    }
-}
-
-/// Read a RESP integer reply (`:<n>\r\n`); an error reply becomes Err.
-fn read_integer_reply(reader: &mut impl BufRead) -> Result<i64, String> {
-    let header = read_reply_line(reader)?;
-    match header.as_bytes().first() {
-        Some(b':') => header[1..]
-            .parse()
-            .map_err(|e| format!("bad integer reply: {e}")),
-        Some(b'-') => Err(format!("redis error: {}", &header[1..])),
-        _ => Err(format!("unexpected reply: {header:?}")),
-    }
-}
-
-/// Read a RESP array reply (`*<n>\r\n` followed by `n` bulk strings). A nil
-/// array (`*-1`) and an empty one both become an empty Vec — for a trace record
-/// "no events" and "no such key" are the same answer, and neither is an error.
-fn read_array_reply(reader: &mut impl BufRead) -> Result<Vec<String>, String> {
-    let header = read_reply_line(reader)?;
-    match header.as_bytes().first() {
-        Some(b'*') => {
-            let count: i64 = header[1..]
-                .parse()
-                .map_err(|e| format!("bad array length: {e}"))?;
-            let mut out = Vec::new();
-            for _ in 0..count.max(0) {
-                match read_bulk_reply(reader)? {
-                    Some(item) => out.push(item),
-                    // A nil element inside a LRANGE is not a thing redis emits;
-                    // treat it as the end rather than inventing a placeholder.
-                    None => break,
-                }
-            }
-            Ok(out)
-        }
-        Some(b'-') => Err(format!("redis error: {}", &header[1..])),
-        _ => Err(format!("unexpected reply: {header:?}")),
-    }
-}
-
-/// Read a RESP simple-status reply (`+OK\r\n`); an error reply becomes Err.
-fn read_status_reply(reader: &mut impl BufRead) -> Result<(), String> {
-    let header = read_reply_line(reader)?;
-    match header.as_bytes().first() {
-        Some(b'+') => Ok(()),
-        Some(b'-') => Err(format!("redis error: {}", &header[1..])),
-        _ => Err(format!("unexpected reply: {header:?}")),
-    }
-}
-
-/// Read one CRLF-terminated reply line, without the trailing CRLF.
-fn read_reply_line(reader: &mut impl BufRead) -> Result<String, String> {
-    let mut line = String::new();
-    if reader
-        .read_line(&mut line)
-        .map_err(|e| format!("read: {e}"))?
-        == 0
-    {
-        return Err("redis closed the connection".to_string());
-    }
-    Ok(line.trim_end_matches(['\r', '\n']).to_string())
-}
-
 /// Find `name` in an `a=b&c=d` query string and percent-decode its value.
 pub(crate) fn query_param(query: &str, name: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
@@ -3455,9 +3243,12 @@ pub(crate) fn eval_expression_endpoint(
 pub(crate) fn wait_ticket(config: &Config, ticket: &str) -> Result<Vec<u8>, HttpError> {
     // A READ THAT FAILS IS RETRIED, for a while: the work goes on without this
     // waiter, and redis stalls under load (a fork for BGSAVE, a slow AOF fsync)
-    // past REDIS_TIMEOUT. Giving up at the first one ended a ten-minute suite
-    // run whose job was still going.
+    // past the redis I/O timeout. Giving up at the first one ended a
+    // ten-minute suite run whose job was still going.
     let mut failing_since: Option<std::time::Instant> = None;
+    // The poll interval for a ticket running on a PEER: there is nothing to
+    // wake on across processes, so redis is read, backing off to once a second.
+    let mut peer_poll = TICKET_POLL_MIN;
     loop {
         let state = match expression_result(config, ticket) {
             Ok(state) => {
@@ -3482,8 +3273,38 @@ pub(crate) fn wait_ticket(config: &Config, ticket: &str) -> Result<Vec<u8>, Http
             let (status, message) = failure.split_once(' ').unwrap_or((failure, ""));
             return Err(HttpError::new(status.parse().unwrap_or(500), message));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        // Running HERE: sleep until it leaves `live_tickets`, which happens
+        // only after its outcome is in redis, so the next read has it.
+        if wait_while_live(ticket, TICKET_LOCAL_BACKSTOP) {
+            peer_poll = TICKET_POLL_MIN;
+        } else {
+            std::thread::sleep(peer_poll);
+            peer_poll = (peer_poll * 2).min(TICKET_POLL_MAX);
+        }
     }
+}
+
+/// The first and the longest interval between redis reads of a ticket that
+/// runs on a peer.
+const TICKET_POLL_MIN: Duration = Duration::from_millis(100);
+const TICKET_POLL_MAX: Duration = Duration::from_secs(1);
+
+/// The longest a waiter on a ticket of this process sleeps before reading
+/// redis anyway. Only a backstop: the wakeup is what normally ends the wait.
+const TICKET_LOCAL_BACKSTOP: Duration = Duration::from_secs(5);
+
+/// If `ticket` is running in this process, block until it is not (or `limit`
+/// passes) and return true; return false at once if it is not running here.
+fn wait_while_live(ticket: &str, limit: Duration) -> bool {
+    let (lock, ended) = live_tickets();
+    let live = lock.lock().unwrap_or_else(|p| p.into_inner());
+    if !live.contains(ticket) {
+        return false;
+    }
+    let _ = ended
+        .wait_timeout_while(live, limit, |live| live.contains(ticket))
+        .unwrap_or_else(|p| p.into_inner());
+    true
 }
 
 /// Evaluations running in THIS process.
@@ -3499,9 +3320,42 @@ pub(crate) fn wait_ticket(config: &Config, ticket: &str) -> Result<Vec<u8>, Http
 /// that owns it ([`server_instance`]), and every server that owns tickets holds
 /// a lease in redis ([`hold_lease`]): a pending ticket is dead only when its
 /// owner is neither this process nor a server whose lease is current.
-fn live_tickets() -> &'static Mutex<HashSet<String>> {
-    static LIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    LIVE.get_or_init(|| Mutex::new(HashSet::new()))
+///
+/// The condvar is signalled whenever a ticket leaves the set, which is what
+/// [`wait_ticket`] sleeps on instead of polling redis. NO REDIS I/O IS EVER
+/// DONE WITH THE MUTEX HELD: it is taken by every start, every result read and
+/// every waiter, so a redis round trip under it would stall them all (and a
+/// panic there would poison it for the life of the process).
+fn live_tickets() -> &'static (Mutex<HashSet<String>>, std::sync::Condvar) {
+    static LIVE: OnceLock<(Mutex<HashSet<String>>, std::sync::Condvar)> = OnceLock::new();
+    LIVE.get_or_init(|| (Mutex::new(HashSet::new()), std::sync::Condvar::new()))
+}
+
+/// Whether `ticket` is running (or being claimed) in this process.
+fn live_here(ticket: &str) -> bool {
+    live_tickets()
+        .0
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(ticket)
+}
+
+/// Take `ticket` for this process: false when it already was.
+fn reserve_live(ticket: &str) -> bool {
+    live_tickets()
+        .0
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(ticket.to_string())
+}
+
+/// `ticket` is no longer this process's: wake everyone waiting on it.
+fn release_live(ticket: &str) {
+    let (lock, ended) = live_tickets();
+    lock.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(ticket);
+    ended.notify_all();
 }
 
 /// This server process's name as a ticket owner: random, so a restarted server
@@ -3613,7 +3467,8 @@ impl Drop for TicketGuard {
         if let Err(e) = cache_set(&self.config.redis_addr, &key, &state) {
             eprintln!("ticket {}: cannot record {state:?}: {e}", self.ticket);
         }
-        live_tickets().lock().unwrap().remove(&self.ticket);
+        // After the record, so a waiter woken here reads the outcome.
+        release_live(&self.ticket);
     }
 }
 
@@ -3735,34 +3590,25 @@ fn start_work(
     ticket: &str,
     work: impl FnOnce(&std::sync::Arc<Config>, &str) -> Result<String, HttpError> + Send + 'static,
 ) -> Result<(), HttpError> {
-    let key = ticket_key(config, ticket);
-    {
-        // Held across the read so two arrivals cannot both start it.
-        let mut live = live_tickets().lock().unwrap();
-        if live.contains(ticket) {
+    // Reserved in-process FIRST, under the lock and with no I/O: a second
+    // arrival here sees the reservation and joins. The claim in redis is then
+    // made without the lock, and decides between this process and its peers.
+    if !reserve_live(ticket) {
+        return Ok(());
+    }
+    match claim_ticket(config, &ticket_key(config, ticket)) {
+        Ok(true) => {}
+        Ok(false) => {
+            release_live(ticket);
             return Ok(());
         }
-        if let Ok(Some(state)) = cache_get(&config.redis_addr, &key) {
-            if state.starts_with("ok ") {
-                return Ok(());
-            }
-            // Running on a peer that shares this redis: join it, as a second
-            // start joins one running here. Overwriting its `pending` with ours
-            // is check-then-act across processes: if the peer finishes in
-            // between, its answer is replaced by a pending one its own waiters
-            // cannot account for.
-            if pending_owner(&state).is_some_and(|owner| peer_alive(config, owner)) {
-                return Ok(());
-            }
+        Err(e) => {
+            release_live(ticket);
+            return Err(HttpError::new(
+                500,
+                format!("cannot record ticket {ticket}: {e}"),
+            ));
         }
-        hold_lease(config);
-        cache_set(
-            &config.redis_addr,
-            &key,
-            &format!("pending {}", server_instance()),
-        )
-        .map_err(|e| HttpError::new(500, format!("cannot record ticket {ticket}: {e}")))?;
-        live.insert(ticket.to_string());
     }
     let guard = TicketGuard {
         config: std::sync::Arc::clone(config),
@@ -3793,6 +3639,43 @@ fn start_work(
     Ok(())
 }
 
+/// Make the ticket at `key` this server's — `pending <instance>` — unless there
+/// is nothing to start: true when this call claimed it, false when it is
+/// already answered or running on a live peer (the caller joins either).
+///
+/// The read decides whether to start and the write records that we did, and
+/// between two server processes sharing a redis that is CHECK-THEN-ACT. So the
+/// write is conditional on the value read ([`crate::redis::claim`]: `SET NX`
+/// for an absent ticket, compare-and-set for a failed one or a dead owner's):
+/// if a peer claimed, or finished, in between, ours does not land and the new
+/// state is judged again. Overwriting a peer's `pending` would replace an
+/// answer its own waiters are about to read with one they cannot account for.
+fn claim_ticket(config: &Config, key: &str) -> Result<bool, String> {
+    const ATTEMPTS: usize = 4;
+    // Before the claim, so a peer never sees one of our tickets without our
+    // lease.
+    hold_lease(config);
+    let mine = format!("pending {}", server_instance());
+    for _ in 0..ATTEMPTS {
+        let current = cache_get(&config.redis_addr, key)?;
+        if let Some(state) = current.as_deref() {
+            if state.starts_with("ok ") {
+                return Ok(false);
+            }
+            // Running on a peer that shares this redis: join it, as a second
+            // start joins one running here.
+            if pending_owner(state).is_some_and(|owner| peer_alive(config, owner)) {
+                return Ok(false);
+            }
+        }
+        if crate::redis::claim(&config.redis_addr, key, &mine, current.as_deref())? {
+            return Ok(true);
+        }
+    }
+    // Changed under us on every attempt: someone else is starting it, so join.
+    Ok(false)
+}
+
 /// `GET /result/<ticket>` — `pending`, `ok <kind> <hash>`, or
 /// `failed <status> <message>`. It only reads: asking never dispatches work,
 /// which is what lets a caller poll without risk of re-running a failure.
@@ -3811,7 +3694,7 @@ pub(crate) fn expression_result(config: &Config, ticket: &str) -> Result<Vec<u8>
         None => state,
         Some(owner) => {
             // Its own statement, so the lock is not held across the lease read.
-            let here = live_tickets().lock().unwrap().contains(ticket);
+            let here = live_here(ticket);
             if here || peer_alive(config, owner) {
                 "pending".to_string()
             } else {
@@ -4665,5 +4548,145 @@ mod receipt_tests {
         assert_eq!(header(&response, "X-Caos-Cache"), Some("miss"));
         assert_eq!(header(&response, "X-Caos-Image"), None);
         assert_eq!(response.body, b"tree x\n");
+    }
+}
+
+/// Tickets against a fake redis ([`crate::redis::fake`]): the in-process
+/// wakeup, and the cross-process claim.
+#[cfg(test)]
+mod ticket_tests {
+    use super::*;
+    use crate::redis::fake::Fake;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    fn fresh_ticket(seed: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        sha256_hex(format!("{seed}{nanos}").as_bytes())[..40].to_string()
+    }
+
+    #[test]
+    fn a_waiter_on_a_local_ticket_wakes_when_it_ends_without_polling() {
+        let fake = Fake::start();
+        let config = Arc::new(fake.config("ticket-wake"));
+        let ticket = fresh_ticket("wake");
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&runs);
+        start_work(&config, &ticket, move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            gate.lock().unwrap().recv().unwrap();
+            Ok("tree abc".to_string())
+        })
+        .unwrap();
+        // A second start while it runs joins it.
+        start_work(&config, &ticket, |_, _| panic!("started twice")).unwrap();
+
+        let waiter = {
+            let (config, ticket) = (Arc::clone(&config), ticket.clone());
+            std::thread::spawn(move || {
+                let answer = wait_ticket(&config, &ticket);
+                (answer, Instant::now())
+            })
+        };
+        std::thread::sleep(Duration::from_millis(1500));
+        let released = Instant::now();
+        release.send(()).unwrap();
+        let (answer, woke) = waiter.join().unwrap();
+        assert_eq!(answer.unwrap(), b"tree abc\n");
+        assert!(
+            woke - released < Duration::from_millis(500),
+            "woke {:?} after the ticket ended",
+            woke - released
+        );
+        // The old wait read redis every 100ms: ~15 reads in 1.5s. Woken, it
+        // reads once before it sleeps and once after.
+        let reads = fake.count("GET", &ticket_key(&config, &ticket));
+        assert!(reads <= 6, "{reads} reads of the ticket while waiting");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(!live_here(&ticket), "the ticket left live_tickets");
+    }
+
+    #[test]
+    fn a_ticket_a_live_peer_owns_is_joined_not_restarted() {
+        let fake = Fake::start();
+        let config = Arc::new(fake.config("ticket-peer"));
+        let ticket = fresh_ticket("peer");
+        let key = ticket_key(&config, &ticket);
+        fake.with(|s| {
+            s.strings.insert(key.clone(), "pending peer-1".into());
+            s.strings.insert(lease_key("peer-1"), "1".into());
+        });
+        start_work(&config, &ticket, |_, _| {
+            panic!("a live peer's ticket ran here")
+        })
+        .unwrap();
+        assert!(!live_here(&ticket), "a joined ticket is not held here");
+        assert_eq!(
+            fake.with(|s| s.strings.get(&key).cloned()).as_deref(),
+            Some("pending peer-1"),
+            "the peer's claim is untouched"
+        );
+        assert_eq!(expression_result(&config, &ticket).unwrap(), b"pending\n");
+    }
+
+    #[test]
+    fn a_dead_owners_or_failed_ticket_is_claimed_and_run() {
+        let fake = Fake::start();
+        let config = Arc::new(fake.config("ticket-dead"));
+        for stale in ["pending gone-1", "failed 500 boom", "pending"] {
+            let ticket = fresh_ticket(stale);
+            let key = ticket_key(&config, &ticket);
+            fake.with(|s| s.strings.insert(key.clone(), stale.into()));
+            start_work(&config, &ticket, |_, _| Ok("tree def".to_string())).unwrap();
+            assert_eq!(
+                wait_ticket(&config, &ticket).unwrap(),
+                b"tree def\n",
+                "{stale}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_claim_that_loses_the_race_joins_the_winner() {
+        // The read sees an absent ticket, but a peer's claim lands before ours:
+        // ours is conditional, so it does not overwrite the peer's.
+        let fake = Fake::start();
+        let config = fake.config("ticket-race");
+        let key = ticket_key(&config, &fresh_ticket("race"));
+        assert!(crate::redis::claim(&config.redis_addr, &key, "pending peer-2", None).unwrap());
+        fake.with(|s| s.strings.insert(lease_key("peer-2"), "1".into()));
+        assert!(!claim_ticket(&config, &key).unwrap());
+        assert_eq!(
+            fake.with(|s| s.strings.get(&key).cloned()).as_deref(),
+            Some("pending peer-2")
+        );
+    }
+
+    #[test]
+    fn redis_down_fails_the_start_and_releases_the_ticket() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let fake = Fake::start();
+        let mut config = fake.config("ticket-down");
+        config.redis_addr = format!("127.0.0.1:{port}");
+        let config = Arc::new(config);
+        let ticket = fresh_ticket("down");
+        let err = start_work(&config, &ticket, |_, _| panic!("ran without a ticket")).unwrap_err();
+        assert_eq!(err.status(), 500);
+        assert!(
+            err.message().contains("cannot record ticket"),
+            "{}",
+            err.message()
+        );
+        assert!(!live_here(&ticket));
     }
 }

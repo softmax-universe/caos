@@ -266,6 +266,9 @@ Environment overrides: `SERVER_ADDR` (`0.0.0.0:80`), `CAOS_GIT_DIR` (`/git`),
 `CAOS_REGISTRY_PUSH_URL` (`http://caos-registry:5000`),
 `CAOS_REGISTRY_PULL_HOST` (`localhost:5000`), `CAOS_REDIS_ADDR`
 (`caos-redis:6379`), `CAOS_RUNNER_TOKEN` (unset = runner auth disabled).
+Redis connections are pooled per server: `CAOS_REDIS_CONNECT_TIMEOUT_MS`
+(`2000`), `CAOS_REDIS_IO_TIMEOUT_MS` (`5000`) and `CAOS_REDIS_POOL_MAX_IDLE`
+(`16`) tune it.
 Worker-running knobs (network, docker binary, slots) live on `caos-runnerd`.
 
 A plain `caos-runnerd` (no `CAOS_RUNNER_REQUIRE`) runs whatever it is asked

@@ -109,7 +109,7 @@ fn record(config: &Config, arg_tree: &str, event: Event) {
             return;
         }
     };
-    if let Err(err) = crate::compute::list_append(&config.redis_addr, &key(arg_tree), &encoded) {
+    if let Err(err) = crate::redis::list_append(&config.redis_addr, &key(arg_tree), &encoded) {
         eprintln!("warning: cannot record trace event for {arg_tree}: {err}");
     }
 }
@@ -169,20 +169,42 @@ pub(crate) fn child(config: &Config, arg_tree: &str, via: &str, name: &str, chil
 /// The edge belongs to the session, not to the call: the call's own record is
 /// untouched, so its ticket traces it alone exactly as before. `via` is `eval`
 /// so the display names the child by `name` (the call), not by its tool.
+///
+/// OPENING IS RECORDED BEFORE IT IS PUBLISHED. The session used to be marked
+/// opened first and its `requested` written after, so a concurrent call saw it
+/// opened, appended its child, and the child landed BEFORE the `requested`
+/// that opens the record's current attempt — a reader then saw a session with
+/// no request, or calls missing from it ([`Record::current`] starts at the last
+/// `requested`). Every call for a root now goes through one [`OnceLock`]: the
+/// first opens the record inside it, and the rest wait there until it has.
 pub(crate) fn session_call(config: &Config, root: &str, name: &str, call: &str) {
-    static OPENED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
-    let opened = OPENED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
-    let first = opened
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(root.to_string());
-    if first && read(config, root).events.is_empty() {
-        // `started` as well: a node with only `requested` reads as a job
-        // parked for capacity, and `watch` would label the session `queue`.
-        requested(config, root);
-        started(config, root);
-    }
+    open_session(config, root);
     child(config, root, "eval", name, call);
+}
+
+/// Open `root`'s record if no one has, once per process; returns when it is
+/// open. The map lock only finds the root's cell — the redis I/O runs inside
+/// the cell's `get_or_init`, which blocks the root's other callers and nobody
+/// else's. A panic there leaves the cell empty for the next caller to retry.
+fn open_session(config: &Config, root: &str) {
+    type Cells = HashMap<String, std::sync::Arc<OnceLock<()>>>;
+    static OPENED: OnceLock<Mutex<Cells>> = OnceLock::new();
+    let cell = std::sync::Arc::clone(
+        OPENED
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(root.to_string())
+            .or_default(),
+    );
+    cell.get_or_init(|| {
+        if read(config, root).events.is_empty() {
+            // `started` as well: a node with only `requested` reads as a job
+            // parked for capacity, and `watch` would label the session `queue`.
+            requested(config, root);
+            started(config, root);
+        }
+    });
 }
 
 /// The promise this run left behind: its type, and the handler ArgTree that ran
@@ -292,13 +314,36 @@ impl Record {
 
 /// Read one ArgTree's record.
 pub(crate) fn read(config: &Config, arg_tree: &str) -> Record {
-    let raw = match crate::compute::list_read(&config.redis_addr, &key(arg_tree)) {
-        Ok(raw) => raw,
+    match crate::redis::list_read(&config.redis_addr, &key(arg_tree)) {
+        Ok(raw) => parse(arg_tree, &raw),
         Err(err) => {
             eprintln!("warning: cannot read trace record for {arg_tree}: {err}");
-            return Record::default();
+            Record::default()
         }
-    };
+    }
+}
+
+/// [`read`] for several ArgTrees in one pipelined exchange, in order. A walk
+/// reads a node's children together rather than one round trip each.
+fn read_many(config: &Config, arg_trees: &[String]) -> Vec<Record> {
+    let keys: Vec<String> = arg_trees.iter().map(|a| key(a)).collect();
+    match crate::redis::list_read_many(&config.redis_addr, &keys) {
+        Ok(raws) => arg_trees
+            .iter()
+            .zip(raws)
+            .map(|(arg_tree, raw)| parse(arg_tree, &raw))
+            .collect(),
+        Err(err) => {
+            eprintln!(
+                "warning: cannot read {} trace records: {err}",
+                arg_trees.len()
+            );
+            arg_trees.iter().map(|_| Record::default()).collect()
+        }
+    }
+}
+
+fn parse(arg_tree: &str, raw: &[String]) -> Record {
     // A single unparseable event is dropped rather than failing the record: a
     // record is evidence, and partial evidence beats none.
     let events = raw
@@ -390,6 +435,9 @@ enum View {
     Complete,
 }
 
+/// The most nodes one `/status` walk renders (see [`walk`]).
+const MAX_NODES: usize = 10_000;
+
 /// How deep the `base` search for a name may go before giving up. A malformed
 /// or self-referential image would otherwise walk forever, and naming a node is
 /// never worth hanging a status request over.
@@ -416,7 +464,11 @@ pub(crate) fn serve(
     } else {
         View::Live
     };
-    let baseline = baseline_of(config, arg_tree);
+    // The root's record is read once: for the baseline, and then by the walk.
+    let root = read(config, arg_tree);
+    let baseline = root.requested_at().unwrap_or(0);
+    let mut cursor = Cursor::default();
+    cursor.records.insert(arg_tree.to_string(), root);
     let mut node = walk(
         config,
         arg_tree,
@@ -424,7 +476,7 @@ pub(crate) fn serve(
         view,
         None,
         baseline,
-        &mut 0,
+        &mut cursor,
         &mut Vec::new(),
     );
     if let Some(root) = node.as_mut() {
@@ -436,15 +488,54 @@ pub(crate) fn serve(
         .map_err(|e| crate::HttpError::new(500, format!("encoding status: {e}")))
 }
 
-/// The absolute microsecond stamp every node's times are reported RELATIVE to:
-/// the root request's `requested`. Read once, up front, so the whole tree shares
-/// one origin and the root reads 0.
+/// What one `/status` walk carries from node to node: how many nodes it may
+/// still render, and the records already read for nodes not yet visited.
 ///
-/// Falls back to 0 (i.e. absolute epoch-ms) only when the root has no
-/// `requested` to anchor on — which, since `requested` is the first event a run
-/// writes, means the root has no record at all and the walk renders nothing.
-fn baseline_of(config: &Config, arg_tree: &str) -> u64 {
-    read(config, arg_tree).requested_at().unwrap_or(0)
+/// The baseline — every node's times are reported RELATIVE to the root
+/// request's `requested`, read once up front so the whole tree shares one
+/// origin and the root reads 0 — falls back to 0 (absolute epoch-ms) only when
+/// the root has no `requested` to anchor on: since `requested` is the first
+/// event a run writes, the root then has no record and the walk renders
+/// nothing.
+#[derive(Default)]
+struct Cursor {
+    /// Nodes rendered so far, against [`walk`]'s `MAX_NODES`.
+    budget: usize,
+    /// Records fetched ahead, by ArgTree. A node's children are read in ONE
+    /// pipelined exchange before they are visited; each is taken out here
+    /// when its turn comes. `?all=1` over a suite used to be one connection
+    /// and one round trip per node, up to 10,000 of them, in sequence.
+    records: HashMap<String, Record>,
+}
+
+impl Cursor {
+    /// `arg_tree`'s record: the prefetched one, else read now.
+    fn take(&mut self, config: &Config, arg_tree: &str) -> Record {
+        self.records
+            .remove(arg_tree)
+            .unwrap_or_else(|| read(config, arg_tree))
+    }
+
+    /// Read every record in `arg_trees` not already held, in one exchange.
+    /// Bounded by what the budget can still render, so a wide fan-out near the
+    /// limit does not fetch records the walk will never show.
+    fn prefetch(&mut self, config: &Config, arg_trees: Vec<String>, max_nodes: usize) {
+        let room = max_nodes.saturating_sub(self.budget);
+        let mut wanted: Vec<String> = Vec::new();
+        for arg_tree in arg_trees {
+            if wanted.len() >= room {
+                break;
+            }
+            if !self.records.contains_key(&arg_tree) && !wanted.contains(&arg_tree) {
+                wanted.push(arg_tree);
+            }
+        }
+        if wanted.len() < 2 {
+            return; // one read is one read either way; take() will do it
+        }
+        let records = read_many(config, &wanted);
+        self.records.extend(wanted.into_iter().zip(records));
+    }
 }
 
 /// A wall-clock microsecond stamp, expressed as MILLISECONDS relative to
@@ -499,21 +590,20 @@ fn walk(
     view: View,
     parent_started: Option<u64>,
     baseline: u64,
-    budget: &mut usize,
+    cursor: &mut Cursor,
     ancestors: &mut Vec<String>,
 ) -> Option<Node> {
-    const MAX_NODES: usize = 10_000;
     /// A backstop under the cycle check, for a trace that is merely very deep
     /// rather than circular. Far past any real chain: the suite's deepest is a
     /// test's stages under the fan-out, tens of hops, not hundreds.
     const MAX_DEPTH: usize = 512;
-    if *budget >= MAX_NODES || ancestors.len() >= MAX_DEPTH {
+    if cursor.budget >= MAX_NODES || ancestors.len() >= MAX_DEPTH {
         return None;
     }
     if ancestors.iter().any(|seen| seen == arg_tree) {
         return None;
     }
-    *budget += 1;
+    cursor.budget += 1;
     ancestors.push(arg_tree.to_string());
     let node = walk_inner(
         config,
@@ -522,7 +612,7 @@ fn walk(
         view,
         parent_started,
         baseline,
-        budget,
+        cursor,
         ancestors,
     );
     ancestors.pop();
@@ -539,10 +629,10 @@ fn walk_inner(
     view: View,
     parent_started: Option<u64>,
     baseline: u64,
-    budget: &mut usize,
+    cursor: &mut Cursor,
     ancestors: &mut Vec<String>,
 ) -> Option<Node> {
-    let record = read(config, arg_tree);
+    let record = cursor.take(config, arg_tree);
 
     // No record at all means this ArgTree has never run here — not that it is
     // pending. Rendering it would invent a node with no times, which reads as
@@ -608,7 +698,7 @@ fn walk_inner(
                 view,
                 parent_started,
                 baseline,
-                budget,
+                cursor,
                 ancestors,
             );
         }
@@ -618,8 +708,24 @@ fn walk_inner(
     // the reuse mark a statement about the run being read rather than about
     // wall-clock age.
     let started = record.started_at();
-    let mut children: Vec<Node> = record
-        .children()
+    let children = record.children();
+    let completion = match view {
+        View::Complete => record.completion(),
+        View::Live => None,
+    };
+    // Everything this node will descend into, read in one exchange. A node
+    // already on the path is a cycle the walk refuses, so it is not fetched.
+    cursor.prefetch(
+        config,
+        children
+            .iter()
+            .map(|(_, _, child)| child.clone())
+            .chain(completion.clone())
+            .filter(|next| !ancestors.contains(next))
+            .collect(),
+        MAX_NODES,
+    );
+    let mut children: Vec<Node> = children
         .into_iter()
         .filter_map(|(via, name, child)| {
             // A child's own name REPLACES the parent's qualifier: it is a
@@ -636,24 +742,23 @@ fn walk_inner(
                 view,
                 started,
                 baseline,
-                budget,
+                cursor,
                 ancestors,
             )
         })
         .collect();
-    if view == View::Complete {
-        if let Some(completion) = record.completion() {
-            children.extend(walk(
-                config,
-                &completion,
-                carried.as_deref(),
-                view,
-                started,
-                baseline,
-                budget,
-                ancestors,
-            ));
-        }
+    // Only the completed view has one here: the live view moved to it above.
+    if let Some(completion) = completion {
+        children.extend(walk(
+            config,
+            &completion,
+            carried.as_deref(),
+            view,
+            started,
+            baseline,
+            cursor,
+            ancestors,
+        ));
     }
 
     let mut node = leaf(config, arg_tree, prefix, &record, false, baseline);
@@ -986,5 +1091,75 @@ mod tests {
         assert_eq!(decoded.kind, "ended");
         assert_eq!(decoded.ok, Some(false));
         assert_eq!(decoded.name, None);
+    }
+
+    fn hex(seed: usize) -> String {
+        format!("{seed:040x}")
+    }
+
+    #[test]
+    fn concurrent_session_calls_all_land_after_the_session_opens() {
+        let fake = crate::redis::fake::Fake::start();
+        let config = std::sync::Arc::new(fake.config("session-call"));
+        let root = hex(0x5e55);
+        let calls = 24;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(calls));
+        let threads: Vec<_> = (0..calls)
+            .map(|i| {
+                let (config, root, barrier) = (config.clone(), root.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    session_call(&config, &root, &format!("call-{i}"), &hex(i + 1));
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let record = read(&config, &root);
+        let kinds: Vec<&str> = record.events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(
+            &kinds[..2],
+            ["requested", "started"],
+            "the session is opened before any call joins it: {kinds:?}"
+        );
+        assert_eq!(kinds.iter().filter(|k| **k == "requested").count(), 1);
+        assert_eq!(
+            record.children().len(),
+            calls,
+            "every call is in the current attempt"
+        );
+        // A later call does not re-open it.
+        session_call(&config, &root, "late", &hex(999));
+        assert_eq!(read(&config, &root).children().len(), calls + 1);
+    }
+
+    #[test]
+    fn a_status_walk_reads_siblings_in_one_round_trip() {
+        let fake = crate::redis::fake::Fake::start();
+        let config = fake.config("status-walk");
+        let root = hex(0xabc);
+        let width = 40;
+        requested(&config, &root);
+        started(&config, &root);
+        for i in 0..width {
+            let child_tree = hex(0x1000 + i);
+            child(&config, &root, "map", &format!("test-{i}"), &child_tree);
+            requested(&config, &child_tree);
+            started(&config, &child_tree);
+        }
+        let before = fake.with(|s| s.round_trips);
+        let json = serve(&config, &root, "all=1").unwrap();
+        let trips = fake.with(|s| s.round_trips) - before;
+        let tree: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(tree["children"].as_array().unwrap().len(), width);
+        assert_eq!(tree["children"][7]["name"], "test-7");
+        // The root's record, then all forty children together: not forty-one.
+        assert!(trips <= 4, "{trips} round trips for {} nodes", width + 1);
+        assert_eq!(
+            fake.count("LRANGE", &key(&root)),
+            1,
+            "the root is read once"
+        );
     }
 }

@@ -24,7 +24,6 @@ use caos::{prog_name, GitTransport};
 fn main() -> ExitCode {
     caos_cli::host_runtime::ensure_helper_on_path();
     caos_cli::host_runtime::install_ticket_transport();
-    caos::set_secret_readers(caos_cli::secret_store::reader_keys());
     let args: Vec<String> = std::env::args().collect();
     let args = match take_global_flags(&args).and_then(|(server, args)| {
         if let Some(server) = server {
@@ -38,6 +37,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if command_needs_secret_readers(args.get(1).map(String::as_str)) {
+        caos::set_secret_readers(caos_cli::secret_store::reader_keys());
+    }
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -82,6 +84,24 @@ fn take_global_flags(args: &[String]) -> Result<(Option<String>, Vec<String>), S
         }
     }
     Ok((server, out))
+}
+
+/// Only commands that evaluate images or submit session work present reader keys.
+/// Object reads, status/version queries, and managing the secret store do not.
+fn command_needs_secret_readers(command: Option<&str>) -> bool {
+    matches!(
+        command,
+        Some(
+            "run"
+                | "curry"
+                | "prepare-request"
+                | "talk"
+                | "mcp"
+                | "chat"
+                | "run-tool"
+                | "eval-path"
+        )
+    )
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -244,6 +264,45 @@ fn usage(args: &[String]) -> String {
 #[cfg(test)]
 mod global_flag_tests {
     use super::take_global_flags;
+
+    #[test]
+    fn only_evaluation_and_session_commands_read_secret_config() {
+        for command in [
+            "run",
+            "curry",
+            "prepare-request",
+            "talk",
+            "mcp",
+            "chat",
+            "run-tool",
+            "eval-path",
+        ] {
+            let args = argv(&["caos-cli", "--server=http://h", command]);
+            let (_, args) = take_global_flags(&args).unwrap();
+            assert!(
+                super::command_needs_secret_readers(args.get(1).map(String::as_str)),
+                "{command}"
+            );
+        }
+        for command in [
+            "get-version",
+            "get",
+            "status",
+            "watch",
+            "import-image",
+            "secrets-init",
+            "secrets-push",
+            "tui",
+            "--help",
+            "unknown",
+        ] {
+            assert!(
+                !super::command_needs_secret_readers(Some(command)),
+                "{command}"
+            );
+        }
+        assert!(!super::command_needs_secret_readers(None));
+    }
 
     fn argv(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| arg.to_string()).collect()

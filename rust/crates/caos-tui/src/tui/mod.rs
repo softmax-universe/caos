@@ -22,7 +22,6 @@ use ratatui_crossterm::CrosstermBackend;
 mod app;
 mod args;
 mod launcher;
-mod setup;
 use caos_cli::host_git as source_tree;
 
 use app::{ui::render, App, MouseAction, View};
@@ -374,8 +373,8 @@ pub(crate) fn run(raw: &[String]) -> Result<(), String> {
     let transport = GitTransport::from_cwd()?;
     transport.ensure_server_reachable()?;
     // Missing model credential? Ask for one and install it right here, while
-    // the shell still has the terminal (setup::ensure_model_secret).
-    setup::ensure_model_secret(&transport, &args.turn)?;
+    // the shell still has the terminal.
+    caos_cli::ensure_session_secret()?;
     let mut app = App::new(args)?;
 
     // From here until the terminal is restored, stderr must not reach the

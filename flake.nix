@@ -1748,7 +1748,7 @@ sandbox = false''
           else
             null;
 
-        deltaRunner = import ./integrations/delta/connector/package.nix {
+        deltaRunner = import ./experimental/delta/connector/package.nix {
           inherit pkgs;
           prelude = ./std/go/prelude;
         };

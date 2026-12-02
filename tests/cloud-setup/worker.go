@@ -226,7 +226,10 @@ func main() {
 		w.True(strings.Contains(output("/tmp/prefix/bin/caos-cli"), "usage:"),
 			"the installed client does not run through its own symlink")
 		wrapper := read("/tmp/prefix/bin/caos")
-		w.True(strings.Contains(wrapper, "CAOS_REV:-build-"+pinRev[:12]),
+		// The build is a shell-quoted default, so a hostile version string stays
+		// one word; an inherited CAOS_REV still wins over it.
+		w.True(strings.Contains(wrapper, "default_rev='build-"+pinRev[:12]+"'\n") &&
+			strings.Contains(wrapper, `export CAOS_REV="${CAOS_REV:-$default_rev}"`),
 			"the wrapper does not stamp the build it installed:\n%s", wrapper)
 		// The client finds the helper in its OWN directory, which is lib/caos --
 		// a helper only in bin is invisible to the git the client shells out to.

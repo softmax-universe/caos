@@ -76,7 +76,6 @@ mcp_servers:
       CAOS_HERMES_DIST_DIR: "${CAOS_HERMES_DIST_DIR}"
       CAOS_REPO: "${CAOS_REPO}"
       CAOS_BIN: "${CAOS_BIN}"
-      CAOS_LLM_STEP_REV: "${CAOS_LLM_STEP_REV}"
       # The server `caos mcp` is told, as `--server=<url>`, by the launcher and
       # the hook plugin.
       CAOS_MCP_DEFAULT_SERVER: "${CAOS_MCP_DEFAULT_SERVER}"

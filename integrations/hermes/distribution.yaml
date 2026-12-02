@@ -14,6 +14,7 @@ distribution_owned:
   - config.yaml
   - distribution.yaml
   - plugins
+  - scripts
   - README.md
 env_requires:
   - name: CAOS_HERMES_DIST_DIR

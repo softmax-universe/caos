@@ -1,4 +1,4 @@
-module github.com/softmax-universe/caos/integrations/delta/connector
+module github.com/softmax-universe/caos/experimental/delta/connector
 
 go 1.25.0
 

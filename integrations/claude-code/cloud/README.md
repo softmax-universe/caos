@@ -1,5 +1,20 @@
 # Running a caos session in a cloud container
 
+## Maintaining standalone helpers
+
+The public entrypoints (`bootstrap.go`, `install.go`, `session.go`) must remain
+single-file `go run` programs: setup downloads only bootstrap.go, and release
+payloads carry the other two. `helpers.go` is the canonical implementation of
+lock parsing/pin-directory selection and shell wrapper quoting. `go generate`
+embeds the relevant helpers into those standalone files; do not edit generated
+blocks. This avoids requiring a local module, additional downloads, or a second
+Go compilation at session startup.
+
+Run `go generate` after editing helpers, then `go test ./...` and `go vet ./...`
+from this directory (Go plus Python 3; the CLI fixture also uses jq and bash).
+Tests reject generated drift and compile all three standalone entrypoints.
+
+
 A cloud session (claude.ai/code) needs two things: the **client** (`caos mcp
 hook` records the session, `caos mcp serve` is the tool server — one
 downloaded binary), and a **caos server** to point it at. Neither requires the

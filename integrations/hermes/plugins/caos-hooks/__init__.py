@@ -41,7 +41,7 @@ that session. A Hermes crash mid-turn behaves exactly like a killed
 Claude Code process did before StopFailure existed -- a slightly messier
 log, not a stuck or corrupted one.
 
-CAOS_BIN / the --llm-step locator: resolved by bin/caos-mcp-launch for the
+CAOS_BIN / the --llm-step locator: resolved by scripts/caos-mcp-launch for the
 MCP server itself; this plugin shells out to the SAME binary with `mcp hook`
 instead of `mcp serve`, so it needs to find it the same way. See the
 _caos_bin() TODO below -- this currently assumes the MCP server has already
@@ -52,10 +52,49 @@ result/bin/caos exists); it does not independently trigger a nix build.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
+import threading
+import time
+
 from pathlib import Path
 from typing import Any, Optional
+
+from dotenv import dotenv_values
+
+logger = logging.getLogger(__name__)
+_REF_TTL = 60.0
+_ref_cache: dict[tuple[str, str], tuple[float, Optional[str]]] = {}
+_ref_lock = threading.Lock()
+
+
+def _remote_sha(server: str, ref: str) -> Optional[str]:
+    # Cache misses too: a server without a dev ref must not be probed per hook.
+    # Hold the lock across the bounded probe so concurrent sessions single-flight.
+    with _ref_lock:
+        key = (server, ref)
+        cached = _ref_cache.get(key)
+        if cached and time.monotonic() - cached[0] < _REF_TTL:
+            return cached[1]
+        sha = None
+        try:
+            result = subprocess.run(
+                ["git", "ls-remote", server, ref], capture_output=True,
+                text=True, timeout=10, check=False,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                sha = result.stdout.split()[0]
+        except (OSError, subprocess.SubprocessError):
+            logger.warning("caos ref resolution failed", exc_info=True)
+        # Bound memory even if a long-lived gateway changes servers repeatedly.
+        now = time.monotonic()
+        for old_key, (at, _) in list(_ref_cache.items()):
+            if now - at >= _REF_TTL:
+                del _ref_cache[old_key]
+        _ref_cache[key] = (now, sha)
+        return sha
+
 
 _HERE = Path(__file__).resolve().parent
 # AT RUNTIME this is the INSTALLED profile's own root
@@ -69,7 +108,7 @@ _REPO_ROOT = _DIST_ROOT.parent.parent  # the caos checkout, when this IS one
 
 
 def _read_profile_env() -> dict[str, str]:
-    """The vars `scripts/caos-mcp-launch` gets (CAOS_BIN, CAOS_LLM_STEP_REV,
+    """The vars `scripts/caos-mcp-launch` gets (CAOS_BIN,
     CAOS_MCP_DEFAULT_SERVER, ...), read directly from the profile's `.env`
     file rather than from this process's OWN environment.
 
@@ -89,12 +128,7 @@ def _read_profile_env() -> dict[str, str]:
     path = _DIST_ROOT / ".env"
     values: dict[str, str] = {}
     try:
-        for line in path.read_text().splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            values[key.strip()] = value.strip()
+        values = {k: v for k, v in dotenv_values(path).items() if v is not None}
     except OSError:
         pass
     return values
@@ -109,7 +143,7 @@ def _env(name: str, profile_env: dict[str, str]) -> Optional[str]:
 
 
 def _caos_bin(profile_env: dict[str, str]) -> Optional[str]:
-    """Same resolution order as bin/caos-mcp-launch, read-only (no nix build
+    """Same resolution order as scripts/caos-mcp-launch, read-only (no nix build
     triggered here -- if the MCP server hasn't been started yet in this
     profile, there is nothing to hook into regardless)."""
     env_bin = _env("CAOS_BIN", profile_env)
@@ -141,41 +175,11 @@ def _dev_sha(profile_env: dict[str, str]) -> Optional[str]:
     server = _env("CAOS_MCP_DEFAULT_SERVER", profile_env)
     if not server or _unsubstituted(server):
         return None
-    try:
-        result = subprocess.run(
-            ["git", "ls-remote", server, "refs/caos/dev"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except Exception:
-        return None
-    if result.returncode != 0:
-        return None
-    out = result.stdout.strip()
-    return out.split()[0] if out else None
+    return _remote_sha(server, "refs/caos/dev")
 
 
 def _session_sha() -> Optional[str]:
-    """softmax-universe/caos-session's current main tip -- the DEFAULT --llm-step
-    source once no dev ref is available (see _llm_step_arg). Same bounded
-    `git ls-remote` pattern as `_dev_sha`, just against a fixed repo instead
-    of a configured server."""
-    try:
-        result = subprocess.run(
-            ["git", "ls-remote", "https://github.com/softmax-universe/caos-session", "main"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except Exception:
-        return None
-    if result.returncode != 0:
-        return None
-    out = result.stdout.strip()
-    return out.split()[0] if out else None
+    return _remote_sha("https://github.com/softmax-universe/caos-session", "main")
 
 
 def _llm_step_arg(profile_env: dict[str, str]) -> Optional[str]:
@@ -271,8 +275,11 @@ def _run_hook(payload: dict[str, Any]) -> Optional[dict[str, Any]]:
             timeout=300,
             check=False,
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning("caos hook failed; stderr: %s", getattr(exc, "stderr", "") or "", exc_info=True)
         return None
+    if result.returncode != 0:
+        logger.warning("caos hook exited %s: %s", result.returncode, result.stderr.strip())
     if result.returncode not in (0, 2):
         # Non-2 non-zero is a real crash; 2 is "blocked, reason on stderr" for
         # UserPromptSubmit/PreToolUse specifically (mod.rs's hook()) -- neither
@@ -282,9 +289,14 @@ def _run_hook(payload: dict[str, Any]) -> Optional[dict[str, Any]]:
     if not out:
         return None
     try:
-        return json.loads(out)
+        answer = json.loads(out)
     except json.JSONDecodeError:
+        logger.warning("caos hook returned invalid JSON; stderr: %s", result.stderr.strip())
         return None
+    if not isinstance(answer, dict):
+        logger.warning("caos hook returned a non-object JSON response; stderr: %s", result.stderr.strip())
+        return None
+    return answer
 
 
 def on_pre_tool_call(
@@ -315,6 +327,9 @@ def on_pre_llm_call(
     is_first_turn: bool = False,
     **_kwargs: Any,
 ) -> Optional[dict[str, Any]]:
+    # Drop state from a prior interrupted turn before attempting the next one.
+    _pending_refs.pop(session_id, None)
+    _appended.pop(session_id, None)
     if not user_message.strip():
         return None
     answer = _run_hook(
@@ -328,11 +343,11 @@ def on_pre_llm_call(
     # Code shows this `systemMessage` to the user; Hermes has no such channel,
     # so it is appended to the reply (on_transform_llm_output).
     ref = (answer or {}).get("systemMessage")
-    if ref:
-        _pending_refs[session_id] = ref
     # The session's AGENTS.md, on the prompt that created it. Hermes
     # appends it to this turn's user message and replays it on later turns.
     context = ((answer or {}).get("hookSpecificOutput") or {}).get("additionalContext")
+    if ref:
+        _pending_refs[session_id] = ref
     if context:
         return {"context": context}
     return None
@@ -350,12 +365,16 @@ def on_transform_llm_output(
     session_id: str = "",
     **_kwargs: Any,
 ) -> Optional[str]:
-    ref = _pending_refs.pop(session_id, None)
-    if not ref:
-        return None
-    suffix = f"\n\n{ref}"
-    _appended[session_id] = suffix
-    return response_text + suffix
+    try:
+        ref = _pending_refs.get(session_id)
+        if not ref:
+            return None
+        suffix = f"\n\n{ref}"
+        response = response_text + suffix
+        _appended[session_id] = suffix
+        return response
+    finally:
+        _pending_refs.pop(session_id, None)
 
 
 def on_post_llm_call(
@@ -365,16 +384,20 @@ def on_post_llm_call(
 ) -> None:
     # Hermes hands over the transformed reply; the ref is not the model's words,
     # so the session records the reply without it.
-    suffix = _appended.pop(session_id, "")
-    if suffix and assistant_response.endswith(suffix):
-        assistant_response = assistant_response[: -len(suffix)]
-    _run_hook(
-        {
-            "hook_event_name": "Stop",
-            "session_id": session_id,
-            "last_assistant_message": assistant_response,
-        }
-    )
+    try:
+        suffix = _appended.get(session_id, "")
+        if suffix and assistant_response.endswith(suffix):
+            assistant_response = assistant_response[: -len(suffix)]
+        _run_hook(
+            {
+                "hook_event_name": "Stop",
+                "session_id": session_id,
+                "last_assistant_message": assistant_response,
+            }
+        )
+    finally:
+        _appended.pop(session_id, None)
+        _pending_refs.pop(session_id, None)
     return None
 
 

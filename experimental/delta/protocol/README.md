@@ -148,7 +148,7 @@ interfaces that the production connector should depend on.
 To export the descriptors, explicitly choose a new output file:
 
 ```sh
-node integrations/delta/protocol/verify_reference.cjs "$cache/isolated" \
+node experimental/delta/protocol/verify_reference.cjs "$cache/isolated" \
   --schema-output "$cache/thread-history-schema.json"
 ```
 
@@ -183,11 +183,11 @@ mkdir -p "$cache"
 curl -fSL \
   'https://cdn.delta.dev/delta-web/production/45918daa2b408d0f2efa573d44165d038c0d3109/symbols/delta_web-8204d5b93885d614_bg.debug.wasm' \
   -o "$cache/delta-web.debug.wasm"
-python3 integrations/delta/protocol/prepare_reference.py \
+python3 experimental/delta/protocol/prepare_reference.py \
   --debug-wasm "$cache/delta-web.debug.wasm" \
   --output-dir "$cache/isolated"
-node integrations/delta/protocol/verify_reference.cjs "$cache/isolated"
-python3 -B -m unittest discover -s integrations/delta/protocol -p 'test_*.py'
+node experimental/delta/protocol/verify_reference.cjs "$cache/isolated"
+python3 -B -m unittest discover -s experimental/delta/protocol -p 'test_*.py'
 ```
 
 Preparation checks the source SHA-256:

@@ -1,3 +1,3 @@
-# The grep of one directory's files, as a Go worker on std/go. Run by
-# ../.caos-expr's tree-map, never on its own.
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go
+# Compile the per-directory hot path once; tree-map runs the resulting
+# binary in the shared runner pool, not go run for every directory.
+run --base:@=DEEP-DEPS/go-build --src:@=worker.go

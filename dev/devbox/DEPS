@@ -8,3 +8,4 @@
 # nix takes a superset happily — it resolves the inputs this flake declares and
 # prunes the rest.
 ../../flake.lock flake.lock
+../../stack/seed-nix-store.sh seed-nix-store.sh

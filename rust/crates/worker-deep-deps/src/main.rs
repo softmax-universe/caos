@@ -32,9 +32,12 @@
 //!
 //! Sharing is by absolute path: a dependency reached from two places is deepened
 //! once and staged twice (as symlinks, so no bytes move), and `caos put` gives
-//! the identical subtree one hash. That is what makes bootstrap's hand-deepen
-//! (`build-builtins.sh`) reproducible — it must match this byte for byte, or the
-//! seeded keys stop matching the keys resolution forms.
+//! the identical subtree one hash. Bootstrap (`build-builtins.sh`) invokes this
+//! binary with `--local ROOT OUTPUT [SUBTREE ...]` before a CAS exists, sharing
+//! the traversal and copying file leaves instead of staging CAS links.
+
+#[cfg(test)]
+mod tests;
 
 use std::collections::HashMap;
 use std::fs;
@@ -44,7 +47,44 @@ use std::process::ExitCode;
 use worker_common::{arg, caos, entries, file_name, link, path, run_worker, scratch};
 
 fn main() -> ExitCode {
-    run_worker("deep-deps", run)
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        return run_worker("deep-deps", run);
+    }
+    if args.first().map(String::as_str) != Some("--local") || args.len() < 3 {
+        eprintln!("usage: worker-deep-deps [--local ROOT OUTPUT [SUBTREE ...]]");
+        return ExitCode::FAILURE;
+    }
+    match local(&args[1], Path::new(&args[2]), &args[3..]) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("deep-deps: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Bootstrap has no CAS yet. Use the SAME traversal with ordinary files as
+/// leaves instead of CAS links. Selected subtrees avoid walking build outputs
+/// and .git while paths are still resolved against the full project root.
+fn local(base: &str, out: &Path, roots: &[String]) -> Result<(), String> {
+    if out.exists() {
+        return Err(format!("output already exists: {}", out.display()));
+    }
+    let base = fs::canonicalize(base).map_err(|e| format!("{base}: {e}"))?;
+    let mut memo = HashMap::new();
+    let roots = if roots.is_empty() {
+        vec![String::new()]
+    } else {
+        roots.to_vec()
+    };
+    for root in roots {
+        let rel = normalize(&root)?;
+        let into = out.join(&rel);
+        fs::create_dir_all(&into).map_err(|e| format!("{}: {e}", into.display()))?;
+        deepen(path(&base), &rel, &into, &mut memo, &mut Vec::new(), true)?;
+    }
+    Ok(())
 }
 
 fn run() -> Result<(), String> {
@@ -55,7 +95,7 @@ fn run() -> Result<(), String> {
 
     let staged = scratch("out")?;
     let mut memo: HashMap<String, PathBuf> = HashMap::new();
-    deepen(&input, "", &staged, &mut memo, &mut Vec::new())?;
+    deepen(&input, "", &staged, &mut memo, &mut Vec::new(), false)?;
     caos(["put", path(&staged), "/cas/out"])
 }
 
@@ -73,6 +113,7 @@ fn deepen(
     into: &Path,
     memo: &mut HashMap<String, PathBuf>,
     visiting: &mut Vec<String>,
+    local: bool,
 ) -> Result<(), String> {
     let dir = if rel.is_empty() {
         base.to_string()
@@ -84,14 +125,20 @@ fn deepen(
     let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries(&dir)? {
         let name = file_name(&entry);
-        let meta =
-            fs::symlink_metadata(&entry).map_err(|e| format!("stat {}: {e}", entry.display()))?;
+        // Image layouts contain store symlinks; local bootstrap must read their
+        // contents just like its old cp -RL, including linked directories.
+        let meta = if local {
+            fs::metadata(&entry)
+        } else {
+            fs::symlink_metadata(&entry)
+        }
+        .map_err(|e| format!("stat {}: {e}", entry.display()))?;
         if meta.is_dir() {
             subdirs.push((name, entry));
         } else if name == "DEPS" {
             deps_file = Some(entry); // replaced by DEEP-DEPS, never an own file
         } else {
-            link(&entry, into.join(&name))?; // a plain file, kept as-is
+            stage_leaf(&entry, &into.join(&name), local)?; // a plain file, kept as-is
         }
     }
 
@@ -99,7 +146,7 @@ fn deepen(
     for (name, _) in &subdirs {
         let child = into.join(name);
         fs::create_dir_all(&child).map_err(|e| format!("creating {}: {e}", child.display()))?;
-        deepen(base, &join(rel, name), &child, memo, visiting)?;
+        deepen(base, &join(rel, name), &child, memo, visiting, local)?;
     }
 
     let Some(deps) = deps_file else {
@@ -137,7 +184,7 @@ fn deepen(
         let meta = fs::metadata(&target_path)
             .map_err(|e| format!("dependency {target:?} of {rel:?}: {e}"))?;
         if !meta.is_dir() {
-            link(&target_path, &at)?;
+            stage_leaf(Path::new(&target_path), &at, local)?;
             continue;
         }
         // Already deepened somewhere else: re-stage that result rather than
@@ -159,7 +206,7 @@ fn deepen(
         }
         visiting.push(target.clone());
         fs::create_dir_all(&at).map_err(|e| format!("creating {}: {e}", at.display()))?;
-        deepen(base, &target, &at, memo, visiting)?;
+        deepen(base, &target, &at, memo, visiting, local)?;
         visiting.pop();
         memo.insert(target, at);
     }
@@ -235,8 +282,18 @@ fn copy_staged(from: &Path, to: &Path) -> Result<(), String> {
         } else if meta.is_dir() {
             copy_staged(&entry, &to.join(&name))?;
         } else {
-            return Err(format!("unexpected staged entry {}", entry.display()));
+            fs::copy(&entry, to.join(&name))
+                .map_err(|e| format!("copying {}: {e}", entry.display()))?;
         }
     }
     Ok(())
+}
+
+fn stage_leaf(from: &Path, to: &Path, local: bool) -> Result<(), String> {
+    if local {
+        fs::copy(from, to).map_err(|e| format!("copying {}: {e}", from.display()))?;
+        Ok(())
+    } else {
+        link(from, to)
+    }
 }

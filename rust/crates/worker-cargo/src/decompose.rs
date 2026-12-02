@@ -33,7 +33,11 @@
 //! propagate it as their own result without compiling, so diagnostics bubble
 //! to the top as values, attributed to the crate that broke.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+#[cfg(test)]
+#[path = "decompose_tests.rs"]
+mod delta_tests;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -274,19 +278,10 @@ pub fn job(cmd: &str) -> Result<(), String> {
         }
     }
 
-    // The compile. `dep` builds both artifact kinds (rmeta for dependents'
-    // checks, rlibs for their builds/tests); the other cmds match the flat
-    // modes, scoped to the member.
-    let before = if cmd == "dep" {
-        snapshot_target()?
-    } else {
-        HashSet::new()
-    };
+    // Only commands consuming build artifacts use dep jobs. Separate checks
+    // cannot satisfy a dependent's check unit and just duplicate compilation.
     let mut runs: Vec<Vec<String>> = match cmd {
-        "dep" => vec![
-            vec!["check".into(), "-p".into(), name.clone()],
-            vec!["build".into(), "-p".into(), name.clone()],
-        ],
+        "dep" => vec![vec!["build".into(), "-p".into(), name.clone()]],
         "check" => vec![vec![
             "check".into(),
             "-p".into(),
@@ -350,7 +345,7 @@ pub fn job(cmd: &str) -> Result<(), String> {
         for child in &child_targets {
             link_files(child, &target)?;
         }
-        stage_delta(&before, &target)?;
+        stage_delta(&target_dir()?, started, &target)?;
     } else if cmd == "build" && exit == 0 {
         // Stage THIS member's freshly linked executables into `res/bin` —
         // what combine merges into the result's bin/. Selected by mtime, not
@@ -495,41 +490,33 @@ fn target_paths_present(pruned: &str, m: &Member) -> bool {
         .any(|rel| Path::new(pruned).join(&m.dir).join(rel).exists())
 }
 
-/// The files currently under the recorded target directory, as relative paths.
-fn snapshot_target() -> Result<HashSet<PathBuf>, String> {
-    fn walk(dir: &Path, root: &Path, out: &mut HashSet<PathBuf>) -> Result<(), String> {
-        for entry in entries(path(dir))? {
-            let meta =
-                fs::symlink_metadata(&entry).map_err(|e| format!("{}: {e}", entry.display()))?;
-            if meta.is_dir() {
-                walk(&entry, root, out)?;
-            } else {
-                out.insert(entry.strip_prefix(root).unwrap_or(&entry).to_path_buf());
+/// Stage files written by this build in one metadata-only walk. Unlike a
+/// path-set difference, mtimes also catch a relink at an already-baked path.
+/// Child/baked artifacts precede `started`; child trees are unioned separately.
+fn stage_delta(target: &Path, started: SystemTime, out: &Path) -> Result<(), String> {
+    if !target.exists() {
+        return Ok(());
+    }
+    for src in entries(path(target))? {
+        let dst = out.join(file_name(&src));
+        let meta = fs::symlink_metadata(&src).map_err(|e| format!("{}: {e}", src.display()))?;
+        if meta.is_dir() {
+            stage_delta(&src, started, &dst)?;
+        } else if meta
+            .modified()
+            .map_err(|e| format!("{}: {e}", src.display()))?
+            >= started
+        {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("creating {}: {e}", parent.display()))?;
             }
+            // A fresh artifact can replace one inherited from a child.
+            if fs::symlink_metadata(&dst).is_ok() {
+                fs::remove_file(&dst).map_err(|e| format!("removing {}: {e}", dst.display()))?;
+            }
+            fs::copy(&src, &dst).map_err(|e| format!("staging {}: {e}", src.display()))?;
         }
-        Ok(())
-    }
-    let mut set = HashSet::new();
-    let target = target_dir()?;
-    if target.exists() {
-        walk(&target, &target, &mut set)?;
-    }
-    Ok(set)
-}
-
-/// Stage every file added under the target directory since `before` into `out`,
-/// preserving relative structure — the member's own artifact delta.
-fn stage_delta(before: &HashSet<PathBuf>, out: &Path) -> Result<(), String> {
-    let target = target_dir()?;
-    let after = snapshot_target()?;
-    for rel in after.difference(before) {
-        let src = target.join(rel);
-        let dst = out.join(rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("creating {}: {e}", parent.display()))?;
-        }
-        fs::copy(&src, &dst).map_err(|e| format!("staging {}: {e}", src.display()))?;
     }
     Ok(())
 }
@@ -605,8 +592,7 @@ pub fn combine() -> Result<(), String> {
                     fs::create_dir(&bin_dir)
                         .map_err(|e| format!("creating {}: {e}", bin_dir.display()))?;
                 }
-                fs::copy(&f, bin_dir.join(file_name(&f)))
-                    .map_err(|e| format!("staging {}: {e}", f.display()))?;
+                link(&f, bin_dir.join(file_name(&f)))?;
             }
         }
     }

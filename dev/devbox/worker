@@ -50,19 +50,10 @@ set -euo pipefail
 # for another container's seed is normal and takes seconds; waiting ten minutes
 # means something is wrong and should say so rather than proceed unsafely.
 if [ -d /mounted-nix ]; then
-  exec 9>/mounted-nix/.caos-seed.lock
-  flock -w 600 9 \
-    || { echo "devbox: another container held the /mounted-nix seed lock for 600s" >&2; exit 1; }
-  # -n: the volume's copy wins. It is the newer truth — it has whatever previous
-  # runs built — and the image only ever supplies what is missing.
-  cp -an /nix/. /mounted-nix/ 2>/dev/null || true
-  nix-store --dump-db > /tmp/image-db.dump 2>/dev/null || : > /tmp/image-db.dump
-  mount --bind /mounted-nix /nix \
-    || { echo "devbox: cannot bind the persistent store over /nix (CAP_SYS_ADMIN?)" >&2; exit 1; }
-  # Registers the image's paths in the volume's db. Harmless when they are
-  # already there, which is the common case.
-  nix-store --load-db < /tmp/image-db.dump 2>/dev/null || true
-  exec 9>&-
+  # Installed by this image's flake from the shared stack helper.
+  # shellcheck source=stack/seed-nix-store.sh
+  source /seed-nix-store.sh
+  seed_nix_store /mounted-nix
 fi
 
 # std/bash's contract from here: fetch the next executable in the chain and run

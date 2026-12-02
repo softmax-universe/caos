@@ -89,6 +89,7 @@
           workerRoot = pkgs.runCommand "dev-worker-root" { } ''
             mkdir -p $out
             install -m 755 ${./worker} $out/worker
+            install -m 644 ${./DEEP-DEPS/seed-nix-store.sh} $out/seed-nix-store.sh
           '';
         in
         pkgs.dockerTools.buildLayeredImage {

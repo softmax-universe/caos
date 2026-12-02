@@ -63,20 +63,9 @@ attr="${CAOS_STACK_INPUTS_ATTR:?bootstrap needs CAOS_STACK_INPUTS_ATTR}"
 # copy. That only bites when two images differ, i.e. exactly when two people are
 # testing two trees.
 if [ -n "${CAOS_STACK_STORE:-}" ]; then
-  [ -d "$CAOS_STACK_STORE" ] || fail "no $CAOS_STACK_STORE — the caller must mount it"
-  exec 9>"$CAOS_STACK_STORE/.caos-seed.lock"
-  flock -w 600 9 \
-    || fail "another container held the $CAOS_STACK_STORE seed lock for 600s"
-  # -n: the volume's copy wins. It is the newer truth — it has whatever previous
-  # runs built — and the image only ever supplies what is missing.
-  cp -an /nix/. "$CAOS_STACK_STORE/" 2>/dev/null || true
-  nix-store --dump-db > /tmp/image-db.dump 2>/dev/null || : > /tmp/image-db.dump
-  mount --bind "$CAOS_STACK_STORE" /nix \
-    || fail "cannot bind $CAOS_STACK_STORE over /nix (CAP_SYS_ADMIN?)"
-  # Registers the image's paths in the volume's db. Harmless when they are
-  # already there, which is the common case.
-  nix-store --load-db < /tmp/image-db.dump 2>/dev/null || true
-  exec 9>&-
+  # shellcheck source=stack/seed-nix-store.sh
+  source "$(dirname "$0")/seed-nix-store.sh"
+  seed_nix_store "$CAOS_STACK_STORE"
 fi
 
 # ---- the stack's inputs -----------------------------------------------------

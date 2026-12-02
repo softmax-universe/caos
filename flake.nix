@@ -498,6 +498,7 @@
           # are built in here rather than carried in, so neither is baked.
           mkdir -p $out/caos/stack
           install -m 755 ${./stack/bootstrap} $out/caos/stack/bootstrap
+          install -m 644 ${./stack/seed-nix-store.sh} $out/caos/stack/seed-nix-store.sh
         '';
         # The userland a caos stack shells out to, shared by both worlds.
         stackUserland = [

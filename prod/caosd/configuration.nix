@@ -40,7 +40,13 @@ let
       CAOS_STACK_REDIS_MAXMEM="$(${pkgs.coreutils}/bin/tr -d '[:space:]' < ${redisMaxmemFile})"
       export CAOS_STACK_REDIS_MAXMEM
     fi
-    ${cfg.package}/bin/caosd up --iroh || exit 1
+${lib.optionalString (cfg.grantPolicy != null) ''
+    # From a store file, not systemd Environment=: the policy is multi-line.
+    # Exported even when empty: `caosd up` reads it with a dash-default, so
+    # an empty value denies every grant instead of falling back to `*`.
+    CAOS_CAOSD_GRANT_POLICY="$(< ${pkgs.writeText "caosd-grant-policy" cfg.grantPolicy})"
+    export CAOS_CAOSD_GRANT_POLICY
+''}    ${cfg.package}/bin/caosd up --iroh || exit 1
     # `up` returns once the stack is ready and leaves its container running on
     # its own, so nothing here noticed it die: caosd-prod sat with the server
     # aborted and the unit still "active" for 23 hours. Say ready, then stay
@@ -153,6 +159,27 @@ in
       '';
       example = "http://34.200.32.255/";
     };
+
+    grantPolicy = lib.mkOption {
+      type = lib.types.nullOr lib.types.lines;
+      default = null;
+      description = ''
+        runnerd grant policy for this stack's dedicated caosd runner, passed as
+        CAOS_CAOSD_GRANT_POLICY (design/runner-grant-policy.md). One rule per
+        line: `<registry>/caos@sha256:<digest> <grant,...>`.
+
+        The policy for caosd-prod is an allowlist of APPROVED IMAGE DIGESTS,
+        updated on each rebuild of the images that need privileges (devbox, the
+        test stack). An empty string denies every privileged grant.
+
+        null leaves `caosd up`'s development default (`*`: any image may get
+        host-root grants) and warns at build time. It exists only so this
+        option can land before the first digest list is written.
+      '';
+      example = ''
+        caos-registry:5000/caos@sha256:0123abcd... socket,sys_admin,device:/dev/fuse,volumes
+      '';
+    };
   };
 
   config = {
@@ -168,6 +195,13 @@ in
         '';
       }
     ];
+
+    warnings = lib.optional (cfg.grantPolicy == null) ''
+      caos.grantPolicy is unset, so caosd-prod's dedicated runner uses the
+      wildcard grant policy: any image routed there may get the engine socket
+      and SYS_ADMIN. Set it to the approved image-digest allowlist
+      (design/runner-grant-policy.md).
+    '';
 
     # What Datadog watches here: the stack unit, the relay, docker under
     # both, and the shell's only entrance. Each is a `systemd.unit.state`

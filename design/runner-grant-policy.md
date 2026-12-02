@@ -80,6 +80,15 @@ using this in a multi-tenant deployment, the caosd-prod operator must set
 empty to disable privileges. The wildcard otherwise preserves the host-root
 risk on that dedicated pool. No secrets are required to configure this policy.
 
+**caosd-prod's chosen policy is an approved image-digest allowlist**, updated on
+each rebuild of the images that need privileges. It is the NixOS option
+`caos.grantPolicy` (`prod/caosd/configuration.nix`): one
+`<registry>/caos@sha256:<digest> <grants>` rule per line, exported to
+`caosd up` from a store file. Unset, the host keeps the wildcard and the build
+prints a warning; an empty string denies every privileged grant. Fill in the
+digests before deploying a revision that sets it, or privileged jobs routed to
+that pool (test stacks) will be refused.
+
 The general remote runner image (`prod/runner/configuration.nix`) no longer
 sets `CAOS_RUNNER_SOCKET` and sets no grant policy. It keeps its own Docker
 socket mount solely for runnerd to start containers. Deploying that runner

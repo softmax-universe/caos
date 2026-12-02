@@ -131,6 +131,15 @@
 #                             Advertised at CAOS_STACK_IROH_ADVERTISE's hosts on
 #                             these ports. Needs CAOS_STACK_IROH=yes (the relay)
 #                             and the registry and redis in this group.
+#   CAOS_RUNNER_TOKEN         the runner protocol's bearer token, or
+#   CAOS_RUNNER_TOKEN_FILE    a file holding it. Optional: when both are
+#                             unset, one is generated into
+#                             $CAOS_STACK_STATE/runner-token (0600) and kept.
+#                             Set it when runners on OTHER machines must hold it
+#                             too (caosd-prod: from Secrets Manager).
+#   CAOS_STACK_PUBLIC_PORT    loopback port of the server's client-facing
+#                             listener, which never serves /runner/* (default
+#                             8081). The caos:// endpoint splices here.
 #
 # Passed through to runnerd untouched, because they are the caller's business:
 # DOCKER_HOST (which engine), CAOS_DOCKER_NETWORK (which netns workers join),
@@ -298,8 +307,43 @@ YML
   [ -n "$ok" ] || fail "registry never came up"
 fi
 
+# --- runner token --------------------------------------------------------------
+# Every /runner/* request must carry it; the server refuses the runner protocol
+# outright without one (crates/server/src/runner.rs, `authenticate`). A poll
+# answer carries the job's SECRETS, so an unauthenticated poll is a secret leak
+# to anyone who can reach the port. Taken from the caller when given (caosd-prod
+# provisions it from Secrets Manager, so remote runners can hold the same one);
+# otherwise generated once into the stack state, 0600, and reused across
+# restarts so a runner that read it keeps working.
+if [ -z "${CAOS_RUNNER_TOKEN:-}" ] && [ -n "${CAOS_RUNNER_TOKEN_FILE:-}" ]; then
+  [ -s "$CAOS_RUNNER_TOKEN_FILE" ] || fail "CAOS_RUNNER_TOKEN_FILE=$CAOS_RUNNER_TOKEN_FILE is missing or empty"
+  CAOS_RUNNER_TOKEN=$(tr -d '[:space:]' < "$CAOS_RUNNER_TOKEN_FILE")
+fi
+if [ -z "${CAOS_RUNNER_TOKEN:-}" ]; then
+  token_file="$CAOS_STACK_STATE/runner-token"
+  if [ ! -s "$token_file" ]; then
+    (umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$token_file.tmp")
+    mv "$token_file.tmp" "$token_file"
+  fi
+  chmod 600 "$token_file"
+  CAOS_RUNNER_TOKEN=$(cat "$token_file")
+  [ -n "$CAOS_RUNNER_TOKEN" ] || fail "could not create a runner token at $token_file"
+fi
+# Handed to exactly the members that speak the runner protocol (server,
+# runnerd, core-seeder-runner) as a prefix assignment on their `start` below,
+# NOT exported: everything else here (the publish, registry, iroh) has no
+# business holding it. Never as an `env NAME=value` argument either: argv is
+# world-readable in `ps`.
+export -n CAOS_RUNNER_TOKEN 2>/dev/null || true
+
+# The CLIENT-facing port: the same server without the runner protocol
+# (`CAOS_PUBLIC_ADDR`). The caos:// endpoint splices here, so holding the
+# org's client ticket never reaches /runner/*.
+CAOS_STACK_PUBLIC_PORT=${CAOS_STACK_PUBLIC_PORT:-8081}
+
 # --- server ------------------------------------------------------------------
-start server env \
+CAOS_RUNNER_TOKEN="$CAOS_RUNNER_TOKEN" start server env \
+  CAOS_PUBLIC_ADDR="127.0.0.1:$CAOS_STACK_PUBLIC_PORT" \
   CAOS_GIT_DIR="$CAOS_STACK_STATE/git" \
   CAOS_REDIS_ADDR="$REDIS_ADDR" \
   CAOS_CACHE_NAMESPACE="${CAOS_CACHE_NAMESPACE:-}" \
@@ -341,7 +385,7 @@ done
 #
 start_runnerd() { # <log-name> <slots> <require>
   local name=$1 slots=$2 require=$3 pid ok=""
-  start "$name" env \
+  CAOS_RUNNER_TOKEN="$CAOS_RUNNER_TOKEN" start "$name" env \
     CAOS_SERVER_URL="${CAOS_STACK_RUNNER_SERVER_URL:-$SERVER_URL}" \
     CAOS_WORKER_REDIS_ADDR="${CAOS_STACK_RUNNER_REDIS_ADDR:-$REDIS_ADDR}" \
     CAOS_DOCKER_BIN="${CAOS_DOCKER_BIN:-docker}" \
@@ -422,11 +466,12 @@ if [ "${CAOS_STACK_IROH:-no}" = yes ]; then
   for addr in ${CAOS_STACK_IROH_ADVERTISE:-}; do
     iroh_advertise+=(--advertise "$addr")
   done
-  # The server this script started, as a host:port — `SERVER_URL` above is the
-  # same address in URL form, on the default port.
+  # The server's PUBLIC listener, not its main port: this ticket goes to every
+  # client, and the runner protocol is not theirs to reach (runner hosts get
+  # their own ticket to the main port, below).
   start caos-iroh "$CAOS_STACK_BIN/caos-iroh" serve \
     --state "$IROH_STATE" \
-    --to "127.0.0.1:80" \
+    --to "127.0.0.1:$CAOS_STACK_PUBLIC_PORT" \
     --relay "$CAOS_IROH_RELAY" \
     "${iroh_advertise[@]}"
 fi
@@ -510,7 +555,7 @@ fi
 # is no window where the core is unanswered.
 if [ "${CAOS_STACK_SEEDER:-no}" = yes ]; then
   : "${CAOS_SEED_TREE:?serve needs a seed tree for the seeder — set CAOS_STACK_PUBLISH=yes, or pass CAOS_SEED_TREE}"
-  start core-seeder-runner env \
+  CAOS_RUNNER_TOKEN="$CAOS_RUNNER_TOKEN" start core-seeder-runner env \
     CAOS_SERVER_URL="$SERVER_URL" \
     CAOS_GIT_DIR="$CAOS_STACK_STATE/git" \
     CAOS_SEED_TREE="$CAOS_SEED_TREE" \

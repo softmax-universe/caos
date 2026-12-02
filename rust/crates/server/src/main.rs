@@ -335,6 +335,28 @@ fn main() {
     );
 
     spawn_request_ref_pruner(config.git_dir.clone());
+    eprintln!("caos-server: {}", runner::auth_banner());
+
+    // The PUBLIC listener, when one is configured: the same server, minus the
+    // runner protocol. What faces clients (the `caos://` iroh endpoint,
+    // `stack/serve`) splices here, so a client holding the org ticket cannot
+    // reach `/runner/*` at all — runners use the main listener (or their own
+    // runner ticket). Defense in depth beside the runner token, not instead.
+    if let Some(public_addr) = std::env::var(PUBLIC_ADDR_ENV)
+        .ok()
+        .filter(|a| !a.is_empty())
+    {
+        let public = match Server::http(public_addr.as_str()) {
+            Ok(server) => server,
+            Err(err) => {
+                eprintln!("fatal: cannot bind public listener {public_addr}: {err}");
+                std::process::exit(1);
+            }
+        };
+        eprintln!("caos-server public listener on http://{public_addr} (no /runner/*)");
+        let config = Arc::clone(&config);
+        std::thread::spawn(move || serve_requests(&config, public, Listener::Public));
+    }
 
     // One thread per request, not a serial loop: a worker fetches its inputs
     // from `/object` while its own `/run` request is still being served, a
@@ -342,12 +364,46 @@ fn main() {
     // in flight at once. Threads are cheap here: each mostly blocks (compute
     // fans out its own threads for parallel promise maps — see
     // compute::resolve_promise).
+    serve_requests(&config, server, Listener::Internal);
+}
+
+/// `CAOS_PUBLIC_ADDR`: where the client-facing listener binds (unset = none).
+const PUBLIC_ADDR_ENV: &str = "CAOS_PUBLIC_ADDR";
+
+/// Which listener a request arrived on.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Listener {
+    /// Everything, runner protocol included.
+    Internal,
+    /// Client-facing: never the runner protocol.
+    Public,
+}
+
+/// Whether `path` may be served on `listener`. The router matches runner
+/// paths exactly, so refusing the whole `/runner` prefix covers them and any
+/// endpoint added under it later.
+fn allowed_on(listener: Listener, path: &str) -> bool {
+    listener == Listener::Internal || !(path == "/runner" || path.starts_with("/runner/"))
+}
+
+fn serve_requests(config: &Arc<Config>, server: Server, listener: Listener) {
     for request in server.incoming_requests() {
-        let config = Arc::clone(&config);
+        let config = Arc::clone(config);
         std::thread::Builder::new()
             .stack_size(compute::EVAL_STACK_BYTES)
             .spawn(move || {
-                if let Err(err) = handle(config, request) {
+                let result = if allowed_on(listener, request.url().split('?').next().unwrap_or(""))
+                {
+                    handle(config, request)
+                } else {
+                    request.respond(
+                        Response::from_string(
+                            "the runner protocol is not served on this listener\n",
+                        )
+                        .with_status_code(StatusCode(403)),
+                    )
+                };
+                if let Err(err) = result {
                     // Only reachable if writing the response itself fails.
                     eprintln!("failed to send response: {err}");
                 }
@@ -1135,6 +1191,33 @@ fn spawn_request_ref_pruner(git_dir: String) {
 
 #[cfg(test)]
 mod tests {
+    /// The client-facing listener never serves the runner protocol; the
+    /// internal one serves everything.
+    #[test]
+    fn the_public_listener_refuses_the_runner_protocol() {
+        use super::{allowed_on, Listener};
+        for path in [
+            "/runner/poll",
+            "/runner/result",
+            "/runner/lease",
+            "/runner",
+            "/runner/x",
+        ] {
+            assert!(!allowed_on(Listener::Public, path), "{path}");
+            assert!(allowed_on(Listener::Internal, path), "{path}");
+        }
+        for path in [
+            "/run",
+            "/object/abc",
+            "/info/refs",
+            "/mcp",
+            "/runnerish",
+            "/eval",
+        ] {
+            assert!(allowed_on(Listener::Public, path), "{path}");
+        }
+    }
+
     fn with_stdin(mut command: std::process::Command, input: &[u8]) -> std::process::Output {
         use std::io::Write;
         use std::process::Stdio;

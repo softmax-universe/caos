@@ -27,7 +27,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -184,9 +184,23 @@ const MAX_POLL_TTL: Duration = Duration::from_secs(300);
 /// doesn't immediately re-claim the job it just requeued.
 const DEFAULT_DEFER_GENERIC: Duration = Duration::from_secs(10);
 
-/// Shared secret runners present as `Authorization: Bearer <token>`. Unset =
-/// auth disabled (single-tenant dev stack).
+/// Shared secret runners present as `Authorization: Bearer <token>`.
+///
+/// REQUIRED. Unset is not "auth disabled" any more: every `/runner/*` request
+/// is refused (503) until it is configured, because a server that answers polls
+/// from anyone hands each job's secrets to whoever asks first. `stack/serve`
+/// generates one per stack. The only way to run without it is to say so with
+/// [`AUTH_DISABLED_ENV`], which nothing in the tree does.
 const TOKEN_ENV: &str = "CAOS_RUNNER_TOKEN";
+
+/// `CAOS_RUNNER_AUTH=disabled`: the explicit opt-out for a trusted
+/// single-tenant stack with no token. Any other value (or unset) fails closed.
+const AUTH_DISABLED_ENV: &str = "CAOS_RUNNER_AUTH";
+
+/// What a SCOPED token looks like: `s1.<hex HMAC>`. Never equal to a
+/// configured shared token in practice, and the prefix lets a bad one be told
+/// apart from a wrong shared one in the error.
+const SCOPED_PREFIX: &str = "s1.";
 
 /// What a parked poll is answered with.
 enum PollReply {
@@ -363,26 +377,175 @@ fn token() -> Option<String> {
     std::env::var(TOKEN_ENV).ok().filter(|t| !t.is_empty())
 }
 
-/// Require the shared bearer token when one is configured.
-fn check_auth(authorization: Option<&str>) -> Result<(), HttpError> {
-    let Some(expected) = token() else {
-        return Ok(());
-    };
-    match authorization.and_then(|h| h.strip_prefix("Bearer ")) {
-        Some(got) if got == expected => Ok(()),
-        _ => Err(HttpError::new(401, "missing or bad runner token")),
+/// One line for the startup log: how the runner protocol is protected. Loud
+/// when it is refused outright, so a stack with no token says why its runners
+/// get 503s rather than leaving that to be found from their side.
+pub(crate) fn auth_banner() -> String {
+    match (token(), auth_disabled()) {
+        (Some(_), _) => "runner auth: bearer token required".to_string(),
+        (None, true) => format!(
+            "runner auth: DISABLED ({AUTH_DISABLED_ENV}=disabled): anyone who reaches \
+             /runner/poll is handed job secrets"
+        ),
+        (None, false) => format!(
+            "runner auth: NO {TOKEN_ENV} configured, so every /runner/* request is refused \
+             (503) and no job will run"
+        ),
     }
 }
 
-/// A fresh nonce: unpredictable enough to be unguessable rendezvous state, and
-/// unique across requeues and restarts.
-fn new_nonce(id: u64) -> String {
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-    let seed = format!("{id}:{}:{}", std::process::id(), now.as_nanos());
-    let digest = Sha256::digest(seed.as_bytes());
-    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+/// Whether the operator explicitly turned runner auth off.
+#[cfg(not(test))]
+fn auth_disabled() -> bool {
+    std::env::var(AUTH_DISABLED_ENV).is_ok_and(|v| v == "disabled")
+}
+
+/// Unit tests drive `poll`/`result`/`lease` in-process with no token, and the
+/// environment is process-global (mutating it would race the parallel tests),
+/// so they run as the explicit opt-out. The policy itself is tested through
+/// [`authenticate`], which takes everything as arguments.
+#[cfg(test)]
+fn auth_disabled() -> bool {
+    true
+}
+
+/// Who a `/runner/*` request is from.
+#[derive(Debug, PartialEq)]
+enum Caller {
+    /// Holds the shared token: a runnerd, the seeder, a native pool. May poll
+    /// for anything.
+    Full,
+    /// Holds a token SCOPED to one image (`base` oid) — what a job payload
+    /// carries to the `caos runner` inside a worker container, so a warm runner
+    /// can post its result and poll for its image's next job. It is checked
+    /// against the base of whatever it touches ([`Caller::may_use`]), so an
+    /// image can only ever be handed jobs that already run in that image.
+    Scoped(String),
+}
+
+impl Caller {
+    /// May this caller act on work for image `base`?
+    fn may_use(&self, secret: Option<&str>, base: &str) -> bool {
+        match (self, secret) {
+            (Caller::Full, _) => true,
+            (Caller::Scoped(got), Some(secret)) => {
+                constant_time_eq(got.as_bytes(), scoped_token(secret, base).as_bytes())
+            }
+            // A scoped caller with no secret configured cannot exist
+            // (`authenticate` only mints Full then), but refuse rather than
+            // assume.
+            (Caller::Scoped(_), None) => false,
+        }
+    }
+}
+
+/// Decide who presented `authorization`, given the configured secret. Pure, so
+/// the policy is testable without the environment.
+fn authenticate(
+    authorization: Option<&str>,
+    secret: Option<&str>,
+    disabled: bool,
+) -> Result<Caller, HttpError> {
+    let Some(secret) = secret else {
+        if disabled {
+            return Ok(Caller::Full);
+        }
+        return Err(HttpError::new(
+            503,
+            format!(
+                "runner auth is not configured: set {TOKEN_ENV} (or \
+                 {AUTH_DISABLED_ENV}=disabled on a trusted single-tenant stack)"
+            ),
+        ));
+    };
+    let Some(got) = authorization.and_then(|h| h.strip_prefix("Bearer ")) else {
+        return Err(HttpError::new(401, "missing runner token"));
+    };
+    if constant_time_eq(got.as_bytes(), secret.as_bytes()) {
+        return Ok(Caller::Full);
+    }
+    if got.starts_with(SCOPED_PREFIX) {
+        // Checked against a base by `may_use`, where the base is known.
+        return Ok(Caller::Scoped(got.to_string()));
+    }
+    Err(HttpError::new(401, "bad runner token"))
+}
+
+/// Authenticate a `/runner/*` request against this process's configuration.
+fn check_auth(authorization: Option<&str>) -> Result<Caller, HttpError> {
+    authenticate(authorization, token().as_deref(), auth_disabled())
+}
+
+/// Refuse a scoped caller that is not scoped to `base`.
+fn require_scope(caller: &Caller, base: &str) -> Result<(), HttpError> {
+    if caller.may_use(token().as_deref(), base) {
+        Ok(())
+    } else {
+        Err(HttpError::new(
+            403,
+            "runner token is not scoped to this image",
+        ))
+    }
+}
+
+/// The token a job payload carries for image `base`: `s1.` + hex
+/// HMAC-SHA256(secret, domain || base). Derived, so nothing is stored, and
+/// one-way, so a worker container that reads it learns nothing about the
+/// shared secret or any other image's token.
+fn scoped_token(secret: &str, base: &str) -> String {
+    let mac = hmac_sha256(
+        secret.as_bytes(),
+        format!("caos-runner-scope:v1:{base}").as_bytes(),
+    );
+    format!("{SCOPED_PREFIX}{}", hex(&mac))
+}
+
+/// HMAC-SHA256 (RFC 2104) over `sha2`, which is already a dependency; the
+/// vendored registry has no `hmac` crate, and this is twelve lines.
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    if key.len() > block.len() {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let ipad: Vec<u8> = block.iter().map(|b| b ^ 0x36).collect();
+    let opad: Vec<u8> = block.iter().map(|b| b ^ 0x5c).collect();
+    let inner = Sha256::new()
+        .chain_update(&ipad)
+        .chain_update(message)
+        .finalize();
+    Sha256::new()
+        .chain_update(&opad)
+        .chain_update(inner)
+        .finalize()
+        .into()
+}
+
+/// Compare without an early exit on the first differing byte.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A fresh nonce (also a tenure): 128 bits from the OS CSPRNG. These are
+/// CAPABILITIES — a nonce posts a job's result, a tenure renews and polls an
+/// ownership — so they must be unguessable, not merely unique. The previous
+/// `SHA256(id:pid:nanos)` was derived from values an attacker can estimate.
+fn new_nonce() -> String {
+    let mut bytes = [0u8; 16];
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        // No randomness means no safe nonce: dying is the only correct answer.
+        .expect("reading /dev/urandom for a runner nonce");
+    hex(&bytes)
 }
 
 /// The git blob oid of a pool NAME — what a `required-pool` arg's entry is, and
@@ -510,6 +673,11 @@ fn disagreeing_seeder<'a>(
 
 /// The job payload a matched poll is answered with.
 fn payload(job: &Job) -> String {
+    payload_with(job, token().as_deref())
+}
+
+/// [`payload`], with the runner secret passed in.
+fn payload_with(job: &Job, secret: Option<&str>) -> String {
     let mut body = serde_json::json!({
         // `req` is the wire field name; its value is the ArgTree hash.
         "req": job.arg_tree,
@@ -519,8 +687,18 @@ fn payload(job: &Job) -> String {
         // shape compatibility.
         "deadline_ms": 0,
     });
-    if let Some(token) = token() {
-        body["token"] = serde_json::Value::String(token);
+    if let Some(secret) = secret {
+        // SCOPED to this job's image, never the shared token: this payload is
+        // read by the `caos runner` INSIDE a worker container, whose image is
+        // arbitrary code. With the shared token any image could poll for every
+        // other job and read its secrets; with this one it can only post this
+        // result and poll for jobs that would run in it anyway.
+        let base = job
+            .arg_entries
+            .get("base")
+            .map(String::as_str)
+            .unwrap_or("");
+        body["token"] = serde_json::Value::String(scoped_token(secret, base));
     }
     if let Some(tenure) = &job.tenure {
         // Present on a keyed job only. A runner that sees one renews the lease
@@ -558,7 +736,7 @@ pub(crate) fn dispatch(
         let mut st = lock();
         let id = st.next_id;
         st.next_id += 1;
-        let nonce = new_nonce(id);
+        let nonce = new_nonce();
         st.by_nonce.insert(nonce.clone(), id);
         let deadline = Instant::now() + pending_timeout();
         // A SEEDED SENTINEL IS FOR A SEEDER, AND FOR NOBODY ELSE. `docker://seeded…`
@@ -849,7 +1027,7 @@ fn remove_job(st: &mut State, id: u64) -> Job {
 /// Put job `id` back in Pending under a fresh nonce (result-deadline miss, or
 /// an explicit requeue verb), then offer it to the parked polls again.
 fn requeue(st: &mut State, id: u64, defer_generic: Option<Duration>) {
-    let nonce = new_nonce(id);
+    let nonce = new_nonce();
     let old = {
         let job = st.jobs.get_mut(&id).expect("job present under lock");
         let old = std::mem::replace(&mut job.nonce, nonce.clone());
@@ -951,7 +1129,7 @@ fn claim(st: &mut State, id: u64, reply: &mpsc::Sender<PollReply>) {
 /// other pending job for the key into its queue. Jobs for the key that arrive
 /// from now on queue through [`offer_job`].
 fn create_owner(st: &mut State, id: u64, key: String) {
-    let tenure = new_nonce(st.next_id);
+    let tenure = new_nonce();
     st.next_id += 1;
     let mut waiting: Vec<(Instant, u64)> = st
         .jobs
@@ -1112,11 +1290,18 @@ fn spawn_sweeper() {
 /// `release`, giving the key up). 410 if the tenure is not live, which is how a
 /// runner learns it was presumed dead and must stop.
 pub(crate) fn lease(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, HttpError> {
-    check_auth(authorization)?;
+    let caller = check_auth(authorization)?;
     let v: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| HttpError::new(400, format!("invalid lease json: {e}")))?;
     let tenure = v["tenure"].as_str().unwrap_or_default();
     let mut st = lock();
+    if caller != Caller::Full {
+        // An ownership's key starts with its image's base (`job_key`).
+        let Some(owner) = st.owners.get(tenure) else {
+            return Err(HttpError::new(410, "unknown or lapsed tenure"));
+        };
+        require_scope(&caller, owner.key.split('/').next().unwrap_or(""))?;
+    }
     if v["release"].as_bool() == Some(true) {
         release_owner(&mut st, tenure);
         return Ok(b"{}".to_vec());
@@ -1132,10 +1317,27 @@ pub(crate) fn lease(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, 
 
 /// `POST /runner/poll` — hang until a matching job, eviction, or TTL.
 pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, HttpError> {
-    check_auth(authorization)?;
+    let caller = check_auth(authorization)?;
     let v: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| HttpError::new(400, format!("invalid poll json: {e}")))?;
     let mut required = arg_tree(&v["required"])?;
+    if caller != Caller::Full {
+        // A scoped caller polls only for its own image's jobs (required
+        // `base`), and is never a native pool.
+        let Some(base) = required.get("base") else {
+            return Err(HttpError::new(
+                403,
+                "a scoped runner token must poll with its base",
+            ));
+        };
+        require_scope(&caller, base)?;
+        if !v["worker_image"].is_null() {
+            return Err(HttpError::new(
+                403,
+                "a scoped runner token cannot advertise a worker_image",
+            ));
+        }
+    }
     // Only the authenticated worker advertisement can supply this capability.
     if required.contains_key(NATIVE_IDENTITY_ARG) {
         return Err(HttpError::new(
@@ -1355,7 +1557,7 @@ fn arg_tree(v: &serde_json::Value) -> Result<ArgTree, HttpError> {
 /// a failure, or a requeue (it can't run the job; put it back for someone who
 /// can). First post per nonce wins; a consumed or unknown nonce gets 410.
 pub(crate) fn result(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, HttpError> {
-    check_auth(authorization)?;
+    let caller = check_auth(authorization)?;
     let v: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| HttpError::new(400, format!("invalid result json: {e}")))?;
     // `req` is the wire field name; its value is the ArgTree hash.
@@ -1371,6 +1573,14 @@ pub(crate) fn result(authorization: Option<&str>, body: &str) -> Result<Vec<u8>,
     };
     if st.jobs[&id].arg_tree != arg_tree {
         return Err(HttpError::new(410, "nonce does not belong to this req"));
+    }
+    if caller != Caller::Full {
+        let base = st.jobs[&id]
+            .arg_entries
+            .get("base")
+            .cloned()
+            .unwrap_or_default();
+        require_scope(&caller, &base)?;
     }
 
     if valid_native_image(&st.jobs[&id].image_ref)
@@ -1452,6 +1662,126 @@ pub(crate) fn result(authorization: Option<&str>, body: &str) -> Result<Vec<u8>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- runner auth (security regression tests) ---------------------------
+
+    /// RFC 4231 test case 2: the hand-rolled HMAC is HMAC.
+    #[test]
+    fn hmac_sha256_matches_rfc4231() {
+        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            hex(&mac),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // Case 6: a key longer than the block is hashed first.
+        let mac = hmac_sha256(
+            &[0xaa; 131],
+            b"Test Using Larger Than Block-Size Key - Hash Key First",
+        );
+        assert_eq!(
+            hex(&mac),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    /// No token configured is NOT open: it is refused, unless the operator
+    /// explicitly disabled auth.
+    #[test]
+    fn unset_token_fails_closed() {
+        let err = authenticate(None, None, false).unwrap_err();
+        assert_eq!(err.status, 503);
+        let err = authenticate(Some("Bearer anything"), None, false).unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(authenticate(None, None, true).unwrap(), Caller::Full);
+    }
+
+    #[test]
+    fn the_shared_token_is_full_and_anything_else_is_refused() {
+        let secret = Some("s3cret");
+        assert_eq!(
+            authenticate(Some("Bearer s3cret"), secret, false).unwrap(),
+            Caller::Full
+        );
+        assert_eq!(authenticate(None, secret, false).unwrap_err().status, 401);
+        assert_eq!(
+            authenticate(Some("Bearer wrong"), secret, false)
+                .unwrap_err()
+                .status,
+            401
+        );
+        assert_eq!(
+            authenticate(Some("s3cret"), secret, false)
+                .unwrap_err()
+                .status,
+            401,
+            "the Bearer scheme is required"
+        );
+        // Disabling auth does not weaken a configured token.
+        assert_eq!(
+            authenticate(Some("Bearer wrong"), secret, true)
+                .unwrap_err()
+                .status,
+            401
+        );
+    }
+
+    /// A job's payload carries a token that works for ITS image only.
+    #[test]
+    fn a_scoped_token_reaches_only_its_own_image() {
+        let secret = "s3cret";
+        let a = scoped_token(secret, "aaaa");
+        assert!(a.starts_with(SCOPED_PREFIX));
+        assert_ne!(a, scoped_token(secret, "bbbb"));
+        assert_ne!(a, scoped_token("other", "aaaa"));
+        let caller = authenticate(Some(&format!("Bearer {a}")), Some(secret), false).unwrap();
+        assert!(caller.may_use(Some(secret), "aaaa"));
+        assert!(!caller.may_use(Some(secret), "bbbb"));
+        assert!(!caller.may_use(Some(secret), ""));
+        assert!(!caller.may_use(None, "aaaa"));
+        // A forged scoped token is accepted as a CLAIM but grants nothing.
+        let forged = authenticate(Some("Bearer s1.00"), Some(secret), false).unwrap();
+        assert!(!forged.may_use(Some(secret), "aaaa"));
+        assert!(Caller::Full.may_use(Some(secret), "anything"));
+    }
+
+    /// The payload never carries the shared secret.
+    #[test]
+    fn the_payload_carries_a_scoped_token_not_the_secret() {
+        let (events, _rx) = mpsc::channel();
+        let job = Job {
+            arg_tree: "tree".to_string(),
+            image_ref: "image".to_string(),
+            key: None,
+            arg_entries: args(&[("base", "aaaa")]),
+            secrets: vec![("api".to_string(), "value".to_string())],
+            nonce: "nonce".to_string(),
+            phase: Phase::Inflight,
+            enqueued: Instant::now(),
+            events,
+            tenure: None,
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(&payload_with(&job, Some("payload-secret"))).unwrap();
+        let token = body["token"].as_str().unwrap();
+        assert!(!token.contains("payload-secret"));
+        assert_eq!(token, scoped_token("payload-secret", "aaaa"));
+    }
+
+    #[test]
+    fn nonces_are_random_128_bit_hex() {
+        let a = new_nonce();
+        let b = new_nonce();
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn constant_time_eq_is_eq() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
 
     fn args(pairs: &[(&str, &str)]) -> ArgTree {
         pairs

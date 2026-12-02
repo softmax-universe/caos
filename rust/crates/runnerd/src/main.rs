@@ -26,8 +26,8 @@
 //! entrypoint/command.
 //!
 //! Configuration (env): `CAOS_SERVER_URL` (default `http://caos-server`; also
-//! injected into the containers), `CAOS_RUNNER_TOKEN` (bearer token, if the
-//! server requires one), `CAOS_RUNNER_SLOTS` (default 8), `CAOS_DOCKER_NETWORK`
+//! injected into the containers), `CAOS_RUNNER_TOKEN` or `CAOS_RUNNER_TOKEN_FILE` (the bearer token the
+//! server requires), `CAOS_RUNNER_SLOTS` (default 8), `CAOS_DOCKER_NETWORK`
 //! (default `caos-net`), `CAOS_DOCKER_BIN` (default `docker`),
 //! `CAOS_DOCKER_ARGS` (global flags before `run`, e.g.
 //! `--remote --url unix://…` for the socket-delegation backend),
@@ -319,9 +319,7 @@ fn main() {
         worker_redis_addr: std::env::var("CAOS_WORKER_REDIS_ADDR")
             .ok()
             .filter(|s| !s.is_empty()),
-        token: std::env::var("CAOS_RUNNER_TOKEN")
-            .ok()
-            .filter(|t| !t.is_empty()),
+        token: runner_token(),
         slots: env_or("CAOS_RUNNER_SLOTS", "8").parse().unwrap_or(8),
         network: env_or("CAOS_DOCKER_NETWORK", "caos-net"),
         docker_bin: env_or("CAOS_DOCKER_BIN", "docker"),
@@ -586,6 +584,9 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
     command
         .args(&config.docker_args) // global flags (e.g. --remote --url …) precede `run`
         .arg("run")
+        // stdin attached: the job payload is written there (`run_with_stdin`),
+        // never put on the command line.
+        .arg("-i")
         .args(["--name", &name])
         // Our mark for the crash reaper — see `reap_leftovers`. Scoped to this
         // runnerd, because an INNER runnerd delegating to the outer engine
@@ -674,13 +675,10 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
     if let Some(addr) = &config.worker_redis_addr {
         command.args(["-e", &format!("CAOS_WORKER_REDIS_ADDR={addr}")]);
     }
-    let out = command
+    command
         .args(["-e", &format!("CAOS_SERVER_URL={}", config.server_url)])
-        .args(["--entrypoint", CAOS_BIN])
-        .arg(&job.image_ref)
-        .arg("runner")
-        .arg(format!("--job={}", job.payload))
-        .output();
+        .args(entrypoint_args(&job.image_ref));
+    let out = run_with_stdin(command, job.payload.as_bytes());
     // Delete it ourselves, now that we hold its exit status and its log. A
     // plain `rm -f` is one DELETE the engine answers synchronously — none of
     // the auto-remove machinery, and nothing polls.
@@ -707,6 +705,72 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
             eprintln!("runnerd slot {slot}: reporting failure: {e}");
         }
     }
+}
+
+/// The runner protocol's bearer token: `CAOS_RUNNER_TOKEN`, or the contents of
+/// `CAOS_RUNNER_TOKEN_FILE` (how a prod runner gets it from Secrets Manager
+/// without it ever sitting in an image's env or a command line). A named file
+/// that cannot be read is fatal: running on without the token would only turn
+/// into a poll loop of 401s.
+fn runner_token() -> Option<String> {
+    if let Some(t) = std::env::var("CAOS_RUNNER_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+    {
+        return Some(t);
+    }
+    let path = std::env::var("CAOS_RUNNER_TOKEN_FILE")
+        .ok()
+        .filter(|p| !p.is_empty())?;
+    match std::fs::read_to_string(&path) {
+        Ok(t) if !t.trim().is_empty() => Some(t.trim().to_string()),
+        Ok(_) => {
+            eprintln!("runnerd: CAOS_RUNNER_TOKEN_FILE {path} is empty");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("runnerd: reading CAOS_RUNNER_TOKEN_FILE {path}: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The tail of a worker's `docker run`: the forced entrypoint, the image, and
+/// `runner --job-stdin`. The job is NOT here. Its payload carries the job's
+/// secrets and its runner token, and argv is readable by anyone on the host
+/// (`ps`, `docker inspect`) and, as `/proc/1/cmdline`, by the uid-1000 worker
+/// inside the container for as long as a warm container lives.
+fn entrypoint_args(image_ref: &str) -> Vec<String> {
+    vec![
+        "--entrypoint".to_string(),
+        CAOS_BIN.to_string(),
+        image_ref.to_string(),
+        "runner".to_string(),
+        "--job-stdin".to_string(),
+    ]
+}
+
+/// Run `command`, writing `input` to its stdin and closing it, and collect
+/// its output. The write is on its own thread so a child that talks before it
+/// has read everything cannot deadlock against us.
+fn run_with_stdin(mut command: Command, input: &[u8]) -> std::io::Result<std::process::Output> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || {
+        // A child that exits without reading gives EPIPE; its exit status is
+        // the error worth reporting, so this one is dropped.
+        let _ = stdin.write_all(&input);
+    });
+    let out = child.wait_with_output();
+    let _ = writer.join();
+    out
 }
 
 /// Delete one worker container. Best-effort and quiet: a container that is
@@ -811,6 +875,27 @@ fn post_failure(config: &Config, job: &Job, error: &str, log: &str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::{grants_volumes, required_args};
+
+    /// The job payload (secrets, runner token) never reaches argv.
+    #[test]
+    fn the_job_rides_stdin_not_argv() {
+        let args = super::entrypoint_args("img");
+        assert_eq!(args.last().map(String::as_str), Some("--job-stdin"));
+        assert!(!args.iter().any(|a| a.starts_with("--job=")));
+        let payload = br#"{"secrets":{"api":"hunter2"},"token":"s1.ab"}"#;
+        let mut cat = std::process::Command::new("cat");
+        cat.arg("-");
+        let out = super::run_with_stdin(cat, payload).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, payload);
+        // A payload larger than a pipe buffer, to a child that reads it all.
+        let big = vec![b'x'; 1 << 20];
+        let out = super::run_with_stdin(std::process::Command::new("cat"), &big).unwrap();
+        assert_eq!(out.stdout.len(), big.len());
+        // A child that never reads does not hang us.
+        let out = super::run_with_stdin(std::process::Command::new("true"), &big).unwrap();
+        assert!(out.status.success());
+    }
 
     #[test]
     fn only_the_caosd_runner_grants_volumes() {

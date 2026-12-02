@@ -312,8 +312,18 @@ for s in server registry redis; do
 done
 ```
 
+A runner also needs the runner protocol's bearer token: the server refuses
+every `/runner/*` request without it (a poll answer carries the job's
+secrets). caosd-prod generates its own on first start into
+`/data/caos/stack/runner-token` (0600) and keeps it; copy it the same way:
+
+```sh
+sudo aws secretsmanager put-secret-value --region us-east-1 \
+  --secret-id caos/runner-token --secret-string file:///data/caos/stack/runner-token
+```
+
 (The secrets themselves, the runner instances and their role are OpenTofu in
-metta, `devops/tf/caos`; caosd-prod's role may write these three.) Then on each
+metta, `devops/tf/caos`; caosd-prod's role may write these four.) Then on each
 runner host:
 
 ```sh
@@ -324,7 +334,9 @@ sudo nixos-rebuild switch --refresh --flake github:Metta-AI/caos#runner-prod
 gateway and runnerd together. The tickets carry caosd-prod's public address,
 so a runner should reach it directly; if UDP 11205-11207 is blocked it falls
 back to the relay, which works but turns a 1.5 GB image pull into a crawl.
-To rotate the tickets: on caosd-prod,
+To rotate the runner token: on caosd-prod, `rm /data/caos/stack/runner-token &&
+systemctl restart caosd`, put the new value as above, and restart
+`caos-runner` on every runner host. To rotate the tickets: on caosd-prod,
 `rm -r /data/caos/stack/iroh-runner && systemctl restart caosd`, put the new
 values as above, and restart `caos-runner` on every runner host.
 

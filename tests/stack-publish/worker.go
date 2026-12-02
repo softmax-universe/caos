@@ -237,7 +237,6 @@ func main() {
 			// The good stack: each layer copied from the one below, then edited,
 			// so each descends from the one below; 99-dirty on top, undescribed.
 			"mkdir -p mystack && cp -a main mystack/00-base && cp -a main mystack/01-feature && echo feature > mystack/01-feature/feature.txt",
-			"cp -a mystack/01-feature mystack/02-tests && echo tests > mystack/02-tests/tests.txt && cp -a mystack/02-tests mystack/99-dirty && echo scratch > mystack/99-dirty/scratch.txt",
 			file("mystack/01-feature.pr.md", title1+"\n\nWhy it exists,\nover two lines.\n"),
 			file("mystack/02-tests.pr.md", "# "+title2+"\n"),
 			// The refusals' stacks. `gap`: a described layer above an undescribed

@@ -225,28 +225,37 @@ func main() {
 		// images at caos-std/bash-tool and caos-std/stack-publish.
 		title1 := "Add the feature (" + salt + ")"
 		title2 := "Test the feature (" + salt + ")"
-		respond(1,
-			write("tu_sh", "tools/sh/.caos-expr", "curry --base:hash="+caos("hash", "/cas/args/bash-tool")),
-			write("tu_px", "tools/stack-publish/.caos-expr", "curry --base:hash="+caos("hash", "/cas/args/stack-publish")),
+		// llm-step runs a response's tool calls one at a time, and each call is at
+		// least two jobs, so the setup is two calls, not twenty: the shell is
+		// staged, then one script builds every stack and writes every description.
+		quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+		file := func(path, text string) string { return "printf %s " + quote(text) + " > " + path }
+		setup := strings.Join([]string{
+			"set -e",
+			"mkdir -p tools/stack-publish",
+			file("tools/stack-publish/.caos-expr", "curry --base:hash="+caos("hash", "/cas/args/stack-publish")),
 			// The good stack: each layer copied from the one below, then edited,
 			// so each descends from the one below; 99-dirty on top, undescribed.
-			shell("tu_l1", "mkdir -p mystack && cp -a main mystack/00-base && cp -a main mystack/01-feature && echo feature > mystack/01-feature/feature.txt", "main"))
-		respond(2,
-			shell("tu_l2", "cp -a mystack/01-feature mystack/02-tests && echo tests > mystack/02-tests/tests.txt && cp -a mystack/02-tests mystack/99-dirty && echo scratch > mystack/99-dirty/scratch.txt", "mystack"),
-			write("tu_d1", "mystack/01-feature.pr.md", title1+"\n\nWhy it exists,\nover two lines.\n"),
-			write("tu_d2", "mystack/02-tests.pr.md", "# "+title2+"\n"),
+			"mkdir -p mystack && cp -a main mystack/00-base && cp -a main mystack/01-feature && echo feature > mystack/01-feature/feature.txt",
+			"cp -a mystack/01-feature mystack/02-tests && echo tests > mystack/02-tests/tests.txt && cp -a mystack/02-tests mystack/99-dirty && echo scratch > mystack/99-dirty/scratch.txt",
+			file("mystack/01-feature.pr.md", title1+"\n\nWhy it exists,\nover two lines.\n"),
+			file("mystack/02-tests.pr.md", "# "+title2+"\n"),
 			// The refusals' stacks. `gap`: a described layer above an undescribed
 			// one. `unmerged`: 02-b from main, not from 01-a. `orphan`: a
 			// description with no gitlink. `bare`: no descriptions at all.
-			shell("tu_l3", "for s in gap unmerged orphan bare; do mkdir -p $s && cp -a main $s/00-base && cp -a main $s/01-a && echo a > $s/01-a/a.txt; done"+
-				" && cp -a gap/01-a gap/02-b && echo b > gap/02-b/b.txt"+
-				" && cp -a main unmerged/02-b && echo b > unmerged/02-b/b.txt", "main"),
-			write("tu_d3", "gap/02-b.pr.md", "B\n"),
-			write("tu_d4", "unmerged/01-a.pr.md", "A\n"),
-			write("tu_d5", "unmerged/02-b.pr.md", "B\n"),
-			write("tu_d6", "orphan/01-a.pr.md", "A\n"),
-			write("tu_d7", "orphan/03-c.pr.md", "C\n"))
-		respond(3,
+			"for s in gap unmerged orphan bare; do mkdir -p $s && cp -a main $s/00-base && cp -a main $s/01-a && echo a > $s/01-a/a.txt; done",
+			"cp -a gap/01-a gap/02-b && echo b > gap/02-b/b.txt",
+			"cp -a main unmerged/02-b && echo b > unmerged/02-b/b.txt",
+			file("gap/02-b.pr.md", "B\n"),
+			file("unmerged/01-a.pr.md", "A\n"),
+			file("unmerged/02-b.pr.md", "B\n"),
+			file("orphan/01-a.pr.md", "A\n"),
+			file("orphan/03-c.pr.md", "C\n"),
+		}, "\n")
+		respond(1,
+			write("tu_sh", "tools/sh/.caos-expr", "curry --base:hash="+caos("hash", "/cas/args/bash-tool")),
+			shell("tu_setup", setup, "main"))
+		respond(2,
 			publish("tu_dry", map[string]any{"root": "mystack", "repository": invalid, "trunk": "main", "dry-run": "true"}),
 			publish("tu_prefix", map[string]any{"root": "mystack", "repository": invalid, "trunk": "main", "dry-run": "true", "branch-prefix": "me/"}),
 			publish("tu_pub", map[string]any{"root": "mystack", "repository": invalid, "trunk": "main"}),

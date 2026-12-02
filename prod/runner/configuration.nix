@@ -90,7 +90,9 @@ let
         "CAOS_DOCKER_NETWORK=caos-net"
         "CAOS_RUNNER_SOCKET=/var/run/docker.sock"
         "CAOS_RUNNER_SLOTS=${toString cfg.slots}"
-      ];
+      ]
+      # Only when set, so a plain runner's image (and its hash) is unchanged.
+      ++ lib.optional (cfg.require != "") "CAOS_RUNNER_REQUIRE=${cfg.require}";
     };
   };
   imageRef = "${image.imageName}:${image.imageTag}";
@@ -140,7 +142,16 @@ in
     slots = lib.mkOption {
       type = lib.types.ints.positive;
       default = 8;
-      description = "Concurrent workers on this host (CAOS_RUNNER_SLOTS); caosd-prod's own pool is 8.";
+      description = "Concurrent workers on this host (CAOS_RUNNER_SLOTS).";
+    };
+    require = lib.mkOption {
+      type = lib.types.str;
+      default = "";
+      description = ''
+        Args a job must carry to run here (CAOS_RUNNER_REQUIRE). Empty is a plain
+        runner. `required-nix=true` makes this a nix runner, the only kind that
+        grants persistent volumes (prod/nix).
+      '';
     };
   };
 

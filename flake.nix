@@ -1518,7 +1518,7 @@ sandbox = false''
                 -e CAOS_STACK_REDIS=yes \
                 -e CAOS_STACK_RUNNERD=yes \
                 -e CAOS_RUNNER_SLOTS="''${CAOS_RUNNER_SLOTS:-}" \
-                -e CAOS_STACK_CAOSD_SLOTS="''${CAOS_STACK_CAOSD_SLOTS:-}" \
+                -e CAOS_STACK_NIX_SLOTS="''${CAOS_STACK_NIX_SLOTS:-}" \
                 -e CAOS_STACK_SEEDER=yes \
                 -e CAOS_STACK_IROH="$IROH" \
                 -e CAOS_STACK_IROH_ADVERTISE="$IROH_ADVERTISE" \
@@ -1956,6 +1956,23 @@ sandbox = false''
             networking.hostName = "runner-prod";
             caos.runner.runnerd = self.packages.x86_64-linux.runnerd;
             caos.runner.irohVhost = self.packages.x86_64-linux.iroh-vhost;
+          }
+        ];
+      };
+
+      # The nix runner: a runner-prod with `required-nix=true` and a persistent
+      # data volume (prod/nix). One machine, not a fleet: its nix store is the
+      # point.
+      nixosConfigurations.nix-prod = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          "${nixpkgs}/nixos/modules/virtualisation/amazon-image.nix"
+          ./prod/nix/configuration.nix
+          {
+            networking.hostName = "nix-prod";
+            caos.runner.runnerd = self.packages.x86_64-linux.runnerd;
+            caos.runner.irohVhost = self.packages.x86_64-linux.iroh-vhost;
+            caos.runner.slots = 6;
           }
         ];
       };

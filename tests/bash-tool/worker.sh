@@ -1,7 +1,7 @@
 #!/bin/bash
 # tests/bash-tool — a WORKER test: no client, no repo.
 #
-# Exercises the bounded bash tool (std/bash-tool, design/agent-harness.md): a
+# Exercises the bounded bash tool (std/bash-tool, design/archive/agent-harness.md): a
 # command over a source tree with only the *declared* paths materialized.
 # Asserts: a targeted read touches only its declared path and the result tree
 # round-trips the source tree identically; an undeclared touch fails with EACCES

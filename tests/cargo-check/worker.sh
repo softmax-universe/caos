@@ -1,7 +1,7 @@
 #!/bin/bash
 # tests/cargo-check — a WORKER test: no client, no repo.
 #
-# Exercises the cargo worker (worker-cargo, design/cargo-workers.md): a
+# Exercises the cargo worker (worker-cargo, design/archive/cargo-workers.md): a
 # whole-workspace `cargo check/test` over a source tree, `--offline` atop the
 # image's baked toolchain + deps. Asserts: a passing `test` run reports its
 # result as a value ({exit, stdout, stderr}); a compile error is likewise a

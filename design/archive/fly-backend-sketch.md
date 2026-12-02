@@ -1,5 +1,7 @@
 # Fly backend — implementation sketch
 
+> **Archived.** Kept for history; see [README.md](README.md) for what superseded it.
+
 **Status:** design sketch, not a compiling patch. Function signatures track the
 real code (`crates/caos/src/bin/caos.rs`, `crates/server/src/compute.rs`,
 `crates/worker-common/src/lib.rs`) so it drops in, but HTTP plumbing and the fly

@@ -1,5 +1,7 @@
 # Cargo workers: building and testing caos in caos — design note
 
+> **Archived.** Kept for history; see [README.md](README.md) for what superseded it.
+
 **Status:** proposed. Builds on map-then (`map-then.md`), the runner pool
 (`runner-pool-and-cloud-builds.md`), and the agent harness
 (`agent-harness.md`), which reserved the slot this fills: *"build/test: the

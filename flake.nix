@@ -342,7 +342,7 @@
         worker-rustc = workspaceBins;
         worker-runner = workspaceBins;
         worker-cargo = workspaceBins;
-        # The agent-harness workers (design/agent-harness.md). They have no
+        # The agent-harness workers (design/archive/agent-harness.md). They have no
         # image of their own: each runs as curry(runner, bin=<static binary>)
         # in the shared runner pool, so only the binaries are exposed.
         worker-deep-deps = workspaceBins;
@@ -424,7 +424,7 @@
           };
         };
 
-        # The cargo toolchain + workspace-deps bake (design/cargo-workers.md,
+        # The cargo toolchain + workspace-deps bake (design/archive/cargo-workers.md,
         # phases 0–1): ONE definition in std/cargo/bake.nix, called with THIS
         # flake's `src` and toolchain. That is what makes `cargoBake.deps` and
         # `cargoArtifacts` the same derivation instead of two compiles of the

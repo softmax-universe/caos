@@ -9,15 +9,17 @@ A WorkRequest is:
 
 A WorkResult is a git object, containing whatever the worker chose to return
 
-WorkRequest contains ArgTree, stack, etc #todo
-- The ArgTree is the cache key
+The ArgTree is the cache key: two requests with the same ArgTree are the same
+work, and the second is answered from the first's result.
 
 We generally talk about ArgTrees, not images. An image is just one arg (see
 below), so one simple ArgTree is one that only contains an image; richer
 ArgTrees carry other args alongside it. Passing around ArgTrees rather than
 images is what makes currying (below) a uniform operation.
 
-Also note in calling that rebinding existing args is an error #todo
+Currying an arg the ArgTree already binds is an error (see "Currying"; `--unbind`
+releases a binding deliberately). Args passed at call time are different: they
+override the image's curried bindings at run.
 
 ## Submitting work
 
@@ -48,7 +50,8 @@ image = git tree with the following structure:
 - base: an image ref
 - overlay (optional): a git tree that will sit on top of the base
     - non-standard ownership or perms can be represented with a sidecar foo.caosmeta file for a given file foo
-- env: #todo
+- env: not part of the format. A worker's environment comes from its base
+  image; anything a caller varies is passed as an arg
 
 ## Currying
 
@@ -62,10 +65,16 @@ When caos gets a WorkRequest, it builds the image specified by the ArgTree. When
 - /bin/caos: the binary used by the worker to communicate with caos
 - a worker user, distinct from root, so that caos can prevent the worker from tampering with content-addressable files
 
-Add more about the contract with the worker #todo
-- get/put, unreadable files, +x preservation
-- /cas/out
-- run-then, map-then
+The rest of the contract with the worker is specified where it is used:
+
+- args arrive under `/cas/args/<name>`, as placeholders a worker fills with
+  `caos get`; the exec bit and symlinks are preserved ("CaosTools",
+  "Receiving args")
+- the result is whatever the worker writes to `/cas/out` ("Returning a result")
+- a worker cannot block on another run; it continues with `run-then` /
+  `map-then` (design/map-then.md)
+- the tool-facing contract (help, `@root`, `{stdout, failed?}`) is
+  design/tool-contract.md
 
 ## Resident workers
 
@@ -118,7 +127,6 @@ Caos is fast because:
 - It takes pains to narrow trees before using them as keys, to avoid cache misses
     - For example, std/caos-build narrows the tree to just what the flake needs to build the stackbuilder image. Then it passes just the source files when running the stack-builder to build a stack
     - Compare with calculating custom keys based on a subset of the data: this causes stale values when it goes wrong
-    - Compare with
 - It calculates keys quickly:
     - Calculating nix paths on a cold worker took 10+ seconds. We no longer do that
     - We make git's hash code fast -- even in debug builds (the default at the moment), we are careful to keep our dependencies optimized so that hashing is fast
@@ -299,9 +307,11 @@ An object parameter is still a STRING to the model — it NAMES one:
   against the session tree, not the source tree the tool runs in; that is
   the vocabulary the model has, and the only one that can name a tree OTHER
   than the one the tool is running over
-- `{commit}` takes a hash, and only a hash. A path cannot name a commit because
-  `caos resolve` traverses a gitlink to the tree inside it, so a path is
-  refused with that explanation rather than quietly yielding a tree
+- `{commit}` takes a hash, or the session-relative path of a source tree (a
+  code reference such as `sources/repo/00-base`), which names the commit that
+  was imported. Any other path is refused: `caos resolve` traverses a gitlink
+  to the tree inside it, so a path to anything but the code reference itself
+  names a tree, not a commit
 - `:@@=` is never offered to an agent. The server resolves locators, so it
   could be — what it cannot be is SAFE: a locator says fetch this URL, and an
   argument is the one part of a call the model writes freely
@@ -464,8 +474,8 @@ on any of it, and each is written down because the reason is easy to lose.
 
 # Secrets
 
-**Status:** built. The tui (rust/crates/caos-cli/TUI.md) predates it and is
-probably broken.
+**Status:** built. The tui (rust/crates/caos-cli/TUI.md) predates it and has
+not been brought up on it.
 
 ## Problem
 
@@ -960,10 +970,10 @@ file tools can edit it; compute tools receive it with the rest of the
 source tree. Session protocol files live in a separate tree, so no
 step metadata needs to be injected or preserved in the source tree.
 
-Publication rejects any `.caos` content in the final source tree, including
-an empty `.caos/conflicts` or empty `.caos` directory. The check
-distinguishes unresolved conflicts from completed cleanup and does not rewrite
-the published commit. Earlier commits retain their conflict scaffolding.
+Saving an edited source tree removes an emptied `.caos/conflicts` ledger and
+prunes `.caos` if that leaves it empty, so completed cleanup leaves nothing
+behind; earlier commits retain their conflict scaffolding. Publication does
+not check for the ledger (see "Guards and workflow" below).
 
 Both `.caos/conflicts` and the inline markers sit in the diff the whole time,
 so a mid-merge head is fully reviewable.

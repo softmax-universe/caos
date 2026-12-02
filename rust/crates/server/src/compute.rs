@@ -1602,13 +1602,13 @@ impl caos_eval::EvalHost for ServerEvalHost<'_> {
 /// have been. Without it a failed sub-run fails the whole
 /// request, which is the right default for a pipeline — but wrong for a driver
 /// that must survive its callee, the agent loop being the case that forced it
-/// (`design/agent-harness.md`, "Tool failures are values"). A caught `map`
+/// (`design/archive/agent-harness.md`, "Tool failures are values"). A caught `map`
 /// would have to say WHICH child failed and what the surviving siblings'
 /// results mean, so catch remains single-valued (`run`, `request` or `eval`).
 ///
 /// The bool in the return says a catch fired. It rides out to [`run_dispatch`]
 /// so the enclosing request is NOT memoized: sub-run failures are uncached by
-/// design (`design/cargo-workers.md`), and folding one into a cached parent
+/// design (`design/archive/cargo-workers.md`), and folding one into a cached parent
 /// result would launder it into a permanent answer — a retry would replay the
 /// failure without re-running anything. `then`'s own request still caches
 /// normally; the error blob is in its ArgTree, so same error in, same out.

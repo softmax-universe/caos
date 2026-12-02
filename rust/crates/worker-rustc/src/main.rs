@@ -1,5 +1,5 @@
 //! caos-worker-rustc: build a caos worker from Rust source — as pure
-//! orchestration over the cargo worker (design/cargo-workers.md, "rustc
+//! orchestration over the cargo worker (design/archive/cargo-workers.md, "rustc
 //! re-layered on cargo"). No toolchain lives here: given `--src` (a single
 //! .rs file, OR a whole project directory with its own `Cargo.toml`) it lays
 //! out a cargo project as CAS links — the source as `src/main.rs` (or the

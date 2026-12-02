@@ -4,12 +4,14 @@ Anthropic's Claude Code, wired to caos — in both directions, sharing one confi
 
 - **caos AS Claude Code's tools**: the `caos mcp serve` MCP server (see
   [`../mcp`](../mcp)), declared in `shared/mcp.json`. It offers five fixed tools (`run`,
-  `help`, `start`, `result`, `eval-path`) beside Claude Code's own, which stay: caos is a
-  separate git workspace the model reaches through them, not a replacement for its files.
+  `help`, `start`, `result`, `eval-path`). caos is the model's workspace:
+  `shared/settings.json` denies Claude Code's own file and shell tools (`Bash`,
+  `Read`, `Edit`, `Write`, `Glob`, `Grep`, `NotebookEdit`, `Monitor`,
+  `EnterWorktree`, `ExitWorktree`) and allows `mcp__caos`.
 - **caos DRIVING Claude Code**: cloud sessions caos provisions and steers.
 
 ```
-shared/   the deny list (GitHub tools caos covers), hooks, and server declaration both paths consume
+shared/   the deny list (built-in file/shell tools, GitHub tools caos covers), hooks, and server declaration both paths consume
 cli/      launch Claude Code locally against caos (run)
 drive/    start and inspect cloud sessions, from a terminal or as a caos worker
             drive.go          the program; .caos-expr + DEPS make it an entry
@@ -19,7 +21,7 @@ cloud/    configure a claude.ai/code cloud environment
             session.go        the SessionStart hook: is the install the one a fresh setup would make?
 ```
 
-The deny list bans the GitHub MCP server's tools (`mcp__github__*`) that
+Beside the built-ins, the deny list bans the GitHub MCP server's tools (`mcp__github__*`) that
 caos covers with `caos-std/import-source`, `caos-std/stack-publish`, `caos-std/publish-source` and `caos-std/github` (see
 [`std/GIT.md`](../../std/GIT.md)). Six stay available, because `caos-std/github`
 cannot do what they do or is not shown to: `get_job_logs` (GitHub serves CI logs

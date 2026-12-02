@@ -1,7 +1,7 @@
 #!/bin/bash
 # tests/cargo-crates — a WORKER test: no client, no repo.
 #
-# Per-crate decomposition (mode=all, design/cargo-workers.md) over a two-crate
+# Per-crate decomposition (mode=all, design/archive/cargo-workers.md) over a two-crate
 # workspace where b depends on a. Asserts: a clean check and a clean test; a
 # broken dependency propagating to its dependent AS A VALUE, with both crates'
 # sections and the real diagnostics; an edit confined to the dependent; and an

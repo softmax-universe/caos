@@ -2,7 +2,7 @@
 
 **Status:** SHIPPED. Closes the second-pipeline open item in
 `flake-images.md` and supersedes the nested-stack half of
-`cargo-workers.md` (phases 3–4 stay as history). Depends on
+`archive/cargo-workers.md` (phases 3–4 stay as history). Depends on
 `flake-deps-image.md`. Read the image/worker/flake contract in
 `flake-images.md` first.
 
@@ -56,7 +56,7 @@ distinction is exactly the distinction between the two stacks:
 - the **tested** `caos` / `caos-cli` at `/caos/bin`. The interpreter never
   puts these on its own `PATH`. It sets them at the call site and nowhere
   else, with `CAOS_STD` and `CAOS_SALT` scrubbed (the outer run's values must
-  not reach the inner client — `cargo-workers.md`, phase 3).
+  not reach the inner client — `archive/cargo-workers.md`, phase 3).
 
 **Keeping them straight is two independent choices, and both matter.** *Which
 binary* decides whose semantics and protocol you speak: the outer server and
@@ -164,7 +164,7 @@ test still publishes its own std, built by its own stack.
 ## The socket grant is per-image (DONE)
 
 The inner runnerd delegates to the outer engine through a bind-mounted socket,
-as `cargo-workers.md` phase 4 established — nested podman remains the wrong
+as `archive/cargo-workers.md` phase 4 established — nested podman remains the wrong
 trade. What changes is who gets the socket. Today `CAOS_RUNNER_SOCKET` grants
 it to **every** worker in the pool, which the compose file flags as coarse.
 Now there is exactly one image that hosts a stack, so the grant is a property

@@ -25,6 +25,7 @@ functions, cached by redis
     - Put this into `$CAOS_SECRETS_DIR/github-token`, using your real github token as the value:
       ```
       value=<token>
+      reader:@@=git+https://github.com/softmax-universe/caos?ref=refs/heads/main&dir=std/llm-step
       reader:@@=git+https://github.com/softmax-universe/caos?ref=refs/heads/main&dir=std/github
       ```
       The first reader lets `llm-step` fetch a session's content from a private
@@ -37,7 +38,7 @@ functions, cached by redis
     - Set the reader to `reader:@@=git+https://github.com/softmax-universe/caos-softmax?ref=refs/heads/main&dir=tools/gota`
   - `nix run github:softmax-universe/caos#caos-cli -- secrets-push --dir=. --server=$CAOS_SERVER`. This prints your `SECRET_READERS_KEY`
 - For Claude Code:
-  - Go go https://claude.ai/code. Click New
+  - Go to https://claude.ai/code. Click New
   - At the bottom, click Default > Cloud > Add Cloud env... and fill in the form:
     - Name: Caos
     - Network: Full
@@ -111,8 +112,8 @@ Caos runs well-defined binaries with well-defined inputs and well-defined enviro
 | `worker-common` | — | Shared library for the Rust workers. |
 | `worker-runner` | — (`std/runner`'s `/worker`) | The in-image runner trampoline: receives a compiled worker binary as its `worker1` arg and execs it, so every compiled worker rides one shared image as `curry(std/runner, worker1=<binary>)`. |
 | `worker-rustc` | — (run as `curry(runner, worker1)`) | Builds a worker from Rust source. See [workers](#workers). |
-| `worker-bash-tool`, `worker-llm-call`, `worker-llm-step`, `worker-rgrep` | — (run as `curry(runner, worker1)`) | The agent harness: bounded bash, stateless LLM calls, durable LLM turns, and recursive grep. See `design/chat.md` for the current chat protocol and `design/agent-harness.md` for its historical rationale. |
-| `worker-cargo` | — (`std/cargo`'s `/worker`) | Whole-workspace `cargo check/build/test` as `std/cargo` (pinned toolchain + pre-compiled deps + this binary as `/worker`; its image is host-built and streamed like the runner, `caos-worker-cargo-docker` — see `std/cargo/` and `design/cargo-workers.md`) — the agent's `caos-build`/`caos-test` tools. |
+| `worker-bash-tool`, `worker-llm-call`, `worker-llm-step`, `worker-rgrep` | — (run as `curry(runner, worker1)`) | The agent harness: bounded bash, stateless LLM calls, durable LLM turns, and recursive grep. See `design/chat.md` for the current chat protocol and `design/archive/agent-harness.md` for its historical rationale. |
+| `worker-cargo` | — (`std/cargo`'s `/worker`) | Whole-workspace `cargo check/build/test` as `std/cargo` (pinned toolchain + pre-compiled deps + this binary as `/worker`; its image is host-built and streamed like the runner, `caos-worker-cargo-docker` — see `std/cargo/` and `design/archive/cargo-workers.md`) — the agent's `caos-build`/`caos-test` tools. |
 | `llm-stub` | — | Scripted `POST /v1/messages` stand-in for the LLM worker tests. |
 
 ## Prerequisites
@@ -1008,21 +1009,25 @@ tree under test, inside caos, by `std/cargo` and `std/rustc`; no host binary
 is handed in. (After a Rust edit: `nix build && caosd up`, then test. After
 editing anything under `std/`, the same — a std tree is part of the seed keys.)
 
-The test tool is `std/caos-test/` — a DIRECTORY whose `.caos-expr` names the
-image it runs on and carries its `help` (SPEC, "Tools"), with `worker.sh` as
-the suite worker, in six stages of one script: `suite` asks the server to
-evaluate `std/caos-build` (a worker may not block on an evaluation's runs),
-`suite-run` runs the ArgTree that yields — the same one `run-tool caos-build` and an
-agent's `caos-build` call form — `deepener` and `deepen` expand every test's `DEPS`
-into `DEEP-DEPS/` mounts, `fanout` runs one job per `tests/<name>/cli.sh`,
-and `summarize` assembles the report. A test is a directory `tests/<name>/`
-with a `cli.sh`, which runs inside a devbox worker, cwd'd into a client
-repo with the test tree at `./test` and `$CAOS_CLI` set, driving
-computations through `caos-cli` against a nested caos stack built from
-your edited tree. New tests are picked up automatically. Results — every
-test's verdict, full output, and the inner stack's logs — land as a git
-tree pinned on the server. `run-tool` materializes none of it: it prints the
-result hash, then reads just the report — two objects.
+The test tool is `std/caos-test/`, a ROUTER: it sends a `run-tests` message to
+the resident stack daemon for the tree under test (`dev/test-stack`), keyed by
+that tree's oid. The daemon brings a dev stack up from the tree once — the
+server, runners and client all compiled from your edited sources — and keeps it
+up between calls, so a second `caos-test` of the same tree skips the build and
+the bring-up. On that stack it runs `dev/run-tests`, which deepens the source
+tree (every test's `DEPS` become `DEEP-DEPS/` mounts), fans out one
+`dev/run-test` job per `tests/<name>`, and assembles the report.
+
+A test is an ENTRY, `tests/<name>/`, with a `.caos-expr`, a `DEPS` and a
+worker script (`worker.sh`, or `worker.go` for newer tests), evaluated like any
+std entry. A WORKER test runs on
+`std/bash` or `std/go`; a CLIENT test, one that drives `caos-cli`, names
+`--base:@=DEEP-DEPS/cli-test` and DEPs on `../../dev/cli-test`, which stages a
+client repo and sets `$CAOS_CLI` (AGENTS.md, "Tests"; tests/README.md). New
+tests are picked up automatically. Results — every test's verdict, full output,
+and the inner stack's logs — land as a git tree pinned on the server.
+`run-tool` materializes none of it: it prints the result hash, then reads just
+the report — two objects.
 
 The report is an index, not an archive: a line per test with its time and the
 hash of its record, then the last 20 lines of each failing test. Read a record
@@ -1049,8 +1054,12 @@ To get the whole tree on disk instead, `caos-cli get <hash> <path>`.
 - **Cleanup (dev)**: transient `refs/caos/req/*` are pruned after ten minutes.
   Durable `refs/caos/res/*` are hidden from upload-pack/fetch advertisements but
   remain visible to receive-pack negotiation; they still accumulate
-  (content-addressed, so they dedup). A deployment that does not need indefinite
-  result retention should define a policy and run `git gc`.
+  (content-addressed, so they dedup). **Do not run `git gc` (or `git prune`,
+  `git maintenance`) on a caos store**: most of what the server holds is
+  reachable from no ref (results, ArgTrees and sessions are named by hash, in
+  redis and in clients), so reachability-based collection deletes most of the
+  store. There is no safe retention policy yet; design/caos-store-and-gc.md
+  describes the problem and the planned collector.
 
 ### Remote Git imports
 

@@ -4,7 +4,7 @@
 # (dev/cli-test stages the repo, then runs this).
 #
 # The dogfood: `cargo check` of the caos workspace ITSELF, in a caos worker
-# (design/cargo-workers.md). This is what an agent's `build` tool runs on
+# (design/archive/cargo-workers.md). This is what an agent's `build` tool runs on
 # every edit, so it's the one that matters: the baked deps must be reused
 # (a check that recompiles 170 deps blows the whole point — and the time
 # budget below is the tripwire for that regression), and the workspace's own

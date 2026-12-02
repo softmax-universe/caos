@@ -1,5 +1,5 @@
 //! caos-worker-cargo: whole-workspace `cargo check` / `build` / `test` (see
-//! design/cargo-workers.md, phase 1). Input is a cargo workspace source tree
+//! design/archive/cargo-workers.md, phase 1). Input is a cargo workspace source tree
 //! (`--tree`, or run-then's `in`) plus `--cmd` (check | build | test,
 //! typically curried). The image bakes the pinned toolchain, the vendored
 //! crates.io sources for the caos workspace's Cargo.lock, and that lockfile's

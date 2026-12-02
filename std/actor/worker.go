@@ -4,8 +4,8 @@
 //
 // `Q = actor { state-ref, inner, request-id, message }` has two positions:
 //
-//   - start reads the branch head (`caos ref-get`, then a depth-1 `tree:0`
-//     fetch of that one commit), takes the `state/` subtree oid from the head,
+//   - start reads the branch head (`caos ref-get`), takes the `state/` subtree
+//     oid from the head with `caos resolve` (no git, no fetch),
 //     builds the inner request and tail-calls it with Q (plus the observed head
 //     and the input state) as the callback;
 //   - finish receives the inner's `{state, reply}`. An unchanged state returns
@@ -41,7 +41,6 @@ const (
 	stateEntry = "state"
 	noHead     = "none"
 	absent     = "absent"
-	gitDir     = "/tmp/actor-git"
 )
 
 // run runs a command and returns its trimmed stdout, failing with its stderr.
@@ -69,12 +68,6 @@ func readArg(name string) string {
 	return strings.TrimSpace(string(w.Check(os.ReadFile(path))))
 }
 
-func serverURL() string {
-	url := strings.TrimRight(os.Getenv("CAOS_SERVER_URL"), "/")
-	w.True(url != "", "CAOS_SERVER_URL not set")
-	return url
-}
-
 // refGet records the commit ref names at the CAS path and reports true, or
 // false if there is no such ref (`caos ref-get` exits 2 and writes nothing).
 // Any other failure ends the request.
@@ -99,27 +92,26 @@ func readRef(ref, at string) string {
 	return ""
 }
 
-// stateOf is the `state/` subtree oid of head, reading only the commit and its
-// root tree: a depth-1 `tree:0` fetch into a throwaway partial-clone repository.
-// Start only reads, so cutting the history off is fine here.
+// stateOf is the `state/` subtree oid of head, or "" if head has none, recorded
+// at /cas/state. `caos resolve` walks commit -> root tree -> `state` on the
+// server's object API: two small object reads, and the subtree's oid recorded
+// without fetching any of it.
+//
+// It used to be a throwaway `git init` plus a depth-1 `tree:0` partial fetch:
+// a git process tree, a negotiation and a pack, on every actor message, to
+// learn one oid. Neither the commit's history nor the state's content is
+// needed here, so neither is fetched.
 func stateOf(head string) string {
-	w.Must(os.RemoveAll(gitDir))
-	run("git", "init", "-q", "--bare", gitDir)
-	git := func(args ...string) string { return run("git", append([]string{"-C", gitDir}, args...)...) }
-	git("config", "core.repositoryformatversion", "1")
-	git("config", "extensions.partialClone", "origin")
-	git("config", "remote.origin.url", serverURL())
-	git("config", "remote.origin.promisor", "true")
-	git("config", "remote.origin.partialclonefilter", "tree:0")
-	git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--depth=1", "--filter=tree:0", "origin", head)
-	for _, line := range strings.Split(git("ls-tree", head), "\n") {
-		// "040000 tree <oid>\t<name>"
-		meta, name, ok := strings.Cut(line, "\t")
-		if ok && name == stateEntry {
-			return strings.Fields(meta)[2]
-		}
+	cmd := exec.Command("caos", "resolve", head, stateEntry, "/cas/state")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	complaint := strings.TrimSpace(stderr.String())
+	if err != nil && strings.Contains(complaint, "no such path") {
+		return ""
 	}
-	return ""
+	w.True(err == nil, "caos resolve %s %s: %v: %s", head, stateEntry, err, complaint)
+	return caos("hash", "/cas/state")
 }
 
 // emptyState is the empty tree, as a CAS path (so it can be bound by path).
@@ -151,7 +143,6 @@ func start(stateRef string) {
 		stateOid = stateOf(head)
 	}
 	if stateOid != "" {
-		caos("get-hash", stateOid, "/cas/state")
 		statePath = "/cas/state"
 	} else {
 		statePath = emptyState()

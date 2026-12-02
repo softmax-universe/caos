@@ -87,24 +87,52 @@ fi
 # `printf | head -1` can SIGPIPE and trip `pipefail` (AGENTS.md).
 merged_tree=${merge_out%%$'\n'*}
 
-# Lift the merged tree out of the odb onto disk so caos can re-ingest it.
-# Re-hashing reproduces the same tree (git hashing is deterministic); on a
-# clean merge the caos tree IS merged_tree, on a conflict it is that plus
-# .caos/conflicts.
-work=/tmp/merge-work
-rm -rf "$work"; mkdir -p "$work"
-git -C "$repo" archive "$merged_tree" | tar -x -C "$work"
-
+# THE MERGED TREE NEVER TOUCHES THE DISK. It is already in this repository's
+# odb (merge-tree wrote it), so `caos put-git-tree` hands the server exactly the
+# objects the merge made -- the merged blobs and the trees on their paths --
+# and stops at the first one it already has. The old route, `git archive | tar`
+# and then `caos put`, wrote out every file of the source tree and hashed every
+# one again to rediscover a tree git had just named; for a large tree that was
+# almost all of a merge's time.
+#
+# On a conflict the caos tree is merged_tree plus `.caos/conflicts`, built here
+# with git as well: the ledger is a blob, spliced into `.caos` (keeping any
+# other entries a tree already had there), and `.caos` into the root. `-z`
+# throughout, so no path is ever quoted or split; `--missing`, because the
+# unchanged entries are the server's and this promisor clone never fetched them.
+mtree=$merged_tree
+conflicts=/tmp/merge-conflicts
 if [ "$code" = 1 ]; then
-  # The authoritative conflict set: everything after the tree oid, verbatim —
+  # The authoritative conflict set: everything after the tree oid, verbatim --
   # git's ls-files -u rows plus its informational-messages block. The agent
   # resolves a path by editing it and deleting its rows here (SPEC).
-  mkdir -p "$work/.caos"
-  printf '%s\n' "${merge_out#*$'\n'}" > "$work/.caos/conflicts"
+  printf '%s\n' "${merge_out#*$'\n'}" > "$conflicts"
+  ledger=$(git -C "$repo" hash-object -w "$conflicts")
+
+  # splice <tree|""> <name> <mode> <type> <oid> -- print the oid of <tree> with
+  # entry <name> replaced (or added). A bash loop, not `grep -v`: an empty
+  # filter result is a FAILURE under pipefail (AGENTS.md).
+  splice() {
+    local tree=$1 name=$2 mode=$3 type=$4 oid=$5 entry
+    {
+      if [ -n "$tree" ]; then
+        while IFS= read -r -d '' entry; do
+          if [ "${entry#*$'\t'}" != "$name" ]; then printf '%s\0' "$entry"; fi
+        done < <(git -C "$repo" ls-tree -z "$tree")
+      fi
+      printf '%s %s %s\t%s\0' "$mode" "$type" "$oid" "$name"
+    } | git -C "$repo" mktree -z --missing
+  }
+  dotcaos=""
+  if git -C "$repo" cat-file -e "$merged_tree:.caos" 2>/dev/null \
+     && [ "$(git -C "$repo" cat-file -t "$merged_tree:.caos")" = tree ]; then
+    dotcaos=$(git -C "$repo" rev-parse "$merged_tree:.caos")
+  fi
+  dotcaos=$(splice "$dotcaos" conflicts 100644 blob "$ledger")
+  mtree=$(splice "$merged_tree" .caos 040000 tree "$dotcaos")
 fi
 
-caos put "$work" /cas/merged
-mtree=$(caos hash /cas/merged)
+caos put-git-tree "$repo/.git" "$mtree" /cas/merged
 
 # Mint M = (merged tree, parents [ours, theirs]). Inheriting ours' timestamp
 # keeps a merge of the same two commits a pure value while giving session
@@ -144,7 +172,7 @@ automatically. Run relevant checks.
 
 .caos/conflicts:
 CONFLICTS
-  cat "$work/.caos/conflicts" >> "$res/stdout"
+  cat "$conflicts" >> "$res/stdout"
   # A conflict is NOT a failed call: the proposal is wanted and the model is
   # being asked to finish it, so no `failed` entry.
 else

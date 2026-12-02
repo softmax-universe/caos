@@ -2443,6 +2443,94 @@ pub fn put_commit(t: &dyn Transport, src: &str, dst: &str) -> Result<(), String>
     Ok(())
 }
 
+/// `put-git-tree <git-dir> <tree-oid> <cas-path>` — record a tree that already
+/// exists in a LOCAL git repository at `<cas-path>`, sending the server only
+/// the objects it lacks, read straight out of that repository's odb.
+///
+/// This is `put` without the filesystem: a git-bearing worker (std/merge)
+/// computes a tree with git, and the old way to hand it back was `git archive |
+/// tar -x` and then `caos put`, which wrote every file of the source tree to
+/// disk and hashed every one of them again to discover what git already knew.
+/// Here the walk stops at the first object the server has — by git's closure
+/// invariant it has everything below — so the cost is the objects the worker
+/// actually made (a merge's changed blobs and the trees on their paths).
+///
+/// Every object sent is read from the local odb, children before parents (the
+/// server checks a tree's closure on `POST /object/`), and each new blob passes
+/// the same secret-leak scan as `put`. An object neither the server nor the
+/// repository has is an error naming it.
+pub fn put_git_tree(t: &dyn Transport, git_dir: &str, tree: &str, dst: &str) -> Result<(), String> {
+    let cas = cas_dir();
+    let target = validate_target(&cas, dst)?;
+    probe_xattr(&cas)?;
+    let oid = parse_oid(tree)?;
+    let repo = gix::open(git_dir).map_err(|e| format!("opening git repository {git_dir}: {e}"))?;
+    let read = |id: &gix::ObjectId| -> Result<Option<(String, Vec<u8>)>, String> {
+        match repo.try_find_object(*id) {
+            Ok(Some(object)) => Ok(Some((object.kind.to_string(), object.data.clone()))),
+            Ok(None) => Ok(None),
+            Err(e) => Err(format!("reading {id} from {git_dir}: {e}")),
+        }
+    };
+    send_git_tree(t, &read, oid)?;
+    write_placeholder(&target, "tree", &oid.to_string())
+}
+
+/// A local object reader: `(kind, content)`, or `None` if it is not there.
+type LocalObjects<'a> = dyn Fn(&gix::ObjectId) -> Result<Option<(String, Vec<u8>)>, String> + 'a;
+
+/// The walk behind [`put_git_tree`]: ensure the server has tree `root` and its
+/// whole closure, posting from `read` only what it lacks.
+fn send_git_tree(
+    t: &dyn Transport,
+    read: &LocalObjects,
+    root: gix::ObjectId,
+) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    match read(&root)? {
+        Some((kind, _)) if kind != "tree" => Err(format!("{root} is a {kind}, not a tree")),
+        Some(_) => send_git_object(t, read, root, &mut seen),
+        None if t.has_object(&root.to_string())? => Ok(()),
+        None => Err(format!(
+            "tree {root} is in neither the repository nor the store"
+        )),
+    }
+}
+
+fn send_git_object(
+    t: &dyn Transport,
+    read: &LocalObjects,
+    oid: gix::ObjectId,
+    seen: &mut std::collections::HashSet<gix::ObjectId>,
+) -> Result<(), String> {
+    if !seen.insert(oid) || t.has_object(&oid.to_string())? {
+        return Ok(());
+    }
+    let (kind, content) = read(&oid)?
+        .ok_or_else(|| format!("object {oid} is in neither the repository nor the store"))?;
+    match kind.as_str() {
+        "tree" => {
+            let tree = gix::objs::TreeRef::from_bytes(&content, gix::hash::Kind::Sha1)
+                .map_err(|e| format!("malformed tree {oid}: {e}"))?;
+            for entry in &tree.entries {
+                // A gitlink names a commit in another repository: not part of
+                // this tree's closure, and never stored for it.
+                if entry.mode.is_commit() {
+                    continue;
+                }
+                send_git_object(t, read, entry.oid.to_owned(), seen)?;
+            }
+        }
+        "blob" => refuse_if_leaks(&content, &format!("blob {oid}"))?,
+        other => return Err(format!("{oid} is a {other} inside a tree")),
+    }
+    let stored = t.put_object(&kind, &content)?;
+    if stored != oid {
+        return Err(format!("stored object hashes to {stored}, not {oid}"));
+    }
+    Ok(())
+}
+
 /// `hash <path>` — print the git hash recorded on a CAS path. The setuid route
 /// to a path's identity: a worker minting a commit needs its parent's *hash*
 /// (for the `parent` line), and an unfetched placeholder's xattr is unreadable
@@ -6087,5 +6175,212 @@ mod line_result_tests {
             })
         );
         assert!(parse_line_result("sleeping").is_err());
+    }
+}
+
+#[cfg(test)]
+mod put_git_tree_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    /// A store that enforces what `POST /object/` does: a tree is refused
+    /// unless every non-gitlink entry is already stored.
+    #[derive(Default)]
+    struct Store {
+        objects: RefCell<HashMap<String, (String, Vec<u8>)>>,
+        posted: RefCell<Vec<String>>,
+    }
+    impl Transport for Store {
+        fn put_object(&self, kind: &str, bytes: &[u8]) -> Result<gix::ObjectId, String> {
+            if kind == "tree" {
+                let tree = gix::objs::TreeRef::from_bytes(bytes, gix::hash::Kind::Sha1).unwrap();
+                for e in &tree.entries {
+                    let stored = self.objects.borrow().contains_key(&e.oid.to_string());
+                    if !e.mode.is_commit() && !stored {
+                        return Err(format!("closure: {} missing", e.oid));
+                    }
+                }
+            }
+            let oid = hash_bytes(kind, bytes)?;
+            self.objects
+                .borrow_mut()
+                .insert(oid.to_string(), (kind.into(), bytes.to_vec()));
+            self.posted.borrow_mut().push(oid.to_string());
+            Ok(oid)
+        }
+        fn get_object(&self, oid: &str) -> Result<(String, Vec<u8>), String> {
+            self.objects
+                .borrow()
+                .get(oid)
+                .cloned()
+                .ok_or_else(|| format!("missing {oid}"))
+        }
+        fn has_object(&self, oid: &str) -> Result<bool, String> {
+            Ok(self.objects.borrow().contains_key(oid))
+        }
+        fn server_url(&self) -> Result<String, String> {
+            Err("no server".into())
+        }
+    }
+
+    /// A local odb: objects by oid.
+    #[derive(Default)]
+    struct Odb(RefCell<HashMap<gix::ObjectId, (String, Vec<u8>)>>);
+    impl Odb {
+        fn add(&self, kind: &str, bytes: &[u8]) -> gix::ObjectId {
+            let oid = hash_bytes(kind, bytes).unwrap();
+            self.0
+                .borrow_mut()
+                .insert(oid, (kind.into(), bytes.to_vec()));
+            oid
+        }
+        fn tree(&self, entries: &[(&str, &str, gix::ObjectId)]) -> gix::ObjectId {
+            let mut entries: Vec<_> = entries
+                .iter()
+                .map(|(name, kind, oid)| gix::objs::tree::Entry {
+                    mode: eval::mode_of_kind(kind),
+                    filename: name.as_bytes().into(),
+                    oid: *oid,
+                })
+                .collect();
+            entries.sort();
+            let mut buf = Vec::new();
+            gix::objs::Tree { entries }.write_to(&mut buf).unwrap();
+            self.add("tree", &buf)
+        }
+        fn read(&self, id: &gix::ObjectId) -> Result<Option<(String, Vec<u8>)>, String> {
+            Ok(self.0.borrow().get(id).cloned())
+        }
+    }
+
+    fn copy(odb: &Odb, store: &Store, oid: gix::ObjectId) {
+        let (kind, bytes) = odb.0.borrow()[&oid].clone();
+        store
+            .objects
+            .borrow_mut()
+            .insert(oid.to_string(), (kind, bytes));
+    }
+
+    /// A merge's shape: an unchanged subtree the server already has, and a
+    /// changed file whose blob and path trees exist only locally. Only those
+    /// are sent, children first, and the unchanged subtree is never read.
+    #[test]
+    fn sends_only_what_the_store_lacks_children_first() {
+        let odb = Odb::default();
+        let store = Store::default();
+        let kept = odb.add("blob", b"unchanged\n");
+        let lib = odb.tree(&[("kept.rs", "blob", kept)]);
+        copy(&odb, &store, kept);
+        copy(&odb, &store, lib);
+        // A promisor clone has never fetched the unchanged subtree, and the
+        // walk must not need it.
+        odb.0.borrow_mut().remove(&lib);
+        let merged = odb.add("blob", b"merged\n");
+        let src = odb.tree(&[("main.rs", "blob", merged)]);
+        let root = odb.tree(&[("lib", "tree", lib), ("src", "tree", src)]);
+
+        send_git_tree(&store, &|id| odb.read(id), root).unwrap();
+
+        let posted = store.posted.borrow().clone();
+        assert_eq!(
+            posted,
+            vec![merged.to_string(), src.to_string(), root.to_string()]
+        );
+        // Re-sending is free: the root is stored, so nothing is posted.
+        send_git_tree(&store, &|id| odb.read(id), root).unwrap();
+        assert_eq!(store.posted.borrow().len(), 3);
+    }
+
+    #[test]
+    fn an_object_nobody_has_is_named() {
+        let odb = Odb::default();
+        let store = Store::default();
+        let ghost = hash_bytes("blob", b"never stored").unwrap();
+        let root = odb.tree(&[("ghost", "blob", ghost)]);
+        let err = send_git_tree(&store, &|id| odb.read(id), root).unwrap_err();
+        assert!(err.contains(&ghost.to_string()), "{err}");
+        assert!(store.posted.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_root_must_be_a_tree() {
+        let odb = Odb::default();
+        let store = Store::default();
+        let blob = odb.add("blob", b"x");
+        let err = send_git_tree(&store, &|id| odb.read(id), blob).unwrap_err();
+        assert!(err.contains("not a tree"), "{err}");
+    }
+
+    /// std/actor reads its state oid with `caos resolve <head> state`, and
+    /// tells "this head has no state/" from a broken read by the message: a
+    /// missing entry under a COMMIT must say "no such path", before anything
+    /// is written to the CAS.
+    #[test]
+    fn resolve_through_a_commit_names_a_missing_entry() {
+        let store = Store::default();
+        let blob = store.put_object("blob", b"x").unwrap();
+        let mut buf = Vec::new();
+        gix::objs::Tree {
+            entries: vec![gix::objs::tree::Entry {
+                mode: eval::mode_of_kind("blob"),
+                filename: "other".into(),
+                oid: blob,
+            }],
+        }
+        .write_to(&mut buf)
+        .unwrap();
+        let tree = store.put_object("tree", &buf).unwrap();
+        let commit =
+            format!("tree {tree}\nauthor a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\n\nm\n");
+        let commit = store.put_object("commit", commit.as_bytes()).unwrap();
+        let err = gitlinks::resolve(&store, &commit.to_string(), "state", "/nonexistent/cas/x")
+            .unwrap_err();
+        assert!(err.contains("no such path"), "{err}");
+    }
+
+    /// The real reader over a real repository: what `put-git-tree` opens.
+    #[test]
+    fn reads_a_real_repository() {
+        let dir = std::env::temp_dir().join(format!("caos-pgt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        run(&["init", "-q"]);
+        // std/merge's repository is a promisor (partial) clone; gix must open
+        // one, extensions and all.
+        run(&["config", "core.repositoryformatversion", "1"]);
+        run(&["config", "extensions.partialClone", "origin"]);
+        run(&["config", "remote.origin.url", "http://127.0.0.1:1"]);
+        run(&["config", "remote.origin.promisor", "true"]);
+        run(&["config", "remote.origin.partialclonefilter", "tree:0"]);
+        std::fs::write(dir.join("f"), "hello\n").unwrap();
+        run(&["add", "f"]);
+        let tree = run(&["write-tree"]);
+        let repo = gix::open(dir.join(".git")).unwrap();
+        let read = |id: &gix::ObjectId| -> Result<Option<(String, Vec<u8>)>, String> {
+            Ok(repo
+                .try_find_object(*id)
+                .unwrap()
+                .map(|o| (o.kind.to_string(), o.data.clone())))
+        };
+        let store = Store::default();
+        send_git_tree(&store, &read, parse_oid(&tree).unwrap()).unwrap();
+        assert_eq!(store.posted.borrow().len(), 2);
+        assert!(store.has_object(&tree).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -882,19 +882,48 @@ mod tests {
         let args = super::entrypoint_args("img");
         assert_eq!(args.last().map(String::as_str), Some("--job-stdin"));
         assert!(!args.iter().any(|a| a.starts_with("--job=")));
+        let dir = std::env::temp_dir().join(format!("runnerd-stdin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sink = dir.join("got");
         let payload = br#"{"secrets":{"api":"hunter2"},"token":"s1.ab"}"#;
-        let mut cat = std::process::Command::new("cat");
-        cat.arg("-");
-        let out = super::run_with_stdin(cat, payload).unwrap();
-        assert!(out.status.success());
-        assert_eq!(out.stdout, payload);
+        let out = super::run_with_stdin(stdin_child("copy", &sink), payload).unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(std::fs::read(&sink).unwrap(), payload);
         // A payload larger than a pipe buffer, to a child that reads it all.
         let big = vec![b'x'; 1 << 20];
-        let out = super::run_with_stdin(std::process::Command::new("cat"), &big).unwrap();
-        assert_eq!(out.stdout.len(), big.len());
+        let out = super::run_with_stdin(stdin_child("copy", &sink), &big).unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(std::fs::read(&sink).unwrap().len(), big.len());
         // A child that never reads does not hang us.
-        let out = super::run_with_stdin(std::process::Command::new("true"), &big).unwrap();
-        assert!(out.status.success());
+        let out = super::run_with_stdin(stdin_child("ignore", &sink), &big).unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The child for `the_job_rides_stdin_not_argv`: this test binary re-run as
+    /// `stdin_child_entry`. Not `cat`/`true`: the cargo worker image that runs
+    /// the unit tests carries no coreutils (std/cargo/bake.nix's PATH).
+    fn stdin_child(mode: &str, sink: &std::path::Path) -> std::process::Command {
+        let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        c.args(["tests::stdin_child_entry", "--exact", "--test-threads=1"])
+            .env("RUNNERD_TEST_STDIN_CHILD", mode)
+            .env("RUNNERD_TEST_STDIN_SINK", sink);
+        c
+    }
+
+    /// A no-op test unless spawned by `stdin_child`, in which case it copies
+    /// stdin to the sink (`copy`) or exits without reading it (`ignore`).
+    #[test]
+    fn stdin_child_entry() {
+        let Ok(mode) = std::env::var("RUNNERD_TEST_STDIN_CHILD") else {
+            return;
+        };
+        if mode == "copy" {
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf).unwrap();
+            std::fs::write(std::env::var("RUNNERD_TEST_STDIN_SINK").unwrap(), buf).unwrap();
+        }
+        std::process::exit(0);
     }
 
     #[test]

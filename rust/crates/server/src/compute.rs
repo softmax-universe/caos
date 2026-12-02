@@ -241,12 +241,12 @@ fn evaluate(
     secrets: &crate::secrets::Context,
     parent: Option<&str>,
 ) -> Result<String, HttpError> {
-    // Content-addressed by storing it, so the redis key is fixed-length.
+    // Content-addressed (hashed, not stored), so the redis key is fixed-length.
     let identity = match secrets.walk_key() {
         None => format!("eval\u{0}{root}\u{0}{path}"),
         Some(scope) => format!("eval\u{0}{root}\u{0}{path}\u{0}{scope}"),
     };
-    let id = store_git_blob(config, identity.as_bytes()).map_err(|e| HttpError::new(500, e))?;
+    let id = blob_oid(identity.as_bytes())?;
     let key = result_key(config, &id.to_string());
     if let Ok(Some(result)) = cache_get(&config.redis_addr, &key) {
         return Ok(result);
@@ -2541,17 +2541,62 @@ fn resolve_image(config: &Config, image: &str) -> Result<String, HttpError> {
 /// redis lock, no lease, nothing to expire. The waiters RE-READ the cache after
 /// acquiring, so the winner's result is what they all return.
 ///
-/// The map is never pruned. It holds one small entry per distinct image and
-/// layer this server has ever converted, which is bounded by the work it has
-/// done and is kilobytes at the scale that matters.
-fn key_lock(key: &str) -> std::sync::Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> = OnceLock::new();
-    let locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
-    std::sync::Arc::clone(
+/// The map holds an entry only while someone holds or waits on it: dropping
+/// the last [`KeyLock`] for a key removes the key's entry, so the map does not
+/// grow with every distinct image, layer and base the server ever converts.
+fn key_lock(key: &str) -> KeyLock {
+    let mut map = key_locks().lock().unwrap_or_else(|e| e.into_inner());
+    let lock = std::sync::Arc::clone(
         map.entry(key.to_string())
             .or_insert_with(|| std::sync::Arc::new(Mutex::new(()))),
-    )
+    );
+    KeyLock {
+        key: key.to_string(),
+        lock: Some(lock),
+    }
+}
+
+type KeyLocks = Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>;
+
+fn key_locks() -> &'static KeyLocks {
+    static LOCKS: OnceLock<KeyLocks> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A claim on one key's lock (see [`key_lock`]). Every clone of the inner `Arc`
+/// besides the map's own is a live `KeyLock`, and clones are only minted under
+/// the map's lock, so a strong count of 2 seen under that lock means this is
+/// the last holder or waiter and the entry can go.
+struct KeyLock {
+    key: String,
+    lock: Option<std::sync::Arc<Mutex<()>>>,
+}
+
+impl KeyLock {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock
+            .as_ref()
+            .expect("live key lock")
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for KeyLock {
+    fn drop(&mut self) {
+        let mut map = key_locks().lock().unwrap_or_else(|e| e.into_inner());
+        let lock = self.lock.take().expect("live key lock");
+        let ours = map
+            .get(&self.key)
+            .is_some_and(|entry| std::sync::Arc::ptr_eq(entry, &lock));
+        if ours && std::sync::Arc::strong_count(&lock) == 2 {
+            map.remove(&self.key);
+        }
+        // Decrement while still holding the map mutex. Otherwise two drops can
+        // both see three references before either Arc field is destroyed, and
+        // leave an entry with no live holders behind.
+        drop(lock);
+    }
 }
 
 /// Convert the git-docker image tree `git_hash` to a real image and push it to
@@ -2565,7 +2610,7 @@ fn convert_git_image(config: &Config, git_hash: &str) -> Result<String, String> 
         return Ok(image_ref(config, &manifest_digest));
     }
     let lock = key_lock(&image_key);
-    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _held = lock.lock();
     // RE-READ under the lock: while we waited, the winner finished and cached.
     if let Ok(Some(manifest_digest)) = cache_get(&config.redis_addr, &image_key) {
         eprintln!("image cache hit (after wait): {git_hash} -> {manifest_digest}");
@@ -2660,6 +2705,55 @@ fn image_ref(config: &Config, manifest_digest: &str) -> String {
 /// the manifest to OCI media types so it composes cleanly with our OCI layers;
 /// the layer *blobs* (and their digests) are untouched.
 fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
+    fetch_base_with(config, base_ref, |dest| {
+        let status = Command::new("skopeo")
+            .args([
+                "--insecure-policy",
+                "copy",
+                "--format",
+                "oci",
+                "--src-tls-verify=false",
+                "--dest-tls-verify=false",
+                "--override-os",
+                "linux",
+                "--override-arch",
+                "amd64",
+            ])
+            .arg(format!("docker://{base_ref}"))
+            .arg(dest)
+            // The slim server image has no passwd entry for uid 0. Give
+            // skopeo a writable HOME for its anonymous-pull configuration.
+            .env("HOME", "/tmp")
+            .status()
+            .map_err(|e| format!("skopeo copy {base_ref}: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "skopeo copy {base_ref} -> {dest} failed ({status})"
+            ));
+        }
+        Ok(())
+    })
+}
+
+fn fetch_base_with(
+    config: &Config,
+    base_ref: &str,
+    copy: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<BaseLayers, String> {
+    let lock = key_lock(&format!(
+        "caos:base:base-{}",
+        sha256_hex(base_ref.as_bytes())
+    ));
+    let _held = lock.lock();
+    // Re-read the registry under the lock: waiters reuse the winner's copy.
+    fetch_base_unlocked(config, base_ref, copy)
+}
+
+fn fetch_base_unlocked(
+    config: &Config,
+    base_ref: &str,
+    copy: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<BaseLayers, String> {
     let push = config.registry_push_url.trim_end_matches('/');
     let host = push
         .strip_prefix("http://")
@@ -2676,38 +2770,15 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     // registry from an earlier convert — the tag is deterministic per ref, so a
     // resolvable manifest means the blobs are present. This makes the stock base a
     // once-per-registry cost, not once-per-convert.
+    //
+    // The caller holds the per-base key lock across this check and the copy.
     let cached = minreq::get(&man_url)
         .with_header("Accept", accept)
         .send()
         .map(|r| (200..300).contains(&r.status_code))
         .unwrap_or(false);
     if !cached {
-        let status = Command::new("skopeo")
-            .args([
-                "--insecure-policy",
-                "copy",
-                "--format",
-                "oci",
-                "--src-tls-verify=false",
-                "--dest-tls-verify=false",
-                "--override-os",
-                "linux",
-                "--override-arch",
-                "amd64",
-            ])
-            .arg(format!("docker://{base_ref}"))
-            .arg(&dest)
-            // The slim server image runs as uid 0 with no /etc/passwd entry, so
-            // skopeo can't resolve $HOME (it wants one for its auth/config dirs).
-            // Point it at a writable dir so the anonymous pull works.
-            .env("HOME", "/tmp")
-            .status()
-            .map_err(|e| format!("skopeo copy {base_ref}: {e}"))?;
-        if !status.success() {
-            return Err(format!(
-                "skopeo copy {base_ref} -> {dest} failed ({status})"
-            ));
-        }
+        copy(&dest)?;
     }
 
     // Read the manifest (just copied, or already cached): the base layers' media
@@ -2789,7 +2860,7 @@ fn ensure_layer(config: &Config, layer_oid: &str) -> Result<(String, u64), Strin
     // temp dir and tars it, so N concurrent misses are N full copies of the
     // layer on disk at once as well as N pushes.
     let lock = key_lock(&key);
-    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _held = lock.lock();
     if let Ok(Some(value)) = cache_get(&config.redis_addr, &key) {
         if let Some((digest, size)) = value.split_once(' ') {
             if let Ok(size) = size.parse::<u64>() {
@@ -3382,7 +3453,6 @@ fn parse_expression(verb: &str, params: &str) -> Result<Expression, HttpError> {
 /// same call always has the same ticket, and `GET /status/<ticket>` reads its
 /// trace.
 fn ticket_of(
-    config: &Config,
     expression: &Expression,
     secrets: &crate::secrets::Context,
 ) -> Result<String, HttpError> {
@@ -3392,9 +3462,7 @@ fn ticket_of(
         secrets.walk_key().unwrap_or_default(),
         expression.args,
     ]);
-    store_git_blob(config, canonical.to_string().as_bytes())
-        .map(|id| id.to_string())
-        .map_err(|e| HttpError::new(500, e))
+    blob_oid(canonical.to_string().as_bytes()).map(|id| id.to_string())
 }
 
 /// The trace ticket of a session: the root every one of its tool calls hangs
@@ -3404,10 +3472,19 @@ fn ticket_of(
 /// ticket from its content, so anything that knows the session can name it
 /// without asking a server. It shares no input with a call's own ticket: a call
 /// stays traceable by itself, and the session names it as a child.
-pub(crate) fn session_trace_root(config: &Config, session: &str) -> Result<String, HttpError> {
-    store_git_blob(config, &caos_world::session_trace_material(session))
-        .map(|id| id.to_string())
-        .map_err(|e| HttpError::new(500, e))
+pub(crate) fn session_trace_root(session: &str) -> Result<String, HttpError> {
+    blob_oid(&caos_world::session_trace_material(session)).map(|id| id.to_string())
+}
+
+/// The git blob oid `content` WOULD have, without writing it. A ticket, a
+/// session's trace root and an eval memo key are names derived from content and
+/// used only as redis keys: nothing ever reads them back out of the object
+/// database, so storing them (as these sites once did) only grew the odb with
+/// synthetic blobs. Hashed exactly as `git hash-object` would, so a name is
+/// unchanged from when it was stored.
+fn blob_oid(content: &[u8]) -> Result<gix::ObjectId, HttpError> {
+    gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, content)
+        .map_err(|e| HttpError::new(500, format!("hashing blob: {e}")))
 }
 
 fn eval_expression(
@@ -3640,7 +3717,7 @@ fn begin_expression(
     secrets: &crate::secrets::Context,
 ) -> Result<String, HttpError> {
     let expression = parse_expression(verb, params)?;
-    let ticket = ticket_of(config, &expression, secrets)?;
+    let ticket = ticket_of(&expression, secrets)?;
     let secrets = secrets.clone();
     start_work(config, &ticket, move |config, ticket| {
         eval_expression(config, &expression, ticket, &secrets)
@@ -3660,7 +3737,7 @@ pub(crate) fn start_bundle(
     token: Option<&str>,
 ) -> Result<Vec<u8>, HttpError> {
     let json = parse_bundle_body(body)?;
-    let ticket = bundle_ticket(config, &json, secrets)?;
+    let ticket = bundle_ticket(&json, secrets)?;
     let (secrets, token) = (secrets.clone(), token.map(str::to_string));
     start_work(config, &ticket, move |config, ticket| {
         let (arg_tree, _granted) =
@@ -3683,7 +3760,6 @@ pub(crate) fn start_bundle(
 /// is: the bundle the client pushed (which holds the args, and the tree a path
 /// base is in), the base, the locators, the salt, and the secret scope.
 fn bundle_ticket(
-    config: &Config,
     json: &serde_json::Value,
     secrets: &crate::secrets::Context,
 ) -> Result<String, HttpError> {
@@ -3708,9 +3784,7 @@ fn bundle_ticket(
         text(&json["base"]["value"]),
         locators,
     ]);
-    store_git_blob(config, canonical.to_string().as_bytes())
-        .map(|id| id.to_string())
-        .map_err(|e| HttpError::new(500, e))
+    blob_oid(canonical.to_string().as_bytes()).map(|id| id.to_string())
 }
 
 /// Stack for a thread that evaluates: a request, a ticket, a map child. Rust's
@@ -4665,5 +4739,283 @@ mod receipt_tests {
         assert_eq!(header(&response, "X-Caos-Cache"), Some("miss"));
         assert_eq!(header(&response, "X-Caos-Image"), None);
         assert_eq!(response.body, b"tree x\n");
+    }
+}
+
+#[cfg(test)]
+mod performance_tests {
+    use super::*;
+
+    #[test]
+    fn blob_oid_is_what_git_hash_object_names() {
+        let content = b"eval\0abc\0some/path";
+        let mut child = Command::new("git")
+            .args(["hash-object", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn git");
+        {
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(content).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let git = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(blob_oid(content).unwrap().to_string(), git.trim());
+        // And the empty blob, whose oid every git user knows.
+        assert_eq!(
+            blob_oid(b"").unwrap().to_string(),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+    }
+
+    fn key_present(key: &str) -> bool {
+        key_locks().lock().unwrap().contains_key(key)
+    }
+
+    #[test]
+    fn a_key_lock_entry_goes_with_its_last_holder() {
+        let key = "hygiene-test:key-lock:last-holder";
+        let first = key_lock(key);
+        let second = key_lock(key);
+        assert!(std::sync::Arc::ptr_eq(
+            first.lock.as_ref().unwrap(),
+            second.lock.as_ref().unwrap()
+        ));
+        {
+            let _held = first.lock();
+        }
+        drop(first);
+        assert!(key_present(key), "a waiter still holds the key");
+        drop(second);
+        assert!(!key_present(key), "the last holder removes the entry");
+    }
+
+    #[test]
+    fn a_key_lock_still_excludes_and_cleans_up_under_contention() {
+        let key = "hygiene-test:key-lock:contention";
+        let inside = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let inside = std::sync::Arc::clone(&inside);
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        let lock = key_lock(key);
+                        let _held = lock.lock();
+                        let now = inside.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        assert_eq!(now, 0, "two holders of one key at once");
+                        inside.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert!(!key_present(key));
+    }
+
+    #[test]
+    fn simultaneous_last_drops_remove_the_entry() {
+        use std::sync::{Arc, Barrier};
+        let barrier = Arc::new(Barrier::new(8));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    for i in 0..1_000 {
+                        let key = format!("performance-test:drop-race:{i}");
+                        let lock = key_lock(&key);
+                        barrier.wait();
+                        drop(lock);
+                        barrier.wait();
+                        assert!(!key_present(&key));
+                    }
+                });
+            }
+        });
+    }
+
+    fn benchmark_config(tag: &str, registry: &str) -> (Config, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("caos-perf-{}-{tag}", std::process::id()));
+        let repo = gix::init_bare(&dir).unwrap();
+        (
+            Config {
+                registry_push_url: registry.into(),
+                registry_pull_host: "unused".into(),
+                redis_addr: "127.0.0.1:1".into(),
+                cache_namespace: "perf-test".into(),
+                git_dir: dir.to_str().unwrap().into(),
+                secrets_git: dir.to_str().unwrap().into(),
+                repo: repo.into_sync(),
+            },
+            dir,
+        )
+    }
+
+    // Real HTTP registry probes and parsing; only skopeo is replaced by a
+    // 30ms copy callback. The unlocked path is the pre-fix algorithm. A barrier
+    // makes all old callers miss before any publishes (deterministic cold burst).
+    fn base_fetch_sample(singleflight: bool, n: usize) -> (Duration, usize) {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc, Barrier,
+        };
+        let registry = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let copied = Arc::new(AtomicBool::new(false));
+        let published = Arc::clone(&copied);
+        let url = format!("http://{}", registry.server_addr());
+        let registry_thread = std::thread::spawn(move || {
+            for _ in 0..(3 * n) {
+                let request = registry
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap();
+                let response = if request.url().contains("/blobs/") {
+                    tiny_http::Response::from_string(r#"{"rootfs":{"diff_ids":[]}}"#)
+                } else if published.load(Ordering::SeqCst) {
+                    tiny_http::Response::from_string(
+                        r#"{"layers":[],"config":{"digest":"sha256:test"}}"#,
+                    )
+                } else {
+                    tiny_http::Response::from_string("missing").with_status_code(404)
+                };
+                request.respond(response).unwrap();
+            }
+        });
+        let (config, dir) =
+            benchmark_config(if singleflight { "base-new" } else { "base-old" }, &url);
+        let copies = AtomicUsize::new(0);
+        let start_barrier = Barrier::new(n);
+        let copy_barrier = Barrier::new(n);
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..n)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start_barrier.wait();
+                        let copy = |_: &str| {
+                            copies.fetch_add(1, Ordering::SeqCst);
+                            if !singleflight {
+                                copy_barrier.wait();
+                            }
+                            std::thread::sleep(Duration::from_millis(30));
+                            copied.store(true, Ordering::SeqCst);
+                            Ok(())
+                        };
+                        let base = "example.invalid/base@sha256:performance-test";
+                        if singleflight {
+                            fetch_base_with(&config, base, copy)
+                        } else {
+                            fetch_base_unlocked(&config, base, copy)
+                        }
+                    })
+                })
+                .collect();
+            for thread in threads {
+                assert_eq!(thread.join().unwrap().unwrap(), (vec![], vec![]));
+            }
+        });
+        let elapsed = started.elapsed();
+        registry_thread.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        (elapsed, copies.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn concurrent_base_fetches_copy_once_and_recheck_the_registry() {
+        assert_eq!(base_fetch_sample(false, 8).1, 8);
+        assert_eq!(base_fetch_sample(true, 8).1, 1);
+    }
+
+    fn object_stats(path: &std::path::Path) -> (usize, u64) {
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    object_stats(&path)
+                } else {
+                    (1, path.metadata().unwrap().len())
+                }
+            })
+            .fold((0, 0), |(files, bytes), (f, b)| (files + f, bytes + b))
+    }
+
+    /// Run explicitly with cargo test --release -p server performance_before_after -- --ignored --nocapture.
+    #[test]
+    #[ignore = "10k disk writes and timed cold-burst comparison; opt-in benchmark"]
+    fn performance_before_after() {
+        use std::sync::Arc;
+        use std::time::Instant;
+        const N: usize = 10_000;
+        let (config, dir) = benchmark_config("hash", "http://127.0.0.1:1");
+        let objects = dir.join("objects");
+        let initial = object_stats(&objects);
+        let inputs: Vec<_> = (0..N)
+            .map(|i| format!("eval\0benchmark-root\0path/{i}"))
+            .collect();
+        let started = Instant::now();
+        let old: Vec<_> = inputs
+            .iter()
+            .map(|s| store_git_blob(&config, s.as_bytes()).unwrap())
+            .collect();
+        let old_elapsed = started.elapsed();
+        let old_stats = object_stats(&objects);
+        let old_files = old_stats.0 - initial.0;
+        let old_bytes = old_stats.1 - initial.1;
+        let started = Instant::now();
+        let new: Vec<_> = inputs
+            .iter()
+            .map(|s| blob_oid(s.as_bytes()).unwrap())
+            .collect();
+        let new_elapsed = started.elapsed();
+        let new_stats = object_stats(&objects);
+        let new_files = new_stats.0 - old_stats.0;
+        let new_bytes = new_stats.1 - old_stats.1;
+        assert_eq!(old, new);
+        assert_eq!(old_files, N);
+        assert_eq!(new_files, 0);
+        println!("BENCH hash N={N}: old={old_elapsed:?} new={new_elapsed:?}; object files created old={old_files} new={new_files}; object bytes old={old_bytes} new={new_bytes}");
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // The old map/Arc algorithm, unchanged, with the old process-static map
+        // local here so the benchmark itself does not retain a permanent leak.
+        const KEYS: usize = 100_000;
+        let old_map: Mutex<HashMap<String, Arc<Mutex<()>>>> = Mutex::new(HashMap::new());
+        let started = Instant::now();
+        for i in 0..KEYS {
+            let lock = {
+                let mut map = old_map.lock().unwrap();
+                Arc::clone(
+                    map.entry(format!("benchmark-key:{i}"))
+                        .or_insert_with(|| Arc::new(Mutex::new(()))),
+                )
+            };
+            let _held = lock.lock().unwrap();
+        }
+        let old_elapsed = started.elapsed();
+        let old_entries = old_map.lock().unwrap().len();
+        let started = Instant::now();
+        for i in 0..KEYS {
+            let lock = key_lock(&format!("benchmark-key:{i}"));
+            let _held = lock.lock();
+        }
+        let new_elapsed = started.elapsed();
+        let new_entries = key_locks()
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.starts_with("benchmark-key:"))
+            .count();
+        assert_eq!(old_entries, KEYS);
+        assert_eq!(new_entries, 0);
+        println!("BENCH key_lock N={KEYS}: old={old_elapsed:?} new={new_elapsed:?}; retained entries old={old_entries} new={new_entries}");
+
+        let old = base_fetch_sample(false, 32);
+        let new = base_fetch_sample(true, 32);
+        assert_eq!((old.1, new.1), (32, 1));
+        println!("BENCH fetch_base K=32: old={:?} new={:?}; copies old={} new={}; injected copy work old={}ms new={}ms", old.0, new.0, old.1, new.1, old.1 * 30, new.1 * 30);
     }
 }

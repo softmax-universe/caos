@@ -197,7 +197,7 @@ fn call(config: &Arc<Config>, caller: &Caller, params: &Value) -> Result<Value, 
 /// effort like every trace write: a call never fails because it could not be
 /// listed.
 fn record_call(config: &Config, session: &str, args: &Value, ticket: &str) {
-    match compute::session_trace_root(config, session) {
+    match compute::session_trace_root(session) {
         Ok(root) => crate::status::session_call(config, &root, &call_label(args), ticket),
         Err(error) => eprintln!("warning: no trace root for {session}: {}", error.message()),
     }
@@ -460,7 +460,7 @@ fn overview(config: &Config, caller: &Caller, claude_session: Option<&str>) -> V
                 format!("session: Claude Code session {claude_session:?} is unusable: {error}\n")
             }
             Ok(id) => {
-                let trace = compute::session_trace_root(config, &id)
+                let trace = compute::session_trace_root(&id)
                     .unwrap_or_else(|error| format!("<unavailable: {}>", error.message()));
                 format!(
                     "session: {id}\nsession head: {}\nsession trace: {trace} (caos-cli watch {trace})\n",

@@ -225,7 +225,7 @@ const ARG_EVAL_STACK_BYTES: usize = 64 * 1024 * 1024;
 /// that never bottoms out) ran the thread off its stack, and a stack overflow is
 /// not an error but an ABORT of the whole process — on the server, every
 /// request in flight. Real nesting is tens of levels (a tool's DEEP-DEPS chain);
-/// this is far above that and far below what [`ARG_EVAL_STACK_BYTES`] holds.
+/// this is far above that and far below what `ARG_EVAL_STACK_BYTES` holds.
 pub const DEFAULT_MAX_EVAL_DEPTH: usize = 200;
 
 /// The depth cap in force: `CAOS_EVAL_MAX_DEPTH`, read once, or

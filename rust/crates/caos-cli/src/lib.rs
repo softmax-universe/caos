@@ -1285,36 +1285,7 @@ fn protocol_tool_result(
     }
 }
 
-/// `(is_error, text)` for a call's recorded output, given which of `complete`,
-/// `failed` and `cancelled` it is. The bytes are the observation payload the
-/// session holds, which is also what a tools-only run returns as its
-/// `observation`, so a caller that reads a run's result and one that reads the
-/// session agree.
-pub(crate) fn tool_outcome(status: &str, observation: &[u8]) -> Result<(bool, String), String> {
-    match status {
-        "complete" => {
-            let value: Value = serde_json::from_slice(observation)
-                .map_err(|error| format!("parsing tool observation: {error}"))?;
-            let is_error = value
-                .get("is_error")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let content = value
-                .get("content")
-                .map(tool_result_text)
-                .unwrap_or_else(|| tool_result_text(&value));
-            Ok((is_error, content))
-        }
-        "failed" => {
-            let value: Value = serde_json::from_slice(observation).unwrap_or_else(|_| {
-                Value::String(String::from_utf8_lossy(observation).into_owned())
-            });
-            Ok((true, tool_result_text(&value)))
-        }
-        "cancelled" => Ok((true, String::from_utf8_lossy(observation).into_owned())),
-        other => Err(format!("a tool result has no status {other:?}")),
-    }
-}
+pub(crate) use caos_world::mcp::tool_outcome;
 
 fn source_tree_diff(
     t: &GitTransport,
@@ -2438,20 +2409,6 @@ fn value_text(value: &Value) -> String {
         .as_str()
         .map(str::to_string)
         .unwrap_or_else(|| serde_json::to_string(value).unwrap_or_else(|_| "null".to_string()))
-}
-
-fn tool_result_text(value: &Value) -> String {
-    if let Some(blocks) = value.as_array() {
-        let text = blocks
-            .iter()
-            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>();
-        if !text.is_empty() {
-            return text.join("\n");
-        }
-    }
-    value_text(value)
 }
 
 fn tool_call_summary(name: &str, args: &Value) -> String {

@@ -251,20 +251,7 @@ fn child_tree(object: &[u8], name: &str) -> Result<Option<String>, String> {
     Ok(Some(entry.oid.to_string()))
 }
 
-/// Percent-encode a URL component: everything but the unreserved set, as the
-/// server decodes it (`compute::percent_decode`).
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for byte in s.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(byte as char)
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
-}
+use caos_world::mcp::percent_encode;
 
 fn parse_flags(args: &[String]) -> Result<(PathBuf, Option<String>), String> {
     let mut dir = None;

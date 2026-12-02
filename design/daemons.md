@@ -506,8 +506,12 @@ rather than starting it.
 - **A relay of your own**, on port 80 or 443, reachable from the container and
   from cloud sessions. `stack/serve` refuses to start the listener without
   `CAOS_IROH_RELAY`, and n0's relays are never used. Passed as the `relay` arg.
-- **The engine socket**, offered by the outer pool (`CAOS_RUNNER_SOCKET`),
-  which the image's `CAOS_GRANT_ENGINE_SOCKET=1` then claims.
+- **The engine socket**, when needed: the outer runner must offer
+  `CAOS_RUNNER_SOCKET`, the image must declare `CAOS_GRANT_ENGINE_SOCKET=1`,
+  and the operator must authorize `socket` for that image. Declarations from
+  user-built flakes are not authority. All privileged grants (including
+  SYS_ADMIN, individual devices and volumes) are fail-closed under the
+  [runner grant policy](runner-grant-policy.md); pool routing is not authorization.
 - **The shared registry** (`caos-registry:5000`), as in `test-stack-image.md`.
 - Behind docker NAT the listener is relayed, not direct, unless addresses are
   advertised (`CAOS_STACK_IROH_ADVERTISE`). Relayed is slower and works.

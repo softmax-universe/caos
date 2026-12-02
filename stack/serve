@@ -340,8 +340,14 @@ done
 # that finds it unset has no cache offered and must still do the work.
 #
 start_runnerd() { # <log-name> <slots> <require>
-  local name=$1 slots=$2 require=$3 pid ok=""
-  start "$name" env \
+  local name=$1 slots=$2 require=$3 pid ok="" policy=""
+  if [ "$require" = required-caosd=true ]; then
+    policy=${CAOS_STACK_CAOSD_GRANT_POLICY:-}
+  fi
+  # Neither runner inherits an operator policy/file accidentally. Only the
+  # dedicated caosd runner receives this placement's explicit policy.
+  start "$name" env -u CAOS_RUNNER_GRANT_POLICY_FILE \
+    CAOS_RUNNER_GRANT_POLICY="$policy" \
     CAOS_SERVER_URL="${CAOS_STACK_RUNNER_SERVER_URL:-$SERVER_URL}" \
     CAOS_WORKER_REDIS_ADDR="${CAOS_STACK_RUNNER_REDIS_ADDR:-$REDIS_ADDR}" \
     CAOS_DOCKER_BIN="${CAOS_DOCKER_BIN:-docker}" \

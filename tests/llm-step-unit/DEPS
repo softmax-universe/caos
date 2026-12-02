@@ -5,7 +5,7 @@
 # /worker: a dependency, not a harness.
 ../../dev/cli-test cli-test
 # What rustc splices into llm-step when it builds it (std/llm-step/.caos-expr:
-# --dep0, --dep1, --dep2, and worker-common). Here they are copied beside its
+# --dep-llm-client, --dep-session-protocol, --dep-git-locator, and worker-common). Here they are copied beside its
 # source, because `cargo test` needs the same layout rustc makes.
 ../../std/llm-step llm-step
 ../../std/llm-client llm-client

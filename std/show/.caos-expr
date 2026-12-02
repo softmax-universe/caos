@@ -8,5 +8,5 @@ Show one commit of a source tree: its hash, parents, author, full message, and t
 @param [path] Restrict the shown diff to this source-tree-relative path.
 @root
 END
-IMAGE=run --base:@=DEEP-DEPS/rustc --src:@=DEEP-DEPS/git-history --dep0:@=DEEP-DEPS/session-protocol --dep1:@=DEEP-DEPS/git-locator --output-runner:@=DEEP-DEPS/git-runner
+IMAGE=run --base:@=DEEP-DEPS/rustc --src:@=DEEP-DEPS/git-history --dep-session-protocol:@=DEEP-DEPS/session-protocol --dep-git-locator:@=DEEP-DEPS/git-locator --output-runner:@=DEEP-DEPS/git-runner
 curry --base=$IMAGE --op=show --help=$HELP

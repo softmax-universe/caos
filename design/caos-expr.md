@@ -19,6 +19,29 @@ Examples:
     curry --base:hash=<runner-oid> --worker1=$FOO
   ```
   Variable names are `[A-Z][A-Z0-9_]*`; the verbs are lowercase, so a line is an assignment iff it starts `NAME=run`/`NAME=curry`. `--base=$NAME` names the object that variable produced; `--k=$NAME` binds that object by reference (at its own kind); `--k=value` is a literal blob. (This replaces an earlier `$( ... )` command-substitution sketch — the variable form is easier to write, read and parse.)
+- Directives may span physical lines with a trailing `\`. The backslash,
+  adjacent trailing whitespace, and the next line's indentation are replaced
+  by one space. Continuing into a `#` comment or past EOF is a parse error;
+  put comments above the directive instead. Here-string openers and bodies
+  are not joined: the body remains verbatim, including trailing backslashes.
+  ```text
+  IMAGE=run --base:@=DEEP-DEPS/rustc \
+    --src:@=. --dep-llm-client:@=DEEP-DEPS/llm-client
+  curry --base=$IMAGE --label="a worker" --example='$IMAGE is literal here'
+  ```
+- A whole **literal** argument value may use double or single quotes:
+  `--k="a b"` and `--k='a b'`. Double quotes decode only `\"` and `\\`;
+  single quotes preserve every enclosed byte. Quotes are removed, and no
+  newline is appended. Empty quoted values are allowed. Unterminated quotes,
+  unsupported escapes, and characters after a closing quote (other than
+  whitespace) are errors naming `.caos-expr` and the directive's starting
+  physical line. This is not a shell: no concatenation or interpolation.
+  Unquoted `$VAR` still binds the whole referenced object as before; quoted
+  `"$VAR"` is the literal text `$VAR`. Only an untyped `--name=` value may be
+  quoted: `--k:@="path"` and `--k:@@='locator'` are errors, not alternate
+  ways to introduce reference bindings. Text such as `--k=":@=path"` is just
+  a blob. Existing unquoted directives retain the same token structure and
+  ArgTree bytes; continuations and quoting add no metadata to the cache key.
 - A variable may instead be bound to a **here-string**: a literal blob whose
   bytes are written inline rather than named as a path. `NAME=<<TERM` opens one;
   every following line up to a line equal to `TERM` is the content (the
@@ -394,10 +417,17 @@ meantime, *this* project reaches std through deep-deps (`DEEP-DEPS/x`).
 - **crates.io + `llm-client` leaves** (step 3) ✓: `llm-call`/`llm-step` are now
   source std entries built via `DEEP-DEPS/rustc`; `llm-client` is its own std
   entry (`std/llm-client`, a lib, no `.caos-expr`) mounted into both via `DEPS`
-  and linked as a code dep. `worker-rustc` gained **numbered `--dep0/--dep1/…`**
-  args (repeated `--dep` would collide at `/cas/args/dep`), each a crate tree it
-  expands one level, reads the `[package] name` from, and splices at that name —
-  so a tool's manifest stays natural (`llm-client = { path = "llm-client" }`).
+  and linked as a code dep. `worker-rustc` accepts **named `--dep-<crate>:@=…`**
+  args, e.g. `--dep-llm-client:@=DEEP-DEPS/llm-client`. Each crate tree is
+  expanded one level, its `[package] name` checked against the argument suffix,
+  and linked at that name — so a manifest stays natural
+  (`llm-client = { path = "llm-client" }`). Names must be nonempty and contain
+  only ASCII letters, digits, `-` or `_`; mismatches and duplicate destinations
+  (including existing project entries) fail rather than overwrite. Legacy
+  numbered `--depN` args remain accepted for one release, including gaps;
+  callers should migrate to names. Renaming caller args intentionally changes
+  those compile requests' cache keys, independently of the parser's unchanged
+  handling of existing expression text.
   `crates/{worker-llm-call,worker-llm-step,llm-client}` deleted; the ~5
   `CAOS_BIN_DIR` tests now resolve `/cas/std/llm-{call,step}` (or, for chat, the
   default `LLM_STEP_IMAGE`). Workspace now holds only the seeded core's crates +

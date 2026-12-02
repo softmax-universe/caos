@@ -1,6 +1,6 @@
 # std/llm-call — the stateless Messages API call worker as a caos-native std
 # tool (design/caos-expr.md, Phase 3). Built by rustc; worker-common is spliced
-# by rustc, llm-client rides as a numbered code dep (--dep0), and serde_json is
+# by rustc, llm-client rides as a named code dep (--dep-llm-client), and serde_json is
 # a crates.io dep the std/cargo bake precompiles (anchored by crates/bake-anchor).
 [package]
 name = "llm-call"
@@ -15,7 +15,7 @@ path = "src/main.rs"
 [dependencies]
 # Spliced by rustc at `worker-common/` (its curried --worker-common arg).
 worker-common = { path = "worker-common" }
-# Spliced by rustc at `llm-client/` (the --dep0 mount, DEEP-DEPS/llm-client).
+# Spliced by rustc at `llm-client/` (the --dep-llm-client mount, DEEP-DEPS/llm-client).
 llm-client = { path = "llm-client" }
 serde_json = "1"
 

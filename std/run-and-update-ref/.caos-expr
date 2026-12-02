@@ -2,4 +2,4 @@
 # start exact-request-tail-calls `subreq`; finish appends task status to the
 # target session ref and passes the result through. It selects git-runner
 # because the finish stage updates that ref with ordinary Git.
-run --base:@=DEEP-DEPS/rustc --src:@=. --dep0:@=DEEP-DEPS/session-protocol --dep1:@=DEEP-DEPS/git-locator --output-runner:@=DEEP-DEPS/git-runner
+run --base:@=DEEP-DEPS/rustc --src:@=. --dep-session-protocol:@=DEEP-DEPS/session-protocol --dep-git-locator:@=DEEP-DEPS/git-locator --output-runner:@=DEEP-DEPS/git-runner

@@ -49,6 +49,19 @@
 //! literal blob arg, byte-identical to `--k:@=file`), an error in `--base`
 //! position.
 //!
+//! A trailing backslash joins the next physical directive line with one space
+//! (indentation is stripped). Continuing into a `#` comment or past EOF is an
+//! error. Here-string bodies are verbatim: no continuation or quote processing.
+//!
+//! Whole literal argument values may be quoted: `--k="a b"` or `--k='a b'`.
+//! Double quotes accept `\"` and `\\` escapes; single quotes are verbatim.
+//! Quoted values are always literal blobs, including `$VAR`, `:@=` and `:@@=`
+//! text. Only untyped `--name=` bindings may quote their value; keys and type
+//! tags cannot be quoted. Unquoted `$VAR` substitution is unchanged. Unterminated
+//! quotes and invalid continuations report `.caos-expr` and the directive's
+//! starting physical line. This is not shell syntax (no interpolation or word
+//! concatenation).
+//!
 //! ## Argument resolution
 //!
 //! Paths in args are relative to the directory containing the `.caos-expr`
@@ -437,27 +450,10 @@ fn eval_expr(
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        // A DIRECTIVE IS ONE LINE. There are no backslash continuations here,
-        // and saying so is worth a branch because the failure otherwise names
-        // the wrong thing entirely: the `\` survives as a token, reaches the
-        // argument parser, and comes back as
-        // `argument must look like --name=value, got: \` -- which reads as a
-        // malformed argument on a line whose arguments are all well formed, and
-        // sends the reader hunting through the part of the line that is right.
-        //
-        // Cost of not saying it, measured: a client repo whose root expression
-        // was written across four lines (copied from a doc that wraps it for
-        // the page) failed every resolution of its mounted `caos-std/`, which
-        // surfaced as a cloud session that recorded the prompt and then never
-        // took a turn -- the `UserPromptSubmit` hook cannot form a request
-        // without resolving the step, so it retried and gave up in silence.
-        if line.ends_with('\\') {
-            return Err(format!(
-                "eval-path: .caos-expr line {} ends in a backslash, and a directive is \
-                 ONE LINE -- there are no continuations. Join it onto a single line: {line:?}",
-                i
-            ));
-        }
+        let line_number = i;
+        let logical = continued_line(line, &lines, &mut i)
+            .map_err(|e| format!(".caos-expr line {line_number}: {e}"))?;
+        let line = logical.as_str();
         if value.is_some() {
             return Err("eval-path: .caos-expr has content after its final expression".to_string());
         }
@@ -494,10 +490,14 @@ fn eval_expr(
             env.insert(name.to_string(), ("blob".to_string(), oid.to_string()));
         } else if let Some((name, cmd)) = parse_assignment(line) {
             reserved_check(name)?;
-            let v = eval_command(host, input_tree, cmd, &env)?;
+            let v = eval_command(host, input_tree, cmd, &env)
+                .map_err(|e| format!(".caos-expr line {line_number}: {e}"))?;
             env.insert(name.to_string(), v);
         } else {
-            value = Some(eval_value(host, input_tree, line, &env)?);
+            value = Some(
+                eval_value(host, input_tree, line, &env)
+                    .map_err(|e| format!(".caos-expr line {line_number}: {e}"))?,
+            );
         }
     }
     value.ok_or_else(|| "eval-path: .caos-expr has no final expression".to_string())
@@ -570,6 +570,82 @@ fn eval_value(
     eval_command(host, input_tree, line, env)
 }
 
+/// Join directive lines, never here-string bodies. `i` points past `first`.
+fn continued_line(first: &str, lines: &[&str], i: &mut usize) -> Result<String, String> {
+    let mut line = first.trim().to_string();
+    if parse_heredoc(&line).is_some() {
+        return Ok(line);
+    }
+    while line.ends_with('\\') {
+        line.pop();
+        let next = lines.get(*i).ok_or("unfinished line continuation")?.trim();
+        if next.starts_with('#') {
+            return Err(format!("cannot continue into a comment on line {}", *i + 1));
+        }
+        *i += 1;
+        line.truncate(line.trim_end().len());
+        line.push(' ');
+        line.push_str(next);
+    }
+    Ok(line)
+}
+
+/// Quotes enclose a WHOLE literal value, not shell words. Parse the key/type
+/// before decoding, so quoting cannot create a binding operator. Preserve all
+/// unquoted tokens byte-for-byte (including their variable semantics).
+fn command_tokens(cmd: &str) -> Result<Vec<(String, bool)>, String> {
+    let mut rest = cmd.trim_start();
+    let mut tokens = Vec::new();
+    while !rest.is_empty() {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..end];
+        let quote_at = word
+            .find('=')
+            .map(|i| i + 1)
+            .filter(|&i| matches!(rest.as_bytes().get(i), Some(b'\'' | b'"')));
+        if let Some(at) = quote_at {
+            let quote = rest.as_bytes()[at] as char;
+            let prefix = &rest[..at];
+            let (_, ty, _) = parse_arg(prefix)?;
+            if ty != ArgType::Literal {
+                return Err("quoted values require an untyped --name= literal binding".into());
+            }
+            let mut chars = rest[at + 1..].char_indices();
+            let mut value = String::new();
+            let mut closed = None;
+            while let Some((offset, c)) = chars.next() {
+                if c == quote {
+                    closed = Some(at + 1 + offset + c.len_utf8());
+                    break;
+                }
+                if quote == '"' && c == '\\' {
+                    match chars.next() {
+                        Some((_, escaped @ ('"' | '\\'))) => value.push(escaped),
+                        Some(_) => return Err("unsupported escape in double-quoted literal".into()),
+                        None => break,
+                    }
+                } else {
+                    value.push(c);
+                }
+            }
+            let end = closed.ok_or("unterminated quoted literal")?;
+            if rest[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_whitespace())
+            {
+                return Err("quoted literal must end at whitespace or end of line".into());
+            }
+            tokens.push((format!("{prefix}{value}"), true));
+            rest = rest[end..].trim_start();
+        } else {
+            tokens.push((word.to_string(), false));
+            rest = rest[end..].trim_start();
+        }
+    }
+    Ok(tokens)
+}
+
 /// Evaluate a single `run --base:<t>=<image> …` or `curry --base:<t>=<image> …`
 /// command against `input_tree`, returning the result's `(kind, oid)`. A `curry`
 /// yields the curried ArgTree (a tree); a `run` triggers compute and yields its
@@ -580,7 +656,24 @@ fn eval_command(
     cmd: &str,
     env: &HashMap<String, (String, String)>,
 ) -> Result<(String, String), String> {
-    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    let tokens = command_tokens(cmd)?;
+    // Decode quoted literals to blob refs only AFTER parsing binding syntax.
+    // Existing unquoted tokens follow the unchanged evaluation path.
+    let tokens: Vec<String> = tokens
+        .into_iter()
+        .map(|(token, quoted)| {
+            if !quoted {
+                return Ok(token);
+            }
+            let (name, _, value) = parse_arg(&token)?;
+            if name == BASE_ARG {
+                return Err("a quoted literal is not an image base".to_string());
+            }
+            let oid = host.post_object("blob", value.as_bytes())?;
+            Ok(format!("--{name}:hash={oid}"))
+        })
+        .collect::<Result<_, String>>()?;
+    let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let verb = tokens.first().copied().unwrap_or("");
     eval_command_args(
         host,
@@ -1144,6 +1237,72 @@ pub fn mode_of_kind(kind: &str) -> EntryMode {
 }
 
 #[cfg(test)]
+mod syntax_tests {
+    use super::*;
+
+    #[test]
+    fn quoted_tokens() {
+        assert_eq!(
+            command_tokens(r#"curry --k="a b" --j='a b' --empty="""#).unwrap(),
+            vec![
+                ("curry".into(), false),
+                ("--k=a b".into(), true),
+                ("--j=a b".into(), true),
+                ("--empty=".into(), true)
+            ]
+        );
+        assert_eq!(
+            command_tokens(r#"run --k="a\"b\\c" --j='a\b'"#).unwrap()[1..],
+            [("--k=a\"b\\c".into(), true), ("--j=a\\b".into(), true)]
+        );
+    }
+
+    include!("legacy_expressions.rs");
+
+    #[test]
+    fn repository_expressions_keep_the_legacy_token_structure() {
+        // Identical tokens take the unchanged evaluation path and therefore
+        // form identical ArgTrees. Freeze the pre-change corpus so caller
+        // migrations and rust-only worker builds cannot weaken this check.
+        for &(source, cmd) in LEGACY_COMMANDS {
+            let expected: Vec<_> = cmd
+                .split_whitespace()
+                .map(|s| (s.to_string(), false))
+                .collect();
+            assert_eq!(command_tokens(cmd).unwrap(), expected, "{source}: {cmd}");
+        }
+    }
+
+    #[test]
+    fn invalid_quotes() {
+        for text in [
+            r#"run --k="oops"#,
+            "run --k='oops",
+            r#"run --k="x"suffix"#,
+            r#"run --k:@="x""#,
+            r#"run --k:@@='x'"#,
+            r#"run --k="bad\n""#,
+        ] {
+            assert!(command_tokens(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn continuations() {
+        let lines = ["run --base:@=x \\", "  --k=value \\", " --j=two"];
+        let mut i = 1;
+        assert_eq!(
+            continued_line(lines[0], &lines, &mut i).unwrap(),
+            "run --base:@=x --k=value --j=two"
+        );
+        assert_eq!(i, 3);
+        for lines in [vec!["run \\", "# comment"], vec!["run \\"]] {
+            assert!(continued_line(lines[0], &lines, &mut 1).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{parse_arg, parse_assignment, parse_heredoc, valid_var_name, ArgType};
 
@@ -1272,6 +1431,70 @@ mod evaluated_tests {
         ) -> Result<(String, String), String> {
             self.seen.borrow_mut().push(node.to_string());
             Ok(value)
+        }
+    }
+
+    fn eval_text(host: &Memory, text: &str) -> Result<(String, String), String> {
+        let expr = host.put(gix::objs::Kind::Blob, text.as_bytes().to_vec());
+        let root = host.tree(vec![(".caos-expr", false, expr)]);
+        eval_path(host, &root.to_string(), "")
+    }
+
+    #[test]
+    fn syntax_sugar_preserves_argtree_hashes_and_variables() {
+        let host = Memory::default();
+        let plain = "W=curry --base:docker=img --x=1\ncurry --base=$W --k=$W --text=a\n";
+        let wrapped =
+            "W=curry --base:docker=img \\\n --x=1\ncurry --base=$W \\\n --k=$W --text=\"a\"\n";
+        assert_eq!(
+            eval_text(&host, plain).unwrap(),
+            eval_text(&host, wrapped).unwrap()
+        );
+        let quoted = "curry --base:docker=img --k=\"a b\" --j='$W :@=x :@@=y'\n";
+        let heredoc = "K=<<END\na b\nEND\nJ=<<END\n$W :@=x :@@=y\nEND\ncurry --base:docker=img --k=$K --j=$J\n";
+        // Here-strings include their final newline, so compare quoted values
+        // directly to the same blobs rather than trimming either form.
+        let result = eval_text(&host, quoted).unwrap();
+        let entries = host.fetch_tree_entries(&result.1).unwrap().unwrap();
+        let args = entries.iter().find(|e| e.filename == "args").unwrap();
+        let args = host
+            .fetch_tree_entries(&args.oid.to_string())
+            .unwrap()
+            .unwrap();
+        for (name, bytes) in [("k", "a b"), ("j", "$W :@=x :@@=y")] {
+            let entry = args.iter().find(|e| e.filename == name).unwrap();
+            assert_eq!(
+                host.get_object(&entry.oid.to_string()).unwrap().1,
+                bytes.as_bytes()
+            );
+        }
+        assert_ne!(result, eval_text(&host, heredoc).unwrap());
+    }
+
+    #[test]
+    fn heredoc_is_verbatim_and_errors_have_source_lines() {
+        let host = Memory::default();
+        let text =
+            "H=<<END\nline \\\n# comment \\\n\"unclosed\nEND\ncurry --base:docker=img --help=$H";
+        let (_, result) = eval_text(&host, text).unwrap();
+        let entries = host.fetch_tree_entries(&result).unwrap().unwrap();
+        let args = entries.iter().find(|e| e.filename == "args").unwrap();
+        let args = host
+            .fetch_tree_entries(&args.oid.to_string())
+            .unwrap()
+            .unwrap();
+        let help = args.iter().find(|e| e.filename == "help").unwrap();
+        assert_eq!(
+            host.get_object(&help.oid.to_string()).unwrap().1,
+            b"line \\\n# comment \\\n\"unclosed\n"
+        );
+        for text in [
+            "# header\ncurry --base:docker=img --k=\"bad",
+            "# header\nW=curry --base:docker=img --k='bad",
+            "# header\ncurry \\\n# comment",
+        ] {
+            let error = eval_text(&host, text).unwrap_err();
+            assert!(error.contains(".caos-expr line 2"), "{error}");
         }
     }
 

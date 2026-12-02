@@ -76,7 +76,8 @@ disabled test stays one of them, so:
   resolve. A broken `.caos-expr` or a dependency that has gone away is still
   caught. A test moved out of `tests/` drops out of the report unannounced, and
   nothing notices it rotting.
-- It reports as passed (✓), because the worker finishes normally. Its narration
-  says `SKIPPED`: `caos-std/caos-test-result` with the hash from the report prints
-  it.
+- It reports as `SKIP`, counted separately from passes and failures. The
+  verdict stage recognizes a narration line starting `<name>: SKIPPED`; keep
+  that marker exact. `caos-std/caos-test-result` with the report's hash prints
+  the full reason. Skips do not fail the suite, but never count as passes.
 - Re-enabling it is deleting those lines.

@@ -151,7 +151,13 @@ verdict)
     # what `caos-test-result` prints. A test that returns a tree instead has nothing
     # to inline, and says so rather than dumping a directory listing.
     if [ -f /cas/args/result ]; then
-      publish "RUN-TEST: PASS" /cas/args/result
+      # Disabled tests return a narration blob, not an error. Preserve that
+      # distinct outcome instead of turning a successful worker into a pass.
+      if grep -qE '^[^:]+: SKIPPED([[:space:]]|$)' /cas/args/result; then
+        publish "RUN-TEST: SKIP" /cas/args/result
+      else
+        publish "RUN-TEST: PASS" /cas/args/result
+      fi
     else
       echo "(this test returned a tree, not a narration blob)" > /tmp/no-narration
       publish "RUN-TEST: PASS" /tmp/no-narration

@@ -226,8 +226,9 @@ func main() {
 		title1 := "Add the feature (" + salt + ")"
 		title2 := "Test the feature (" + salt + ")"
 		// llm-step runs a response's tool calls one at a time, and each call is at
-		// least two jobs, so the setup is two calls, not twenty: the shell is
-		// staged, then one script builds every stack and writes every description.
+		// least two jobs, so the setup is three calls, not twenty: the shell is
+		// staged, then one script builds the stacks and writes every description,
+		// then one more adds the layers that must descend from the first script's.
 		quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 		file := func(path, text string) string { return "printf %s " + quote(text) + " > " + path }
 		setup := strings.Join([]string{

@@ -164,7 +164,7 @@ a pipeline that loses a step has no business reporting success. Catching is for
 a caller whose job is to *react* to the failure rather than propagate it. The
 agent loop is the case that forced it — a tool call that dies has to come back
 to the model as an `is_error` tool_result it can read and fix, not take the
-whole turn down with it (`agent-harness.md`, "Tool failures are values, not
+whole turn down with it (`archive/agent-harness.md`, "Tool failures are values, not
 errors"). Before `catch`, one aborting sub-run discarded the turn, the other
 tool results, and the model's in-turn work.
 
@@ -177,7 +177,7 @@ Two constraints, both enforced client-side and re-checked by the interpreter:
   wrong guess.
 
 A request whose resolution caught a failure is **not memoized**. Sub-run
-failures are deliberately uncached (`cargo-workers.md`); folding one into a
+failures are deliberately uncached (`archive/cargo-workers.md`); folding one into a
 cached parent result would launder it into a permanent answer, so a retry would
 replay the failure without re-running anything. The `then` request itself caches
 normally — the error blob is in its ArgTree, so the same error in gives the same

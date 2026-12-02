@@ -1,5 +1,7 @@
 # Worker runner pool + cloud image builds — design note
 
+> **Archived.** Kept for history; see [README.md](README.md) for what superseded it.
+
 **Status:** phase 1 (the runner) **built and validated on the dev stack**.
 debian-slim / gnu. The flake-worker (phase 2 below) is **deferred and NOT on the
 critical path**: the cold-start / build+run-time win comes entirely from the

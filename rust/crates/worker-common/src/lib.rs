@@ -363,7 +363,7 @@ fn caos_capture(args: &[&str]) -> Result<String, String> {
 /// turn's text, the tree the source tree state, and the parent the previous
 /// turn. The author name is how the agent harness tells its own turn commits
 /// (author `caos-agent`) apart from everything else when walking a
-/// session (see `design/agent-harness.md`).
+/// session (see `design/archive/agent-harness.md`).
 pub struct Commit {
     pub tree: String,
     pub parents: Vec<String>,

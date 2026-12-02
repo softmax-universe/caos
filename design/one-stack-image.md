@@ -314,7 +314,7 @@ that, and it is unchanged by any of this.
 - **docker is still the worker engine.** `runnerd` launches every worker with
   `Command::new(&config.docker_bin)` — both of its two launch paths
   (`crates/runnerd/src/main.rs:158,279`). There is no process backend in the
-  code; `cargo-workers.md:275` calls one "the no-socket fallback", but that is
+  code; `archive/cargo-workers.md:275` calls one "the no-socket fallback", but that is
   design intent, not something runnerd implements. This note removes
   docker-as-daemon-host, not docker.
 - **The socket grant is unchanged in scope.** The stack container needs the

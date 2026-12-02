@@ -13,7 +13,7 @@
 //! streamed to stdout when no path is given), `curry` (bind args to an image,
 //! printing the curried ref), `import-image` (get a docker image into caos,
 //! printing its hash), and `talk`/`tui`/`chat` (agent sessions — see
-//! design/agent-harness.md; `talk` is the everyday surface, `chat` the
+//! design/archive/agent-harness.md; `talk` is the everyday surface, `chat` the
 //! explicit one-turn form). The object-level commands (`get`/`put`/…) live
 //! only in the worker `caos`, which runs inside a sandbox with a real `/cas`.
 

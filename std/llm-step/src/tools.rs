@@ -1,5 +1,5 @@
 //! Inline file tools — `read`, `ls`, `write`, `edit` — executed in-process by
-//! the step worker (design/agent-harness.md, "Tool classes"): hash-level
+//! the step worker (design/archive/agent-harness.md, "Tool classes"): hash-level
 //! source tree operations that need no sub-run, no container, no dispatch.
 //! Reads materialize only the path they touch; writes rebuild the tree by
 //! symlinking every untouched entry and `caos put`ting the result (staging
@@ -1014,9 +1014,10 @@ fn is_oid(value: &str) -> bool {
 /// heuristic is safe in the direction that matters: a path component of
 /// exactly 40 or 64 hex characters would have to be deliberate.
 ///
-/// A path cannot name a commit, because `caos resolve` traverses a gitlink to
-/// the tree inside it — so `{commit}` takes an oid, and says so when it does
-/// not get one.
+/// `{commit}` takes an oid, or the path of a source tree (a code reference),
+/// which names the commit imported there. Any other path is refused: `caos
+/// resolve` traverses a gitlink to the tree inside it, so such a path names a
+/// tree, not a commit (SPEC.md, "Help text").
 pub fn resolve_object(
     value: &str,
     want: &str,

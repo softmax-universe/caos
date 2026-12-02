@@ -1,7 +1,9 @@
 # Agent harness: sessions as commit chains — design note
 
+> **Archived.** Kept for history; see [README.md](README.md) for what superseded it.
+
 > **Historical context only.** The authoritative chat design is
-> [`chat.md`](chat.md) (v3). The schemas and ref layouts described below
+> [`chat.md`](../chat.md) (v3). The schemas and ref layouts described below
 > document the superseded prototype; the current design does not read or
 > migrate them. Current chat is isolated below `refs/caos/v4/` (and
 > `refs/caos/v3/`, read for sessions recorded before the rename); the old

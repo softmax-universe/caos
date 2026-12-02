@@ -5,7 +5,7 @@
 backends outright: `dispatch_docker`/`dispatch_serve`/`dispatch_fly`, the
 `Backend` enum, the worker-slot semaphore, `caos entrypoint`, and `caos serve`
 are all deleted, and the dev stack gains `caos runnerd` as a required daemon.
-Builds on the runner-pool decomposition (`runner-pool-and-cloud-builds.md`):
+Builds on the runner-pool decomposition (`archive/runner-pool-and-cloud-builds.md`):
 that doc removes the per-worker *image*; this one removes the per-job
 *container start*. See also [actors](../std/actor/README.md) for state that outlives a job.
 

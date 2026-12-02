@@ -1,6 +1,11 @@
 # One tool contract: `root`, writers, `request-id`, and no automatic resume
 
-**Status:** proposed. Nothing here is built.
+**Status:** built. The git tools are ordinary workers that hand their remote
+work to `std/github`; tools take `root` and declare `@writer` / `@request-id`
+in their help. The only `@op` entries left are the agent operations
+(`agent-spawn`, `agent-wait`, `agent-harvest`, `run-async`;
+design/caos-expr.md), which run inside the step by design. The rest of this note
+is the proposal as written.
 
 This replaces four overlapping mechanisms with one contract that every std
 tool, including the git operations, can meet as an ordinary worker:

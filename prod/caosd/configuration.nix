@@ -40,7 +40,9 @@ let
       CAOS_STACK_REDIS_MAXMEM="$(${pkgs.coreutils}/bin/tr -d '[:space:]' < ${redisMaxmemFile})"
       export CAOS_STACK_REDIS_MAXMEM
     fi
-    ${cfg.package}/bin/caosd up --iroh || exit 1
+    # The release build of the daemons (caos-stack-inputs-release): the dev
+    # profile compiles every caos crate at opt-level 0.
+    CAOS_STACK_PROFILE=release ${cfg.package}/bin/caosd up --iroh || exit 1
     # `up` returns once the stack is ready and leaves its container running on
     # its own, so nothing here noticed it die: caosd-prod sat with the server
     # aborted and the unit still "active" for 23 hours. Say ready, then stay

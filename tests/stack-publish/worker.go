@@ -267,7 +267,7 @@ func main() {
 			publish("tu_bare", map[string]any{"root": "bare", "repository": invalid, "trunk": "main"}),
 			publish("tu_nowhere", map[string]any{"root": "nowhere", "repository": invalid, "trunk": "main"}),
 			publish("tu_badarg", map[string]any{"root": "mystack", "repository": invalid, "trunk": "main", "squash": "true"}))
-		respond(4, map[string]any{"type": "text", "text": "published"})
+		respond(3, map[string]any{"type": "text", "text": "published"})
 
 		w.Step("the turn")
 		admitted := fields(run(tool, "turn", "--repo", repo, "--id", conv, "--user", "tester", "--title", conv,

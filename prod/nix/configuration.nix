@@ -26,6 +26,7 @@
   imports = [ ../runner/configuration.nix ];
 
   caos.runner.require = "required-nix=true";
+  caos.runner.namePrefix = "runner-nix";
 
   virtualisation.docker.daemon.settings.data-root = "/data/docker";
 

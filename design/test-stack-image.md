@@ -161,34 +161,34 @@ registry is already the sharing mechanism, so nothing has to be handed to
 anyone — it just has to be warm. No digest-extraction seam required, and each
 test still publishes its own std, built by its own stack.
 
-## The socket grant is per-image (DONE)
+## The socket grant is per-image and operator-authorized (DONE)
 
-The inner runnerd delegates to the outer engine through a bind-mounted socket,
-as `cargo-workers.md` phase 4 established — nested podman remains the wrong
-trade. What changes is who gets the socket. Today `CAOS_RUNNER_SOCKET` grants
-it to **every** worker in the pool, which the compose file flags as coarse.
-Now there is exactly one image that hosts a stack, so the grant is a property
-that image declares in its own env — `CAOS_GRANT_ENGINE_SOCKET=1`, the same
-shape as the existing `CAOS_WORKER_UID=0` — and runnerd honors it per-image.
-That closes phase 4's "refine the socket grant from pool-wide to per-image".
+The stack and test-stack-builder images declare `CAOS_GRANT_ENGINE_SOCKET=1`
+when they need sibling containers on the outer engine. Devbox instead runs its
+own nested podman engine and requests SYS_ADMIN, `/dev/fuse` and persistent
+volumes. In both cases declarations are per-image, not pool-wide grants; unlike
+`CAOS_WORKER_UID=0`, these host-sensitive resources need operator authorization.
 
-runnerd reads it from the IMAGE's config, never from the job or its args, so a
-caller cannot talk its way into the grant; only an image's author can, and
-images are content-addressed. Inspection needs the image present, so a miss
-pulls first (what `run` would have done anyway), and answers are memoized per
-ref. Any inspection failure reads as *no grant*: the wrong answer here is a
-silent loss of containment, so the default has to be the safe one.
-`CAOS_RUNNER_SOCKET` on the pool now means "this pool MAY grant the socket",
-not "every worker gets it".
+The image declaration is only a request: arbitrary user flakes can set it.
+Runnerd additionally requires an explicit operator `socket` allowlist entry in
+`CAOS_RUNNER_GRANT_POLICY` / `CAOS_RUNNER_GRANT_POLICY_FILE`; empty policy grants
+nothing. SYS_ADMIN, devices (each explicit path) and volumes have the same gate.
+Identity and declarations come from one inspect; only successful inspections
+are memoized, so a transient failure denies this attempt without poisoning future
+attempts. `CAOS_RUNNER_SOCKET` supplies the socket but never authorizes an image.
 
-Coverage is asymmetric, deliberately. The positive path is exercised by every
-test — the interpreter dies on `${CAOS_ENGINE_SOCKET:?}` — and the suite logs
-exactly one grant per run. The negative path cannot be asserted from inside
-the suite, because tests run in a test stack whose inner runnerd has no socket
-to grant at all; it is verified by hand (an ordinary `std/bash` worker on the
-outer stack reports `CAOS_ENGINE_SOCKET=<unset>` and no socket at
-`/run/caos/engine.sock`). Asserting it in CI would need a test that runs on
-the OUTER stack, a shape the suite does not have.
+See [operator grant policy](runner-grant-policy.md) for syntax, startup validation,
+plain-runner isolation, nested devbox policy, and rollout. In particular the
+compatibility wildcard on the dedicated caosd runner is NOT safe multi-tenant
+authorization: jobs can ask for `required-caosd=true`. Production must narrow it
+to approved digests; converted user images all share the `caos` repository.
+`CAOS_WORKER_UID=0` remains container-root selection, not a host grant.
+
+Runnerd unit tests cover empty-policy denial of all privileged declarations,
+positive digest/repository/wildcard matching, explicit device allowlisting,
+plain-runner volume denial even under an allowing policy, and retry after an
+inspect failure. End-to-end nested stack coverage still requires the outer
+operator to approve the images that need privileges.
 
 ## Cache keys
 

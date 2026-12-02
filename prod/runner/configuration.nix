@@ -88,7 +88,9 @@ let
         "CAOS_SERVER_URL=http://caos-server"
         "CAOS_WORKER_REDIS_ADDR=caos-redis:6379"
         "CAOS_DOCKER_NETWORK=caos-net"
-        "CAOS_RUNNER_SOCKET=/var/run/docker.sock"
+        # The socket mount below is for runnerd's own docker client ONLY.
+        # No CAOS_RUNNER_SOCKET and no grant policy: untrusted worker images
+        # cannot authorize host privileges by declaring CAOS_GRANT_* env.
         "CAOS_RUNNER_SLOTS=${toString cfg.slots}"
       ];
     };

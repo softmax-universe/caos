@@ -111,13 +111,23 @@ trap diagnose_failure EXIT
 start_turn
 wait_turn || fail "the parent turn never reached a terminal event"
 
-stage "each scripted reply was used exactly once"
+# Async/subagent notifications can move the session head while the model is
+# answering. llm_round deliberately discards that stale reply and asks again.
+# Count durable messages/operations below, not HTTP attempts: exactly-once
+# requests would reject the correct CAS retry (including a final text reply).
+stage "each scripted reply was exercised"
 for name in 01-child-reports 02-child-writes 03-parent-reports 04-parent-harvests 05-parent-waits; do
   used=$(grep -cF "rule $name" /tmp/stub/log || true)
-  [ "$used" = 1 ] || fail "rule $name answered $used requests, not 1"
+  [ "$used" -ge 1 ] || fail "rule $name never answered a request"
 done
 head1=$head
+stage "the parent committed its final reply exactly once"
+$TOOL transcript --repo /tmp/repo --head "$head1" > /tmp/parent-transcript
+reports=$(grep -c ' assistant .* "parent done"$' /tmp/parent-transcript || true)
+[ "$reports" = 1 ] || fail "parent committed $reports final replies, not 1"
 $TOOL tools --repo /tmp/repo --head "$head1" > /tmp/parent-tools.jsonl
+[ "$(jq -s 'length' /tmp/parent-tools.jsonl)" = 9 ] \
+  || fail "parent did not commit exactly the nine scripted operations"
 
 stage "each operation is recorded as the run_tool call the model made, and completed"
 for id in toolu_spawn toolu_wait toolu_harvest toolu_async; do

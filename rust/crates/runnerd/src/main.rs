@@ -52,7 +52,28 @@
 //! offers it to any other runner. So a plain runnerd — on this machine or any
 //! other — mounts no volumes into anything and is safe to run anywhere, while
 //! the jobs that need the central host run there.
+//!
+//! Privileged declarations are REQUESTS, not authority. The operator supplies
+//! `CAOS_RUNNER_GRANT_POLICY` (inline) and/or `CAOS_RUNNER_GRANT_POLICY_FILE`;
+//! their rules are additive and read once at startup. Missing/empty means deny
+//! all; invalid syntax or an unreadable configured file is fatal before polling.
+//! Each non-comment line is `<image-match> <grant>[,<grant>...]` (`#` comments).
+//! Matchers: exact lowercase `sha256:<64hex>` against inspect's Id/RepoDigests,
+//! exact repository (`registry:5000/team/image`), namespace prefix ending `/*`,
+//! or `*` (explicitly trust every image). Repository matching uses RepoDigests,
+//! never Config.Env. Grants: `socket`, `sys_admin`, `device:/dev/fuse`, `volumes`.
+//! Every device path must be explicitly listed; no device wildcards. Rules OR
+//! together. Env and identity come from the same inspect; failures are not cached.
+//! An image must still declare each allowed grant. Volumes additionally require
+//! the dedicated caosd runner; socket additionally requires CAOS_RUNNER_SOCKET.
+//! `CAOS_WORKER_UID=0` remains container-root selection inside `caos runner`,
+//! not a host privilege grant, and is unchanged. See design/runner-grant-policy.md.
+//! Pool routing (`required-caosd=true`) is NOT authorization: a caller can set
+//! it. A multi-tenant operator must narrow the caosd policy to trusted digests.
 
+mod grants;
+
+use grants::{GrantPolicy, InspectedImage};
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -157,19 +178,19 @@ struct Config {
     /// The engine socket this runnerd can grant. It is bind-mounted only into
     /// worker containers whose IMAGE asks for it (`SOCKET_GRANT_ENV` in the
     /// image's own config env) — the socket is root-equivalent over this
-    /// engine, so it is a per-image grant, declared by the image the same way
-    /// `CAOS_WORKER_UID=0` declares its root grant. Unset here means no worker
+    /// engine, so its declaration also needs operator policy approval.
+    /// Unset here means no worker
     /// can be granted it at all, whatever the image claims.
     socket: Option<String>,
     /// Memo for `image_grants`: image ref -> what it declared. Refs are
     /// content-addressed, so a cached answer cannot go stale, and the same
     /// handful of images run over and over.
-    grants: Mutex<HashMap<String, ImageGrants>>,
+    grant_policy: GrantPolicy,
+    grants: Mutex<HashMap<String, InspectedImage>>,
 }
 
-/// What an image asks for in its own config env. Both are read from the IMAGE,
-/// never from a job or its args, so a caller cannot talk its way into either —
-/// only the image's author can, and an image is content-addressed.
+/// What an image asks for in its own config env. Image authors are untrusted:
+/// only the intersection with the operator's policy becomes effective grants.
 #[derive(Clone, Default)]
 struct ImageGrants {
     /// `CAOS_GRANT_ENGINE_SOCKET=1`.
@@ -204,10 +225,10 @@ struct ImageGrants {
     /// make it has its ELF interpreter under the very path being replaced, so
     /// it cannot even start once the old one is gone.
     ///
-    /// SMALLER THAN IT SOUNDS, in this company. It is CAP_SYS_ADMIN inside the
-    /// container's user namespace, and the image that asks for it already holds
-    /// the engine socket, which is root-equivalent on the HOST. This does not
-    /// widen what that image can reach; it lets it arrange its own filesystem.
+    /// CAP_SYS_ADMIN is inside the container's user namespace on rootless
+    /// engines. On a rootful engine
+    /// it is a host-sensitive privilege; only explicit operator policy can allow
+    /// it, including the unconfined seccomp/AppArmor profiles it entails.
     sys_admin: bool,
 }
 
@@ -312,6 +333,10 @@ fn as_address(url: &str) -> String {
 
 fn main() {
     install_termination_handlers();
+    let grant_policy = GrantPolicy::from_env().unwrap_or_else(|e| {
+        eprintln!("caos-runnerd: fatal operator grant policy: {e}");
+        std::process::exit(1);
+    });
     let required = required_args(&env_or("CAOS_RUNNER_REQUIRE", ""));
     let volumes = grants_volumes(&required);
     let config = Arc::new(Config {
@@ -330,6 +355,7 @@ fn main() {
             .split_whitespace()
             .map(str::to_string)
             .collect(),
+        grant_policy,
         grants: Mutex::new(HashMap::new()),
         socket: std::env::var("CAOS_RUNNER_SOCKET")
             .ok()
@@ -361,92 +387,102 @@ fn main() {
     slot_loop(&config, 0);
 }
 
-/// Does this image ASK for the engine socket (`SOCKET_GRANT_ENV` in its config
-/// env)? Read from the image itself, not from the job or its args, so a caller
-/// cannot talk its way into the grant — only the image's author can, and the
-/// image is content-addressed.
-///
-/// `image inspect` needs the image present, and `run` is what normally pulls
-/// it, so a miss pulls first. Both answers are memoized per ref: a wrong
-/// answer here is a silent loss of containment, so the failure mode is chosen
-/// deliberately — anything that goes wrong reads as "no grant".
+/// Read declarations and identity in ONE inspect. Only successful inspections
+/// are cached; a transient pull/inspect failure grants nothing and is retried.
 fn image_grants(config: &Config, image_ref: &str) -> ImageGrants {
-    if let Some(known) = config.grants.lock().expect("grant memo").get(image_ref) {
-        return known.clone();
+    let result = grants::memoized_inspect(&config.grants, image_ref, || {
+        let docker = |args: &[&str]| {
+            Command::new(&config.docker_bin)
+                .args(&config.docker_args)
+                .args(args)
+                .output()
+        };
+        let args = ["image", "inspect", "--format", "{{json .}}", image_ref];
+        let mut out = docker(&args);
+        if !matches!(&out, Ok(o) if o.status.success()) {
+            let pull = docker(&["pull", image_ref]).map_err(|e| e.to_string())?;
+            if !pull.status.success() {
+                return Err(format!(
+                    "pull failed: {}",
+                    String::from_utf8_lossy(&pull.stderr)
+                ));
+            }
+            out = docker(&args);
+        }
+        let out = out.map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!(
+                "inspect failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        InspectedImage::parse(&out.stdout)
+    });
+    match result {
+        Ok(image) => effective_grants(&config.grant_policy, &image, image_ref, config.volumes),
+        Err(e) => {
+            eprintln!(
+                "caos-runnerd: cannot inspect {image_ref}: {e}; granting nothing (will retry)"
+            );
+            ImageGrants::default()
+        }
     }
-    let inspect = |args: &[&str]| {
-        Command::new(&config.docker_bin)
-            .args(&config.docker_args)
-            .args(args)
-            .output()
-    };
-    let mut out = inspect(&[
-        "image",
-        "inspect",
-        "--format",
-        "{{range .Config.Env}}{{println .}}{{end}}",
-        image_ref,
-    ]);
-    if !matches!(&out, Ok(o) if o.status.success()) {
-        // Not pulled yet: `run` would have fetched it, so fetch it here.
-        let _ = inspect(&["pull", image_ref]);
-        out = inspect(&[
-            "image",
-            "inspect",
-            "--format",
-            "{{range .Config.Env}}{{println .}}{{end}}",
-            image_ref,
-        ]);
-    }
+}
+
+fn effective_grants(
+    policy: &GrantPolicy,
+    image: &InspectedImage,
+    image_ref: &str,
+    volumes: bool,
+) -> ImageGrants {
     let mut grants = ImageGrants::default();
-    match &out {
-        Ok(o) if o.status.success() => {
-            for line in String::from_utf8_lossy(&o.stdout).lines() {
-                let line = line.trim();
-                if line == format!("{SOCKET_GRANT_ENV}=1") {
-                    grants.socket = true;
-                } else if line == format!("{SYS_ADMIN_GRANT_ENV}=1") {
-                    grants.sys_admin = true;
-                } else if let Some(list) = line.strip_prefix(&format!("{DEVICE_GRANT_ENV}=")) {
-                    for path in list.split_whitespace() {
-                        if valid_mountpoint(path) {
-                            grants.devices.push(path.to_string());
-                        } else {
-                            eprintln!("caos-runnerd: {image_ref} asks for device {path:?}, which is not an absolute traversal-free path; ignoring it");
-                        }
-                    }
-                } else if let Some(list) = line.strip_prefix(&format!("{VOLUME_GRANT_ENV}=")) {
-                    for path in list.split_whitespace() {
-                        if valid_mountpoint(path) {
-                            grants.volumes.push(path.to_string());
-                        } else {
-                            eprintln!(
-                                "caos-runnerd: {image_ref} asks for mountpoint {path:?}, \
+    for line in image.config.env.iter().flatten() {
+        let line = line.trim();
+        if line == format!("{SOCKET_GRANT_ENV}=1") {
+            grants.socket = true;
+        } else if line == format!("{SYS_ADMIN_GRANT_ENV}=1") {
+            grants.sys_admin = true;
+        } else if let Some(list) = line.strip_prefix(&format!("{DEVICE_GRANT_ENV}=")) {
+            for path in list.split_whitespace() {
+                if valid_mountpoint(path) {
+                    grants.devices.push(path.to_string());
+                } else {
+                    eprintln!("caos-runnerd: {image_ref} asks for device {path:?}, which is not an absolute traversal-free path; ignoring it");
+                }
+            }
+        } else if let Some(list) = line.strip_prefix(&format!("{VOLUME_GRANT_ENV}=")) {
+            for path in list.split_whitespace() {
+                if valid_mountpoint(path) {
+                    grants.volumes.push(path.to_string());
+                } else {
+                    eprintln!(
+                        "caos-runnerd: {image_ref} asks for mountpoint {path:?}, \
                                  which is not an absolute traversal-free path; ignoring it"
-                            );
-                        }
-                    }
+                    );
                 }
             }
         }
-        // The wrong answer here is a silent loss of containment, so anything
-        // that goes wrong reads as "nothing granted".
-        _ => eprintln!("caos-runnerd: cannot inspect {image_ref}; granting it nothing"),
     }
-    if grants.socket {
-        eprintln!("caos-runnerd: {image_ref} declares {SOCKET_GRANT_ENV}; granting engine socket");
-    }
+    let allowed = |grant: &str| {
+        if policy.allows(image, grant) {
+            true
+        } else {
+            eprintln!("caos-runnerd: DENIED {image_ref} grant {grant}; operator must allow it in CAOS_RUNNER_GRANT_POLICY[_FILE], e.g. '{} {grant}'", image.id);
+            false
+        }
+    };
+    grants.socket = grants.socket && allowed("socket");
+    grants.sys_admin = grants.sys_admin && allowed("sys_admin");
+    grants.devices.retain(|p| allowed(&format!("device:{p}")));
     if !grants.volumes.is_empty() {
-        eprintln!(
-            "caos-runnerd: {image_ref} declares {VOLUME_GRANT_ENV}={} (granted by the caosd runner only)",
-            grants.volumes.join(" ")
-        );
+        let policy_allows = allowed("volumes");
+        if !volumes {
+            eprintln!("caos-runnerd: DENIED {image_ref} grant volumes: only a runner requiring required-caosd=true may grant volumes, even with operator policy");
+        }
+        if !policy_allows || !volumes {
+            grants.volumes.clear();
+        }
     }
-    config
-        .grants
-        .lock()
-        .expect("grant memo")
-        .insert(image_ref.to_string(), grants.clone());
     grants
 }
 
@@ -598,7 +634,7 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
         // the store's disk at ~19 MB/s in a suite run, fsyncing as it went, on
         // the volume whose fsync latency is what every container start waits on.
         .args(["--log-driver", "none"]);
-    // One inspect answers both grants, memoized together.
+    // One inspect supplies declarations and identity; operator policy gates both.
     let grants = image_grants(config, &job.image_ref);
     if let Some(sock) = &config.socket {
         if grants.socket {
@@ -825,5 +861,31 @@ mod tests {
         assert!(grants_volumes(&required_args(
             "required-pool=x,required-caosd=true"
         )));
+    }
+}
+#[cfg(test)]
+mod grant_regressions {
+    use super::*;
+    #[test]
+    fn image_declarations_are_not_authority() {
+        let image = grants::InspectedImage::parse(format!(r#"{{"Id":"sha256:{}","RepoDigests":[],"Config":{{"Env":["CAOS_GRANT_ENGINE_SOCKET=1","CAOS_GRANT_SYS_ADMIN=1","CAOS_GRANT_DEVICES=/dev/fuse /dev/sda","CAOS_GRANT_VOLUMES=/mounted-nix"]}}}}"#, "a".repeat(64)).as_bytes()).unwrap();
+        let denied = effective_grants(&grants::GrantPolicy::default(), &image, "ref", true);
+        assert!(!denied.socket && !denied.sys_admin);
+        assert!(denied.devices.is_empty() && denied.volumes.is_empty());
+        let policy =
+            grants::GrantPolicy::parse("* socket,sys_admin,device:/dev/fuse,volumes").unwrap();
+        let mut undeclared = image.clone();
+        undeclared.config.env = None;
+        let absent = effective_grants(&policy, &undeclared, "ref", true);
+        assert!(!absent.socket && !absent.sys_admin);
+        assert!(absent.devices.is_empty() && absent.volumes.is_empty());
+        let plain = effective_grants(&policy, &image, "ref", false);
+        assert!(plain.socket && plain.sys_admin);
+        assert_eq!(plain.devices, vec!["/dev/fuse"]);
+        assert!(plain.volumes.is_empty());
+        assert_eq!(
+            effective_grants(&policy, &image, "ref", true).volumes,
+            vec!["/mounted-nix"]
+        );
     }
 }

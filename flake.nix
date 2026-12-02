@@ -1527,6 +1527,7 @@ sandbox = false''
                 -e CAOS_REGISTRY_PULL_HOST="$REGISTRY" \
                 -e CAOS_DOCKER_NETWORK="$NET" \
                 -e "CAOS_RUNNER_SOCKET=$engine_socket" \
+                -e "CAOS_STACK_CAOSD_GRANT_POLICY=''${CAOS_CAOSD_GRANT_POLICY-* socket,sys_admin,device:/dev/fuse,volumes}" \
                 -e CAOS_PENDING_TIMEOUT_SECS=900 \
                 caos-stack:latest >/dev/null
 

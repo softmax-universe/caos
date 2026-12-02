@@ -20,6 +20,7 @@
 
 pub mod gitlinks;
 pub mod import_git;
+pub mod privilege;
 pub mod push_git;
 pub mod runner;
 pub mod timing;
@@ -1531,6 +1532,7 @@ fn push_negotiation_args(negotiate: bool) -> Vec<&'static str> {
 }
 
 fn git_capture_stderr_in(args: &[&str], cwd: &Path) -> Result<String, String> {
+    privilege::forbid_root_child()?;
     let output = std::process::Command::new("git")
         .args(args)
         // TRACE ON, unconditionally, for the one command whose stderr we keep.
@@ -1558,6 +1560,7 @@ fn git_capture_stderr_in(args: &[&str], cwd: &Path) -> Result<String, String> {
 }
 
 fn git_capture_in(args: &[&str], index: Option<&Path>, cwd: &Path) -> Result<String, String> {
+    privilege::forbid_root_child()?;
     let mut command = std::process::Command::new("git");
     command.args(args).current_dir(cwd);
     if let Some(index) = index {
@@ -1599,10 +1602,10 @@ fn temp_index_path() -> Result<PathBuf, String> {
     Ok(base.join(format!("{pid}.{seq}")))
 }
 
-/// Base URL of the caos server (storage + compute), from [`SERVER_ENV`].
+/// Base URL of the caos server: root-controlled runner file for setuid clients,
+/// otherwise [`SERVER_ENV`] (the existing host/real-root contract).
 pub fn server_url() -> Result<String, String> {
-    std::env::var(SERVER_ENV)
-        .map_err(|_| format!("{SERVER_ENV} must be set to the caos server URL"))
+    privilege::server_url()
 }
 
 /// Scheme of the iroh ticket transport (design/iroh-transport.md). A server
@@ -1987,7 +1990,7 @@ fn fetch_blob_string(t: &dyn Transport, hash: &str) -> Result<String, String> {
 
 /// CAS root directory (`/cas`, or `$CAOS_CAS_DIR`).
 pub fn cas_dir() -> PathBuf {
-    PathBuf::from(std::env::var(CAS_DIR_ENV).unwrap_or_else(|_| DEFAULT_CAS_DIR.into()))
+    privilege::cas_dir()
 }
 
 /// Resolve `<path>` and require it to be a direct child of the CAS directory
@@ -2410,7 +2413,10 @@ pub fn put(t: &dyn Transport, src: &str, dst: &str) -> Result<(), String> {
         .canonicalize()
         .map_err(|e| format!("CAS directory {}: {e}", cas.display()))?;
 
-    let (_, oid) = store(t, Some(&cas_real), Path::new(src))?;
+    // Snapshot the complete caller walk before any network client starts threads.
+    let hashed = privilege::as_caller(|| hash_path(Some(&cas_real), Path::new(src)))?;
+    send(t, &hashed)?;
+    let oid = hashed.oid;
     fetch_and_materialize(t, &target, &oid.to_string())
 }
 
@@ -2428,7 +2434,7 @@ pub fn put_commit(t: &dyn Transport, src: &str, dst: &str) -> Result<(), String>
     let target = validate_target(&cas, dst)?;
     probe_xattr(&cas)?;
 
-    let bytes = std::fs::read(src).map_err(|e| format!("{src}: {e}"))?;
+    let bytes = privilege::as_caller(|| std::fs::read(src).map_err(|e| format!("{src}: {e}")))?;
     gix::objs::CommitRef::from_bytes(&bytes, gix::hash::Kind::Sha1)
         .map_err(|e| format!("{src} is not a valid commit: {e}"))?;
     // A minted commit isn't stored via `send`, so assert here too: its message
@@ -2516,6 +2522,8 @@ enum Body {
     Stored,
     /// A regular file, re-read from this path to send.
     File(PathBuf),
+    /// Caller bytes snapshotted before regaining root.
+    Bytes(Vec<u8>),
     /// A symlink, whose blob *is* the link target.
     Link(Vec<u8>),
     /// A directory: its encoded tree bytes and its children.
@@ -2552,28 +2560,43 @@ fn link_entry(path: &Path) -> Result<Hashed, String> {
 /// the symlink into a regular copy. So resolve the link one hop and canonicalize
 /// only the DIRECTORY of the node it points at, then re-attach the node's name,
 /// leaving the node's own symlink-ness for the caller to preserve.
-fn cas_node(link: &Path, cas_real: &Path) -> Option<PathBuf> {
-    let hop = std::fs::read_link(link).ok()?;
+fn cas_node(link: &Path, cas_real: &Path) -> Result<Option<PathBuf>, String> {
+    let hop = std::fs::read_link(link).map_err(|e| format!("{}: {e}", link.display()))?;
     let hop = if hop.is_absolute() {
         hop
     } else {
-        link.parent()?.join(hop)
+        link.parent().unwrap_or_else(|| Path::new(".")).join(hop)
     };
-    let dir = hop.parent()?;
-    let name = hop.file_name()?;
-    if let Ok(dir) = dir.canonicalize() {
+    let (Some(dir), Some(name)) = (hop.parent(), hop.file_name()) else {
+        return Ok(None);
+    };
+    // Only canonicalize the CAS reference's parent with elevation. The source
+    // read_link above is unprivileged; unopened placeholder parents can be 0500.
+    // No bytes are read here, and only a result confined to CAS is accepted.
+    // A dangling target is an ordinary symlink; a credential-switch failure
+    // must propagate, never become the "not in CAS" fallback.
+    let canonical = privilege::cas_metadata(|| Ok(dir.canonicalize().ok()))?;
+    if let Some(dir) = canonical {
         let node = dir.join(name);
         if node != cas_real && node.starts_with(cas_real) {
-            return Some(node);
+            return Ok(Some(node));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Hash `path` into git objects without storing anything. Same shape rules as
 /// [`store`]: symlinks into the CAS reuse their recorded hash, other symlinks
 /// are blobs holding the link target, directories are trees.
 fn hash_path(cas_real: Option<&Path>, path: &Path) -> Result<Hashed, String> {
+    hash_path_with_snapshot(cas_real, path, privilege::is_setuid())
+}
+
+fn hash_path_with_snapshot(
+    cas_real: Option<&Path>,
+    path: &Path,
+    snapshot: bool,
+) -> Result<Hashed, String> {
     use gix::objs::tree::EntryKind;
 
     let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -2581,7 +2604,7 @@ fn hash_path(cas_real: Option<&Path>, path: &Path) -> Result<Hashed, String> {
 
     if ft.is_symlink() {
         if let Some(cas_real) = cas_real {
-            if let Some(node) = cas_node(path, cas_real) {
+            if let Some(node) = cas_node(path, cas_real)? {
                 let node = node.as_path();
                 // A CAS node that is itself a git symlink must be recorded AS a
                 // symlink carrying its own target, not dereferenced onto its
@@ -2589,14 +2612,16 @@ fn hash_path(cas_real: Option<&Path>, path: &Path) -> Result<Hashed, String> {
                 // staging link would do, silently rewriting a symlink into a
                 // regular copy (e.g. a `CLAUDE.md -> AGENTS.md` staged untouched
                 // by an agent turn).
-                if node.is_symlink() {
-                    return link_entry(node);
-                }
-                let (mode, oid) = cas_entry(node)?;
-                return Ok(Hashed {
-                    mode,
-                    oid,
-                    body: Body::Stored,
+                return privilege::cas_metadata(|| {
+                    if node.is_symlink() {
+                        return link_entry(node);
+                    }
+                    let (mode, oid) = cas_entry(node)?;
+                    Ok(Hashed {
+                        mode,
+                        oid,
+                        body: Body::Stored,
+                    })
                 });
             }
         }
@@ -2608,7 +2633,7 @@ fn hash_path(cas_real: Option<&Path>, path: &Path) -> Result<Hashed, String> {
         let mut children = Vec::new();
         for dirent in std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
             let dirent = dirent.map_err(|e| format!("{}: {e}", path.display()))?;
-            let child = hash_path(cas_real, &dirent.path())?;
+            let child = hash_path_with_snapshot(cas_real, &dirent.path(), snapshot)?;
             entries.push(gix::objs::tree::Entry {
                 mode: child.mode,
                 filename: dirent.file_name().into_vec().into(),
@@ -2645,7 +2670,11 @@ fn hash_path(cas_real: Option<&Path>, path: &Path) -> Result<Hashed, String> {
         return Ok(Hashed {
             mode: kind.into(),
             oid,
-            body: Body::File(path.to_path_buf()),
+            body: if snapshot {
+                Body::Bytes(data)
+            } else {
+                Body::File(path.to_path_buf())
+            },
         });
     }
 
@@ -2672,6 +2701,10 @@ fn send(t: &dyn Transport, h: &Hashed) -> Result<(), String> {
         Body::Link(target) => {
             refuse_if_leaks(target, "a symlink target")?;
             t.put_object("blob", target)?
+        }
+        Body::Bytes(data) => {
+            refuse_if_leaks(data, "a file")?;
+            t.put_object("blob", data)?
         }
         Body::File(path) => {
             let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;

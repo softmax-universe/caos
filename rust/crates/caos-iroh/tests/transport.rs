@@ -264,7 +264,7 @@ async fn chunked_server(body: &'static str) -> String {
             // Wait for the request to start before answering.
             let _ = stream.read_exact(&mut request).await;
             let response = format!(
-                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nX-Caos-Cache: miss\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
                 body.len()
             );
             let _ = stream.write_all(response.as_bytes()).await;
@@ -292,4 +292,7 @@ async fn a_chunked_response_completes_without_the_server_closing() {
     .expect("a response");
     assert_eq!(response.status, 200);
     assert_eq!(response.body, b"hello over a ticket");
+    // The server's receipt headers survive the ticket transport, and are found
+    // whatever case the caller asks in.
+    assert_eq!(response.header("x-caos-cache"), Some("miss"));
 }

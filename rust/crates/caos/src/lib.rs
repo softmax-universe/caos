@@ -1627,7 +1627,24 @@ pub struct ServerRequest<'a> {
 pub struct ServerResponse {
     pub status: u16,
     pub reason: String,
+    /// Every response header field, names as the transport reported them. The
+    /// server puts receipts here (`X-Caos-Cache`, `X-Caos-Image` on `GET /run`),
+    /// so a transport must carry them rather than keep only what frames the
+    /// body. Read them with [`ServerResponse::header`], which ignores case.
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl ServerResponse {
+    /// The first header field called `name`, compared without regard to case
+    /// (HTTP field names are case-insensitive, and the HTTP transport reports
+    /// them lowercased while the ticket transport keeps the server's case).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(field, _)| field.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 /// A transport for [`TICKET_SCHEME`] URLs, installed at runtime.
@@ -1761,9 +1778,18 @@ fn server_request_inner(base: &str, request: &ServerRequest) -> Result<ServerRes
     let response = http
         .send()
         .map_err(|e| format!("{} {url}: {e}", request.method))?;
+    let mut headers: Vec<(String, String)> = response
+        .headers
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    // minreq keeps them in a map, so the server's order is already gone; sort
+    // so that what a caller sees does not depend on hashing.
+    headers.sort();
     Ok(ServerResponse {
         status: response.status_code as u16,
         reason: response.reason_phrase.clone(),
+        headers,
         body: response.into_bytes(),
     })
 }
@@ -5623,6 +5649,7 @@ gpgsig -----BEGIN PGP SIGNATURE-----
             Ok(ServerResponse {
                 status: 200,
                 reason: "OK".to_string(),
+                headers: vec![("X-Caos-Cache".to_string(), "hit".to_string())],
                 body: b"recorded".to_vec(),
             })
         }
@@ -5637,7 +5664,13 @@ gpgsig -----BEGIN PGP SIGNATURE-----
             .expect("the recorder answers");
         assert_eq!(body, b"recorded");
         let recorded = RECORDED.lock().unwrap();
-        let (base, method, path, headers) = recorded.last().expect("one call");
+        // Other tests share the recorder and run in parallel, so find this
+        // test's call rather than assuming it is the last.
+        let (base, method, path, headers) = recorded
+            .iter()
+            .rev()
+            .find(|(_, _, path, _)| path == "/object/abc")
+            .expect("one call");
         assert_eq!(base, &format!("{TICKET_SCHEME}endpointaaa.0011"));
         assert_eq!(method, "GET");
         assert_eq!(path, "/object/abc");
@@ -5650,6 +5683,27 @@ gpgsig -----BEGIN PGP SIGNATURE-----
                 && value == caos_world::WORLD),
             "no world header: {headers:?}"
         );
+    }
+
+    /// The transport's response headers reach the caller of `server_request`
+    /// unchanged, and are found whatever case the caller asks in.
+    #[test]
+    fn a_ticket_transports_response_headers_reach_the_caller() {
+        install_ticket_transport(Box::new(Recorder));
+        let response = server_request(
+            &format!("{TICKET_SCHEME}endpointaaa.0011"),
+            &ServerRequest {
+                method: "GET",
+                path: "/run?req=abc",
+                headers: &[],
+                body: None,
+                timeout_secs: None,
+            },
+        )
+        .expect("the recorder answers");
+        assert_eq!(response.header("x-caos-cache"), Some("hit"));
+        assert_eq!(response.header("X-CAOS-CACHE"), Some("hit"));
+        assert_eq!(response.header("x-caos-image"), None);
     }
 
     #[test]

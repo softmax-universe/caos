@@ -280,12 +280,9 @@ func main() {
 		w.True(done["status"] == "idle", "the turn ended with status %q", done["status"])
 
 		w.Step("the stacks were built")
-		for _, c := range []struct {
-			n  int
-			id string
-		}{{2, "tu_l1"}, {3, "tu_l2"}, {3, "tu_d1"}, {3, "tu_d2"}, {3, "tu_l3"}, {3, "tu_d3"}, {3, "tu_d7"}} {
-			out := seen(c.n, c.id)
-			w.True(!strings.HasPrefix(out, "ERROR:"), "call %s failed: %s", c.id, out)
+		for _, id := range []string{"tu_sh", "tu_setup"} {
+			out := seen(2, id)
+			w.True(!strings.HasPrefix(out, "ERROR:"), "call %s failed: %s", id, out)
 		}
 
 		w.Step("a dry run reports the plan")

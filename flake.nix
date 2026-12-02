@@ -903,6 +903,31 @@ sandbox = false''
           done
         '';
 
+        # Optional full-screen client, excluded from default host tools/images.
+        caos-tui-bin =
+          if pkgs.stdenv.hostPlatform.isLinux then
+            pkgs.runCommand "caos-tui-bin" { } ''
+              mkdir -p $out/bin
+              cp ${workspaceBins}/bin/caos-tui $out/bin/caos-tui
+            ''
+          else
+            craneLib.buildPackage (
+              nativeArgs // noVendorRefsToRemove // {
+                cargoArtifacts = craneLib.buildDepsOnly (
+                  nativeArgs // { cargoExtraArgs = "--package caos-tui --bins"; }
+                );
+                cargoExtraArgs = "--package caos-tui --bins";
+                pname = "caos-tui-bin";
+                doCheck = false;
+              }
+            );
+        caos-tui = pkgs.runCommand "caos-tui" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
+          mkdir -p $out/bin
+          makeWrapper ${caos-tui-bin}/bin/caos-tui $out/bin/caos-tui \
+            --set-default CAOS_HARNESS_SOURCE ${self.outPath} \
+            --prefix PATH : ${caos-cli-bin}/bin
+        '';
+
         # All the host-facing caos commands in one package, so a consumer lists
         # *this* in its devShell and gets `caos-cli` and `caosd` on PATH together
         # (like `pkgs.typescript` giving you tsc + tsserver) — no enumerating the
@@ -1821,7 +1846,7 @@ sandbox = false''
           # (another `nix build`) is the only thing that moves it. The workspace
           # binaries stay available as `.#caos`.
           default = caos-tools;
-          inherit caos server runnerd caos-cli caosd caos-tools;
+          inherit caos server runnerd caos-cli caos-tui caosd caos-tools;
           # The workspace stamped for the TEST world — what dev/stack-up builds
           # a dev stack from, so a host client cannot drive it (and vice versa).
           caos-test-world = testWorkspaceBins;

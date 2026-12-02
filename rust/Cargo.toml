@@ -4,6 +4,7 @@ members = [
     "crates/caos",
     "crates/git-locator",
     "crates/caos-cli",
+    "crates/caos-tui",
     "crates/session-protocol",
     "crates/caos-world",
     "crates/caos-eval",

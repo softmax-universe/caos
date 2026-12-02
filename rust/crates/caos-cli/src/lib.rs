@@ -5,6 +5,7 @@ pub use mcp::cli_mcp;
 
 pub mod filesystem;
 pub mod host_git;
+pub mod host_runtime;
 pub mod secret_store;
 pub mod source_trees;
 
@@ -40,7 +41,6 @@ const MAX_APPEND_ATTEMPTS: usize = 32;
 const STEP_ACTOR: &str = "llm-step";
 const MAX_FETCH_REFS: usize = 200;
 pub const MODEL_API_SECRET: &str = "anthropic-api-key";
-pub const MODEL_API_SECRET_VALUE_FILE: &str = ".anthropic-api-key-value";
 /// The durable turn, named on the command line as an image arg
 /// (`--llm-step:@=caos-std/llm-step`). There is no default: the client has no
 /// business deciding where a caller's tree keeps caos' entry points, and the

@@ -49,6 +49,8 @@ answer() {
 # commit resolves to its code tree, which is what the daemon is keyed by.
 if [ ! -e /cas/args/root ] && [ ! -L /cas/args/root ]; then
   echo "caos-build: nothing is at the root path: root is the source tree to build, such as sources/caos/02-layer" | answer failed
+  # answer runs in a pipeline subshell; terminate the router as well.
+  exit 0
 fi
 caos resolve "$(caos hash /cas/args/root)" "" /cas/caos-build-tree
 in=/cas/caos-build-tree
@@ -66,6 +68,7 @@ if [ ! -f "$in/flake.nix" ]; then
     echo "has no flake.nix — there is nothing here for it to build."
     echo "caos-build is specific to the caos codebase; run it there."
   } | answer
+  exit 0
 fi
 
 tree=$(caos hash "$in")

@@ -10,5 +10,5 @@ Unified diff between two revisions of a source tree, optionally scoped to a path
 @param [path] Restrict the diff to this source-tree-relative path.
 @root
 END
-IMAGE=run --base:@=DEEP-DEPS/rustc --src:@=DEEP-DEPS/git-history --dep0:@=DEEP-DEPS/session-protocol --dep1:@=DEEP-DEPS/git-locator --output-runner:@=DEEP-DEPS/git-runner
+IMAGE=run --base:@=DEEP-DEPS/rustc --src:@=DEEP-DEPS/git-history --dep-session-protocol:@=DEEP-DEPS/session-protocol --dep-git-locator:@=DEEP-DEPS/git-locator --output-runner:@=DEEP-DEPS/git-runner
 curry --base=$IMAGE --op=diff --help=$HELP

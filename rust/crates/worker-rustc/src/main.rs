@@ -114,22 +114,11 @@ fn start() -> Result<(), String> {
     // worker-common as a path dep at a fixed location — the project's manifest
     // names it `worker-common = { path = "worker-common" }`.
     link(arg("worker-common"), proj.join("worker-common"))?;
-    // Extra code dependencies: numbered `--dep0`/`--dep1`/… args, each a crate
-    // tree (a deep-deps mount, e.g. DEEP-DEPS/llm-client). Numbered, not a
-    // repeated `--dep`, which would collide at /cas/args/dep. Each is spliced at
-    // its OWN package name (read from its Cargo.toml) so the tool's manifest
-    // names it naturally (`llm-client = { path = "llm-client" }`). This is how a
-    // tool declares a shared local crate beyond worker-common (design/caos-expr.md).
-    let mut i = 0;
-    loop {
-        let dep = arg(&format!("dep{i}"));
-        if !Path::new(&dep).exists() {
-            break;
-        }
-        let name = dep_crate_name(&dep)?;
-        link(&dep, proj.join(&name))?;
-        i += 1;
-    }
+    // Named code deps splice at their crate name, matching Cargo path deps.
+    // Accept legacy depN args for one release; enumerate rather than stopping
+    // at the first numeric gap. Duplicate destinations fail in link(), never
+    // silently overwrite a source entry or another dependency.
+    link_code_deps("/cas/args", &proj, dep_crate_name)?;
     caos(["put", path(&proj), "/cas/proj"])?;
 
     // No --profile: the cargo image's default is dev, which is what the bake
@@ -211,23 +200,167 @@ fn read_blob(cas_path: &str) -> Result<String, String> {
     fs::read_to_string(cas_path).map_err(|e| format!("reading {cas_path}: {e}"))
 }
 
-/// The `[package] name` of a code-dep crate tree at CAS path `dep`, so it is
-/// spliced into the project under its own name. The first `name = "…"` line in
-/// its `Cargo.toml` is `[package].name` (the section is first by convention).
-fn dep_crate_name(dep: &str) -> Result<String, String> {
-    // Expand the dep dir one level so its Cargo.toml is a materializable
-    // placeholder (args arrive one level at a time, like `--src`).
-    caos(["get", dep])?;
-    let text = read_blob(&format!("{dep}/Cargo.toml"))?;
-    for line in text.lines() {
-        if let Some(rest) = line.trim().strip_prefix("name") {
-            if let Some(val) = rest.trim_start().strip_prefix('=') {
-                let name = val.trim().trim_matches('"');
-                if !name.is_empty() {
+fn link_code_deps(
+    args: &str,
+    proj: &Path,
+    crate_name: impl Fn(&str) -> Result<String, String>,
+) -> Result<(), String> {
+    for dep in entries(args)? {
+        let arg_name = file_name(&dep);
+        if let Some(expected) = dep_arg_name(&arg_name)? {
+            let name = crate_name(path(&dep))?;
+            if !valid_crate_name(&name) || expected.is_some_and(|expected| expected != name) {
+                return Err(format!(
+                    "--{arg_name} carries crate {name:?}, expected {expected:?}"
+                ));
+            }
+            link(&dep, proj.join(&name))?;
+        }
+    }
+    Ok(())
+}
+
+/// `Some(Some(name))` for dep-name, `Some(None)` for legacy depN.
+fn dep_arg_name(arg: &str) -> Result<Option<Option<&str>>, String> {
+    if let Some(name) = arg.strip_prefix("dep-") {
+        if !valid_crate_name(name) {
+            return Err(format!("invalid dependency name in --{arg}"));
+        }
+        return Ok(Some(Some(name)));
+    }
+    Ok(arg
+        .strip_prefix("dep")
+        .filter(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+        .map(|_| None))
+}
+
+fn valid_crate_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+/// The package name determines a single safe project path component.
+fn manifest_crate_name(text: &str) -> Result<String, String> {
+    let mut package = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            package = line == "[package]";
+        } else if package {
+            if let Some(("name", value)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
+                let name = value
+                    .strip_prefix('"')
+                    .and_then(|v| v.split_once('"').map(|(n, _)| n))
+                    .or_else(|| {
+                        value
+                            .strip_prefix('\'')
+                            .and_then(|v| v.split_once('\'').map(|(n, _)| n))
+                    })
+                    .ok_or("package name must be a quoted string")?;
+                if valid_crate_name(name) {
                     return Ok(name.to_string());
                 }
+                return Err(format!("invalid dependency crate name {name:?}"));
             }
         }
     }
-    Err(format!("no [package] name in {dep}/Cargo.toml"))
+    Err("no [package] name".to_string())
+}
+
+/// Fetch a code-dep's Cargo.toml and read its package name.
+fn dep_crate_name(dep: &str) -> Result<String, String> {
+    caos(["get", dep])?;
+    let text = read_blob(&format!("{dep}/Cargo.toml"))?;
+    manifest_crate_name(&text).map_err(|e| format!("{dep}/Cargo.toml: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_and_legacy_deps() {
+        assert_eq!(
+            dep_arg_name("dep-llm-client").unwrap(),
+            Some(Some("llm-client"))
+        );
+        assert_eq!(
+            dep_arg_name("dep-session-protocol").unwrap(),
+            Some(Some("session-protocol"))
+        );
+        for name in ["dep0", "dep2", "dep19"] {
+            assert_eq!(dep_arg_name(name).unwrap(), Some(None));
+        }
+        for name in ["src", "dep", "dependency", "dep0x"] {
+            assert_eq!(dep_arg_name(name).unwrap(), None);
+        }
+        for name in ["dep-", "dep-..", "dep-a/b", "dep-!bad"] {
+            assert!(dep_arg_name(name).is_err());
+        }
+    }
+
+    #[test]
+    fn links_named_and_sparse_legacy_deps_and_rejects_conflicts() {
+        let root = std::env::temp_dir().join(format!("caos-rustc-deps-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let args = root.join("args");
+        let proj = root.join("proj");
+        fs::create_dir(&args).unwrap();
+        fs::create_dir(&proj).unwrap();
+        for (arg, name) in [
+            ("dep-llm-client", "llm-client"),
+            ("dep2", "session-protocol"),
+            ("src", "ignored"),
+        ] {
+            fs::write(args.join(arg), name).unwrap();
+        }
+        let name = |dep: &str| fs::read_to_string(dep).map_err(|e| e.to_string());
+        link_code_deps(path(&args), &proj, name).unwrap();
+        assert_eq!(
+            fs::read_to_string(proj.join("llm-client")).unwrap(),
+            "llm-client"
+        );
+        assert_eq!(
+            fs::read_to_string(proj.join("session-protocol")).unwrap(),
+            "session-protocol"
+        );
+        assert!(!proj.join("ignored").exists());
+        // Neither a pre-existing project path nor two deps for one crate can
+        // be overwritten; named/legacy aliases are not last-writer-wins.
+        assert!(link_code_deps(path(&args), &proj, name).is_err());
+        fs::remove_file(proj.join("llm-client")).unwrap();
+        fs::remove_file(proj.join("session-protocol")).unwrap();
+        fs::write(args.join("dep0"), "llm-client").unwrap();
+        assert!(link_code_deps(path(&args), &proj, name).is_err());
+        fs::remove_file(args.join("dep0")).unwrap();
+        fs::write(args.join("dep-llm-client"), "wrong-name").unwrap();
+        assert!(link_code_deps(path(&args), &proj, name)
+            .unwrap_err()
+            .contains("wrong-name"));
+    }
+
+    #[test]
+    fn package_name_is_safe_and_comes_from_package_section() {
+        let manifest = "[lib]\nname = \"wrong\"\n[package]\nname = \"llm-client\"\n";
+        assert_eq!(manifest_crate_name(manifest).unwrap(), "llm-client");
+        assert_eq!(
+            manifest_crate_name("[package]\nname = 'foo-bar'").unwrap(),
+            "foo-bar"
+        );
+        for text in [
+            "[lib]\nname = \"wrong\"",
+            "[package]\nname = \"../escape\"",
+            "[package]\nname = \"\"",
+        ] {
+            assert!(manifest_crate_name(text).is_err());
+        }
+    }
 }

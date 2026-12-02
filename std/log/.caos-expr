@@ -9,5 +9,5 @@ Show a source tree's first-parent commit history newest-first: one line per comm
 @param [count] Maximum number of commits to show (default 20).
 @root
 END
-IMAGE=run --base:@=DEEP-DEPS/rustc --src:@=DEEP-DEPS/git-history --dep0:@=DEEP-DEPS/session-protocol --dep1:@=DEEP-DEPS/git-locator --output-runner:@=DEEP-DEPS/git-runner
+IMAGE=run --base:@=DEEP-DEPS/rustc --src:@=DEEP-DEPS/git-history --dep-session-protocol:@=DEEP-DEPS/session-protocol --dep-git-locator:@=DEEP-DEPS/git-locator --output-runner:@=DEEP-DEPS/git-runner
 curry --base=$IMAGE --op=log --help=$HELP

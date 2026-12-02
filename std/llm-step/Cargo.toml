@@ -1,6 +1,6 @@
 # std/llm-step — the agent-harness turn driver as a caos-native std tool
 # (design/caos-expr.md, Phase 3). Built by rustc; worker-common is spliced by
-# rustc, llm-client rides as a numbered code dep (--dep0), and its crates.io deps
+# rustc, llm-client rides as a named code dep (--dep-llm-client), and its crates.io deps
 # (serde_json, minreq, regex) are precompiled by the std/cargo bake (anchored by
 # crates/bake-anchor).
 [package]
@@ -16,9 +16,9 @@ path = "src/main.rs"
 [dependencies]
 # Spliced by rustc at `worker-common/` (its curried --worker-common arg).
 worker-common = { path = "worker-common" }
-# Spliced by rustc at `llm-client/` (the --dep0 mount, DEEP-DEPS/llm-client).
+# Spliced by rustc at `llm-client/` (the --dep-llm-client mount, DEEP-DEPS/llm-client).
 llm-client = { path = "llm-client" }
-# Spliced by rustc at `session-protocol/` (the --dep1 mount).
+# Spliced by rustc at `session-protocol/` (the --dep-session-protocol mount).
 session-protocol = { path = "session-protocol", features = ["git-cli"] }
 git-locator = { path = "git-locator" }
 serde = { version = "1", features = ["derive"] }

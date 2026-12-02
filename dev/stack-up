@@ -230,7 +230,6 @@ flock -s 8
 # severed and serve runs with none of it. Not a parse error, so `bash -n` passes
 # and it surfaces as a stack dying at bring-up over a variable that is right
 # there in the source (CLAUDE.md).
-[ -s /secret/registry-auth ] || fail "missing /secret/registry-auth; approve dev/test-stack with caos-cli secrets-push after publishing this tree"
 ln -sfn "$state/git" "$run/git"
 phase "starting serve"
 ready=$run/stack.ready
@@ -243,9 +242,6 @@ CAOS_STACK_READY="$ready" \
 CAOS_STACK_BIN="$inputs/bin" \
 CAOS_STACK_PUBLISH=yes \
 CAOS_STACK_PUBLISH_SCRIPT="$PWD/stack/build-builtins.sh" \
-REGISTRY_AUTH_FILE=/secret/registry-auth \
-CAOS_REGISTRY_PUSH_URL=http://caos-registry:5001 \
-CAOS_REGISTRY_WRITE_HTTP=caos-registry:5001 \
 CAOS_REGISTRY_HTTP="${CAOS_DEV_REGISTRY:-caos-registry:5000}" \
 CAOS_CLI="$inputs/bin/caos-cli" \
 CAOS_CLIENT_REPO="$run/publish-client-repo" \

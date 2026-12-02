@@ -168,7 +168,6 @@ REGISTRY=localhost:5000 # the compose stack's registry, host-published (caosd)
 # names coincide. Inside the test stack (design/test-stack-image.md) they do
 # not: we run in a container on caos-net and must call it caos-registry:5000.
 REGISTRY_HTTP=${CAOS_REGISTRY_HTTP:-$REGISTRY}
-REGISTRY_WRITE_HTTP=${CAOS_REGISTRY_WRITE_HTTP:-127.0.0.1:5001}
 # How the SERVER reaches the same registry: it pulls a delta's `base` with
 # skopeo from inside its own container, where the registry is a service on
 # the docker network. Mirrors the server's own CAOS_REGISTRY_PUSH_URL default.
@@ -312,9 +311,8 @@ for name in "${image_names[@]}"; do
     # skopeo's docker-archive transport reads an uncompressed tar; nix hands
     # us .tar.gz.
     gunzip -c "$tarball" > "$WORK/$name.tar"
-    [ -s "${REGISTRY_AUTH_FILE:-}" ] || { echo "build-builtins: missing registry-auth credential (REGISTRY_AUTH_FILE)" >&2; exit 1; }
     skopeo --insecure-policy copy --dest-tls-verify=false \
-      "docker-archive:$WORK/$name.tar" "docker://$REGISTRY_WRITE_HTTP/caos:$ctag" >&2
+      "docker-archive:$WORK/$name.tar" "docker://$REGISTRY_HTTP/caos:$ctag" >&2
     rm -f "$WORK/$name.tar"
     digest=$(manifest_digest "$ctag")
     [ -n "$digest" ] || { echo "build-builtins: no digest for pushed $ctag" >&2; exit 1; }

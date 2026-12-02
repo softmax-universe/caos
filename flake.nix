@@ -524,7 +524,6 @@
             # curl -I with awk, and coreutils has none.
             linuxPkgs.gawk
             linuxPkgs.gitMinimal
-            linuxPkgs.apacheHttpd # htpasswd for registry writer authentication
             linuxPkgs.redis
             # The image cache, a member of the group in whichever placement
             # owns one (stack/serve). Replaces compose's stock `registry:2`.

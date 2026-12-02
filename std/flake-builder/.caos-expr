@@ -13,8 +13,7 @@
 # THE VALUE IS A CURRY binding `--required-caosd=true`, so every build — a
 # caller's `run --base:@=DEEP-DEPS/flake-builder --in:@=.` — carries it
 # without saying so: a curried base flattens into the job's arg tree. A build
-# pushes its result (and its deps memo) to authenticated `caos-registry:5001`,
-# using only /secret/registry-auth. This is a name that
+# pushes its result (and its deps memo) to `caos-registry:5000`, a name that
 # only resolves on the central host, so it must run on that host's caosd runner.
 # The image a build PRODUCES is unaffected and runs anywhere.
 #

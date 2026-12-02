@@ -56,6 +56,21 @@ use crate::Config;
 /// fetches by name.
 pub(crate) const TREE_REF_PREFIX: &str = "refs/caos/locator-trees/";
 
+/// Which locators this server fetches (`git_locator::locator::ServerPolicy`),
+/// read once from `CAOS_LOCATOR_POLICY`. `main` calls this before listening, so
+/// a bad value stops the server instead of failing every fetch.
+pub(crate) fn policy() -> git_locator::locator::ServerPolicy {
+    static POLICY: std::sync::OnceLock<git_locator::locator::ServerPolicy> =
+        std::sync::OnceLock::new();
+    *POLICY.get_or_init(|| match git_locator::locator::ServerPolicy::from_env() {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("server: {error}");
+            std::process::exit(2);
+        }
+    })
+}
+
 /// Resolve a locator's ROOT — the tree of the commit it pins — leaving `dir=`
 /// to the caller, which descends it through EVALUATION rather than a raw tree
 /// walk (see `eval_remote_arg`'s note: a raw walk hands the evaluator a bare
@@ -163,7 +178,7 @@ fn fetch_tree(
 ) -> Result<gix::ObjectId, String> {
     let staging = Staging::new(Path::new(&config.git_dir), rev)?;
     let remote = |args: &[&str]| -> Result<String, String> {
-        let output = git_locator::locator::fetch_command(url, token)?
+        let output = git_locator::locator::server_fetch_command(url, token, policy())?
             .args(["--git-dir"])
             .arg(&staging.path)
             .args(args)

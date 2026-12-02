@@ -5,8 +5,8 @@
   # as /worker (checked in right here) — it is a complete worker, not an
   # interpreter — because merge is one fixed operation, not an arbitrary script.
   # The contents are what that script leans on: a shell, coreutils, git (for
-  # `git merge-tree --write-tree`, index-free and worktree-free), and tar (to
-  # lift the merged tree out of the local odb). git is the whole reason this is
+  # `git merge-tree --write-tree`, index-free and worktree-free; the merged tree
+  # goes back to the server straight from its odb, `caos put-git-tree`). git is the whole reason this is
   # a distinct image: no other std worker carries it, and reproducing
   # merge-tree's conflict notation in gix (not even a dependency's feature) is
   # not worth it.
@@ -46,9 +46,6 @@
             pkgs.coreutils
             # gitMinimal carries the plumbing merge-tree needs, no more.
             pkgs.gitMinimal
-            # `git archive <tree> | tar -x` lifts the merged tree onto disk so
-            # `caos put` can re-ingest it.
-            pkgs.gnutar
           ];
           config = {
             Env = [ "PATH=/bin" ];

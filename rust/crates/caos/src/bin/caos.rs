@@ -91,6 +91,13 @@ fn run(args: &[String]) -> Result<(), String> {
             (Some(src), Some(dst), None) => caos::put_commit(&http()?, src, dst),
             _ => Err(usage(args)),
         },
+        // `put-git-tree <git-dir> <tree-oid> <cas-path>` — record a tree a local
+        // git repository already holds, sending only the objects the server
+        // lacks (std/merge, instead of `git archive | tar` + `caos put`).
+        Some("put-git-tree") => match &args[2..] {
+            [git_dir, tree, dst] => caos::put_git_tree(&http()?, git_dir, tree, dst),
+            _ => Err(usage(args)),
+        },
         // `hash <cas-path>` — print the git hash recorded on a CAS path (e.g. a
         // commit-valued arg whose hash becomes the next commit's parent).
         Some("hash") => match (args.get(2), args.get(3)) {
@@ -199,6 +206,7 @@ fn usage(args: &[String]) -> String {
          {prog} get [-r | --recursive[=<depth>]] <path>\n  \
          {prog} put <src-path> <cas-path>\n  \
          {prog} put-commit <src-file> <cas-path>\n  \
+         {prog} put-git-tree <git-dir> <tree-oid> <cas-path>\n  \
          {prog} hash <cas-path>\n  \
          {prog} forward <src-cas-path> <dst-cas-path>\n  \
          {prog} map-then <in-cas-path> [--map:<type>=<image>] [--then:<type>=<image>]\n      [--max-parallel=<n>]\n  \

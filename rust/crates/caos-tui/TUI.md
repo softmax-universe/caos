@@ -1,6 +1,6 @@
-# `caos tui`
+# `caos-tui`
 
-`caos tui` is a full-screen terminal client for the CAOS agent harness. It uses
+`caos-tui` is a full-screen terminal client for the CAOS agent harness. It uses
 the same session engine as `caos talk`, while keeping terminal UI
 dependencies out of the worker-side `caos` binary.
 
@@ -57,8 +57,8 @@ To build and launch from the caos checkout:
 
 ```bash
 git remote add caos http://localhost:9090
-nix build
-./result/bin/caos tui --llm-step:@=std/llm-step --llm-call:@=std/llm-call
+nix build .#caos-tui
+./result/bin/caos-tui --llm-step:@=std/llm-step --llm-call:@=std/llm-call
 ```
 
 A session NAMES the two workers it runs — the durable turn (`llm-step`) and the
@@ -72,7 +72,7 @@ only pinned it writes
 `caos run` and `caos curry` take.
 
 During development, launch it with
-`cargo run -p caos-cli --bin caos-cli -- tui --llm-step:@=std/llm-step --llm-call:@=std/llm-call`.
+`cargo run -p caos-tui -- --llm-step:@=std/llm-step --llm-call:@=std/llm-call`.
 The TUI checks the configured server before entering the alternate screen. If
 it cannot connect within five seconds, it exits with the server URL and asks
 you to check the running service and the `caos` git remote.
@@ -99,14 +99,14 @@ Below, `$W` stands for the two required image args
 worker, so they take neither.
 
 ```text
-caos tui $W                  continue the most recent session
-caos tui $W --username alice use alice's active session list
-caos tui $W --new            start a fresh session
-caos tui $W --import imports/caos/base  load this checkout's clean HEAD at imports/caos/base
-caos tui $W --server URL     use a specific server
-caos tui $W --from 5ec3751   branch from a completed turn
-caos tui --list-archived     list archived session IDs and titles
-caos tui --unarchive ID      restore one session to the active list
+caos-tui $W                  continue the most recent session
+caos-tui $W --username alice use alice's active session list
+caos-tui $W --new            start a fresh session
+caos-tui $W --import imports/caos/base  load this checkout's clean HEAD at imports/caos/base
+caos-tui $W --server URL     use a specific server
+caos-tui $W --from 5ec3751   branch from a completed turn
+caos-tui --list-archived     list archived session IDs and titles
+caos-tui --unarchive ID      restore one session to the active list
 ```
 
 `--username` defaults to `$USER`. If `$USER` is a shared container account such

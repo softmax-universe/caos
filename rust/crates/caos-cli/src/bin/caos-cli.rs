@@ -12,7 +12,7 @@
 //! (compute, with the result checked out to any host path, or a file result
 //! streamed to stdout when no path is given), `curry` (bind args to an image,
 //! printing the curried ref), `import-image` (get a docker image into caos,
-//! printing its hash), and `talk`/`tui`/`chat` (agent sessions — see
+//! printing its hash), and `talk`/`chat` (agent sessions — see
 //! design/agent-harness.md; `talk` is the everyday surface, `chat` the
 //! explicit one-turn form). The object-level commands (`get`/`put`/…) live
 //! only in the worker `caos`, which runs inside a sandbox with a real `/cas`.
@@ -21,13 +21,9 @@ use std::process::ExitCode;
 
 use caos::{prog_name, GitTransport};
 
-mod tui;
-
 fn main() -> ExitCode {
-    ensure_helper_on_path();
-    caos::install_ticket_transport(Box::new(IrohTransport {
-        client: std::sync::OnceLock::new(),
-    }));
+    caos_cli::host_runtime::ensure_helper_on_path();
+    caos_cli::host_runtime::install_ticket_transport();
     caos::set_secret_readers(caos_cli::secret_store::reader_keys());
     let args: Vec<String> = std::env::args().collect();
     let args = match take_global_flags(&args).and_then(|(server, args)| {
@@ -59,7 +55,7 @@ fn main() -> ExitCode {
 /// invocation, overriding the checkout's `caos` git remote — for every
 /// command: `caos-cli --server=caos://<ticket> watch <ticket>`. Only flags
 /// ahead of the command are global; a `--server` after it belongs to that
-/// command (`secrets-push` and `tui` take their own; `mcp` takes only this one).
+/// command (`secrets-push` takes its own; `mcp` takes only this one).
 fn take_global_flags(args: &[String]) -> Result<(Option<String>, Vec<String>), String> {
     let mut rest = args.iter().skip(1);
     let mut server = None;
@@ -132,7 +128,9 @@ fn run(args: &[String]) -> Result<(), String> {
         // session. Its transport is not this one: the process is started
         // by Claude Code, not by a person standing in the repository.
         Some("mcp") => caos_cli::cli_mcp(&args[2..]),
-        Some("tui") => tui::run(&args[2..]).map_err(|error| format!("tui: {error}")),
+        Some("tui") => Err(
+            "the TUI is now a separate binary; run caos-tui with the same session options".into(),
+        ),
         // `chat <name> [-m <message>] [flags]` — one explicit turn of a named
         // session on its shared canonical head. Flag parsing (and the
         // chat-specific usage) lives in the session client.
@@ -227,7 +225,6 @@ fn usage(args: &[String]) -> String {
          {prog} prepare-request --base:<type>=<image-or-arg tree> [--name=value | --name:@=path ...]\n  \
          {prog} import-image [--base docker://<ref>] <docker-archive>\n  \
          {prog} talk [<prompt>] [-c <name>] [--new] [--log] [--username <name>] [session options]\n  \
-         {prog} tui [-c <name>] [--new] [--username <name>] [session options]\n  \
          {prog} chat <name> [-m <message>] [--base <revspec>] [--log] [--username <name>] [session options]\n    \
          (a session names its two workers: --llm-step:@=<path> --llm-call:@=<path>,\n     \
          typed like any image arg — caos-std/<name> in a repo that mounted caos)\n  \
@@ -242,119 +239,6 @@ fn usage(args: &[String]) -> String {
          {prog} secrets-init --dir=<d>\n  \
          {prog} secrets-push --dir=<d> [--server=<url>]"
     )
-}
-
-/// Teach this binary to reach a `caos://` server.
-///
-/// The transport is INSTALLED rather than linked into `caos` itself, because
-/// that crate is also the worker's setuid `/bin/caos` and cargo unifies features
-/// across workspace members — a dependency there would bake iroh, quinn and
-/// tokio into every worker image. A host binary is the right place to pay for
-/// it, and this is the host binary.
-///
-/// Lazy in the useful sense: the client is built on the first `caos://` request,
-/// so an ordinary HTTP-remote run never binds an endpoint or starts a runtime.
-struct IrohTransport {
-    client: std::sync::OnceLock<Result<caos_iroh::http::HttpClient, String>>,
-}
-
-impl caos::TicketTransport for IrohTransport {
-    fn request(
-        &self,
-        base: &str,
-        request: &caos::ServerRequest,
-    ) -> Result<caos::ServerResponse, String> {
-        // Set CAOS_IROH_TRACE to see each request and how long it took. A ticket
-        // server is remote by definition, so "which call is slow" is the first
-        // question about any run that feels wrong, and it is invisible otherwise.
-        let trace = std::env::var_os("CAOS_IROH_TRACE").is_some();
-        if trace {
-            eprintln!("caos-iroh: -> {} {}", request.method, request.path);
-        }
-        let started = std::time::Instant::now();
-        let answer = self.send(base, request);
-        if trace {
-            match &answer {
-                Ok(response) => eprintln!(
-                    "caos-iroh: <- {} {} {} in {:.3}s ({} bytes)",
-                    request.method,
-                    request.path,
-                    response.status,
-                    started.elapsed().as_secs_f64(),
-                    response.body.len()
-                ),
-                Err(error) => eprintln!(
-                    "caos-iroh: <- {} {} failed in {:.3}s: {error}",
-                    request.method,
-                    request.path,
-                    started.elapsed().as_secs_f64()
-                ),
-            }
-        }
-        answer
-    }
-}
-
-impl IrohTransport {
-    fn send(
-        &self,
-        base: &str,
-        request: &caos::ServerRequest,
-    ) -> Result<caos::ServerResponse, String> {
-        let client = self
-            .client
-            .get_or_init(caos_iroh::http::HttpClient::new)
-            .as_ref()
-            .map_err(String::clone)?;
-        let response = client.request(
-            base,
-            request.method,
-            request.path,
-            request.headers,
-            request.body,
-            request.timeout_secs.map(std::time::Duration::from_secs),
-        )?;
-        Ok(caos::ServerResponse {
-            status: response.status,
-            reason: response.reason,
-            body: response.body,
-        })
-    }
-}
-
-/// Put this binary's own directory on PATH, so `git` can find
-/// `git-remote-caos`.
-///
-/// A `caos://` remote is served by a helper git execs BY NAME off PATH, and
-/// `caos-cli` shells out to git for every push and fetch — so a client that can
-/// reach a ticket server itself, while the git it drives cannot, fails halfway
-/// through a run with `git: 'remote-caos' is not a git command`. Which is what
-/// happened the first time this was tried end to end.
-///
-/// Derived from `current_exe` rather than baked in at build time, so it holds for
-/// a cargo target directory, a nix store path and a copied-out binary alike —
-/// the helper always ships beside the client.
-///
-/// APPENDED, not prepended: this is about adding a name nothing else provides,
-/// not about winning over the user's own tools. A directory already on PATH is
-/// left where it is.
-fn ensure_helper_on_path() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(dir) = exe.parent() else {
-        return;
-    };
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    if std::env::split_paths(&path).any(|entry| entry == dir) {
-        return;
-    }
-    let mut entries: Vec<std::path::PathBuf> = std::env::split_paths(&path).collect();
-    entries.push(dir.to_path_buf());
-    if let Ok(joined) = std::env::join_paths(entries) {
-        // SAFETY: called once at the top of main, before any thread is spawned.
-        unsafe { std::env::set_var("PATH", joined) };
-    }
 }
 
 #[cfg(test)]

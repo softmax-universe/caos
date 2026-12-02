@@ -464,7 +464,7 @@ on any of it, and each is written down because the reason is easy to lose.
 
 # Secrets
 
-**Status:** built. The tui (rust/crates/caos-cli/TUI.md) predates it and is
+**Status:** built. The tui (rust/crates/caos-tui/TUI.md) predates it and is
 probably broken.
 
 ## Problem

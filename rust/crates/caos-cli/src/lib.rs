@@ -5,6 +5,7 @@ pub use mcp::cli_mcp;
 
 pub mod filesystem;
 pub mod host_git;
+pub mod host_runtime;
 pub mod secret_store;
 pub mod source_trees;
 

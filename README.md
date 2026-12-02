@@ -551,8 +551,8 @@ the object machinery through a one-way dependency. Their difference is the
   - `tui` — interactive sessions, with a bundled harness independent of
     target repositories. **Probably broken at the moment:** it predates the
     server-held secret store, and its first-run key prompt is reduced to a
-    check (rust/crates/caos-cli/TUI.md).
-    It starts without code; `caos tui --import imports/repo/base`
+    check (rust/crates/caos-tui/TUI.md).
+    It starts without code; `caos-tui --import imports/repo/base`
     imports the launching checkout's clean HEAD at that session path.
     Add a source and revision to select another repository or commit; Git URLs
     require a full commit hash. Ctrl+O browses code entries; the agent
@@ -917,9 +917,9 @@ declaration moves and the code does not.
 **A `DEPS` is how one directory in a tree reaches another; it is not how a
 CLIENT reaches a tool.** This repository has no root `DEPS`, and a client
 command that needs a worker names it in the invocation instead —
-`caos tui --llm-step:@=std/llm-step` — typed like any image arg, so `:@@=` a
+`caos-tui --llm-step:@=std/llm-step` — typed like any image arg, so `:@@=` a
 git ref works as well as a path. A root `DEPS` would have meant every repo
-driving `caos tui` had to declare caos' entry points under the names this
+driving `caos-tui` had to declare caos' entry points under the names this
 client happened to use, which is exactly the ambient library the rest of this
 section removes.
 

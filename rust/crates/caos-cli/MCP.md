@@ -4,7 +4,7 @@
 model; caos keeps the durable log and owns the workspace. The result is an
 ordinary session — the same head ref (its id is `cc/<session-id>`, which
 v3 hex-encodes into the ref path), the same append-only spine, and the same
-replay `caos tui` performs for a session it started itself
+replay `caos-tui` performs for a session it started itself
 (design/chat.md).
 
 Two commands make that work:

@@ -168,7 +168,7 @@ impl Args {
 }
 
 pub(crate) fn usage() -> String {
-    "usage: caos tui --llm-step:@=<path> --llm-call:@=<path> [--username <name>] \
+    "usage: caos-tui --llm-step:@=<path> --llm-call:@=<path> [--username <name>] \
      [--list-archived | --unarchive <session-id>] \
      [--new | --from <commit> | --empty] [--import <path> [<source> [<revision>]]] [--base <revspec>] [--server <url>] [--harness <path>] \
      [--system <text> | --system-file <path>] [--model <model>] [--base-url <url>]\n\

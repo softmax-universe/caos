@@ -181,6 +181,12 @@ in
     # Queue depth: caosd's own GET /metrics (jobs by phase, parked polls). The
     # server publishes :9090 on the host, so the agent scrapes the loopback.
     # Yields caos.runner.jobs{phase} and caos.runner.parked_polls.
+    #
+    # openmetrics is a Python check and not in nixpkgs' default set. It goes in
+    # extraIntegrations: the module rebuilds the agent's python from that option
+    # (`cfg.package.override { pythonPackages = ... }`), so overriding the
+    # package itself in an overlay has no effect on the running service.
+    services.datadog-agent.extraIntegrations.openmetrics = _: [ ];
     services.datadog-agent.checks.openmetrics = {
       init_config = { };
       instances = [

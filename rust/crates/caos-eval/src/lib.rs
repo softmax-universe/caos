@@ -1330,6 +1330,34 @@ mod evaluated_tests {
         }
     }
 
+    /// Opt-in before/after probe; old code aborts. Run in a separate process.
+    #[test]
+    #[ignore = "benchmark: baseline intentionally overflows its stack"]
+    fn bench_eval_cycle() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let host = Memory::default();
+                let a_expr = host.put(gix::objs::Kind::Blob, b"curry --base:@@=b\n".to_vec());
+                let b_expr = host.put(gix::objs::Kind::Blob, b"curry --base:@@=a\n".to_vec());
+                let a = host.tree(vec![(".caos-expr", false, a_expr)]);
+                let b = host.tree(vec![(".caos-expr", false, b_expr)]);
+                host.remotes.borrow_mut().insert("a".into(), a.to_string());
+                host.remotes.borrow_mut().insert("b".into(), b.to_string());
+                let start = std::time::Instant::now();
+                eprintln!("bench cycle: entering eval_path");
+                let result = eval_path(&host, &a.to_string(), "");
+                eprintln!(
+                    "bench cycle: elapsed={:?} result={result:?}",
+                    start.elapsed()
+                );
+                assert!(result.unwrap_err().contains("evaluation cycle"));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     impl EvalHost for Memory {
         fn get_object(&self, oid: &str) -> Result<(String, Vec<u8>), String> {
             self.objects

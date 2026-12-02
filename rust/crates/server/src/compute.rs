@@ -3796,6 +3796,49 @@ mod map_fail_fast_tests {
     use super::{map_fail_fast, HttpError};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// Opt-in scheduler microbenchmark, not an end-to-end worker/map run.
+    /// The baseline reference is the pull-index/slot loop at 3c7eb5ab: errors
+    /// are stored but never stop the workers. The new side calls production.
+    #[test]
+    #[ignore = "benchmark: explicit before/after child counts"]
+    fn bench_map_first_failure() {
+        use std::sync::Mutex;
+        for width in [1, 8] {
+            let items: Vec<usize> = (0..10_000).collect();
+            let started = AtomicUsize::new(0);
+            let work = |&i: &usize| {
+                started.fetch_add(1, Ordering::SeqCst);
+                if i == 0 {
+                    Err(HttpError::new(500, "first child failed"))
+                } else {
+                    Ok(i)
+                }
+            };
+            let next = AtomicUsize::new(0);
+            let slots: Vec<Mutex<Option<Result<usize, HttpError>>>> =
+                (0..items.len()).map(|_| Mutex::new(None)).collect();
+            std::thread::scope(|scope| {
+                for _ in 0..width {
+                    let (items, next, slots, work) = (&items, &next, &slots, &work);
+                    std::thread::Builder::new()
+                        .stack_size(super::EVAL_STACK_BYTES)
+                        .spawn_scoped(scope, move || loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(kid) = items.get(i) else { return };
+                            *slots[i].lock().unwrap() = Some(work(kid));
+                        })
+                        .unwrap();
+                }
+            });
+            let before = started.swap(0, Ordering::SeqCst);
+            assert!(map_fail_fast(&items, width, work).is_err());
+            let after = started.load(Ordering::SeqCst);
+            eprintln!("bench map: width={width} before={before} after={after}");
+            assert_eq!(before, items.len());
+            assert!(after <= width);
+        }
+    }
+
     #[test]
     fn results_keep_the_input_order() {
         let items: Vec<usize> = (0..50).collect();

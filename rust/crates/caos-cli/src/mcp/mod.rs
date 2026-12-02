@@ -41,16 +41,11 @@ use std::io::Read;
 use serde_json::{json, Value};
 
 use caos::HttpTransport;
+use caos_world::mcp::session_id_for;
 use session_protocol::v3::oid::Oid;
 use session_protocol::v3::refs;
 
 use crate::{session_ref, TurnOptions, LLM_STEP_ARG};
-
-/// Session ids for recorded sessions live under one component so they are
-/// obvious in the sidebar and cannot collide with a hand-named session.
-/// `SessionId::parse` accepts it: Claude Code session ids are lowercase
-/// hex and dashes.
-const SESSION_PREFIX: &str = "cc/";
 
 /// Claude Code names an MCP tool `mcp__<server>__<tool>`. Only calls to our own
 /// server get a session injected; everything else this hook sees is left
@@ -135,7 +130,17 @@ impl Config {
 pub fn cli_mcp(args: &[String]) -> Result<(), String> {
     let (config, rest) = Config::parse(args)?;
     match rest.first().copied() {
-        Some("hook") => hook(&config),
+        Some("hook") => {
+            // The calling/main thread exits only after hook() has logged the
+            // worker's final result and reported the failure.
+            if hook(&config)? == HookOutcome::Block {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                let _ = std::io::stderr().flush();
+                std::process::exit(2);
+            }
+            Ok(())
+        }
         Some("diag") => diag::cli(&rest[1..]),
         Some("serve") => serve::serve(config),
         _ => Err(usage()),
@@ -290,7 +295,13 @@ pub(super) fn wait_server_reachable(server: &str) -> Result<(), String> {
 /// on with nothing recorded is worse than one that stops. The same holds for a
 /// prompt the server failed to record, and every failure is bounded in time and
 /// reported where the person sees it ([`report_failure`]).
-fn hook(config: &Config) -> Result<(), String> {
+#[derive(Debug, PartialEq, Eq)]
+enum HookOutcome {
+    Continue,
+    Block,
+}
+
+fn hook(config: &Config) -> Result<HookOutcome, String> {
     let mut input = String::new();
     std::io::stdin()
         .read_to_string(&mut input)
@@ -302,29 +313,21 @@ fn hook(config: &Config) -> Result<(), String> {
         event,
         "UserPromptSubmit" | "PreToolUse" | "Stop" | "StopFailure"
     ) {
-        return Ok(());
+        return Ok(HookOutcome::Continue);
     }
     // Logged at the START too, so a hook killed mid-run (its process gone before
     // the end line) is distinguishable from one that never fired.
     debug_log_hook("start", event, &payload, None);
     let started = std::time::Instant::now();
     let session = string_field(&payload, "session_id")?;
-    if event == "UserPromptSubmit" {
-        if let Err(error) = config.server() {
-            diag::emit(&diag::Context {
-                event,
-                source: payload.get("source").and_then(Value::as_str),
-                session: Some(session),
-                reason: Some(&error),
-            });
-            eprintln!("caos: this session has no server, so caos did nothing: {error}");
-            std::process::exit(2);
-        }
-    }
-    let result = run_bounded(config, &payload, event, HOOK_BUDGET);
+    let result = if event == "UserPromptSubmit" && config.server().is_err() {
+        config.server().map(|_| ())
+    } else {
+        run_bounded(config, &payload, event, HOOK_BUDGET)
+    };
     debug_log_hook("end", event, &payload, Some((started.elapsed(), &result)));
     match result {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(HookOutcome::Continue),
         Err(error) => report_failure(event, &payload, session, &error),
     }
 }
@@ -395,7 +398,12 @@ fn bounded(
 /// - `PreToolUse`: unchanged; its failure is the tool call's.
 ///
 /// Every one goes to the diag journal first, so `help` can show it later.
-fn report_failure(event: &str, payload: &Value, session: &str, error: &str) -> Result<(), String> {
+fn report_failure(
+    event: &str,
+    payload: &Value,
+    session: &str,
+    error: &str,
+) -> Result<HookOutcome, String> {
     if event == "PreToolUse" {
         return Err(error.to_string());
     }
@@ -411,11 +419,12 @@ fn report_failure(event: &str, payload: &Value, session: &str, error: &str) -> R
              Send it again once caos answers. If it keeps failing, this session can no longer \
              record: fork its last recorded head into a new session."
         );
-        std::process::exit(2);
+        return Ok(HookOutcome::Block);
     }
     announce(&format!(
         "caos did NOT record the end of this turn: {error}"
     ))
+    .map(|_| HookOutcome::Continue)
 }
 
 /// The hook debug log, when `CAOS_CC_HOOK_LOG` names one -- OFF by default.
@@ -496,12 +505,8 @@ fn debug_log_hook(
 /// no session behind it: the model, following the command's text, calls a
 /// tool that answers `no session ... to record into`, and the actual
 /// refusal (not the head, not on this server) is never seen by anyone.
-fn refuse_prompt(error: &str) -> ! {
-    eprintln!(
-        "caos: this Claude Code session is NOT attached to that caos session: {error}\n\
-         Nothing was recorded; fix the command and send it again."
-    );
-    std::process::exit(2)
+fn refuse_prompt(error: &str) -> String {
+    format!("this Claude Code session is NOT attached to that caos session: {error}. Nothing was recorded; fix the command and send it again.")
 }
 
 /// The user's prompt, and the only event allowed to create the session:
@@ -521,13 +526,19 @@ fn on_user_prompt(config: &Config, payload: &Value) -> Result<(), String> {
     // behind it, and a tool call would fail with a reason nobody sees.
     let from = match fork::parse_command(prompt) {
         Ok(from) => from,
-        Err(error) => refuse_prompt(&error),
+        Err(error) => return Err(refuse_prompt(&error)),
     };
     let id = recorded_session(payload)?;
     let readers = crate::secret_store::reader_summary();
-    let recorded = match record_prompt(config, &id, prompt, from.as_ref()) {
+    let recorded = match record_prompt(
+        config,
+        &id,
+        prompt,
+        from.as_ref(),
+        &hook_message_id(payload)?,
+    ) {
         Ok(recorded) => recorded,
-        Err(error) if from.is_some() => refuse_prompt(&error),
+        Err(error) if from.is_some() => return Err(refuse_prompt(&error)),
         Err(error) => return Err(error),
     };
     let trace = session_trace_ticket(&id)?;
@@ -624,12 +635,12 @@ fn record_event(
     id: &str,
     kind: &str,
     extra: &[(&str, &str)],
+    message_id: &str,
 ) -> Result<Recorded, String> {
-    let message_id = caos::fresh_entropy()?;
     let username = username()?;
     let mut params = vec![
         ("record", kind),
-        ("message-id", message_id.as_str()),
+        ("message-id", message_id),
         ("actor", username.as_str()),
     ];
     params.extend_from_slice(extra);
@@ -650,7 +661,30 @@ fn record_event(
     })
 }
 
-/// Who is acting: `$USER`, as every caos client says it.
+/// Content-address the complete hook payload, including event/session and any
+/// harness event identity. Sort keys recursively so JSON key order is immaterial.
+/// Two truly identical payloads cannot be distinguished without a harness event id.
+fn hook_message_id(payload: &Value) -> Result<String, String> {
+    fn canonical(value: &Value) -> Value {
+        match value {
+            Value::Object(object) => {
+                let sorted: std::collections::BTreeMap<_, _> = object
+                    .iter()
+                    .map(|(key, value)| (key.clone(), canonical(value)))
+                    .collect();
+                Value::Object(sorted.into_iter().collect())
+            }
+            Value::Array(values) => Value::Array(values.iter().map(canonical).collect()),
+            other => other.clone(),
+        }
+    }
+    let bytes = serde_json::to_vec(&json!(["caos-hook-v1", canonical(payload)]))
+        .map_err(|error| format!("encoding hook identity: {error}"))?;
+    gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes)
+        .map(|oid| oid.to_string())
+        .map_err(|error| format!("hashing hook identity: {error}"))
+}
+
 fn username() -> Result<String, String> {
     Ok(crate::ambient_username(std::env::var("USER"))?.unwrap_or_else(|| "user".to_string()))
 }
@@ -673,6 +707,7 @@ fn record_prompt(
     id: &str,
     prompt: &str,
     from: Option<&Oid>,
+    message_id: &str,
 ) -> Result<Recorded, String> {
     let mut extra = vec![("text", prompt), ("model", CLAUDE_CODE_MODEL)];
     let from = from.map(|from| from.to_string());
@@ -687,7 +722,7 @@ fn record_prompt(
         extra.push(("content-locator", content));
     }
     let phase = std::time::Instant::now();
-    let recorded = record_event(config, id, "prompt", &extra)?;
+    let recorded = record_event(config, id, "prompt", &extra, message_id)?;
     cc_timing("record", phase.elapsed());
     Ok(recorded)
 }
@@ -743,19 +778,10 @@ fn on_pre_tool_use(payload: &Value) -> Result<(), String> {
 
 /// The caos session a hook payload's Claude Code session records into.
 fn recorded_session(payload: &Value) -> Result<String, String> {
-    session_id_for(string_field(payload, "session_id")?)
-}
-
-/// A Claude Code session's caos session id is derived, never stored: the ref is the only
-/// state, so there is no map to fall out of step with the sessions it names.
-///
-/// A session id is the one ref component we do not author, so it is validated
-/// through the protocol's own parser rather than trusted — whether it arrives
-/// in a hook payload or as a tool argument.
-fn session_id_for(claude_session: &str) -> Result<String, String> {
-    let id = format!("{SESSION_PREFIX}{claude_session}");
-    refs::validate_session_id(&id)?;
-    Ok(id)
+    session_id_for(
+        string_field(payload, "session_id")?,
+        refs::validate_session_id,
+    )
 }
 
 fn string_field<'a>(payload: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -778,6 +804,7 @@ fn on_stop(config: &Config, payload: &Value) -> Result<(), String> {
         &id,
         "stop",
         &[("text", message), ("model", CLAUDE_CODE_MODEL)],
+        &hook_message_id(payload)?,
     )?;
     announce(&format!("caos head {}", recorded.head))
 }
@@ -812,12 +839,54 @@ fn on_stop_failure(config: &Config, payload: &Value) -> Result<(), String> {
         true => kind.to_string(),
         false => format!("{kind}: {detail}"),
     };
-    record_event(config, &id, "failure", &[("text", &error)]).map(|_| ())
+    record_event(
+        config,
+        &id,
+        "failure",
+        &[("text", &error)],
+        &hook_message_id(payload)?,
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hook_ids_are_stable_and_cover_event_session_and_content() {
+        let input = json!({"session_id":"a", "hook_event_name":"UserPromptSubmit", "prompt":"hello", "prompt_id":"p1"});
+        let id = hook_message_id(&input).unwrap();
+        let reordered: Value = serde_json::from_str(r#"{"prompt_id":"p1","prompt":"hello","hook_event_name":"UserPromptSubmit","session_id":"a"}"#).unwrap();
+        assert_eq!(id, hook_message_id(&reordered).unwrap());
+        for (key, value) in [
+            ("session_id", "b"),
+            ("hook_event_name", "Stop"),
+            ("prompt", "bye"),
+            ("prompt_id", "p2"),
+        ] {
+            let mut changed = input.clone();
+            changed[key] = json!(value);
+            assert_ne!(id, hook_message_id(&changed).unwrap());
+        }
+    }
+
+    #[test]
+    fn worker_refusal_is_an_error_return_not_a_process_exit() {
+        let payload = json!({"session_id":"refusal-test", "hook_event_name":"UserPromptSubmit", "prompt":"/fork-caos-session invalid"});
+        let error = run_bounded(
+            &Config::default(),
+            &payload,
+            "UserPromptSubmit",
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(error.contains("NOT attached"), "{error}");
+        assert_eq!(
+            report_failure("UserPromptSubmit", &payload, "refusal-test", &error).unwrap(),
+            HookOutcome::Block
+        );
+    }
 
     /// A hook's work that answers in time is passed through, error included.
     #[test]

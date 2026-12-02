@@ -31,13 +31,12 @@ use serde_json::{json, Value};
 
 use session_protocol::v3::refs;
 
-use caos_world::mcp::{fail, initialize, reply, tools, INSTRUCTIONS, SESSION_ARG};
+use caos_world::mcp::{
+    fail, initialize, percent_encode, reply, session_id_for, tool_outcome, tools, INSTRUCTIONS,
+    SESSION_ARG,
+};
 
 use crate::{compute, storage, Config};
-
-/// Session ids for recorded sessions live under one component so they are
-/// obvious in the sidebar and cannot collide with a hand-named session.
-const SESSION_PREFIX: &str = "cc/";
 
 pub(crate) struct Caller {
     /// `X-Caos-Step`: a git locator, or a 40-hex hash.
@@ -91,15 +90,6 @@ fn step_tool(name: &str) -> Option<&'static str> {
     }
 }
 
-/// A Claude Code session's caos session id is derived, never stored: the ref is the only
-/// state. A session id is the one ref component we do not author, so it is
-/// validated through the protocol's own parser rather than trusted.
-fn session_id_for(claude_session: &str) -> Result<String, String> {
-    let id = format!("{SESSION_PREFIX}{claude_session}");
-    refs::validate_session_id(&id)?;
-    Ok(id)
-}
-
 /// The model's own arguments, without the values the hook injected: those are
 /// plumbing, and showing them in the transcript would misrepresent the call.
 fn declared_args(args: &Value) -> Value {
@@ -146,7 +136,7 @@ fn call(config: &Arc<Config>, caller: &Caller, params: &Value) -> Result<Value, 
         return tool_result(config, ticket.trim(), caller.max_result_chars);
     }
     let step_name = step_tool(name).ok_or_else(|| format!("unknown tool {name:?}"))?;
-    let session = session_id_for(claude_session)?;
+    let session = session_id_for(claude_session, refs::validate_session_id)?;
     let secrets = crate::secrets::Context::admit(config, &caller.readers, Some(&session))
         .map_err(|e| e.message().to_string())?;
     let params = step_params(caller, &session, step_name, &args)?;
@@ -279,7 +269,7 @@ fn step_params(
     let limit = caller.max_result_chars.to_string();
     let pairs = [
         step_arg,
-        ("conversation", session),
+        ("session", session),
         ("tools-only", call),
         ("tool", step_name),
         ("arguments", arguments.as_str()),
@@ -290,19 +280,6 @@ fn step_params(
         .map(|(name, value)| format!("{name}={}", percent_encode(value)))
         .collect::<Vec<_>>()
         .join("&"))
-}
-
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for byte in s.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char)
-            }
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
 }
 
 /// The state of a started tool, from its ticket.
@@ -402,51 +379,6 @@ fn spill_notice(text: &str, limit: usize, spilled: &str) -> String {
     )
 }
 
-/// `(is_error, text)` for a call's recorded output, given which of `complete`,
-/// `failed` and `cancelled` it is.
-fn tool_outcome(status: &str, observation: &[u8]) -> Result<(bool, String), String> {
-    match status {
-        "complete" => {
-            let value: Value = serde_json::from_slice(observation)
-                .map_err(|error| format!("parsing tool observation: {error}"))?;
-            let is_error = value
-                .get("is_error")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let content = value
-                .get("content")
-                .map(tool_result_text)
-                .unwrap_or_else(|| tool_result_text(&value));
-            Ok((is_error, content))
-        }
-        "failed" => {
-            let value: Value = serde_json::from_slice(observation).unwrap_or_else(|_| {
-                Value::String(String::from_utf8_lossy(observation).into_owned())
-            });
-            Ok((true, tool_result_text(&value)))
-        }
-        "cancelled" => Ok((true, String::from_utf8_lossy(observation).into_owned())),
-        other => Err(format!("a tool result has no status {other:?}")),
-    }
-}
-
-fn tool_result_text(value: &Value) -> String {
-    if let Some(blocks) = value.as_array() {
-        let text = blocks
-            .iter()
-            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>();
-        if !text.is_empty() {
-            return text.join("\n");
-        }
-    }
-    value
-        .as_str()
-        .map(str::to_string)
-        .unwrap_or_else(|| serde_json::to_string(value).unwrap_or_else(|_| "null".to_string()))
-}
-
 /// `help` with no path: how caos is doing here. A model that finds caos missing
 /// should be able to ask and get the reason, not conclude caos is absent.
 fn overview(config: &Config, caller: &Caller, claude_session: Option<&str>) -> Value {
@@ -455,7 +387,7 @@ fn overview(config: &Config, caller: &Caller, claude_session: Option<&str>) -> V
             "session: unknown -- this call carried no {SESSION_ARG}, so the \
              PreToolUse hook that supplies it is not installed\n"
         ),
-        Some(claude_session) => match session_id_for(claude_session) {
+        Some(claude_session) => match session_id_for(claude_session, refs::validate_session_id) {
             Err(error) => {
                 format!("session: Claude Code session {claude_session:?} is unusable: {error}\n")
             }
@@ -632,6 +564,8 @@ mod tests {
             by_hash.starts_with(&format!("base:hash={hash}&")),
             "{by_hash}"
         );
+        assert!(by_hash.contains("&session=cc%2Fs&"), "{by_hash}");
+        assert!(!by_hash.contains("conversation="), "{by_hash}");
         assert!(by_hash.contains("tools-only=t1"), "{by_hash}");
         assert!(!by_hash.contains("caos_session"), "{by_hash}");
         let by_locator = step_params(

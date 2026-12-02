@@ -9,6 +9,9 @@
 //! network to the caos server (through an iroh relay, from a cold container)
 //! lost that race, which is exactly what this being a constant avoids.
 
+mod helpers;
+pub use helpers::{percent_encode, session_id_for, tool_outcome, tool_result_text, SESSION_PREFIX};
+
 use serde_json::{json, Value};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";

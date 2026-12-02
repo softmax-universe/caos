@@ -57,6 +57,58 @@ fn step_header(config: &Config) -> Result<Option<String>, String> {
     ))
 }
 
+const MAX_CONCURRENT_REQUESTS: usize = 16;
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Fixed workers plus a bounded queue: neither threads nor queued request
+/// bodies grow with an unbounded input stream. Dropping drains accepted work.
+struct RequestPool {
+    sender: Option<std::sync::mpsc::SyncSender<Job>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl RequestPool {
+    fn new() -> Self {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(MAX_CONCURRENT_REQUESTS);
+        let receiver = Arc::new(Mutex::new(receiver));
+        let workers = (0..MAX_CONCURRENT_REQUESTS)
+            .map(|_| {
+                let receiver = Arc::clone(&receiver);
+                std::thread::spawn(move || loop {
+                    let job = receiver.lock().unwrap().recv();
+                    let Ok(job) = job else {
+                        break;
+                    };
+                    job();
+                })
+            })
+            .collect();
+        Self {
+            sender: Some(sender),
+            workers,
+        }
+    }
+
+    fn submit(&self, work: impl FnOnce() + Send + 'static) -> Result<(), String> {
+        self.sender
+            .as_ref()
+            .unwrap()
+            .send(Box::new(work))
+            .map_err(|_| "the MCP request workers stopped".to_string())
+    }
+}
+
+impl Drop for RequestPool {
+    fn drop(&mut self) {
+        self.sender.take();
+        for worker in self.workers.drain(..) {
+            if worker.join().is_err() {
+                eprintln!("caos mcp serve: a request worker panicked");
+            }
+        }
+    }
+}
+
 pub fn serve(config: Config) -> Result<(), String> {
     let server = config.server();
     let step = step_header(&config);
@@ -72,7 +124,7 @@ pub fn serve(config: Config) -> Result<(), String> {
     let out: Out = Arc::new(Mutex::new(std::io::stdout()));
     let secrets = caos::Secrets::current();
 
-    let mut in_flight: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let pool = RequestPool::new();
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
         let line = line.map_err(|error| format!("reading request: {error}"))?;
@@ -83,29 +135,20 @@ pub fn serve(config: Config) -> Result<(), String> {
         // server: `notifications/initialized` arrives right behind the handshake,
         // and forwarding it would put a network round trip in front of the
         // `tools/list` queued behind it.
-        if request_of(&line).is_none() {
+        let Some(request) = request_of(&line) else {
             continue;
-        }
+        };
         // The handshake and the list answer from constants, at once, with no
         // server: a harness gives `initialize` a few seconds and drops a tool
         // server slower than that without a word.
-        if let Some((id, method, params)) = request_of(&line) {
-            if let Some(answer) = caos_world::mcp::local_answer(&id, &method, &params) {
-                write_message(&out, &answer)?;
-                continue;
-            }
+        if let Some(answer) =
+            caos_world::mcp::local_answer(&request.id, &request.method, &request.params)
+        {
+            write_message(&out, &answer)?;
+            continue;
         }
-        // EACH REQUEST IS ANSWERED ON A THREAD OF ITS OWN, so calls run side by
-        // side. A harness issues the calls of one assistant message together,
-        // and Claude Code starts each call's clock when it issues it: answered
-        // one at a time, the third call of a batch waited out the first two and
-        // routinely passed the 120 s after which the harness moves a call to the
-        // background. Everything past this loop already takes concurrent calls:
-        // the server answers each request on a thread, the `caos://` transport
-        // opens a stream per request on one shared connection, and the step
-        // declares and records each call with a compare-and-swap that retries.
-        // Responses go out in the order they finish; JSON-RPC matches them to
-        // requests by `id`, and `out`'s lock keeps each one whole.
+        // A bounded pool handles concurrent calls; a full queue backpressures
+        // stdin. Responses may finish out of order, matched by JSON-RPC id.
         let (server, step, secrets, out) = (
             server.clone(),
             step.clone(),
@@ -113,20 +156,17 @@ pub fn serve(config: Config) -> Result<(), String> {
             Arc::clone(&out),
         );
         let max_result_chars = config.max_result_chars;
-        in_flight.retain(|call| !call.is_finished());
-        in_flight.push(std::thread::spawn(move || {
-            if let Some(response) = answer(&server, &step, &secrets, max_result_chars, &line) {
+        pool.submit(move || {
+            if let Some(response) = answer(&server, &step, &secrets, max_result_chars, &request) {
                 if let Err(error) = write_message(&out, &response) {
                     eprintln!("caos mcp serve: {error}");
                 }
             }
-        }));
+        })?;
     }
     // Stdin is closed, so nothing more will be asked; the calls already asked
     // are still owed their answers.
-    for call in in_flight {
-        let _ = call.join();
-    }
+    drop(pool);
     Ok(())
 }
 
@@ -137,26 +177,33 @@ fn answer(
     step: &Result<Option<String>, String>,
     secrets: &caos::Secrets,
     max_result_chars: Option<usize>,
-    line: &str,
+    request: &Request,
 ) -> Option<Value> {
     let received = std::time::SystemTime::now();
     let started = std::time::Instant::now();
     let answer = match (server, step) {
-        (Ok(server), Ok(step)) => {
-            caos::mcp_post(server, step.as_deref(), secrets, max_result_chars, line)
-        }
+        (Ok(server), Ok(step)) => caos::mcp_post(
+            server,
+            step.as_deref(),
+            secrets,
+            max_result_chars,
+            &request.line,
+        ),
         (Err(error), _) | (_, Err(error)) => Err(error.clone()),
     };
     let response = match answer {
         Ok(Some(text)) => match serde_json::from_str::<Value>(&text) {
-            Ok(message) => with_local_facts(line, message),
-            Err(error) => degraded(line, &format!("the server's answer was not JSON: {error}")),
+            Ok(message) => with_local_facts(request, message),
+            Err(error) => degraded(
+                request,
+                &format!("the server's answer was not JSON: {error}"),
+            ),
         },
         Ok(None) => return None,
-        Err(error) => degraded_or_none(line, &error)?,
+        Err(error) => degraded(request, &error),
     };
     let round_trip = started.elapsed().as_secs_f64();
-    Some(with_client_timing(line, response, received, round_trip))
+    Some(with_client_timing(request, response, received, round_trip))
 }
 
 /// A `tools/call` answer with the client's part of the timing appended: when
@@ -168,14 +215,12 @@ fn answer(
 /// In the result, not in a hook's message to the user: the harness shows it
 /// only when the call is expanded, which is where a reader looks for it.
 fn with_client_timing(
-    line: &str,
+    request: &Request,
     mut message: Value,
     received: std::time::SystemTime,
     round_trip: f64,
 ) -> Value {
-    let Some((_, method, params)) = request_of(line) else {
-        return message;
-    };
+    let (method, params) = (request.method.as_str(), &request.params);
     if method != "tools/call" {
         return message;
     }
@@ -226,12 +271,22 @@ fn utc(at: std::time::SystemTime) -> String {
     )
 }
 
-fn request_of(line: &str) -> Option<(Value, String, Value)> {
+struct Request {
+    line: String,
+    id: Value,
+    method: String,
+    params: Value,
+}
+
+// The sole parse of an incoming line. All dispatch/decorators share this value.
+fn request_of(line: &str) -> Option<Request> {
     let request: Value = serde_json::from_str(line).ok()?;
-    let id = request.get("id").cloned()?;
-    let method = request.get("method").and_then(Value::as_str)?.to_string();
-    let params = request.get("params").cloned().unwrap_or(Value::Null);
-    Some((id, method, params))
+    Some(Request {
+        line: line.to_string(),
+        id: request.get("id")?.clone(),
+        method: request.get("method")?.as_str()?.to_string(),
+        params: request.get("params").cloned().unwrap_or(Value::Null),
+    })
 }
 
 /// Whether this request is `help` with no path: the overview.
@@ -247,11 +302,9 @@ fn is_overview(method: &str, params: &Value) -> bool {
 
 /// The server's answer, with this container's facts appended when it is the
 /// overview.
-fn with_local_facts(line: &str, mut message: Value) -> Value {
-    let Some((_, method, params)) = request_of(line) else {
-        return message;
-    };
-    if !is_overview(&method, &params) {
+fn with_local_facts(request: &Request, mut message: Value) -> Value {
+    let (method, params) = (request.method.as_str(), &request.params);
+    if !is_overview(method, params) {
         return message;
     }
     if let Some(text) = message.pointer_mut("/result/content/0/text") {
@@ -271,24 +324,17 @@ fn local_facts(degraded: Option<&str>) -> String {
     format!("{diag}\n{}", diagnostics())
 }
 
-/// No answer for a notification, a degraded one for anything with an id.
-fn degraded_or_none(line: &str, error: &str) -> Option<Value> {
-    request_of(line)?;
-    Some(degraded(line, error))
-}
-
 /// What to say when the server cannot be asked: enough of a handshake to keep
 /// the connection up, and one tool that gives the reason.
-fn degraded(line: &str, error: &str) -> Value {
-    let (id, method, params) =
-        request_of(line).unwrap_or((Value::Null, String::new(), Value::Null));
+fn degraded(request: &Request, error: &str) -> Value {
+    let (id, method, params) = (&request.id, request.method.as_str(), &request.params);
     let reason =
         format!("caos is DEGRADED: it has no server, so no tool can run.\nreason: {error}\n");
     let overview =
         |text: String| json!({ "content": [{ "type": "text", "text": text }], "isError": true });
     let reply = |result: Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
-    match method.as_str() {
-        "tools/call" if is_overview(&method, &params) => {
+    match method {
+        "tools/call" if is_overview(method, params) => {
             reply(overview(format!("{reason}\n{}", local_facts(Some(error)))))
         }
         "tools/call" => reply(overview(format!("{reason}`help` with no path says more."))),
@@ -425,26 +471,65 @@ fn diagnostics() -> String {
 /// It replaces a scrub of `dumbpipe`'s `using secret key <64 hex>` line, which
 /// was the same concern about the same kind of value.
 pub(super) fn redact_secrets(s: &str) -> String {
-    s.lines()
-        .map(|line| match line.find(caos::TICKET_SCHEME) {
-            Some(start) => {
-                let rest = &line[start..];
-                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-                // Enough of the endpoint to identify it; the token never.
-                let shown = rest[..end.min(24)].to_string();
-                format!(
-                    "{}{shown}…<ticket redacted>{}",
-                    &line[..start],
-                    &rest[end..]
-                )
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while !rest.is_empty() {
+        let label = ["secret key", "bearer ", "oauth "]
+            .into_iter()
+            .find(|label| {
+                rest.get(..label.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(label))
+            });
+        if let Some(label) = label {
+            out.push_str(&rest[..label.len()]);
+            rest = &rest[label.len()..];
+            let skip = rest
+                .find(|c: char| !c.is_whitespace() && !"=:\"'".contains(c))
+                .unwrap_or(rest.len());
+            out.push_str(&rest[..skip]);
+            rest = &rest[skip..];
+            let end = credential_end(rest);
+            if end > 0 {
+                out.push_str("<redacted>");
+                rest = &rest[end..];
             }
-            None => match line.find("secret key") {
-                Some(i) => format!("{}secret key <redacted>", &line[..i]),
-                None => line.to_string(),
-            },
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+        } else if rest.starts_with(caos::TICKET_SCHEME) {
+            let end = credential_end(rest);
+            // Only an endpoint prefix, never any of the bearer token after '.'.
+            let endpoint = rest[..end]
+                .split_once('.')
+                .map(|(endpoint, _)| endpoint)
+                .unwrap_or(caos::TICKET_SCHEME);
+            out.extend(endpoint.chars().take(24));
+            out.push_str("…<ticket redacted>");
+            rest = &rest[end..];
+        } else if [
+            "ghp_",
+            "gho_",
+            "ghs_",
+            "ghu_",
+            "github_pat_",
+            "sk-",
+            "ya29.",
+        ]
+        .iter()
+        .any(|prefix| rest.starts_with(prefix))
+        {
+            let end = credential_end(rest);
+            out.push_str("<redacted>");
+            rest = &rest[end..];
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
+fn credential_end(s: &str) -> usize {
+    s.find(|c: char| c.is_whitespace() || "\"'`,;()[]{}<>".contains(c))
+        .unwrap_or(s.len())
 }
 
 /// Read a file for [`diagnostics`], trimmed, or a note on why not.
@@ -513,6 +598,87 @@ mod timing_tests {
     use super::*;
 
     #[test]
+    fn pool_bounds_active_and_queued_work_and_drains_on_drop() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Condvar,
+        };
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let (started, arrivals) = std::sync::mpsc::channel();
+        let pool = RequestPool::new();
+        for _ in 0..MAX_CONCURRENT_REQUESTS {
+            let gate = Arc::clone(&gate);
+            let completed = Arc::clone(&completed);
+            let started = started.clone();
+            pool.submit(move || {
+                started.send(()).unwrap();
+                let (lock, ready) = &*gate;
+                let _guard = ready
+                    .wait_while(lock.lock().unwrap(), |open| !*open)
+                    .unwrap();
+                completed.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        }
+        let all_started = (0..MAX_CONCURRENT_REQUESTS).all(|_| {
+            arrivals
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok()
+        });
+        // Always release the jobs before asserting, including on test failure.
+        if !all_started {
+            *gate.0.lock().unwrap() = true;
+            gate.1.notify_all();
+        }
+        assert!(all_started);
+        for _ in 0..MAX_CONCURRENT_REQUESTS {
+            let completed = Arc::clone(&completed);
+            pool.submit(move || {
+                completed.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        }
+        let full = matches!(
+            pool.sender.as_ref().unwrap().try_send(Box::new(|| {})),
+            Err(std::sync::mpsc::TrySendError::Full(_))
+        );
+        let before_release = completed.load(Ordering::SeqCst);
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        drop(pool);
+        assert!(full, "exactly 16 queued behind 16 active workers");
+        assert_eq!(before_release, 0);
+        assert_eq!(
+            completed.load(Ordering::SeqCst),
+            2 * MAX_CONCURRENT_REQUESTS
+        );
+    }
+
+    #[test]
+    fn decorators_and_failure_dispatch_never_reparse_the_line() {
+        let mut request =
+            request_of(r#"{"id":7,"method":"tools/call","params":{"name":"run"}}"#).unwrap();
+        request.line = "not JSON anymore".into();
+        let response = answer(
+            &Err("offline".into()),
+            &Ok(None),
+            &caos::Secrets::default(),
+            None,
+            &request,
+        )
+        .unwrap();
+        assert_eq!(response["id"], 7);
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(response["result"]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            with_local_facts(&request, json!({"ok": true})),
+            json!({"ok": true})
+        );
+        assert!(request_of(r#"{"method":"notifications/initialized"}"#).is_none());
+    }
+
+    #[test]
     fn utc_is_iso_8601_to_the_second() {
         let at = |secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
         assert_eq!(utc(at(0)), "1970-01-01T00:00:00Z");
@@ -528,7 +694,7 @@ mod timing_tests {
             {"type": "text", "text": "timing: server 1.0s (step 0.9s, decode 0.1s); step trace: t"},
         ]}});
         let received = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_793_992_805);
-        let timed = with_client_timing(line, answer, received, 1.24);
+        let timed = with_client_timing(&request_of(line).unwrap(), answer, received, 1.24);
         let content = timed["result"]["content"].as_array().unwrap();
         assert_eq!(content.len(), 3);
         assert_eq!(
@@ -541,7 +707,12 @@ mod timing_tests {
     fn only_tool_calls_are_timed() {
         let line = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
         let answer = json!({"jsonrpc": "2.0", "id": 1, "result": {}});
-        let timed = with_client_timing(line, answer.clone(), std::time::UNIX_EPOCH, 0.1);
+        let timed = with_client_timing(
+            &request_of(line).unwrap(),
+            answer.clone(),
+            std::time::UNIX_EPOCH,
+            0.1,
+        );
         assert_eq!(timed, answer);
     }
 }
@@ -588,6 +759,39 @@ mod redaction_tests {
             2,
             "every occurrence must be redacted, not just the first: {shown}"
         );
+    }
+
+    #[test]
+    fn all_credentials_on_a_line_are_redacted() {
+        for secret in [
+            "ghp_hidden",
+            "gho_hidden",
+            "ghs_hidden",
+            "ghu_hidden",
+            "github_pat_hidden",
+            "sk-ant-hidden",
+            "sk-hidden",
+            "ya29.hidden",
+        ] {
+            let shown = redact_secrets(&format!("token={secret}, another={secret}"));
+            assert!(!shown.contains(secret), "credential survived");
+            assert_eq!(shown.matches("redacted").count(), 2);
+        }
+        let shown = redact_secrets("'caos://endpoint.one' caos://endpoint.two secret key hidden Authorization: Bearer invisible OAuth unseen");
+        for secret in [".one", ".two", "hidden", "invisible", "unseen"] {
+            assert!(!shown.contains(secret), "credential survived");
+        }
+        assert_eq!(shown.matches("redacted").count(), 5);
+    }
+
+    #[test]
+    fn credentials_mixed_with_tickets_and_unicode_do_not_escape() {
+        let shown = redact_secrets("clé: caos://éééééééééééé.longticket secret key: 'private-value'; authorization: bEaReR other-value, OAuth oauth-value");
+        for secret in ["longticket", "private-value", "other-value", "oauth-value"] {
+            assert!(!shown.contains(secret), "credential survived");
+        }
+        assert_eq!(shown.matches("redacted").count(), 4);
+        assert!(!redact_secrets("caos://short-secret").contains("short-secret"));
     }
 
     #[test]

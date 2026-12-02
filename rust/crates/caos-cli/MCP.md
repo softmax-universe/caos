@@ -231,7 +231,14 @@ nowhere else.
 message id the hook mints -- and the step makes these transitions on the
 session. This process writes no part of a session, for a hook or a
 tool call. A repeated event names the message id it already recorded and writes
-nothing, so a retried hook is harmless. The answer is `status` (`created`,
+nothing, so a retried hook is harmless. The message id hashes the complete hook
+payload (including its session, event, content and any harness event id), with
+JSON object keys sorted recursively. A retry with the same payload has the same
+id. If the harness supplies no event id, two genuinely identical payloads are
+indistinguishable and are deduplicated too; changing a payload field makes a new
+id. Refusals return from the worker before the hook writes its end log and
+failure diagnostics, then the calling/main thread flushes output and exits 2
+(the Claude Code protocol's blocking status). The answer is `status` (`created`,
 `forked`, `recorded` or `nothing`) and `head`.
 
 The one thing the step cannot find is a NEW session's content: the locator
@@ -297,12 +304,13 @@ call is keyed by its `tool_use_id`, which is unique for the whole session, and
 the step reads back each call by that id, wherever in the transcript it was
 declared.
 
-**Tool execution is serial**, matching `llm-step`'s single queue. The tool server
-reads and handles one JSON-RPC request at a time, so a batch of parallel calls
-from the model executes one after another, each starting from the head the
-previous one left. The compare-and-swap retries are therefore not a concurrency
-model — they protect against another writer, such as an interjection typed into
-the tui against the same session.
+**Tool calls run concurrently, with a bound.** The stdio bridge parses each
+JSON-RPC line once, then dispatches non-local requests to 16 fixed worker threads
+with a 16-request queue. Beyond that the bridge backpressures stdin rather than
+creating more threads or an unbounded queue. Handshake and tool-list replies are
+local; accepted calls drain when stdin closes. Responses can complete out of
+order and are matched by JSON-RPC id. The step's compare-and-swap retries protect
+concurrent session writes, including interjections typed into the tui.
 
 ## Picking a session up in a new Claude Code session
 

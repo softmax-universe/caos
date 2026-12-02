@@ -253,7 +253,10 @@ func main() {
 		}, "\n")
 		respond(1,
 			write("tu_sh", "tools/sh/.caos-expr", "curry --base:hash="+caos("hash", "/cas/args/bash-tool")),
-			shell("tu_setup", setup, "main", "tools"))
+			shell("tu_setup", setup, "main", "tools"),
+			// 02-tests must descend from 01-feature, which is a commit of its own
+			// only once the call that made it is over: so it is copied in the next.
+			shell("tu_l2", "cp -a mystack/01-feature mystack/02-tests && echo tests > mystack/02-tests/tests.txt && cp -a mystack/02-tests mystack/99-dirty && echo scratch > mystack/99-dirty/scratch.txt", "mystack"))
 		respond(2,
 			publish("tu_dry", map[string]any{"root": "mystack", "repository": invalid, "trunk": "main", "dry-run": "true"}),
 			publish("tu_prefix", map[string]any{"root": "mystack", "repository": invalid, "trunk": "main", "dry-run": "true", "branch-prefix": "me/"}),

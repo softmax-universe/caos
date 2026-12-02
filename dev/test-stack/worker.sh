@@ -314,6 +314,17 @@ op_run_tests() {
       printf 'reader:@@=%s=dev/worker-test\n' "$at"
       printf 'reader:@@=%s=std/go\n' "$at"
     } > "$store/llm-mock"
+    # This stack has its own protected Redis and secrets store. Re-provision
+    # the existing writer capability ONLY to the approved builders below;
+    # never expose it to the mock-key readers (especially std/go).
+    [ -s /secret/registry-auth ] || fail "missing /secret/registry-auth for inner builders"
+    (umask 077
+      {
+        printf 'name=registry-auth\nvalue:@=/secret/registry-auth\n'
+        printf 'reader:@@=%s=std/flake-builder\n' "$at"
+        printf 'reader:@@=%s=dev/test-stack\n' "$at"
+      } > "$store/registry-writer"
+    )
     "$CLI" secrets-push --dir="$store" --server=http://127.0.0.1 >/dev/null || fail "pushing the test store"
     touch /tmp/secrets.pushed
     echo "==> granting llm-call, llm-step, dev/worker-test and std/go a mock key" >&2

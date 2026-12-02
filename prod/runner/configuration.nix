@@ -16,7 +16,7 @@
 # (stack/serve, CAOS_STACK_RUNNER_TICKETS):
 #
 #   caos-server:80        -> the server        (runnerd's polls, workers' API)
-#   caos-registry:5000    -> the registry      (workers push here)
+#   caos-registry:5000    -> the registry      (anonymous pulls only)
 #   caos-redis:6379       -> redis             (workers' own cache)
 #   127.0.0.1:5000 (host) -> the registry      (dockerd pulls `localhost:5000/...`)
 #

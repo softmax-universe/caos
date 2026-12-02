@@ -278,9 +278,43 @@ fi
 # --- registry: the image cache, when this placement owns one -----------------
 if [ "$CAOS_STACK_REGISTRY" = yes ]; then
   mkdir -p "$CAOS_STACK_STATE/registry"
+  # Authenticate the writer even on loopback: dev workers share that netns.
+  auth_dir="$CAOS_STACK_STATE/registry-auth"
+  mkdir -p "$auth_dir"
+  chmod 700 "$auth_dir"
+  if [ ! -s "$auth_dir/password" ]; then
+    (umask 077; od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$auth_dir/password")
+  fi
+  (umask 077
+    htpasswd -niB caos < "$auth_dir/password" > "$auth_dir/htpasswd"
+    auth=$(printf 'caos:%s' "$(cat "$auth_dir/password")" | base64 -w0)
+    printf '{"auths":{"caos-registry:5001":{"auth":"%s"},"127.0.0.1:5001":{"auth":"%s"}}}\n' "$auth" "$auth" > "$auth_dir/auth.json"
+  )
+  chmod 600 "$auth_dir/password" "$auth_dir/htpasswd" "$auth_dir/auth.json"
+  export REGISTRY_AUTH_FILE="$auth_dir/auth.json"
+  export CAOS_REGISTRY_PUSH_URL=http://127.0.0.1:5001
+  export CAOS_REGISTRY_WRITE_HTTP=127.0.0.1:5001
+  cat > "$CAOS_STACK_STATE/registry-write.yml" <<YML
+version: 0.1
+storage:
+  filesystem:
+    rootdirectory: $CAOS_STACK_STATE/registry
+http:
+  addr: :5001
+auth:
+  htpasswd:
+    realm: caos-writers
+    path: $auth_dir/htpasswd
+YML
+  start registry-write registry serve "$CAOS_STACK_STATE/registry-write.yml"
   cat > "$CAOS_STACK_STATE/registry.yml" <<YML
 version: 0.1
 storage:
+  maintenance:
+    uploadpurging:
+      enabled: false
+    readonly:
+      enabled: true
   filesystem:
     rootdirectory: $CAOS_STACK_STATE/registry
 http:
@@ -292,7 +326,9 @@ YML
     # -s, not -sS: every attempt before the registry is listening would
     # otherwise print a connection error, and a retry loop's noise reads like
     # a failure in the logs the FIRST real failure dumps.
-    if curl -s -o /dev/null "http://127.0.0.1:5000/v2/"; then ok=1; break; fi
+    read_status=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:5000/v2/" || true)
+    write_status=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:5001/v2/" || true)
+    if [ "$read_status" = 200 ] && [ "$write_status" = 401 ]; then ok=1; break; fi
     sleep 1
   done
   [ -n "$ok" ] || fail "registry never came up"

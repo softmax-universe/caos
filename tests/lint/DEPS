@@ -6,3 +6,6 @@
 ../../rust rust
 ../../std std
 ../../flake.nix flake.nix
+../../stack stack
+../../dev dev
+../../prod prod

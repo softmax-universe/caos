@@ -14,6 +14,13 @@ echo "alpha" > /tmp/ws/a.txt
 echo "ex" > /tmp/ws/dir/x.txt
 echo "why" > /tmp/ws/dir/sub/y.txt
 echo "only" > /tmp/ws/solo/only.txt
+mkdir -p /tmp/ws/tools/remove
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/remove-tool)" > /tmp/ws/tools/remove/.caos-expr
+mkdir -p /tmp/ws/tools/copy
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/copy-tool)" > /tmp/ws/tools/copy/.caos-expr
+mkdir -p /tmp/ws/tools/ls
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/ls-tool)" > /tmp/ws/tools/ls/.caos-expr
+
 ws=$(publish_tree /tmp/ws /cas/ws "publishing the source tree")
 
 # One batch, run in order. Inside `main`: remove a whole directory, the only
@@ -21,16 +28,16 @@ ws=$(publish_tree /tmp/ws /cas/ws "publishing the source tree")
 # source tree boundary: `copy` makes two more source trees (setup, not the
 # subject); `remove` takes a file out of one and the whole of the other.
 CALLS='[
- {"id":"tu_r1","input":{"file-path":"main/dir"},"name":"remove","type":"tool_use"},
- {"id":"tu_r2","input":{"file-path":"main/nothing.txt"},"name":"remove","type":"tool_use"},
- {"id":"tu_r3","input":{"file-path":"main/solo/only.txt"},"name":"remove","type":"tool_use"},
- {"id":"tu_r4","input":{"file-path":".caos/x"},"name":"remove","type":"tool_use"},
- {"id":"tu_r5","input":{"file-path":".caos"},"name":"remove","type":"tool_use"},
- {"id":"tu_s0","input":{"from":"main","to":"review"},"name":"copy","type":"tool_use"},
- {"id":"tu_s1","input":{"from":"main","to":"scratch"},"name":"copy","type":"tool_use"},
- {"id":"tu_s2","input":{"file-path":"review/a.txt"},"name":"remove","type":"tool_use"},
- {"id":"tu_s3","input":{"file-path":"scratch"},"name":"remove","type":"tool_use"},
- {"id":"tu_ls","input":{"path":"."},"name":"ls","type":"tool_use"}]'
+ {"id":"tu_r1","input":{"path":"main/tools/remove","arguments":{"root":"main/dir"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_r2","input":{"path":"main/tools/remove","arguments":{"root":"main/nothing.txt"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_r3","input":{"path":"main/tools/remove","arguments":{"root":"main/solo/only.txt"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_r4","input":{"path":"main/tools/remove","arguments":{"root":".caos/x"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_r5","input":{"path":"main/tools/remove","arguments":{"root":".caos"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_s0","input":{"path":"main/tools/copy","arguments":{"root":".","from":"main","to":"review"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_s1","input":{"path":"main/tools/copy","arguments":{"root":".","from":"main","to":"scratch"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_s2","input":{"path":"main/tools/remove","arguments":{"root":"review/a.txt"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_s3","input":{"path":"main/tools/remove","arguments":{"root":"scratch"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_ls","input":{"path":"main/tools/ls","arguments":{"root":"."}},"name":"run_tool","type":"tool_use"}]'
 mkdir -p /tmp/stub
 printf '{"content":%s,"stop_reason":"tool_use"}' \
   "$(printf '%s' "$CALLS" | tr -d '\n')" > /tmp/stub/response-1.json
@@ -45,7 +52,9 @@ wait_turn || fail "the turn never reached a terminal head"
 
 $TOOL tools --repo /tmp/repo --head "$head" > /tmp/tools.jsonl
 jq -s -e '
-  length == 10 and all(.[]; .status == "complete" and .task == null)
+  length == 10 and
+  all(.[] | select(.id == "tu_r4" or .id == "tu_r5"); .status == "failed" and .task == null) and
+  all(.[] | select(.id != "tu_r4" and .id != "tu_r5"); .status == "complete" and .task != null)
 ' /tmp/tools.jsonl >/dev/null || { cat /tmp/tools.jsonl >&2; fail "tool records are wrong"; }
 [ ! -f /tmp/stub/request-3.json ] || fail "remove cost extra model rounds"
 
@@ -69,15 +78,15 @@ expect_ok() {
 }
 
 stage "results the model sees"
-expect_ok r1 'removed main/dir'
+expect_ok r1 'removed'
 expect_error r2 ''
-expect_ok r3 'removed main/solo/only.txt'
+expect_ok r3 'removed'
 expect_error r4 '.caos is protocol metadata'
 expect_error r5 '.caos is protocol metadata'
 expect_ok s0 'copied main to review'
 expect_ok s1 'copied main to scratch'
-expect_ok s2 'removed review/a.txt'
-expect_ok s3 'removed scratch'
+expect_ok s2 'removed'
+expect_ok s3 'removed'
 # `scratch` was removed whole, so it is not at the root any more.
 observe ls
 grep -qF 'review' /tmp/obs-ls.json || fail "the other source tree is not listed"

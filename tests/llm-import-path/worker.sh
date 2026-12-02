@@ -15,21 +15,25 @@ git push -q caos "$fixture:$fixture_ref"
 trap 'git push -q caos ":$fixture_ref" >/dev/null 2>&1 || true; llm_test_cleanup' EXIT
 
 # The entry is a tool like any other: a directory whose `.caos-expr` names an image
-# (the built std/import-source, by hash). The model stages it with `write`.
-entry=$(caos hash /cas/args/import-source)
+# (the built std/import-source, by hash), mounted by the test fixture.
+# Path tools use the std implementations, never an inline harness copy.
+mkdir -p /tmp/ws/tools/read
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/read-tool)" > /tmp/ws/tools/read/.caos-expr
+mkdir -p /tmp/ws/tools/import-source
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/import-source-tool)" > /tmp/ws/tools/import-source/.caos-expr
+
+ws=$(publish_tree /tmp/ws /cas/ws "publishing path-tool fixtures")
 mkdir -p /tmp/stub
-jq -n --arg entry "$entry" '{content:[{type:"tool_use",id:"stage",name:"write",
-  input:{"file-path":"tools/import-source/.caos-expr",content:("curry --base:hash=" + $entry + "\n")}}],
-  stop_reason:"tool_use"}' > /tmp/stub/response-1.json
+printf '%s\n' '{"content":[{"type":"tool_use","id":"stage","name":"tool_help","input":{"path":"main/tools/import-source"}}],"stop_reason":"tool_use"}' > /tmp/stub/response-1.json
 cat > /tmp/stub/response-2.json <<'JSON'
-{"content":[{"type":"tool_use","id":"help","name":"tool_help","input":{"path":"tools/import-source"}},{"type":"tool_use","id":"import","name":"run_tool","input":{"path":"tools/import-source","arguments":{"root":"imports/hello","source":"https://github.com/octocat/Hello-World.git","into":"base"}}}],"stop_reason":"tool_use"}
+{"content":[{"type":"tool_use","id":"help","name":"tool_help","input":{"path":"main/tools/import-source"}},{"type":"tool_use","id":"import","name":"run_tool","input":{"path":"main/tools/import-source","arguments":{"root":"imports/hello","source":"https://github.com/octocat/Hello-World.git","into":"base"}}}],"stop_reason":"tool_use"}
 JSON
 cat > /tmp/stub/response-3.json <<'JSON'
-{"content":[{"type":"tool_use","id":"read","name":"read","input":{"file-path":"imports/hello/base/README"}},{"type":"tool_use","id":"occupied","name":"run_tool","input":{"path":"tools/import-source","arguments":{"root":"imports/hello","source":"https://github.com/octocat/Hello-World.git","into":"base"}}},{"type":"tool_use","id":"stray","name":"run_tool","input":{"path":"tools/import-source","arguments":{"root":"imports","source":"https://github.com/octocat/Hello-World.git","into":"other","branch":"main"}}},{"type":"tool_use","id":"local","name":"run_tool","input":{"path":"tools/import-source","arguments":{"root":"imports","source":"/tmp/repo","into":"local"}}},{"type":"tool_use","id":"missing","name":"run_tool","input":{"path":"tools/import-source","arguments":{"root":"imports","source":"https://github.com/octocat/Hello-World.git","revision":"refs/heads/caos-nonexistent-import-fixture","into":"missing"}}}],"stop_reason":"tool_use"}
+{"content":[{"type":"tool_use","id":"read","name":"run_tool","input":{"path":"main/tools/read","arguments":{"root":"imports/hello/base/README"}}},{"type":"tool_use","id":"occupied","name":"run_tool","input":{"path":"main/tools/import-source","arguments":{"root":"imports/hello","source":"https://github.com/octocat/Hello-World.git","into":"base"}}},{"type":"tool_use","id":"stray","name":"run_tool","input":{"path":"main/tools/import-source","arguments":{"root":"imports","source":"https://github.com/octocat/Hello-World.git","into":"other","branch":"main"}}},{"type":"tool_use","id":"local","name":"run_tool","input":{"path":"main/tools/import-source","arguments":{"root":"imports","source":"/tmp/repo","into":"local"}}},{"type":"tool_use","id":"missing","name":"run_tool","input":{"path":"main/tools/import-source","arguments":{"root":"imports","source":"https://github.com/octocat/Hello-World.git","revision":"refs/heads/caos-nonexistent-import-fixture","into":"missing"}}}],"stop_reason":"tool_use"}
 JSON
 printf '%s\n' '{"content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"}' > /tmp/stub/response-4.json
 start_stub /tmp/stub
-new_llm_session llm-import-path "$STUB_PORT" - "Import the requested code and report errors."
+new_llm_session llm-import-path "$STUB_PORT" "$ws" "Import the requested code and report errors."
 dispatch_turn "Import the public Hello-World repository by path. ($SALT)"
 wait_turn 600
 

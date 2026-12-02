@@ -62,6 +62,9 @@ echo "hello tools" > /tmp/ws/greeting.txt
 mkdir -p /tmp/ws/tools/sh
 printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/bash-tool)" \
   > /tmp/ws/tools/sh/.caos-expr
+mkdir -p /tmp/ws/tools/read
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/read-tool)" > /tmp/ws/tools/read/.caos-expr
+
 ws=$(publish_tree /tmp/ws /cas/ws "publishing the workspace")
 
 rm -rf /tmp/stub
@@ -73,7 +76,7 @@ new_llm_session tools-only-http "$STUB_PORT" "$ws" \
 admit_turn "read the greeting, then write a file"
 
 stage "a call started with a tool name and arguments, and nothing declared"
-call_params toolu_read read '{"source_tree":"main","file-path":"greeting.txt"}'
+call_params toolu_read run_tool '{"path":"main/tools/read","arguments":{"root":"main/greeting.txt"}}'
 post /start/run "${params[@]}"
 [ "$code" = 200 ] || fail "start: HTTP $code: $body"
 ticket=$body
@@ -123,7 +126,7 @@ case "$result_observation" in
 esac
 
 stage "a call that fails is a value, not a failed run"
-call_params toolu_missing read '{"source_tree":"main","file-path":"no-such-file.txt"}'
+call_params toolu_missing run_tool '{"path":"main/tools/read","arguments":{"root":"main/no-such-file.txt"}}'
 post /eval/run "${params[@]}"
 [ "$code" = 200 ] || fail "eval/run of a failing call: HTTP $code: $body"
 read_result "${body#tree }" /cas/missing-result

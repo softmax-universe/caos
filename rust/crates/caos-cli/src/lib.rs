@@ -2085,6 +2085,45 @@ fn unsafe_username_character(character: char) -> bool {
         )
 }
 
+fn caller_system(options: &TurnOptions) -> Result<String, String> {
+    match (&options.system, &options.system_file) {
+        (Some(system), None) => Ok(system.clone()),
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .map_err(|error| format!("reading --system-file {path}: {error}")),
+        (None, None) => Ok(format!(
+            "{DEFAULT_SYSTEM}\n\n{}",
+            include_str!("content-guide.md")
+        )),
+        (Some(_), Some(_)) => Err("--system and --system-file are mutually exclusive".into()),
+    }
+}
+
+#[test]
+fn caller_owns_content_policy() {
+    let default = caller_system(&TurnOptions::default()).unwrap();
+    assert!(default.contains("Session filesystem:"));
+    assert!(default.contains("caos-std/read"));
+    let explicit = TurnOptions {
+        system: Some("caller policy only".into()),
+        ..Default::default()
+    };
+    assert_eq!(caller_system(&explicit).unwrap(), "caller policy only");
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), "file policy only").unwrap();
+    let from_file = TurnOptions {
+        system_file: Some(file.path().display().to_string()),
+        ..Default::default()
+    };
+    assert_eq!(caller_system(&from_file).unwrap(), "file policy only");
+    let both = TurnOptions {
+        system: Some("explicit".into()),
+        ..from_file
+    };
+    assert!(caller_system(&both)
+        .unwrap_err()
+        .contains("mutually exclusive"));
+}
+
 fn resolve_llm(
     t: &GitTransport,
     options: &TurnOptions,
@@ -2092,15 +2131,7 @@ fn resolve_llm(
     queued_head: &str,
     secrets: &Secrets,
 ) -> Result<String, String> {
-    let system = match (&options.system, &options.system_file) {
-        (Some(system), None) => system.clone(),
-        (None, Some(path)) => std::fs::read_to_string(path)
-            .map_err(|error| format!("reading --system-file {path}: {error}"))?,
-        (None, None) => DEFAULT_SYSTEM.to_string(),
-        (Some(_), Some(_)) => {
-            return Err("--system and --system-file are mutually exclusive".into())
-        }
-    };
+    let system = caller_system(options)?;
     let _ = oid(queued_head, "queued session")?;
     let mut config = vec![format!("--system={system}"), format!("--session={id}")];
     config.push(format!(

@@ -52,9 +52,9 @@ fi
 grep -Eq 'test result: ok\. [1-9][0-9]* passed' result/stdout \
   || fail "no passing tests in the output: $(tail -c 2000 result/stdout)"
 for name in \
-  tools::tests::copy_and_move_refuse_what_cannot_work_before_touching_the_tree \
-  tools::tests::remove_refuses_the_protocol_directory_and_bad_paths \
-  tools::tests::the_direct_tools_are_declared_with_the_arguments_the_worker_reads; do
+  tests::registry_has_only_path_dispatch_and_runtime_operations \
+  tests::context_contains_facts_not_the_callers_workflow_policy \
+  tools::tests::writers_require_the_root_contract; do
   grep -qF "test $name ... ok" result/stdout || fail "$name did not run and pass"
 done
 echo "  ok: $(grep -Eo 'test result: ok\. [0-9]+ passed' result/stdout | head -1)" >&2

@@ -8,3 +8,7 @@
 # The image this client test runs in, with the client-repo setup as its
 # /worker: a dependency, not a harness.
 ../../dev/worker-test worker-test
+../../std/read read
+../../std/write write
+../../std/edit edit
+../../std/ls ls

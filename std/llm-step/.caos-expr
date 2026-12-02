@@ -7,16 +7,10 @@
 # session-protocol crates. `--output-runner` selects the opt-in Git
 # runtime for the finished binary without changing rustc's own seeded runner.
 #
-# THE TOOL IMAGES ARE BOUND HERE, not by the caller. Each `curry --base:@=x`
-# resolves that mount through its own `.caos-expr` to the image it builds (a
-# curry with no args is the ready-to-run ArgTree), and `--k=$VAR` binds that
-# object BY REFERENCE. So a caller resolves llm-step and gets a step that
-# already knows its tools — it never has to name rgrep, merge or
-# run-and-update-ref, which are llm-step's dependencies and not the caller's
-# business. Only what has no path is bound: bash-tool, caos-build, caos-test
-# and the rest of std/ are reached BY PATH (`caos-std/<name>`, std/README.md).
-GREP=curry --base:@=DEEP-DEPS/rgrep
+# Only the async runtime relay has no session path and is bound here.
+# File, search, history and merge implementations belong to std tools reached
+# through tool_help/run_tool at session-relative paths, never inline copies.
 
 ASYNC_WORKER=curry --base:@=DEEP-DEPS/run-and-update-ref
 STEP=run --base:@=DEEP-DEPS/rustc --src:@=. --dep0:@=DEEP-DEPS/llm-client --dep1:@=DEEP-DEPS/session-protocol --dep2:@=DEEP-DEPS/git-locator --output-runner:@=DEEP-DEPS/git-runner
-curry --base=$STEP --grep-image=$GREP --run-and-update-ref-image=$ASYNC_WORKER
+curry --base=$STEP --run-and-update-ref-image=$ASYNC_WORKER

@@ -5,3 +5,5 @@
 ../../std/llm-stub llm-stub
 ../../std/llm-test-tool llm-test-tool
 ../../std/stack-sync stack-sync
+../../std/write write-tool
+../../std/ls ls-tool

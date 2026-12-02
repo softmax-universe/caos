@@ -8,3 +8,6 @@
 # The image this worker test runs in, with the client-repo setup as its
 # /worker: a dependency, not a harness.
 ../../dev/worker-test worker-test
+../../std/ls ls-tool
+../../std/read read-tool
+../../std/grep grep-tool

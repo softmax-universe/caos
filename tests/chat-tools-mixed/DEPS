@@ -8,3 +8,6 @@
 # /worker: a dependency, not a harness.
 ../../dev/worker-test worker-test
 ../../std/merge merge
+../../std/write write
+../../std/edit edit
+../../std/grep grep

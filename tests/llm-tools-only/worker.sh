@@ -64,6 +64,11 @@ echo "hello tools" > /tmp/ws/greeting.txt
 mkdir -p /tmp/ws/tools/sh
 printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/bash-tool)" \
   > /tmp/ws/tools/sh/.caos-expr
+
+# Path tools use the std implementations, never an inline harness copy.
+mkdir -p /tmp/ws/tools/read
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/read-tool)" > /tmp/ws/tools/read/.caos-expr
+
 ws=$(publish_tree /tmp/ws /cas/ws "publishing the workspace")
 
 # EMPTY on purpose: the stub has no scripted response, so a step that reaches
@@ -77,7 +82,7 @@ new_llm_session tools-only "$STUB_PORT" "$ws" \
 admit_turn "read the greeting, then write a file"
 
 stage "a read the harness declared, run by the step"
-declare_call toolu_read read '{"source_tree":"main","file-path":"greeting.txt"}'
+declare_call toolu_read run_tool '{"path":"main/tools/read","arguments":{"root":"main/greeting.txt"}}'
 run_tools_only toolu_read
 $TOOL tool-observation --repo /tmp/repo --head "$head" \
   --id toolu_read > /tmp/read.observation \

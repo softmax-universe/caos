@@ -15,6 +15,5 @@
 ../git-runner git-runner
 ../llm-client llm-client
 ../../rust/crates/session-protocol session-protocol
-../rgrep rgrep
 ../run-and-update-ref run-and-update-ref
 ../../rust/crates/git-locator git-locator

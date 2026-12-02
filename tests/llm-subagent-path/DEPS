@@ -8,3 +8,4 @@
 ../../dev/worker-test worker-test
 ../../std/run-async run-async
 ../../std/hello hello
+../../std/write write

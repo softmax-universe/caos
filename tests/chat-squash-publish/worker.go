@@ -137,7 +137,7 @@ func shell(id, cmd, path string) map[string]any {
 }
 
 func write(id, path, content string) map[string]any {
-	return use(id, "write", map[string]any{"file-path": path, "content": content})
+	return use(id, "run_tool", map[string]any{"path": "main/tools/write", "arguments": map[string]any{"root": path, "content": content}})
 }
 
 // seen is what the model was shown for a call: request n's tool result for id,
@@ -220,6 +220,8 @@ func main() {
 
 		w.Must(os.MkdirAll("/tmp/ws", 0o755))
 		w.Must(os.WriteFile("/tmp/ws/base.txt", []byte("base\n"), 0o644))
+		w.Must(os.MkdirAll("/tmp/ws/tools/write", 0o755))
+		w.Must(os.WriteFile("/tmp/ws/tools/write/.caos-expr", []byte("curry --base:hash="+caos("hash", "/cas/args/write-tool")+"\n"), 0o644))
 		caos("put", "/tmp/ws", "/cas/ws")
 		commit := fmt.Sprintf("tree %s\nauthor caos <test@caos> 1700000000 +0000\ncommitter caos <test@caos> 1700000000 +0000\n\nbase (%s)\n",
 			caos("hash", "/cas/ws"), salt)
@@ -293,7 +295,7 @@ func main() {
 
 		// The session holds exactly the republished pair at publish/mystack,
 		// as gitlinks: the first run's folder replaced, not merged into.
-		want := "160000 commit " + c1 + "\t01-feature\n160000 commit " + c2b + "\t02-tests"
+		want := "160000 commit " + c1 + "	01-feature\n160000 commit " + c2b + "	02-tests"
 		listing := git("ls-tree", head+":publish/mystack")
 		w.True(listing == want, "publish/mystack is not exactly {01-feature: C1, 02-tests: C2'}:\n%s", listing)
 		w.True(sourceTree(head, "publish/mystack/01-feature") == c1, "publish/mystack/01-feature is not a source tree at C1")

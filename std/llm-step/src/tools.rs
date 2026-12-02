@@ -1,87 +1,24 @@
-//! Inline file tools — `read`, `ls`, `write`, `edit` — executed in-process by
-//! the step worker (design/agent-harness.md, "Tool classes"): hash-level
-//! source tree operations that need no sub-run, no container, no dispatch.
-//! Reads materialize only the path they touch; writes rebuild the tree by
-//! symlinking every untouched entry and `caos put`ting the result (staging
-//! resolves links by recorded hash — the same surgery `mint_step` does for
-//! `.caos`), so the never-materialize rule holds throughout.
-//!
-//! A failed call — missing file, non-unique `old-string`, a file where a
-//! directory was expected — is an `is_error` tool_result the model reacts to,
-//! never a worker error. Parameter shapes mirror Claude Code's file tools
-//! (`file-path`, `content`, `old-string`/`new-string`/`replace-all`), which
-//! models know well.
+//! Path tool discovery, argument binding and the uniform result contract.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{json, Value};
-use worker_common::{caos, entries, file_name, path, scratch, Arg};
+use worker_common::{caos, path, Arg};
 
-use crate::{fresh, fresh_name, result_block};
+use crate::{fresh, result_block};
 
 /// Reads larger than this are truncated (with a note) unless `offset`/`limit`
 /// narrow them; `ls` listings cap at [`MAX_ENTRIES`] the same way.
 const MAX_READ_BYTES: usize = 100_000;
-const MAX_ENTRIES: usize = 1_000;
 
 /// The `eval_path` tool's name. It is neither inline nor a tree tool: it is
 /// answered by a server-side evaluation the worker tail-calls, so `main` routes
 /// on this name in several places and a literal in each would drift.
 pub const EVAL_PATH: &str = "eval_path";
 
-/// True if `name` is one of the inline tools this module executes.
-pub fn is_inline(name: &str) -> bool {
-    matches!(
-        name,
-        "read" | "ls" | "write" | "edit" | "copy" | "move" | "remove"
-    )
-}
-
-/// Help text for the built-in tools, authored exactly like a caos-tools
-/// `.caos-expr`'s `HELP` here-string (SPEC, "Tools"): free description text,
-/// then dashed `@param` tags. They are parsed by the same `parse_help` the tree
-/// tools use, so a built-in and a project tool are described one way — the docs
-/// live with the tool, not inside a hand-written JSON schema.
-const READ_HELP: &str = "Read a file's contents. Paths start in the session tree and traverse code references, for example feature/dirty/README.md. With an explicit source tree they are relative to its code tree; pass `root` — a commit, tree, or blob hash (one printed by `log`/`show`/`diff`/`eval_path`, or a stage oid from `.caos/conflicts`) — to read as of another revision or inside an evaluated result such as caos-std/. With a commit or tree `root`, `file-path` names the file within it; with a blob `root`, omit `file-path` to read the blob directly. Prefer this over `cat` via bash — it is immediate and needs no `paths` declaration. Large files are truncated; use `offset`/`limit` (line-based) to page.
-@param [file-path] Session path, such as feature/dirty/README.md; code-relative when source tree is explicit.
-@param [root] Optional commit/tree/blob hash to read from — an older revision, or a bare blob (e.g. a `.caos/conflicts` stage oid). Omit for the current session tree.
-@param [offset] 1-based first line to return.
-@param [limit] Number of lines to return.";
-
-const LS_HELP: &str = "List a directory: one entry per line, directories with a trailing `/`. Paths start in the session tree and traverse code references, for example feature/dirty/README.md. With an explicit source tree they are relative to its code tree; pass `root` (a commit or tree hash, such as one `eval_path` printed) to list it as of another revision or inside an evaluated result, and `path` to descend within that root. Prefer this over `ls` via bash.
-@param [path] Directory to list (relative to `root`, or to the session root unless source tree is explicit); omit for the root itself.
-@param [root] Optional commit or tree hash to list as of another revision. Omit for the current session tree.";
-
-const WRITE_HELP: &str = "Write a file at a session path or beneath a code reference (creating parent directories, overwriting an existing file). Prefer this over heredocs/redirection via bash.
-@param file-path Session path, such as feature/dirty/README.md; code-relative when source tree is explicit.
-@param content The full new file content.";
-
-const EDIT_HELP: &str = "Replace text in a session file or beneath a code reference. `old-string` must match the file content exactly and (unless `replace-all`) appear exactly once — include surrounding context to disambiguate. Prefer this over sed via bash.
-@param file-path Session path, such as feature/dirty/README.md; code-relative when source tree is explicit.
-@param old-string Exact text to replace.
-@param new-string Replacement text.
-@param [replace-all] Replace every occurrence (default false).";
-
-const COPY_HELP: &str = "Copy a file or directory to a new session path, creating any missing parent directories. The destination must not exist. The copy is the entry itself: a source tree stays a source tree, with its history. Prefer this over cp via bash — it needs no `paths` declaration.
-@param from Session path to copy, such as sources/repo/00-base.
-@param to Session path of the copy, such as feature/01-change.";
-
-const MOVE_HELP: &str = "Move or rename a file or directory to a new session path, creating any missing parent directories. The destination must not exist. A source tree stays a source tree, with its history. Prefer this over mv via bash — it needs no `paths` declaration.
-@param from Session path to move, such as feature/01-change.
-@param to New session path, such as feature/02-change.";
-
-const REMOVE_HELP: &str = "Remove a file or directory, and everything under it, from the session. Removing a source tree removes the whole tree from the session. Prefer this over rm via bash — it needs no `paths` declaration.
-@param file-path Session path to remove, such as feature/01-change/old.txt.";
-
 const TOOL_HELP_HELP: &str = "Describe the repository tool at a session path: what it does and which parameters `run_tool` accepts for it. A tool is a directory carrying a `.caos-expr` that binds a `help`, such as feature/01-change/caos-tools/test. Tools are NOT listed for you; they are documented in each repository's own docs (AGENTS.md, README, and so on), and this tool is the authoritative description of what one takes. Call it before `run_tool` whenever you have not been told a tool's parameters, or the docs might be stale. It reads the help from the tool's own `.caos-expr` and builds nothing; only a path that exists solely in the evaluated tree (such as caos-std/<name>) is evaluated to find its help, which may build that tool. It never invokes the tool.
 @param path Session-relative directory of the tool, such as feature/01-change/caos-tools/test.";
-
-const GREP_HELP: &str = "Search the session tree, including code references, with a regular expression (Rust regex syntax, line-based). Returns matches as `path:linenum:line`. Scope with `path` (a directory or file) to narrow the search; results are cached per unchanged subtree, so repeated and scoped greps are cheap. Pass `root` (a commit or tree hash, such as one `eval_path` printed) to search as of another revision or inside an evaluated result. Prefer this over grep/find via bash.
-@param pattern The regular expression to search for.
-@param [path] Directory or file to search (relative to `root`, or to the session root); omit for everything.
-@param [root] Optional commit or tree hash to search as of another revision. Omit for the current session tree.";
 
 const EVAL_PATH_HELP: &str = "Evaluate a path and return the hash of what it produces — the BUILD PRODUCT of a tree, without having to know which tool makes it. Every `.caos-expr` from the root down to the path is applied, so a directory that declares a build evaluates to the built thing and a directory that declares none evaluates to itself. Paths are session-relative, and a source-tree prefix selects that tree with the rest evaluated against its own root: feature/dirty/tests/hello evaluates tests/hello inside feature/dirty. The answer is a `<kind> <hash>` line — pass that hash as `root` to `read`, `ls` or `grep` to look inside the result, or back to this tool to evaluate a path within it.
 @param [path] Session-relative path to evaluate, such as feature/dirty/tests/hello. Omit to evaluate the root itself.
@@ -106,28 +43,10 @@ fn builtin_declaration(name: &str, help: &str) -> Value {
 
 /// The inline tools' registry entries, alongside `bash`'s.
 pub fn declarations() -> Vec<Value> {
-    [
-        ("read", READ_HELP),
-        ("ls", LS_HELP),
-        ("write", WRITE_HELP),
-        ("edit", EDIT_HELP),
-        ("copy", COPY_HELP),
-        ("move", MOVE_HELP),
-        ("remove", REMOVE_HELP),
-        ("tool_help", TOOL_HELP_HELP),
-        (EVAL_PATH, EVAL_PATH_HELP),
-    ]
-    .iter()
-    .map(|(name, help)| builtin_declaration(name, help))
-    .collect()
-}
-
-/// The grep tool's registry entry (present only when a `grep-image` is
-/// curried — see `Config`). It runs as the rgrep fold sub-run; this module
-/// contributes the declaration, the pre-launch validation, and the
-/// transcript-boundary rendering of its sparse result tree.
-pub fn grep_declaration() -> Value {
-    builtin_declaration("grep", GREP_HELP)
+    [("tool_help", TOOL_HELP_HELP), (EVAL_PATH, EVAL_PATH_HELP)]
+        .iter()
+        .map(|(name, help)| builtin_declaration(name, help))
+        .collect()
 }
 
 // ---- Repository tools (SPEC "CaosTools") -----------------------------------
@@ -369,15 +288,6 @@ impl Bound {
             }
         })
     }
-
-    /// The literal text, for a caller whose parameters are all `{string}`.
-    /// `None` for an object binding, which has no text form.
-    pub fn text(&self) -> Option<&str> {
-        match self {
-            Bound::Lit(value) => Some(value),
-            _ => None,
-        }
-    }
 }
 
 /// Parse one `@param` tag's payload (everything after the tag) into a
@@ -541,6 +451,9 @@ fn parse_help(ctx: &str, text: &str) -> Result<Help, String> {
             // Description text — everything before the first block tag.
             doc.push(trimmed);
         }
+    }
+    if writer && !root {
+        defects.push("@writer requires @root; legacy {prop, out} results were removed".to_string());
     }
     if !defects.is_empty() {
         return Err(format!("{ctx}: bad help: {}", defects.join("; ")));
@@ -799,77 +712,6 @@ pub fn describe(tool: &TreeTool, path: &str) -> String {
     out
 }
 
-/// A WRITER tool's result value: `{prop, out, message?, failed?}` (SPEC,
-/// "CaosTools").
-pub struct WriterResult {
-    /// CAS path of the proposal. A TREE — the harness mints the commit — or a
-    /// COMMIT, used as-is, which only a tool needing a second parent (merge)
-    /// has any reason to build.
-    pub prop: String,
-    /// `"tree"` or `"commit"`, from the entry's own kind rather than its name:
-    /// one entry that says what it is beats two entries named after kinds,
-    /// where `prop/tree` holding a commit would be a lie.
-    pub kind: String,
-    /// The text the model reads.
-    pub out: String,
-    /// An optional commit message, used when the harness mints. Without it the
-    /// mint falls back to the tool's path, which is why a session's source
-    /// history is otherwise a column of identical one-word messages.
-    pub message: Option<String>,
-    /// The `failed` entry is PRESENT, so the call is an error. A marker rather
-    /// than a banner in `out`, because `out` is arbitrary logs and a build that
-    /// printed `FAILED` in passing would condemn a perfectly good proposal.
-    pub failed: bool,
-}
-
-/// Read a writer's result.
-///
-/// Every failure here is the TOOL's defect, and it is reported to the model
-/// naming the tool rather than failing the worker: a repository tool is code
-/// the model may have just written, so a malformed result has to be
-/// correctable within the turn instead of taking the turn down.
-pub fn writer_result(result: &str) -> Result<WriterResult, String> {
-    caos(["get", result])?;
-    let dir = Path::new(result);
-    if !dir.is_dir() {
-        return Err("a writer's result must be a tree of {prop, out}, not a blob".to_string());
-    }
-    let blob = |name: &str| -> Result<Option<String>, String> {
-        let file = dir.join(name);
-        if !file.exists() {
-            return Ok(None);
-        }
-        caos(["get", path(&file)])?;
-        let bytes = fs::read(&file).map_err(|e| format!("reading {name}: {e}"))?;
-        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
-    };
-    let prop = dir.join("prop");
-    if !prop.exists() {
-        return Err(
-            "a writer's result has no `prop` entry — the proposed tree or commit".to_string(),
-        );
-    }
-    let prop = path(&prop).to_string();
-    let kind = worker_common::cas_kind(&prop)?;
-    if kind != "tree" && kind != "commit" {
-        return Err(format!(
-            "a writer's `prop` must be a tree or a commit, not a {kind}"
-        ));
-    }
-    // `out` is REQUIRED. Substituting a generic line for a tool that forgot it
-    // would hide the tool's silence behind the harness's voice, and the whole
-    // point of the entry is that the model learns what happened.
-    let out =
-        blob("out")?.ok_or("a writer's result has no `out` entry — the text for the model")?;
-    Ok(WriterResult {
-        prop,
-        kind,
-        out,
-        message: blob("message")?,
-        failed: dir.join("failed").exists(),
-    })
-}
-
 /// What a `@root` tool's result says (design/tool-contract.md, "The result"):
 /// `{stdout, failed?}`, and for a writer one of `root` (the new object for its
 /// root path) and `deleted`, and an optional `commit-message`.
@@ -881,7 +723,6 @@ pub struct RootResult {
     pub failed: bool,
     /// A writer returned `root`; its mode and object are read from the result
     /// tree itself, which says exactly what the tool meant.
-    pub has_root: bool,
     /// A writer returned `deleted`: remove whatever is at the root path.
     pub deleted: bool,
     pub commit_message: Option<String>,
@@ -942,7 +783,6 @@ pub(super) fn read_root_result(
     Ok(RootResult {
         stdout,
         failed,
-        has_root,
         deleted,
         commit_message: blob("commit-message")?,
     })
@@ -1149,660 +989,6 @@ pub fn tree_tool_result_block(id: &str, result: &str) -> Result<Value, String> {
     })
 }
 
-/// Validate a grep call before its sub-run launches: the pattern must compile
-/// and the scope must exist. Returns the scope's CAS path and its
-/// source-tree-relative prefix (`""` for the root) — or, on a user mistake, the
-/// ready-made `is_error` tool_result.
-pub fn grep_precheck(call: &Value, ws: &str) -> Result<(String, String), Value> {
-    let id = call["id"].as_str().unwrap_or("");
-    let fail = |msg: String| Err(result_block(id, &msg, true));
-    let Some(pattern) = call["input"]["pattern"].as_str() else {
-        return fail("grep needs a string `pattern`".to_string());
-    };
-    if let Err(e) = regex::Regex::new(pattern) {
-        return fail(format!("invalid pattern: {e}"));
-    }
-    let root = opt_hash(call, "root");
-    let comps = match components_opt(call, "path") {
-        Ok(c) => c,
-        Err(User(msg)) => return fail(msg),
-        Err(Infra(e)) => return fail(e),
-    };
-    // `resolve` handles all four cases: no root + no path is the source tree
-    // root; a `root` hash roots the search at another revision's tree.
-    match resolve(root.as_deref(), ws, &comps) {
-        Ok(p) => Ok((p.to_string_lossy().into_owned(), comps.join("/"))),
-        Err(User(msg)) => fail(msg),
-        Err(Infra(e)) => fail(e),
-    }
-}
-
-/// The tool_result block for a finished grep: walk the sparse result tree and
-/// render classic `path:linenum:line` lines while they fit the transcript
-/// budget; past it, count the remaining matching files and say how to narrow.
-pub fn grep_result_block(id: &str, result: &str, scope: &str) -> Result<Value, String> {
-    let _ = caos(["get", result]);
-    let p = Path::new(result);
-
-    // A file-scoped grep's result is the match blob itself.
-    if p.is_file() {
-        let text = fs::read_to_string(p).map_err(|e| format!("reading {result}: {e}"))?;
-        if text.is_empty() {
-            return Ok(result_block(id, "no matches", false));
-        }
-        let rendered: String = text.lines().map(|l| format!("{scope}:{l}\n")).collect();
-        return Ok(result_block(id, rendered.trim_end(), false));
-    }
-
-    let mut render = GrepRender {
-        out: String::new(),
-        overflow_files: 0,
-    };
-    let prefix = if scope.is_empty() {
-        String::new()
-    } else {
-        format!("{scope}/")
-    };
-    render.walk(p, &prefix)?;
-    if render.out.is_empty() && render.overflow_files == 0 {
-        return Ok(result_block(id, "no matches", false));
-    }
-    let mut text = render.out;
-    if render.overflow_files > 0 {
-        text += &format!(
-            "\n[truncated — {} more matching file(s); narrow the pattern or grep a \
-             subdirectory]",
-            render.overflow_files
-        );
-    }
-    Ok(result_block(id, text.trim_end(), false))
-}
-
-struct GrepRender {
-    out: String,
-    /// Matching files not rendered once the budget was hit.
-    overflow_files: usize,
-}
-
-impl GrepRender {
-    /// Depth-first over the sparse tree: files are match blobs (`linenum:line`
-    /// per line), subtrees recurse. Past [`MAX_READ_BYTES`] of output, stop
-    /// reading contents and just count matching files.
-    fn walk(&mut self, dir: &Path, prefix: &str) -> Result<(), String> {
-        let _ = caos(["get", path(dir)]);
-        for child in entries(path(dir))? {
-            let name = file_name(&child);
-            if child.is_dir() {
-                self.walk(&child, &format!("{prefix}{name}/"))?;
-                continue;
-            }
-            if self.out.len() >= MAX_READ_BYTES {
-                self.overflow_files += 1;
-                continue;
-            }
-            let _ = caos(["get", path(&child)]);
-            let text = fs::read_to_string(&child)
-                .map_err(|e| format!("reading {}: {e}", child.display()))?;
-            for line in text.lines() {
-                self.out.push_str(&format!("{prefix}{name}:{line}\n"));
-            }
-        }
-        Ok(())
-    }
-}
-
-/// A tool call's failure mode: `User` becomes an `is_error` tool_result the
-/// model reacts to; `Infra` fails the worker (CAS/transport trouble).
-enum Fail {
-    User(String),
-    Infra(String),
-}
-
-use Fail::{Infra, User};
-
-impl Fail {
-    fn from_infra(e: String) -> Fail {
-        Infra(e)
-    }
-}
-
-/// Arguments the hook or an older client may add to any call; they are plumbing,
-/// not the model's, so they are never a mistake to refuse.
-const PLUMBING_ARGS: &[&str] = &[
-    "source_tree",
-    "caos_session",
-    "caos_prompt_id",
-    "caos_tool_use_id",
-];
-
-/// The refusal for a call to a file tool that carries an argument the tool does
-/// not declare, in the words `run_tool` uses for a repository tool. Without it a
-/// misspelled optional argument (`replace_all`) is silently ignored, and a
-/// misspelled required one (`old_string`) is reported as MISSING, which sends
-/// the model hunting for a value it already gave.
-fn unknown_argument(call: &Value, name: &str) -> Option<String> {
-    let help = match name {
-        "read" => READ_HELP,
-        "ls" => LS_HELP,
-        "write" => WRITE_HELP,
-        "edit" => EDIT_HELP,
-        "copy" => COPY_HELP,
-        "move" => MOVE_HELP,
-        "remove" => REMOVE_HELP,
-        _ => return None,
-    };
-    let tool = builtin_tool(name, help);
-    let declared: Vec<&str> = tool.args.iter().map(|a| a.name.as_str()).collect();
-    let input = call["input"].as_object()?;
-    let key = input
-        .keys()
-        .find(|k| !declared.contains(&k.as_str()) && !PLUMBING_ARGS.contains(&k.as_str()))?;
-    Some(format!(
-        "{name} takes no {key:?} argument (declared: {})",
-        declared.join(", ")
-    ))
-}
-
-/// Execute one inline call against the source tree at CAS path `ws`. Returns the
-/// tool_result block and, for a mutation, the new source tree CAS path.
-pub fn execute(call: &Value, ws: &str) -> Result<(Value, Option<String>), String> {
-    let id = call["id"].as_str().unwrap_or("");
-    let name = call["name"].as_str().unwrap_or("");
-    if let Some(refusal) = unknown_argument(call, name) {
-        return Ok((result_block(id, &refusal, true), None));
-    }
-    let outcome = match name {
-        "read" => read(call, ws).map(|text| (text, None)),
-        "ls" => ls(call, ws).map(|text| (text, None)),
-        "write" => write(call, ws).map(|(text, new_ws)| (text, Some(new_ws))),
-        "edit" => edit(call, ws).map(|(text, new_ws)| (text, Some(new_ws))),
-        "copy" => copy(call, ws).map(|(text, new_ws)| (text, Some(new_ws))),
-        "move" => move_entry(call, ws).map(|(text, new_ws)| (text, Some(new_ws))),
-        "remove" => remove(call, ws).map(|(text, new_ws)| (text, Some(new_ws))),
-        other => Err(User(format!("unknown inline tool {other:?}"))),
-    };
-    match outcome {
-        Ok((text, new_ws)) => Ok((result_block(id, &text, false), new_ws)),
-        Err(User(msg)) => Ok((result_block(id, &msg, true), None)),
-        Err(Infra(e)) => Err(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The four tools.
-// ---------------------------------------------------------------------------
-
-fn read(call: &Value, ws: &str) -> Result<String, Fail> {
-    let root = opt_hash(call, "root");
-    let comps = components_opt(call, "file-path")?;
-    if root.is_none() && comps.is_empty() {
-        return Err(User(
-            "read needs a `file-path` (or a `root` blob hash to read directly)".to_string(),
-        ));
-    }
-    let p = resolve(root.as_deref(), ws, &comps)?;
-    if p.is_dir() {
-        let what = if comps.is_empty() {
-            "that root is a tree".to_string()
-        } else {
-            format!("{} is a directory", comps.join("/"))
-        };
-        return Err(User(format!("{what}; use ls")));
-    }
-    let bytes = fs::read(&p).map_err(|e| Infra(format!("reading {}: {e}", p.display())))?;
-    bounded(&bytes, call)
-}
-
-/// Resolve `(root, path)` to a materialized node. `root` `None` reads the
-/// current source tree `ws`; a `root` hash may name a TREE (navigate into
-/// it), a COMMIT (navigate into its tree), or a BLOB (a leaf — valid only with
-/// no `path`). This is the one place history reads root elsewhere; `read` and
-/// `ls` share it, then each checks the node is the kind it wants.
-fn resolve(root: Option<&str>, ws: &str, comps: &[String]) -> Result<PathBuf, Fail> {
-    let hash = match root {
-        Some(hash) => hash.to_string(),
-        None => worker_common::cas_hash(ws).map_err(Infra)?,
-    };
-    let destination = fresh("resolved");
-    let relative = comps.join("/");
-    let output = std::process::Command::new("caos")
-        .args(["resolve", &hash, &relative, &destination])
-        .output()
-        .map_err(|e| Infra(format!("launching caos resolve: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(User(resolve_failure(
-            root.is_some(),
-            &relative,
-            stderr.trim_end(),
-        )));
-    }
-    Ok(PathBuf::from(destination))
-}
-
-/// What a failed lookup tells the model. A path missing from the session
-/// tree is most often one that only EVALUATION produces — `caos-std/` is a
-/// mount in the evaluated tree, never in the recorded one — and the raw
-/// `caos resolve` exit status said none of that, so a model that tried
-/// `read caos-std/README.md` had no way to learn `eval_path` was the answer.
-/// The lookup stays a lookup: it names the tool that evaluates rather than
-/// evaluating, since that can build.
-fn resolve_failure(rooted: bool, relative: &str, stderr: &str) -> String {
-    if !rooted && stderr.contains("no such path") {
-        format!(
-            "{relative} is not in the session tree. Check the path first: `ls` its \
-             parent, and note an import lives where `caos-std/import-source` put it (e.g. \
-             sources/<repo>/00-base). Only if an expression produces it (a mount \
-             such as caos-std/ exists only in the evaluated tree) call eval_path with \
-             that path or a parent of it, then pass the hash it prints as `root` with \
-             the rest of the path."
-        )
-    } else {
-        let reason = stderr.strip_prefix("caos: ").unwrap_or(stderr);
-        format!("resolving {relative}: {reason}")
-    }
-}
-
-/// An optional hash-valued input (`root`): trimmed, empty treated as absent.
-fn opt_hash(call: &Value, key: &str) -> Option<String> {
-    call["input"][key]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-/// Apply `read`'s bounds to raw bytes: a line window when `offset`/`limit` is
-/// set, else a head-truncation at [`MAX_READ_BYTES`].
-/// Read an integer arg tolerantly — the model may send it as a JSON number or,
-/// since the built-in tools' `@param`s are untyped strings, as a numeric
-/// string. `None` when absent or unparseable.
-fn num(call: &Value, key: &str) -> Option<u64> {
-    let v = &call["input"][key];
-    v.as_u64()
-        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-}
-
-/// Read a boolean arg tolerantly — a JSON bool, or a `"true"`/`"1"`/`"yes"`
-/// string. Anything else (including absent) is false.
-fn flag(call: &Value, key: &str) -> bool {
-    let v = &call["input"][key];
-    v.as_bool()
-        .or_else(|| v.as_str().map(|s| matches!(s.trim(), "true" | "1" | "yes")))
-        .unwrap_or(false)
-}
-
-fn bounded(bytes: &[u8], call: &Value) -> Result<String, Fail> {
-    let total = bytes.len();
-    let text = String::from_utf8_lossy(bytes);
-    let offset = num(call, "offset").map(|n| n.max(1) as usize);
-    let limit = num(call, "limit").map(|n| n as usize);
-    if offset.is_some() || limit.is_some() {
-        let start = offset.unwrap_or(1) - 1;
-        let lines: Vec<&str> = text.lines().collect();
-        let end = limit.map_or(lines.len(), |l| (start + l).min(lines.len()));
-        if start >= lines.len() {
-            return Err(User(format!(
-                "offset {} is past the end ({} lines)",
-                start + 1,
-                lines.len()
-            )));
-        }
-        return Ok(lines[start..end].join("\n"));
-    }
-    if total > MAX_READ_BYTES {
-        let cut = text
-            .char_indices()
-            .take_while(|(i, _)| *i < MAX_READ_BYTES)
-            .count();
-        let head: String = text.chars().take(cut).collect();
-        return Ok(format!(
-            "{head}\n[truncated: first {MAX_READ_BYTES} of {total} bytes — use offset/limit]"
-        ));
-    }
-    Ok(text.into_owned())
-}
-
-fn ls(call: &Value, ws: &str) -> Result<String, Fail> {
-    let root = opt_hash(call, "root");
-    let comps = components_opt(call, "path")?;
-    let dir = resolve(root.as_deref(), ws, &comps)?;
-    if !dir.is_dir() {
-        return Err(User(format!("{} is not a directory", dir.display())));
-    }
-    let children = entries(path(&dir)).map_err(Fail::from_infra)?;
-    let mut lines: Vec<String> = children
-        .iter()
-        .map(|c| {
-            let name = file_name(c);
-            let directory = c.is_dir()
-                || (!c.is_symlink()
-                    && worker_common::cas_kind(path(c)).map_err(Infra)? == "commit");
-            Ok(if directory { format!("{name}/") } else { name })
-        })
-        .collect::<Result<Vec<_>, Fail>>()?;
-    let total = lines.len();
-    if total > MAX_ENTRIES {
-        lines.truncate(MAX_ENTRIES);
-        lines.push(format!(
-            "[truncated: first {MAX_ENTRIES} of {total} entries]"
-        ));
-    }
-    if lines.is_empty() {
-        return Ok("(empty directory)".to_string());
-    }
-    Ok(lines.join("\n"))
-}
-
-fn write(call: &Value, ws: &str) -> Result<(String, String), Fail> {
-    let comps = components(call, "file-path")?;
-    let content = call["input"]["content"]
-        .as_str()
-        .ok_or_else(|| User("write needs a string `content`".to_string()))?;
-    let new_ws = rebuild(ws, &comps, content.as_bytes(), None)?;
-    Ok((
-        format!("wrote {} ({} bytes)", comps.join("/"), content.len()),
-        new_ws,
-    ))
-}
-
-fn edit(call: &Value, ws: &str) -> Result<(String, String), Fail> {
-    let comps = components(call, "file-path")?;
-    let old = call["input"]["old-string"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| User("edit needs a non-empty `old-string`".to_string()))?;
-    let new = call["input"]["new-string"]
-        .as_str()
-        .ok_or_else(|| User("edit needs a string `new-string`".to_string()))?;
-    let replace_all = flag(call, "replace-all");
-
-    let p = materialize(ws, &comps)?;
-    if p.is_dir() {
-        return Err(User(format!("{} is a directory", comps.join("/"))));
-    }
-    let bytes = fs::read(&p).map_err(|e| Infra(format!("reading {}: {e}", p.display())))?;
-    let mode = fs::metadata(&p)
-        .map(|m| m.permissions().mode())
-        .map_err(|e| Infra(format!("stat {}: {e}", p.display())))?;
-    let text = String::from_utf8(bytes).map_err(|_| {
-        User(format!(
-            "{} is not valid UTF-8; edit only text files",
-            comps.join("/")
-        ))
-    })?;
-
-    let count = text.matches(old).count();
-    let replaced = match (count, replace_all) {
-        (0, _) => {
-            return Err(User(
-                "old-string not found in the file (it must match exactly, including \
-                 whitespace)"
-                    .to_string(),
-            ))
-        }
-        (n, false) if n > 1 => {
-            return Err(User(format!(
-                "old-string appears {n} times; include more surrounding context to make it \
-                 unique, or set replace-all"
-            )))
-        }
-        (_, true) => text.replace(old, new),
-        (_, false) => text.replacen(old, new, 1),
-    };
-    let new_ws = rebuild(ws, &comps, replaced.as_bytes(), Some(mode))?;
-    let n = if replace_all { count } else { 1 };
-    Ok((
-        format!(
-            "edited {} ({n} replacement{})",
-            comps.join("/"),
-            if n == 1 { "" } else { "s" }
-        ),
-        new_ws,
-    ))
-}
-
-/// `.caos` at the session root is protocol metadata, for the same reason
-/// `write` and `edit` refuse it (see `execute_inline` in main.rs, which only
-/// sees the one `file-path` argument and so cannot guard `from` and `to`).
-fn reject_protocol(comps: &[String]) -> Result<(), Fail> {
-    if comps.first().is_some_and(|c| c == ".caos") {
-        return Err(User(
-            ".caos is protocol metadata; use session commands to change it".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn copy(call: &Value, ws: &str) -> Result<(String, String), Fail> {
-    let from = components(call, "from")?;
-    let to = components(call, "to")?;
-    reject_protocol(&to)?;
-    let new_ws = copy_entry(ws, &from, &to)?;
-    Ok((
-        format!("copied {} to {}", from.join("/"), to.join("/")),
-        new_ws,
-    ))
-}
-
-fn move_entry(call: &Value, ws: &str) -> Result<(String, String), Fail> {
-    let from = components(call, "from")?;
-    let to = components(call, "to")?;
-    reject_protocol(&from)?;
-    reject_protocol(&to)?;
-    if from == to {
-        return Err(User(format!(
-            "`from` and `to` are the same path: {}",
-            from.join("/")
-        )));
-    }
-    // A copy of a directory into itself is a fine thing (it copies what was
-    // there), but a MOVE into itself would delete the only copy.
-    if to.len() > from.len() && to[..from.len()] == from[..] {
-        return Err(User(format!(
-            "cannot move {} into itself ({})",
-            from.join("/"),
-            to.join("/")
-        )));
-    }
-    let copied = copy_entry(ws, &from, &to)?;
-    let new_ws = remove_entry(&copied, &from)?;
-    Ok((
-        format!("moved {} to {}", from.join("/"), to.join("/")),
-        new_ws,
-    ))
-}
-
-fn remove(call: &Value, ws: &str) -> Result<(String, String), Fail> {
-    let comps = components(call, "file-path")?;
-    reject_protocol(&comps)?;
-    let new_ws = remove_entry(ws, &comps)?;
-    Ok((format!("removed {}", comps.join("/")), new_ws))
-}
-
-/// Put the entry at `from` at `to`, creating missing parent directories, and
-/// refusing an existing `to`.
-///
-/// THE ENTRY IS LINKED, NOT READ. `from` resolves to an object in /cas and the
-/// scratch tree gets a link to it, which `caos put` records by hash -- the same
-/// way `rebuild` carries every untouched sibling. So nothing under `from` is
-/// fetched however large it is, and a source tree (a commit) arrives as the
-/// same commit: there is no "preserve history" switch because there is no
-/// copy of bytes to lose it in. The path TO `to` is materialized as `rebuild`
-/// does, which is what restores a source tree boundary when `to` lies inside
-/// one.
-fn copy_entry(ws: &str, from: &[String], to: &[String]) -> Result<String, Fail> {
-    // THE ENTRY ITSELF, NOT WHAT `resolve` MAKES OF IT. Resolving `from` walks
-    // THROUGH a source tree (a commit entry) to its code tree, and a link to
-    // that would copy the files but not the commit: the copy would not be a
-    // source tree, and `log`, `diff` and `caos-std/publish-source` would not know it.
-    // The child of the parent directory is the entry as stored -- which is
-    // also how `ls` tells a commit from a directory.
-    resolve(None, ws, from)?; // a path that is not there is the model's mistake
-    let parent = resolve(None, ws, &from[..from.len() - 1])?;
-    let source = parent.join(&from[from.len() - 1]);
-    match resolve(None, ws, to) {
-        Ok(_) => {
-            return Err(User(format!(
-                "{} already exists; remove it first or choose another destination",
-                to.join("/")
-            )))
-        }
-        Err(Infra(e)) => return Err(Infra(e)),
-        Err(User(_)) => {} // not there: the case this wants
-    }
-    let work = scratch(&fresh_name("inline")).map_err(Infra)?;
-    let relative = to.join("/");
-    worker_common::files::materialize(ws, &work, std::slice::from_ref(&relative)).map_err(Infra)?;
-    let mut ancestor = work.clone();
-    for component in &to[..to.len() - 1] {
-        ancestor.push(component);
-        if ancestor.is_symlink() {
-            return Err(User(
-                "copy/move cannot follow a symlink; use bash to replace it explicitly".into(),
-            ));
-        }
-    }
-    let target = work.join(&relative);
-    fs::create_dir_all(target.parent().unwrap())
-        .map_err(|e| User(format!("cannot create the parents of {relative}: {e}")))?;
-    worker_common::link(&source, target).map_err(Infra)?;
-    let out = fresh("files-inline");
-    caos(["put", path(&work), &out]).map_err(Infra)?;
-    Ok(out)
-}
-
-/// Drop the entry at `comps`, and everything under it, from the tree.
-///
-/// The way TO the entry is materialized and the entry itself is not: asking
-/// for a name that cannot exist beside it makes every directory above it real
-/// (so a source tree boundary is restored by `caos put`) while the entry stays
-/// a link, which is then removed without ever having been fetched.
-fn remove_entry(ws: &str, comps: &[String]) -> Result<String, Fail> {
-    resolve(None, ws, comps)?; // a path that is not there is the model's mistake, not a no-op
-    let work = scratch(&fresh_name("inline")).map_err(Infra)?;
-    let mut probe: Vec<String> = comps[..comps.len() - 1].to_vec();
-    probe.push(".caos-remove-probe".to_string());
-    worker_common::files::materialize(ws, &work, &[probe.join("/")]).map_err(Infra)?;
-    let mut ancestor = work.clone();
-    for component in &comps[..comps.len() - 1] {
-        ancestor.push(component);
-        if ancestor.is_symlink() {
-            return Err(User(
-                "remove cannot follow a symlink; use bash to replace it explicitly".into(),
-            ));
-        }
-    }
-    let target = work.join(comps.join("/"));
-    let is_dir = fs::symlink_metadata(&target)
-        .map_err(|e| User(format!("{} cannot be removed: {e}", comps.join("/"))))?
-        .is_dir();
-    let removal = if is_dir {
-        fs::remove_dir_all(&target)
-    } else {
-        fs::remove_file(&target)
-    };
-    removal.map_err(|e| Infra(format!("removing {}: {e}", target.display())))?;
-    let out = fresh("files-inline");
-    caos(["put", path(&work), &out]).map_err(Infra)?;
-    Ok(out)
-}
-
-// ---------------------------------------------------------------------------
-// SourceTree plumbing.
-// ---------------------------------------------------------------------------
-
-/// Like [`components`] but for an OPTIONAL path: anything that names no
-/// component — absent, blank, `/`, `.` — is the ROOT, not a parse failure.
-///
-/// **`.` is the case that matters**, because nothing sends it deliberately:
-/// `normalize_inline_call` substitutes it when an `ls` names no path at all. So
-/// routing it through [`components`] made the two shapes that have no path to
-/// name fail with "`path` names no path: \".\"" — `ls` at the session root,
-/// and `ls` of a `root` hash, which is every build product, since a product
-/// exists at no path in any tree.
-fn components_opt(call: &Value, key: &str) -> Result<Vec<String>, Fail> {
-    match call["input"][key].as_str() {
-        None => Ok(Vec::new()),
-        Some(raw) => {
-            let comps = split_path(raw);
-            reject_parent(&comps)?;
-            Ok(comps)
-        }
-    }
-}
-
-/// Validate and split a REQUIRED source-tree-relative path argument. A leading
-/// `/` is tolerated (treated as the source tree root); `..` and the reserved
-/// `.caos` are refused.
-fn components(call: &Value, key: &str) -> Result<Vec<String>, Fail> {
-    let raw = call["input"][key]
-        .as_str()
-        .ok_or_else(|| User(format!("missing string `{key}`")))?;
-    let comps = split_path(raw);
-    if comps.is_empty() {
-        return Err(User(format!("`{key}` names no path: {raw:?}")));
-    }
-    reject_parent(&comps)?;
-    Ok(comps)
-}
-
-/// A path argument's components: a leading `/` is tolerated, and empty and `.`
-/// segments drop out. Whether an empty result is an error is the CALLER's
-/// question — the two callers above answer it differently.
-fn split_path(raw: &str) -> Vec<String> {
-    raw.trim()
-        .trim_start_matches('/')
-        .split('/')
-        .filter(|c| !c.is_empty() && *c != ".")
-        .map(str::to_string)
-        .collect()
-}
-
-fn reject_parent(comps: &[String]) -> Result<(), Fail> {
-    if comps.iter().any(|c| c == "..") {
-        return Err(User("`..` is not allowed in source tree paths".to_string()));
-    }
-    Ok(())
-}
-
-/// Walk `comps` down from the source tree root, materializing each level (`caos
-/// get` — a no-op when already fetched, hence the ignored result) and
-/// returning the leaf path. Missing entries and file-as-directory are user
-/// errors.
-fn materialize(ws: &str, comps: &[String]) -> Result<PathBuf, Fail> {
-    resolve(None, ws, comps)
-}
-
-/// Rebuild the source tree with `comps` holding `content` (mode `mode`, default
-/// 0644): at each level every untouched entry is symlinked (staging resolves
-/// links by recorded hash — nothing else materializes) and the target
-/// component is descended into or written. Returns the new source tree CAS path.
-fn rebuild(ws: &str, comps: &[String], content: &[u8], mode: Option<u32>) -> Result<String, Fail> {
-    let work = scratch(&fresh_name("inline")).map_err(Infra)?;
-    let relative = comps.join("/");
-    worker_common::files::materialize(ws, &work, std::slice::from_ref(&relative)).map_err(Infra)?;
-    let target = work.join(&relative);
-    let mut ancestor = work.clone();
-    for component in comps {
-        ancestor.push(component);
-        if ancestor.is_symlink() {
-            return Err(User(
-                "write/edit cannot follow a symlink; use bash to replace it explicitly".into(),
-            ));
-        }
-    }
-    fs::create_dir_all(target.parent().unwrap()).map_err(|e| Infra(e.to_string()))?;
-    fs::write(&target, content).map_err(|e| Infra(e.to_string()))?;
-    if let Some(mode) = mode {
-        fs::set_permissions(&target, fs::Permissions::from_mode(mode))
-            .map_err(|e| Infra(e.to_string()))?;
-    }
-    let out = fresh("files-inline");
-    caos(["put", path(&work), &out]).map_err(Infra)?;
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     /// A help this test expects to parse.
@@ -1814,32 +1000,9 @@ mod tests {
     fn every_builtin_help_parses() {
         // `builtin_tool` panics on a defect, so building them all is the test.
         assert!(!declarations().is_empty());
-        let _ = grep_declaration();
     }
 
     use super::*;
-
-    #[test]
-    fn a_path_missing_from_the_session_names_eval_path() {
-        let m = resolve_failure(
-            false,
-            "caos-std/README.md",
-            "caos: no such path: caos-std/README.md",
-        );
-        assert!(m.starts_with("caos-std/README.md is not in the session tree"));
-        assert!(m.contains("eval_path"), "{m}");
-        assert!(m.contains("`root`"), "{m}");
-    }
-
-    #[test]
-    fn other_resolve_failures_carry_the_reason() {
-        // With an explicit root the model already holds a hash, so pointing it
-        // at eval_path would be noise: it gets the plain reason instead.
-        let rooted = resolve_failure(true, "a/b", "caos: no such path: a/b");
-        assert_eq!(rooted, "resolving a/b: no such path: a/b");
-        let broken = resolve_failure(false, "a", "caos: \"a\" traverses a non-directory");
-        assert_eq!(broken, "resolving a: \"a\" traverses a non-directory");
-    }
 
     #[test]
     fn parse_help_splits_description_and_params() {
@@ -1996,11 +1159,8 @@ mod tests {
     }
 
     #[test]
-    fn writer_is_opt_in_and_independent_of_root() {
-        let h = parse_help_ok("t", "Merges a branch in.\n@writer");
-        assert!(h.writer);
-        assert!(!h.root);
-        assert_eq!(h.doc, "Merges a branch in.");
+    fn writers_require_the_root_contract() {
+        assert!(parse_help("t", "Merges a branch in.\n@writer").is_err());
 
         // Both tags, in either order, and the description still stops at the
         // first one.
@@ -2164,175 +1324,19 @@ mod tests {
         assert!(text.contains("Parameters: none."));
 
         // A writer says so, in the one place a model is guaranteed to look.
-        let w = TreeTool::new("m", parse_help_ok("t", "Merge a branch.\n@writer"));
+        let w = TreeTool::new("m", parse_help_ok("t", "Merge a branch.\n@writer\n@root"));
         let text = describe(&w, "main/caos-tools/m");
         assert!(text.contains("Writes:"));
         assert!(!text.contains("Read-only"));
     }
 
-    #[test]
-    fn read_and_ls_are_inline_and_declared() {
-        // Routed in-process (no sub-run). A repository tool cannot shadow them:
-        // it is named by path, never by name.
-        for t in ["read", "ls", "copy", "move", "remove"] {
-            assert!(is_inline(t));
-            assert!(declarations().iter().any(|d| d["name"] == t));
-        }
-        assert!(!is_inline("tool_help"));
-        assert!(declarations().iter().any(|d| d["name"] == "tool_help"));
-        // read-oid is gone — folded into `read` via `root`.
-        assert!(!is_inline("read-oid"));
-        assert!(!declarations().iter().any(|d| d["name"] == "read-oid"));
-        // read's file-path is no longer required (a blob `root` reads with none).
-        let read = declarations()
-            .into_iter()
-            .find(|d| d["name"] == "read")
-            .unwrap();
-        assert!(read["input_schema"].get("required").is_none());
-    }
-
     /// The message of a refusal the model is meant to read. These guards run
     /// before anything touches /cas, so `ws` is never looked at.
-    fn refused(result: Result<(String, String), Fail>) -> String {
-        match result {
-            Err(User(message)) => message,
-            Err(Infra(message)) => panic!("expected a user error, got infra: {message}"),
-            Ok((text, _)) => panic!("expected a refusal, got: {text}"),
-        }
-    }
-
-    #[test]
-    fn copy_and_move_refuse_what_cannot_work_before_touching_the_tree() {
-        let call = |from: &str, to: &str| json!({"input": {"from": from, "to": to}});
-
-        // The protocol directory is refused as a destination of a copy and as
-        // either end of a move; `execute_inline` only sees `file-path`.
-        let m = refused(copy(&call("main/a", ".caos/a"), "ws"));
-        assert!(m.contains(".caos is protocol metadata"), "{m}");
-        let m = refused(move_entry(&call("main/a", ".caos/a"), "ws"));
-        assert!(m.contains(".caos is protocol metadata"), "{m}");
-        let m = refused(move_entry(&call(".caos/a", "main/a"), "ws"));
-        assert!(m.contains(".caos is protocol metadata"), "{m}");
-
-        // A move onto itself, however the path is spelled, would delete it.
-        let m = refused(move_entry(&call("main/a", "/main/./a"), "ws"));
-        assert!(m.contains("same path"), "{m}");
-
-        // A move into itself would delete the only copy.
-        let m = refused(move_entry(&call("main/dir", "main/dir/inner"), "ws"));
-        assert!(m.contains("into itself"), "{m}");
-        let m = refused(move_entry(&call("main/dir", "main/dir/a/b/c"), "ws"));
-        assert!(m.contains("into itself"), "{m}");
-
-        // Missing and malformed arguments are the model's mistake, named.
-        assert!(refused(copy(&json!({"input": {"to": "main/a"}}), "ws")).contains("`from`"));
-        assert!(refused(copy(&json!({"input": {"from": "main/a"}}), "ws")).contains("`to`"));
-        assert!(refused(move_entry(&call("main/a", ".."), "ws")).contains(".."));
-        assert!(refused(copy(&call("main/../a", "main/b"), "ws")).contains(".."));
-        assert!(refused(copy(&call("", "main/b"), "ws")).contains("names no path"));
-    }
-
-    #[test]
-    fn a_file_tool_refuses_an_argument_it_does_not_declare() {
-        // `old_string` for `old-string` used to reach `edit`, which said
-        // "needs a non-empty `old-string`" about a value the model had sent.
-        let call = json!({"id": "t", "name": "edit",
-            "input": {"file-path": "a", "old_string": "x", "new-string": "y"}});
-        let (block, new_ws) = execute(&call, "ws").unwrap();
-        assert!(new_ws.is_none());
-        assert_eq!(block["is_error"], json!(true));
-        let text = block["content"][0]["text"].as_str().unwrap();
-        assert!(
-            text.contains("edit takes no \"old_string\" argument"),
-            "{text}"
-        );
-        assert!(
-            text.contains("declared: file-path, old-string, new-string, replace-all"),
-            "{text}"
-        );
-        // Plumbing the hook adds is not the model's mistake.
-        let plumbing = json!({"name": "read",
-            "input": {"file-path": "a", "caos_session": "s", "source_tree": "main"}});
-        assert!(unknown_argument(&plumbing, "read").is_none());
-        // A tool that is not a file tool is not this check's business.
-        assert!(unknown_argument(&json!({"input": {"x": 1}}), "run_tool").is_none());
-    }
-
-    #[test]
-    fn remove_refuses_the_protocol_directory_and_bad_paths() {
-        let call = |p: &str| json!({"input": {"file-path": p}});
-        for p in [".caos", ".caos/x", "/.caos/conflicts"] {
-            let m = refused(remove(&call(p), "ws"));
-            assert!(m.contains(".caos is protocol metadata"), "{p}: {m}");
-        }
-        assert!(refused(remove(&json!({"input": {}}), "ws")).contains("`file-path`"));
-        assert!(refused(remove(&call("."), "ws")).contains("names no path"));
-        assert!(refused(remove(&call("main/../.."), "ws")).contains(".."));
-    }
-
-    #[test]
-    fn the_direct_tools_are_declared_with_the_arguments_the_worker_reads() {
-        let find = |name: &str| {
-            declarations()
-                .into_iter()
-                .find(|d| d["name"] == name)
-                .unwrap_or_else(|| panic!("{name} is not declared"))
-        };
-        for (name, required) in [
-            ("copy", json!(["from", "to"])),
-            ("move", json!(["from", "to"])),
-            ("remove", json!(["file-path"])),
-        ] {
-            let d = find(name);
-            assert_eq!(d["input_schema"]["required"], required, "{name}");
-            let props = d["input_schema"]["properties"].as_object().unwrap();
-            // No `paths` and no commit message: the commit comes from the tool
-            // name, as for write and edit.
-            assert!(!props.contains_key("paths"), "{name}");
-            assert!(!props.contains_key("message"), "{name}");
-            assert!(props
-                .keys()
-                .all(|k| required.as_array().unwrap().contains(&json!(k))));
-        }
-    }
-
-    #[test]
-    fn a_dot_path_is_the_root_rather_than_a_parse_failure() {
-        // `.` is EVERY `ls` of a root hash, because `normalize_inline_call`
-        // substitutes it when an `ls` names no path -- and a build product is
-        // reached only by hash, since it exists at no path in any tree. It used
-        // to be rejected with "`path` names no path".
-        // `Fail` is deliberately not `Debug` (it carries a message for the
-        // model, not for a panic), so these read through `ok()`.
-        for blank in [".", "", "  ", "/", "./", "././", "/."] {
-            let call = json!({"input": {"path": blank}});
-            assert_eq!(
-                components_opt(&call, "path").ok(),
-                Some(Vec::new()),
-                "{blank:?} should be the root"
-            );
-        }
-        assert_eq!(
-            components_opt(&json!({"input": {}}), "path").ok(),
-            Some(Vec::new())
-        );
-        // A REQUIRED path stays required: `write` cannot target a root.
-        assert!(components(&json!({"input": {"path": "."}}), "path").is_err());
-        assert_eq!(
-            components(&json!({"input": {"path": "/a/./b"}}), "path").ok(),
-            Some(vec!["a".to_string(), "b".to_string()])
-        );
-        // `..` is refused whichever way in.
-        let up = json!({"input": {"path": "a/../b"}});
-        assert!(components_opt(&up, "path").is_err());
-        assert!(components(&up, "path").is_err());
-    }
 
     #[test]
     fn eval_path_is_declared_with_both_arguments_optional() {
         // Not inline: a worker cannot evaluate, so the answer comes from a
         // server-side walk the step tail-calls.
-        assert!(!is_inline(EVAL_PATH));
         let declared = declarations()
             .into_iter()
             .find(|d| d["name"] == EVAL_PATH)

@@ -128,6 +128,13 @@ printf 'run --base:hash=%s --worker1:@=build.sh --in:@=.\n' "$bash_img" \
   > /tmp/ws/build/.caos-expr
 
 plain=$(publish_tree /tmp/ws/plain /cas/plain "publishing the plain directory")
+mkdir -p /tmp/ws/tools/ls
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/ls-tool)" > /tmp/ws/tools/ls/.caos-expr
+mkdir -p /tmp/ws/tools/read
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/read-tool)" > /tmp/ws/tools/read/.caos-expr
+mkdir -p /tmp/ws/tools/grep
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/grep-tool)" > /tmp/ws/tools/grep/.caos-expr
+
 ws=$(publish_tree /tmp/ws /cas/ws "publishing the source tree")
 
 # EMPTY on purpose, like tests/llm-tools-only: a tools-only run must never reach
@@ -167,7 +174,7 @@ stage "the product is a root for ls, read and grep"
 # THE POINT OF THE TOOL. This tree is named by nothing: it is not a revision of
 # the session and sits at no path, so before `eval_path` a model had no way
 # to ask what a build produced.
-do_call ls-product ls "{\"root\":\"$product\"}"
+do_call ls-product run_tool "{\"path\":\"main/tools/ls\",\"arguments\":{\"root\":\"$product\"}}"
 [ "$IS_ERROR" = false ] || fail "ls refused the product root: $TEXT"
 case "$TEXT" in
   *"logs/"*) ;;
@@ -178,21 +185,21 @@ case "$TEXT" in
   *) fail "ls of the product did not list report.txt: $TEXT" ;;
 esac
 
-do_call read-product read "{\"root\":\"$product\",\"file-path\":\"report.txt\"}"
+do_call read-product run_tool "{\"path\":\"main/tools/read\",\"arguments\":{\"root\":\"$product/report.txt\"}}"
 [ "$IS_ERROR" = false ] || fail "read refused the product root: $TEXT"
 case "$TEXT" in
   *"BUILD OK"*) ;;
   *) fail "read of the product's report returned $TEXT" ;;
 esac
 
-do_call read-nested read "{\"root\":\"$product\",\"file-path\":\"logs/build.log\"}"
+do_call read-nested run_tool "{\"path\":\"main/tools/read\",\"arguments\":{\"root\":\"$product/logs/build.log\"}}"
 [ "$IS_ERROR" = false ] || fail "read refused a nested path under the product: $TEXT"
 case "$TEXT" in
   *eval-path-needle*) ;;
   *) fail "read of the product's nested log returned $TEXT" ;;
 esac
 
-do_call grep-product grep "{\"root\":\"$product\",\"pattern\":\"eval-path-needle\"}"
+do_call grep-product run_tool "{\"path\":\"main/tools/grep\",\"arguments\":{\"root\":\"$product\",\"pattern\":\"eval-path-needle\"}}"
 [ "$IS_ERROR" = false ] || fail "grep refused the product root: $TEXT"
 case "$TEXT" in
   *"logs/build.log:1:"*) ;;
@@ -203,7 +210,7 @@ echo "  ok: ls, read and grep all accept a product hash as root" >&2
 stage "a product hash is a root for eval_path too, and a blob reads directly"
 eval_object eval-report "{\"root\":\"$product\",\"path\":\"report.txt\"}"
 [ "$KIND" = blob ] || fail "a file inside the product evaluated to a $KIND, not a blob"
-do_call read-blob read "{\"root\":\"$HASH\"}"
+do_call read-blob run_tool "{\"path\":\"main/tools/read\",\"arguments\":{\"root\":\"$HASH\"}}"
 [ "$IS_ERROR" = false ] || fail "read refused a blob root with no file-path: $TEXT"
 case "$TEXT" in
   *"BUILD OK"*) ;;
@@ -212,7 +219,7 @@ esac
 
 eval_object eval-logs "{\"root\":\"$product\",\"path\":\"logs\"}"
 [ "$KIND" = tree ] || fail "a subtree of the product evaluated to a $KIND, not a tree"
-do_call ls-logs ls "{\"root\":\"$HASH\"}"
+do_call ls-logs run_tool "{\"path\":\"main/tools/ls\",\"arguments\":{\"root\":\"$HASH\"}}"
 [ "$IS_ERROR" = false ] || fail "ls refused the product's subtree: $TEXT"
 case "$TEXT" in
   *build.log*) ;;
@@ -223,7 +230,7 @@ echo "  ok: a product hash roots a further evaluation" >&2
 stage "no path and no root is the session tree"
 eval_object eval-root '{}'
 [ "$KIND" = tree ] || fail "the session root evaluated to a $KIND, not a tree"
-do_call ls-session ls "{\"root\":\"$HASH\"}"
+do_call ls-session run_tool "{\"path\":\"main/tools/ls\",\"arguments\":{\"root\":\"$HASH\"}}"
 [ "$IS_ERROR" = false ] || fail "ls refused the session tree: $TEXT"
 # `main/` is the source tree's gitlink and `.caos/` the protocol's own directory:
 # together they say the default root really is the SESSION tree, not the

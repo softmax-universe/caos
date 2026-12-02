@@ -58,6 +58,7 @@ in
   imports = [
     ../base.nix
     ../docker.nix
+    ../storage/backup.nix
   ];
 
   options.caos = {
@@ -321,6 +322,18 @@ in
     # person holding the shell.
     environment.variables.CAOS_DATA = dataDir;
 
-    environment.systemPackages = [ cfg.package ];
+    environment.systemPackages = [
+      cfg.package
+      (pkgs.writeShellApplication {
+        name = "caos-store-census";
+        runtimeInputs = [ pkgs.git pkgs.coreutils pkgs.findutils pkgs.gawk config.virtualisation.docker.package ];
+        text = builtins.readFile ../storage/store-census;
+      })
+      (pkgs.writeShellApplication {
+        name = "caos-registry-gc";
+        runtimeInputs = [ pkgs.coreutils pkgs.jq pkgs.systemd config.virtualisation.docker.package ];
+        text = builtins.readFile ../storage/registry-gc;
+      })
+    ];
   };
 }

@@ -193,13 +193,18 @@ op_build() {
 
   # A FAILED BUILD IS A VALUE, not a job error: a build tool is called precisely
   # when something might not compile. The banner goes LAST because both readers of
-  # a tool result truncate by keeping the tail.
+  # a tool result truncate by keeping the tail. The VERDICT is the `failed` file
+  # beside the report, the way dev/run-tests marks a failed suite: the banner is
+  # for a person, and std/caos-build reads the file, never the words.
+  rm -rf /tmp/build-reply; mkdir -p /tmp/build-reply
   if [ "$status" -ne 0 ]; then
     echo "BUILD FAILED (exit $status)" >> /tmp/build.log
+    printf 'nix build exited %s\n' "$status" > /tmp/build-reply/failed
   else
     echo "BUILD OK" >> /tmp/build.log
   fi
-  reply /tmp/build.log
+  cp /tmp/build.log /tmp/build-reply/report
+  reply /tmp/build-reply
 }
 
 # Publish the tree and a client for it as `refs/caos/dev` on THIS stack's own

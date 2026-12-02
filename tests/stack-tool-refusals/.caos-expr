@@ -1,0 +1,7 @@
+# tests/stack-tool-refusals, as an ENTRY: evaluating this directory yields the
+# test's ARG TREE, which dev/run-test then runs.
+#
+# A WORKER TEST of std/caos-build and std/caos-test's answers when they never
+# reach the stack daemon: a missing root (refused, `failed`) and a tree that is
+# not caos (a clean answer). `build` and `test` resolve to the tools' images.
+curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --build:@=DEEP-DEPS/caos-build --test:@=DEEP-DEPS/caos-test

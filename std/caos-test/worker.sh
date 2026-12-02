@@ -55,6 +55,8 @@ answer() {
 }
 if [ ! -e /cas/args/root ] && [ ! -L /cas/args/root ]; then
   echo "caos-test: nothing is at the root path: root is the source tree to test, such as sources/caos/02-layer" | answer failed
+  # answer runs in a pipeline subshell; terminate the router as well.
+  exit 0
 fi
 caos resolve "$(caos hash /cas/args/root)" "" /cas/caos-test-tree
 in=/cas/caos-test-tree
@@ -75,6 +77,7 @@ if [ ! -f "$in/flake.nix" ] || [ ! -e "$in/dev/stack-up" ]; then
     echo "so there is nothing here for it to test."
     echo "caos-test is specific to the caos codebase; run it there."
   } | answer
+  exit 0
 fi
 
 tree=$(caos hash "$in")

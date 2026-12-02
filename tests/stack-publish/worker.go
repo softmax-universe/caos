@@ -289,18 +289,18 @@ func main() {
 		}
 
 		w.Step("a dry run reports the plan")
-		dry := seen(4, "tu_dry")
+		dry := seen(3, "tu_dry")
 		note("stack-publish dry-run, as the model saw it:\n%s", dry)
 		w.True(!strings.HasPrefix(dry, "ERROR:"), "the dry run was refused: %s", dry)
 		says("dry run", dry, "dry run", "repository "+invalid, "trunk main", "the remote heads were not read",
 			"01-feature  feature  ", "  base main  PR title: "+title1,
 			"02-tests  tests  ", "  base feature  PR title: "+title2)
 		w.True(!strings.Contains(dry, "99-dirty"), "the undescribed 99-dirty was planned: %s", dry)
-		prefixed := seen(4, "tu_prefix")
+		prefixed := seen(3, "tu_prefix")
 		says("prefixed dry run", prefixed, "01-feature  me/feature  ", "  base main  ", "02-tests  me/tests  ", "  base me/feature  ")
 
 		w.Step("a publish gets through every check and stops at the remote")
-		pub := seen(4, "tu_pub")
+		pub := seen(3, "tu_pub")
 		note("stack-publish against an unreachable remote: %s", pub)
 		w.True(strings.HasPrefix(pub, "ERROR:"), "an unreachable remote was not an error: %s", pub)
 		says("publish", pub, "reading the refs of "+invalid, "for branch feature", "nothing was pushed")
@@ -319,7 +319,7 @@ func main() {
 			{"tu_nowhere", []string{"nothing is at the root path"}},
 			{"tu_badarg", []string{"takes no \"squash\" argument"}},
 		} {
-			out := seen(4, c.id)
+			out := seen(3, c.id)
 			note("%s: %s", c.id, out)
 			w.True(strings.HasPrefix(out, "ERROR:"), "%s was not refused: %s", c.id, out)
 			w.True(!strings.Contains(out, "reading the refs"), "%s reached the remote before refusing: %s", c.id, out)

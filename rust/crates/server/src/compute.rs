@@ -46,6 +46,10 @@ const REGISTRY_REPO: &str = "caos";
 #[path = "native_identity_tests.rs"]
 mod native_identity_tests;
 
+#[cfg(test)]
+#[path = "redis_bench.rs"]
+mod redis_bench;
+
 /// Prefix marking the `image` parameter as an ordinary docker reference rather
 /// than one of our git images (the default).
 const DOCKER_SCHEME: &str = "docker://";

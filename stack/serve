@@ -101,6 +101,14 @@
 #                             runnerds on OTHER machines — they are plain
 #                             runnerds too.
 #   CAOS_PENDING_TIMEOUT_SECS how long a job waits for a runner to exist
+#   CAOS_LOCATOR_POLICY       which `:@@=` remotes the server may FETCH
+#                             (git_locator::locator::ServerPolicy): `strict`
+#                             is https:// to public addresses only, `open` the
+#                             grammar's every scheme to any address. Default
+#                             here `open`, for the dev and test placements whose
+#                             fixtures serve git:// from a private stub; `caosd
+#                             up` (the host placement, and so prod) passes
+#                             `strict` unless told otherwise.
 #   CAOS_STACK_IROH           "yes" to answer `caos://` clients as well
 #                             (design/iroh-transport.md): an iroh endpoint that
 #                             splices HTTP streams to this server and serves git
@@ -305,6 +313,7 @@ start server env \
   CAOS_CACHE_NAMESPACE="${CAOS_CACHE_NAMESPACE:-}" \
   CAOS_REV="${CAOS_REV:-}" \
   CAOS_PENDING_TIMEOUT_SECS="${CAOS_PENDING_TIMEOUT_SECS:-900}" \
+  CAOS_LOCATOR_POLICY="${CAOS_LOCATOR_POLICY:-open}" \
   "$CAOS_STACK_BIN/server"
 ok=""
 # 30s in 0.1s steps. The server reads nothing in proportion to its store before

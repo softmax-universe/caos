@@ -2652,6 +2652,45 @@ fn image_ref(config: &Config, manifest_digest: &str) -> String {
     )
 }
 
+/// The registry host a bare docker reference names, by docker's own rule: the
+/// first path component is a host only if it looks like one (a `.` or `:`, or
+/// `localhost`); otherwise the reference is on Docker Hub.
+fn reference_registry(reference: &str) -> &str {
+    match reference.split_once('/') {
+        Some((first, _)) if first.contains('.') || first.contains(':') || first == "localhost" => {
+            first
+        }
+        _ => "docker.io",
+    }
+}
+
+/// skopeo's TLS flags for copying `base_ref` into this stack's registry.
+/// Verification is off ONLY for this stack's own registry, which is plain HTTP
+/// on the stack's network: never for a base on a remote registry, where an
+/// unverified pull lets anyone on the path substitute the base every converted
+/// image is built on.
+fn skopeo_tls_flags(config: &Config, base_ref: &str) -> (&'static str, &'static str) {
+    let push = config.registry_push_url.trim_end_matches('/');
+    let push_host = push
+        .strip_prefix("http://")
+        .or_else(|| push.strip_prefix("https://"))
+        .unwrap_or(push);
+    let pull_host = config.registry_pull_host.trim_end_matches('/');
+    let source = reference_registry(base_ref);
+    let ours = source == push_host || source == pull_host;
+    let src = if ours {
+        "--src-tls-verify=false"
+    } else {
+        "--src-tls-verify=true"
+    };
+    let dest = if push.starts_with("https://") {
+        "--dest-tls-verify=true"
+    } else {
+        "--dest-tls-verify=false"
+    };
+    (src, dest)
+}
+
 /// Copy a base image (`base_ref`, a bare docker reference) from its source
 /// registry into our own repo with skopeo, so its blobs are available for a
 /// converted git image to reference. Returns the base's manifest layers
@@ -2682,14 +2721,15 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
         .map(|r| (200..300).contains(&r.status_code))
         .unwrap_or(false);
     if !cached {
+        let (src_tls, dest_tls) = skopeo_tls_flags(config, base_ref);
         let status = Command::new("skopeo")
             .args([
                 "--insecure-policy",
                 "copy",
                 "--format",
                 "oci",
-                "--src-tls-verify=false",
-                "--dest-tls-verify=false",
+                src_tls,
+                dest_tls,
                 "--override-os",
                 "linux",
                 "--override-arch",
@@ -4665,5 +4705,70 @@ mod receipt_tests {
         assert_eq!(header(&response, "X-Caos-Cache"), Some("miss"));
         assert_eq!(header(&response, "X-Caos-Image"), None);
         assert_eq!(response.body, b"tree x\n");
+    }
+}
+
+#[cfg(test)]
+mod skopeo_tls_tests {
+    use super::*;
+
+    fn stack_config(push: &str, pull: &str) -> (std::path::PathBuf, Config) {
+        let dir = std::env::temp_dir().join(format!(
+            "caos-skopeo-tls-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        ));
+        gix::init_bare(&dir).unwrap();
+        let config = Config {
+            registry_push_url: push.into(),
+            registry_pull_host: pull.into(),
+            redis_addr: String::new(),
+            cache_namespace: String::new(),
+            git_dir: dir.to_string_lossy().into_owned(),
+            secrets_git: String::new(),
+            repo: gix::ThreadSafeRepository::open(&dir).unwrap(),
+        };
+        (dir, config)
+    }
+
+    #[test]
+    fn tls_is_verified_for_every_registry_but_our_own() {
+        let (dir, config) = stack_config("http://localhost:5000", "registry:5000");
+        for remote in [
+            "ubuntu:24.04",
+            "library/ubuntu:24.04",
+            "docker.io/library/ubuntu:24.04",
+            "ghcr.io/o/img:1",
+            "quay.io/o/img@sha256:abc",
+            "evil.example:5000/img:1",
+        ] {
+            assert_eq!(
+                skopeo_tls_flags(&config, remote).0,
+                "--src-tls-verify=true",
+                "{remote}"
+            );
+        }
+        for ours in [
+            "localhost:5000/caos/img:base",
+            "registry:5000/caos/img@sha256:abc",
+        ] {
+            assert_eq!(
+                skopeo_tls_flags(&config, ours).0,
+                "--src-tls-verify=false",
+                "{ours}"
+            );
+        }
+        // Our registry is plain HTTP, so the destination is not TLS at all.
+        assert_eq!(
+            skopeo_tls_flags(&config, "ubuntu").1,
+            "--dest-tls-verify=false"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        let (dir, config) = stack_config("https://registry.example", "registry.example");
+        assert_eq!(
+            skopeo_tls_flags(&config, "ubuntu").1,
+            "--dest-tls-verify=true"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -381,6 +381,7 @@ impl GitStore {
             "--quiet",
             "--no-tags",
             "--no-write-fetch-head",
+            "--",
             url,
             commit.as_str(),
         ]);

@@ -231,6 +231,11 @@ fn main() {
         std::process::exit(if healthy { 0 } else { 1 });
     }
     install_termination_handlers();
+    eprintln!(
+        "server: locator policy {:?} ({})",
+        locator::policy(),
+        git_locator::locator::ServerPolicy::ENV
+    );
 
     let addr = std::env::var("SERVER_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_string());
     let git_dir = env_or("CAOS_GIT_DIR", DEFAULT_GIT_DIR);

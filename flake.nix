@@ -1528,6 +1528,7 @@ sandbox = false''
                 -e CAOS_DOCKER_NETWORK="$NET" \
                 -e "CAOS_RUNNER_SOCKET=$engine_socket" \
                 -e CAOS_PENDING_TIMEOUT_SECS=900 \
+                -e CAOS_LOCATOR_POLICY="''${CAOS_LOCATOR_POLICY:-strict}" \
                 caos-stack:latest >/dev/null
 
               # WAIT FOR THE READY FILE, not for :9090. The server answering is

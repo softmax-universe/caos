@@ -27,8 +27,9 @@
 //! round this module (a `git push` to the same repository) is noticed by the
 //! once-a-second recheck.
 
+use std::collections::HashMap;
 use std::process::Command;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::{Config, HttpError};
@@ -54,10 +55,62 @@ pub(crate) const MAX_WAIT_SECS: u64 = 24 * 60 * 60;
 /// immediately.
 const RECHECK: Duration = Duration::from_secs(1);
 
-/// Bumped on every write through [`set`], so a waiter can sleep until
-/// something has changed rather than rereading on a timer.
-static GENERATION: Mutex<u64> = Mutex::new(0);
-static CHANGED: Condvar = Condvar::new();
+/// One ref's waiters: a generation bumped on every write through [`set`] to
+/// THAT ref, so a waiter sleeps until its own ref has changed rather than
+/// rereading on a timer -- and a write to some other ref neither wakes it nor
+/// costs it a reread (as one global generation did, waking every waiter on
+/// every write).
+#[derive(Default)]
+struct Slot {
+    generation: Mutex<u64>,
+    changed: Condvar,
+}
+
+/// The live slots, keyed by [`slot_key`]. An entry exists only while someone
+/// waits on it ([`SlotClaim`] removes it with its last waiter): a write to a
+/// ref nobody waits on has nothing to wake, and the map does not grow with
+/// every ref ever waited on.
+type Slots = Mutex<HashMap<String, Arc<Slot>>>;
+
+fn slots() -> &'static Slots {
+    static SLOTS: OnceLock<Slots> = OnceLock::new();
+    SLOTS.get_or_init(Default::default)
+}
+
+/// The repository is part of the key: two stores (tests make many) can have
+/// refs of the same name.
+fn slot_key(git_dir: &str, name: &str) -> String {
+    format!("{git_dir}\0{name}")
+}
+
+/// A waiter's hold on its ref's [`Slot`]. Every `Arc` clone besides the map's
+/// is a live claim and clones are only minted under the map's lock, so a strong
+/// count of 2 seen under that lock means this is the last waiter.
+struct SlotClaim {
+    key: String,
+    slot: Arc<Slot>,
+}
+
+impl SlotClaim {
+    fn new(git_dir: &str, name: &str) -> SlotClaim {
+        let key = slot_key(git_dir, name);
+        let mut map = slots().lock().unwrap_or_else(|e| e.into_inner());
+        let slot = Arc::clone(map.entry(key.clone()).or_default());
+        SlotClaim { key, slot }
+    }
+}
+
+impl Drop for SlotClaim {
+    fn drop(&mut self) {
+        let mut map = slots().lock().unwrap_or_else(|e| e.into_inner());
+        let ours = map
+            .get(&self.key)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.slot));
+        if ours && Arc::strong_count(&self.slot) == 2 {
+            map.remove(&self.key);
+        }
+    }
+}
 
 /// What a ref holds: nothing, or an object id.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +191,7 @@ pub(crate) fn validate_name(name: &str) -> Result<(), HttpError> {
 /// the exact one.
 pub(crate) fn read(git_dir: &str, name: &str) -> Result<Value, HttpError> {
     let output = Command::new("git")
+        .envs(crate::git_env())
         .args([
             "-C",
             git_dir,
@@ -223,11 +277,12 @@ pub(crate) fn set(
     let mut stderr = String::new();
     for attempt in 0..ATTEMPTS {
         let output = Command::new("git")
+            .envs(crate::git_env())
             .args(&args)
             .output()
             .map_err(|e| HttpError::new(500, format!("running git update-ref: {e}")))?;
         if output.status.success() {
-            notify();
+            notify(git_dir, name);
             return Ok(());
         }
         stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -265,6 +320,7 @@ fn conflict(name: &str, current: &Value, expected: &str) -> HttpError {
 
 fn object_kind(git_dir: &str, oid: &str) -> Result<String, HttpError> {
     let output = Command::new("git")
+        .envs(crate::git_env())
         .args(["-C", git_dir, "cat-file", "-t", oid])
         .output()
         .map_err(|e| HttpError::new(500, format!("running git cat-file: {e}")))?;
@@ -277,19 +333,25 @@ fn object_kind(git_dir: &str, oid: &str) -> Result<String, HttpError> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// Wake every waiter: something may have changed.
-fn notify() {
-    let mut generation = GENERATION.lock().unwrap_or_else(|e| e.into_inner());
-    *generation = generation.wrapping_add(1);
-    CHANGED.notify_all();
+/// Wake the waiters on `name` in `git_dir`, and only them: it may have changed.
+fn notify(git_dir: &str, name: &str) {
+    // Keep the map locked instead of cloning: a transient notifier Arc could
+    // otherwise outlive the last waiter, preventing its Drop from pruning.
+    let map = slots().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = map.get(&slot_key(git_dir, name)) {
+        let mut generation = slot.generation.lock().unwrap_or_else(|e| e.into_inner());
+        *generation = generation.wrapping_add(1);
+        slot.changed.notify_all();
+    }
 }
 
 /// Block until `name` holds something other than `from`, and return what it
 /// holds; fail once `timeout` has passed with it unchanged.
 ///
-/// The generation is taken BEFORE each read, so a write landing between the
-/// read and the sleep moves it and the sleep returns at once: there is no
-/// window in which a change can be missed until the next recheck.
+/// The waiter claims its ref's slot before anything else, and the generation
+/// is taken BEFORE each read, so a write landing between the read and the
+/// sleep moves it and the sleep returns at once: there is no window in which a
+/// change can be missed until the next recheck.
 pub(crate) fn wait_for_change(
     git_dir: &str,
     name: &str,
@@ -297,8 +359,10 @@ pub(crate) fn wait_for_change(
     timeout: Duration,
 ) -> Result<Value, String> {
     let deadline = Instant::now() + timeout;
+    let claim = SlotClaim::new(git_dir, name);
+    let slot = &claim.slot;
     loop {
-        let seen = *GENERATION.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = *slot.generation.lock().unwrap_or_else(|e| e.into_inner());
         let now = read(git_dir, name).map_err(|e| e.message().to_string())?;
         if now != *from {
             return Ok(now);
@@ -311,8 +375,9 @@ pub(crate) fn wait_for_change(
                 timeout.as_secs()
             ));
         }
-        let guard = GENERATION.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = CHANGED
+        let guard = slot.generation.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = slot
+            .changed
             .wait_timeout_while(guard, left.min(RECHECK), |generation| *generation == seen)
             .unwrap_or_else(|e| e.into_inner());
     }
@@ -550,5 +615,40 @@ mod tests {
             wait_for_change(repo.path(), REF, &Value::Absent, Duration::from_secs(30)).unwrap(),
             a
         );
+        // And the waits left no slot behind.
+        let key = slot_key(repo.path(), REF);
+        assert!(!slots().lock().unwrap().contains_key(&key));
+    }
+
+    #[test]
+    fn a_write_wakes_only_the_waiters_on_its_own_ref() {
+        let repo = Repo::new("per-ref");
+        let a = repo.commit("a");
+        const OTHER: &str = "refs/heads/test/other";
+
+        let claim = SlotClaim::new(repo.path(), REF);
+        let generation = || *claim.slot.generation.lock().unwrap();
+        set(repo.path(), OTHER, &a, &Expected::Is(Value::Absent)).unwrap();
+        assert_eq!(generation(), 0, "a write to another ref moved this one's");
+        assert!(
+            !slots()
+                .lock()
+                .unwrap()
+                .contains_key(&slot_key(repo.path(), OTHER)),
+            "a ref nobody waits on got a slot"
+        );
+        set(repo.path(), REF, &a, &Expected::Is(Value::Absent)).unwrap();
+        assert_eq!(generation(), 1);
+
+        let second = SlotClaim::new(repo.path(), REF);
+        assert!(Arc::ptr_eq(&claim.slot, &second.slot));
+        let key = slot_key(repo.path(), REF);
+        drop(claim);
+        assert!(
+            slots().lock().unwrap().contains_key(&key),
+            "a waiter remains"
+        );
+        drop(second);
+        assert!(!slots().lock().unwrap().contains_key(&key));
     }
 }

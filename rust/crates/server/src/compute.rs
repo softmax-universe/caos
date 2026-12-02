@@ -2665,8 +2665,13 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
         .strip_prefix("http://")
         .or_else(|| push.strip_prefix("https://"))
         .unwrap_or(push);
-    // A deterministic tag per base ref: re-converting reuses the same copy.
-    let tag = format!("base-{}", sha256_hex(base_ref.as_bytes()));
+    let arch = base_arch_from(
+        std::env::var("CAOS_BASE_ARCH").ok().as_deref(),
+        std::env::consts::ARCH,
+    );
+    // Include the architecture so an existing amd64 copy cannot satisfy arm64.
+    // Preserve the historical amd64 tag for already-populated registries.
+    let tag = base_tag(base_ref, &arch);
     let dest = format!("docker://{host}/{REGISTRY_REPO}:{tag}");
     let man_url = format!("{push}/v2/{REGISTRY_REPO}/manifests/{tag}");
     let accept = "application/vnd.oci.image.manifest.v1+json, \
@@ -2693,7 +2698,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
                 "--override-os",
                 "linux",
                 "--override-arch",
-                "amd64",
+                &arch,
             ])
             .arg(format!("docker://{base_ref}"))
             .arg(&dest)
@@ -2769,6 +2774,31 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
         ));
     }
     Ok((layers, diff_ids))
+}
+
+/// Select the Docker spelling of the host architecture, unless explicitly
+/// overridden. Pass values in so tests never mutate the process environment.
+fn base_arch_from(override_arch: Option<&str>, host_arch: &str) -> String {
+    let arch = override_arch
+        .map(str::trim)
+        .filter(|arch| !arch.is_empty())
+        .unwrap_or(host_arch);
+    match arch {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "386",
+        other => other,
+    }
+    .to_string()
+}
+
+fn base_tag(base_ref: &str, arch: &str) -> String {
+    let digest = sha256_hex(base_ref.as_bytes());
+    if arch == "amd64" {
+        format!("base-{digest}")
+    } else {
+        format!("base-{arch}-{digest}")
+    }
 }
 
 /// Build (if not cached) and push the layer whose git tree is `layer_oid`,
@@ -4665,5 +4695,31 @@ mod receipt_tests {
         assert_eq!(header(&response, "X-Caos-Cache"), Some("miss"));
         assert_eq!(header(&response, "X-Caos-Image"), None);
         assert_eq!(response.body, b"tree x\n");
+    }
+}
+
+#[cfg(test)]
+mod base_arch_tests {
+    use super::*;
+
+    #[test]
+    fn host_and_override_use_docker_arch_names() {
+        assert_eq!(base_arch_from(None, "x86_64"), "amd64");
+        assert_eq!(base_arch_from(None, "aarch64"), "arm64");
+        assert_eq!(base_arch_from(None, "riscv64"), "riscv64");
+        assert_eq!(base_arch_from(Some("  "), "aarch64"), "arm64");
+        assert_eq!(base_arch_from(Some(" amd64 "), "aarch64"), "amd64");
+        assert_eq!(base_arch_from(Some("aarch64"), "x86_64"), "arm64");
+    }
+
+    #[test]
+    fn base_tags_separate_architectures_and_preserve_amd64_cache() {
+        let base = "example.invalid/base@sha256:test";
+        assert_eq!(
+            base_tag(base, "amd64"),
+            format!("base-{}", sha256_hex(base.as_bytes()))
+        );
+        assert_ne!(base_tag(base, "amd64"), base_tag(base, "arm64"));
+        assert_eq!(base_tag(base, "arm64"), base_tag(base, "arm64"));
     }
 }

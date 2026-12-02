@@ -172,7 +172,7 @@ func render(resp *http.Response, hasToken bool) string {
 func utf8Start(b byte) bool { return b&0xC0 != 0x80 }
 
 // single is one API call, answered as text.
-func single(t string) string {
+func single(t string) (string, bool) {
 	method, _ := arg("method")
 	path, _ := arg("path")
 	w.True(strings.TrimSpace(method) != "", "github: method is required (or pass batch)")
@@ -183,7 +183,7 @@ func single(t string) string {
 	resp, err := client.Do(req)
 	w.True(err == nil, "github: %s", noResponse(req, err))
 	defer resp.Body.Close()
-	return render(resp, t != "")
+	return render(resp, t != ""), resp.StatusCode/100 != 2
 }
 
 // operation is one entry of a batch. Which fields apply depends on `op`.
@@ -620,9 +620,14 @@ func main() {
 			for _, name := range []string{"method", "path", "body"} {
 				w.True(!present(name), "github: pass either batch or method/path/body, not both (%s was given)", name)
 			}
-			w.Report(batch(text, t))
+			answer := batch(text, t)
+			var results []result
+			w.Must(json.Unmarshal([]byte(answer), &results))
+			failed := slices.ContainsFunc(results, func(r result) bool { return r["ok"] != true })
+			w.Answer(answer, failed)
 			return
 		}
-		w.Report(single(t))
+		text, failed := single(t)
+		w.Answer(text, failed)
 	})
 }

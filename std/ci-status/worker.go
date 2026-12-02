@@ -105,7 +105,7 @@ func read(repository, reference string, deadline int64, n int) {
 // the verdict or another read.
 func checkStage() {
 	var results []map[string]any
-	text := w.Read("/cas/args/result")
+	text := w.ReadResult("/cas/args/result")
 	if json.Unmarshal([]byte(text), &results) != nil || len(results) != 2 {
 		w.Refuse("GitHub's answer was not two results: %s", text)
 	}

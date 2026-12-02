@@ -113,8 +113,9 @@ func launch(i int) {
 	w.Step(fmt.Sprintf("case %d: %s", i, c.name))
 	w.Must(os.WriteFile("/tmp/state", w.Check(json.Marshal(c.state)), 0o644))
 	w.Put("/tmp/state", "/cas/state")
-	w.Must(os.WriteFile("/tmp/answer", []byte(c.answer), 0o644))
-	w.Put("/tmp/answer", "/cas/answer")
+	w.Must(os.MkdirAll("/tmp/answer-tree", 0o755))
+	w.Must(os.WriteFile("/tmp/answer-tree/stdout", []byte(c.answer), 0o644))
+	w.Put("/tmp/answer-tree", "/cas/answer")
 	request := w.Caos("prepare-request", "--base:@=/cas/args/merge", "--stage="+c.stage,
 		"--state:@=/cas/state", "--result:@=/cas/answer",
 		fmt.Sprintf("--request-id=stack-merge-stages-%s-%d", salt(), i))

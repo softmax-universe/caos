@@ -683,7 +683,7 @@ func link(s *State) {
 // names the stack.
 func linked(s *State) {
 	var rs []map[string]any
-	w.Must(json.Unmarshal([]byte(w.Read("/cas/args/result")), &rs))
+	w.Must(json.Unmarshal([]byte(w.ReadResult("/cas/args/result")), &rs))
 	for _, r := range rs {
 		if !stack.OK(r) {
 			done(s, "the pull requests are up to date, but linking them as a stack failed: "+stack.Why(r))

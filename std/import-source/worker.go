@@ -91,7 +91,7 @@ func start() {
 
 func done() {
 	var results []map[string]any
-	text := w.Read("/cas/args/result")
+	text := w.ReadResult("/cas/args/result")
 	if json.Unmarshal([]byte(text), &results) != nil || len(results) != 1 {
 		w.Refuse("GitHub's answer was not one result: %s", text)
 	}

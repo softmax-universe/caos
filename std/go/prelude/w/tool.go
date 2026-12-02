@@ -137,3 +137,12 @@ func RootDirectory(code, missing string) string {
 		return ""
 	}
 }
+
+// ReadResult reads the stdout of a structured tool result. Callers still parse
+// operation receipts on failed batches: they need the partial results to reconcile
+// effects. The marker is for the model, not a reason to discard those receipts.
+func ReadResult(path string) string {
+	Get(path)
+	True(Check(os.Stat(path)).IsDir(), "tool result must be a tree: %s", path)
+	return Read(filepath.Join(path, "stdout"))
+}

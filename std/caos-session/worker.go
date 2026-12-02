@@ -473,7 +473,7 @@ func fetch(path string, recursive bool) bool {
 func main() {
 	w.Main(func() {
 		read()
-		w.Report(out.String())
+		w.Answer(out.String(), false)
 	})
 }
 

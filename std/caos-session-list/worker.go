@@ -181,7 +181,7 @@ func firstLine(s string) string {
 func main() {
 	w.Main(func() {
 		list()
-		w.Report(out.String())
+		w.Answer(out.String(), false)
 	})
 }
 

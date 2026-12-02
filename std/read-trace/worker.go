@@ -126,7 +126,7 @@ func fetchStatus(hash string) ([]byte, string) {
 func main() {
 	w.Main(func() {
 		read()
-		w.Report(out.String())
+		w.Answer(out.String(), false)
 	})
 }
 

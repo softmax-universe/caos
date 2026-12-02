@@ -112,7 +112,7 @@ func Description(name, text string) (string, string) {
 
 func Results(n int) []map[string]any {
 	var rs []map[string]any
-	text := w.Read("/cas/args/result")
+	text := w.ReadResult("/cas/args/result")
 	if json.Unmarshal([]byte(text), &rs) != nil || (n >= 0 && len(rs) != n) {
 		w.Refuse("GitHub's answer was not %d results: %s", n, text)
 	}

@@ -14,6 +14,8 @@ mod async_work;
 mod githist;
 mod progress;
 mod record;
+#[cfg(test)]
+mod result_abi_tests;
 mod root;
 mod source_trees;
 mod subagents;

@@ -3,7 +3,7 @@
 # it by. It moved out of caos-tools/ into std/ alongside caos-test so the agent
 # harness DEPends on it and offers it ALWAYS (design/flake-inputs.md, "the tui").
 # Unlike caos-build/caos-test it reads a record BY HASH and touches no source tree,
-# so it needs no wrong-tree guard and runs on plain std/bash.
+# so it needs no wrong-tree guard and runs on std/go.
 #
 # The docs are a HERE-STRING, so they live in the `.caos-expr` — which is
 # STRIPPED from the tree the expression is evaluated against. Editing them
@@ -16,4 +16,4 @@ that hash is stable, so the record of a run stays readable long after the run.
 @param hash The hash the `caos-test` report prints beside a test's name.
 @param [log] Print this inner-stack log instead of the test's output: server, runnerd, redis or serve.
 END
-curry --base:@=DEEP-DEPS/bash --worker1:@=worker.sh --help=$HELP
+curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --help=$HELP

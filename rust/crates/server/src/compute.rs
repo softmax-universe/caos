@@ -2676,7 +2676,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     // registry from an earlier convert — the tag is deterministic per ref, so a
     // resolvable manifest means the blobs are present. This makes the stock base a
     // once-per-registry cost, not once-per-convert.
-    let cached = minreq::get(&man_url)
+    let cached = registry_request(minreq::get(&man_url), &man_url)?
         .with_header("Accept", accept)
         .send()
         .map(|r| (200..300).contains(&r.status_code))
@@ -2712,7 +2712,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
 
     // Read the manifest (just copied, or already cached): the base layers' media
     // types/digests/sizes.
-    let resp = minreq::get(&man_url)
+    let resp = registry_request(minreq::get(&man_url), &man_url)?
         .with_header("Accept", accept)
         .send()
         .map_err(|e| format!("GET {man_url}: {e}"))?;
@@ -2744,7 +2744,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
 
     // Read the base config blob for its uncompressed diff_ids.
     let cfg_url = format!("{push}/v2/{REGISTRY_REPO}/blobs/{config_digest}");
-    let resp = minreq::get(&cfg_url)
+    let resp = registry_request(minreq::get(&cfg_url), &cfg_url)?
         .send()
         .map_err(|e| format!("GET {cfg_url}: {e}"))?;
     if !(200..300).contains(&resp.status_code) {
@@ -3001,7 +3001,7 @@ fn build_manifest(
 fn push_blob(config: &Config, digest: &str, data: &[u8]) -> Result<(), String> {
     let base = config.registry_push_url.trim_end_matches('/');
     let start = format!("{base}/v2/{REGISTRY_REPO}/blobs/uploads/");
-    let response = minreq::post(&start)
+    let response = registry_request(minreq::post(&start), &start)?
         .send()
         .map_err(|e| format!("POST {start}: {e}"))?;
     if response.status_code != 202 {
@@ -3022,7 +3022,7 @@ fn push_blob(config: &Config, digest: &str, data: &[u8]) -> Result<(), String> {
     };
     let sep = if upload.contains('?') { '&' } else { '?' };
     let put = format!("{upload}{sep}digest={digest}");
-    let response = minreq::put(&put)
+    let response = registry_request(minreq::put(&put), &put)?
         .with_header("Content-Type", "application/octet-stream")
         .with_body(data.to_vec())
         .send()
@@ -3042,7 +3042,7 @@ fn push_manifest(config: &Config, digest: &str, data: &[u8]) -> Result<(), Strin
     let base = config.registry_push_url.trim_end_matches('/');
     let url = format!("{base}/v2/{REGISTRY_REPO}/manifests/{digest}");
     for attempt in 0..ATTEMPTS {
-        let response = minreq::put(&url)
+        let response = registry_request(minreq::put(&url), &url)?
             .with_header("Content-Type", "application/vnd.oci.image.manifest.v1+json")
             .with_body(data.to_vec())
             .send()
@@ -3076,6 +3076,54 @@ fn sha256_hex(data: &[u8]) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
+}
+
+#[cfg(test)]
+#[path = "storage_isolation_tests.rs"]
+mod storage_isolation_tests;
+
+/// Authenticate only to authorities explicitly named in the Docker auth file.
+fn registry_request(request: minreq::Request, url: &str) -> Result<minreq::Request, String> {
+    // minreq retains custom headers across redirects. Never forward a writer
+    // credential to a Location chosen by a registry response.
+    let request = request.with_follow_redirects(false);
+    let Ok(path) = std::env::var("REGISTRY_AUTH_FILE") else {
+        return Ok(request);
+    };
+    let bytes = std::fs::read(path).map_err(|e| format!("registry auth file: {e}"))?;
+    let auth: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| "invalid registry auth file".to_string())?;
+    Ok(registry_request_with_auth(request, &auth, url))
+}
+
+fn registry_request_with_auth(
+    request: minreq::Request,
+    auth: &serde_json::Value,
+    url: &str,
+) -> minreq::Request {
+    let request = request.with_follow_redirects(false);
+    match registry_auth_header(auth, url) {
+        Some(value) => request.with_header("Authorization", format!("Basic {value}")),
+        None => request,
+    }
+}
+
+fn registry_auth_header<'a>(auth: &'a serde_json::Value, url: &str) -> Option<&'a str> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') || authority.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    auth["auths"][authority]["auth"].as_str().filter(|value| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+    })
 }
 
 /// `GET key` from Redis, returning the value or None if the key is absent.
@@ -3181,10 +3229,37 @@ pub(crate) fn list_read(addr: &str, key: &str) -> Result<Vec<String>, String> {
 
 /// Connect to Redis with read/write timeouts so a stuck server can't hang us.
 fn redis_connect(addr: &str) -> Result<TcpStream, String> {
-    let stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(REDIS_TIMEOUT));
     let _ = stream.set_write_timeout(Some(REDIS_TIMEOUT));
+    if let Ok(path) = std::env::var("CAOS_REDIS_PASSWORD_FILE") {
+        if !path.is_empty() {
+            let password = std::fs::read_to_string(path)
+                .map_err(|_| "cannot read Redis password file".to_string())?;
+            let password = password.trim_end_matches(['\r', '\n']);
+            if password.is_empty() {
+                return Err("empty Redis password file".to_string());
+            }
+            redis_auth(&mut stream, password)?;
+        }
+    }
     Ok(stream)
+}
+
+fn redis_auth(stream: &mut TcpStream, password: &str) -> Result<(), String> {
+    stream
+        .write_all(&resp_command(&["AUTH", password]))
+        .map_err(|e| format!("redis AUTH write: {e}"))?;
+    // Never include the password or Redis's response (which may echo input).
+    read_auth_reply(&mut BufReader::new(stream))
+}
+
+fn read_auth_reply(reader: &mut impl BufRead) -> Result<(), String> {
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(_) if line == "+OK\r\n" => Ok(()),
+        _ => Err("redis AUTH rejected".to_string()),
+    }
 }
 
 /// Encode a Redis command as a RESP array of bulk strings (binary-safe, so the

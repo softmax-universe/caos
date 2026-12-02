@@ -16,8 +16,8 @@
 # (stack/serve, CAOS_STACK_RUNNER_TICKETS):
 #
 #   caos-server:80        -> the server        (runnerd's polls, workers' API)
-#   caos-registry:5000    -> the registry      (workers push here)
-#   caos-redis:6379       -> redis             (workers' own cache)
+#   caos-registry:5000    -> the registry      (anonymous pulls only)
+#   caos-redis:6380       -> redis             (workers' own cache)
 #   127.0.0.1:5000 (host) -> the registry      (dockerd pulls `localhost:5000/...`)
 #
 # so neither runnerd, its workers, nor the image refs the server hands out can
@@ -52,7 +52,7 @@ let
     ${cfg.irohVhost}/bin/iroh-vhost pin \
       0.0.0.0:80=/tickets/server \
       0.0.0.0:5000=/tickets/registry \
-      0.0.0.0:6379=/tickets/redis &
+      0.0.0.0:6380=/tickets/redis &
     gateway=$!
     ${cfg.runnerd}/bin/runnerd &
     runner=$!
@@ -86,7 +86,7 @@ let
         # (flake.nix, `caosd up`), because these names resolve to the same
         # services here.
         "CAOS_SERVER_URL=http://caos-server"
-        "CAOS_WORKER_REDIS_ADDR=caos-redis:6379"
+        "CAOS_WORKER_REDIS_ADDR=caos-redis:6380"
         "CAOS_DOCKER_NETWORK=caos-net"
         "CAOS_RUNNER_SOCKET=/var/run/docker.sock"
         "CAOS_RUNNER_SLOTS=${toString cfg.slots}"

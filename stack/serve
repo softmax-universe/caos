@@ -26,13 +26,13 @@
 #   CAOS_STACK_REDIS_PORT     redis port (required)
 #   CAOS_STACK_REDIS_PERSIST  "yes" for an appendonly cache, "no" to keep it
 #                             in memory and lose it with the process
-#   CAOS_STACK_REDIS_MAXMEM   redis memory cap (default 2gb). The cache is
-#                             allkeys-lru, so this is a cap on the SUM of the
-#                             server's results and whatever workers cache here.
-#                             With PERSIST=yes it also bounds the AOF, which
-#                             nothing else does — a worker's cache is written
-#                             there durably and no worker cleans up after
-#                             itself.
+#   CAOS_STACK_REDIS_MAXMEM   server state cap (default 2gb), noeviction:
+#                             writes fail at the cap; existing records survive.
+#   CAOS_REDIS_PASSWORD_FILE private password file for external server Redis.
+#                             Owned Redis creates a stable 0600 file in STATE.
+#   CAOS_STACK_WORKER_REDIS   "yes" to offer disposable unauthenticated scratch
+#                             Redis on :6380 (allkeys-lru); default off.
+#   CAOS_STACK_RUNNER_REDIS_ADDR optional scratch address, NEVER server Redis.
 #   CAOS_STACK_REGISTRY       "yes" to run a registry in the group, "no" to use
 #                             someone else's. The host placement runs one; the
 #                             test placement deliberately does not — a
@@ -209,29 +209,28 @@ start() { # <name> <command...>
   names+=("$name")
 }
 
-# --- redis: the result cache, and workers' own scratch cache -----------------
-# `--protected-mode no` because this redis is no longer only the server's. A
-# worker may use it too (ccache's redis backend, say), and on the HOST a worker
-# has its own netns on the bridge — so it arrives from a non-loopback address,
-# which protected mode refuses. Where workers share a stack's netns they reach
-# it on loopback instead, so the flag is inert there.
-#
-# Bounded, and `allkeys-lru` rather than `volatile-lru`, because the tenant that
-# forced the question cannot set a TTL: ccache's redis backend has no TTL and no
-# key prefix, and its own manual says it never cleans up and to configure LRU
-# eviction instead. `volatile-lru` would therefore evict NOTHING — neither
-# ccache's keys nor caos's, which are written with a bare SET and no expiry
-# (server/compute.rs `cache_set`) — and writes would start failing OOM at the
-# cap instead. So both tenants are evictable, which is safe but not free: an
-# evicted `caos:result:` key is a rebuild, so a ccache run big enough to fill
-# this cap costs caos memoization. Raise CAOS_STACK_REDIS_MAXMEM before blaming
-# the scheduler for work you thought was cached.
+# --- redis: private server state, NEVER a worker scratch cache -------------
+# Loopback is defense in depth only: dev workers share this network namespace.
+# AUTH is mandatory even there. Keep the credential out of argv and worker env.
+# Server records (including secret grants) have no TTL: noeviction preserves
+# them at the cap; writes then fail loudly rather than forgetting grants.
 if [ "$CAOS_STACK_REDIS" = yes ]; then
+  password_file="$CAOS_STACK_STATE/redis-password"
+  if [ ! -s "$password_file" ]; then
+    (umask 077; od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$password_file")
+  fi
+  chmod 600 "$password_file"
+  CAOS_REDIS_PASSWORD_FILE=$password_file
+  redis_password=$(cat "$password_file")
+  (umask 077; printf 'requirepass %s\n' "$redis_password" > "$CAOS_STACK_STATE/redis-auth.conf")
+  chmod 600 "$CAOS_STACK_STATE/redis-auth.conf"
 redis_args=(
+  "$CAOS_STACK_STATE/redis-auth.conf"
+  --bind 127.0.0.1
   --port "$CAOS_STACK_REDIS_PORT"
-  --protected-mode no
+  --protected-mode yes
   --maxmemory "${CAOS_STACK_REDIS_MAXMEM:-2gb}"
-  --maxmemory-policy allkeys-lru
+  --maxmemory-policy noeviction
 )
 if [ "$CAOS_STACK_REDIS_PERSIST" = yes ]; then
   # appendonly keeps it durable to a hard kill, not just a clean shutdown-save.
@@ -249,11 +248,11 @@ start redis redis-server "${redis_args[@]}"
 # (design/faster-tests.md) — redis answers in tens of milliseconds, so a 0.5s
 # step spends most of its time asleep after the thing it waits for is ready.
 for _ in $(seq 1 200); do
-  redis-cli -p "$CAOS_STACK_REDIS_PORT" ping >/dev/null 2>&1 && break
+  if [ "$(REDISCLI_AUTH="$redis_password" redis-cli -e --raw -p "$CAOS_STACK_REDIS_PORT" ping 2>/dev/null)" = PONG ]; then break; fi
   sleep 0.05
 done
-redis-cli -p "$CAOS_STACK_REDIS_PORT" ping >/dev/null 2>&1 \
-  || fail "redis never came up"
+[ "$(REDISCLI_AUTH="$redis_password" redis-cli -e --raw -p "$CAOS_STACK_REDIS_PORT" ping)" = PONG ] \
+  || fail "redis never came up or authentication failed"
 # PONG IS NOT READY. Redis answers PING while it is still loading its dataset
 # from disk, and refuses everything else with `LOADING`. A persistent cache of
 # gigabytes takes seconds to load, and the server, started next, fails every
@@ -262,25 +261,77 @@ redis-cli -p "$CAOS_STACK_REDIS_PORT" ping >/dev/null 2>&1 \
 # loading the dataset in memory". So wait for `loading:0`, for as long as redis
 # is alive and still at it.
 redis_pid=${pids[-1]}
-while redis-cli -p "$CAOS_STACK_REDIS_PORT" info persistence 2>/dev/null | grep -q '^loading:1'; do
+while :; do
+  persistence=$(REDISCLI_AUTH="$redis_password" redis-cli -e --raw -p "$CAOS_STACK_REDIS_PORT" info persistence) \
+    || fail "reading Redis loading status"
+  if [[ "$persistence" != *loading:1* ]]; then break; fi
   kill -0 "$redis_pid" 2>/dev/null || fail "redis exited while loading its dataset (see redis.log)"
   sleep 0.05
 done
 else
   # Someone else's. Probed anyway, and by ADDRESS rather than by starting one:
-  # a stack whose cache is unreachable still works (the server treats redis as
-  # best-effort and runs uncached), but it works slowly and silently, and the
-  # cause is far from the symptom.
-  redis-cli -u "redis://$REDIS_ADDR" ping >/dev/null 2>&1 \
-    || fail "CAOS_STACK_REDIS=no, but nothing answers at $REDIS_ADDR"
+  # External server Redis must enforce the same authenticated, non-evicting
+  # contract. Never let the worker scratch address stand in for server state.
+  : "${CAOS_REDIS_PASSWORD_FILE:?external Redis needs CAOS_REDIS_PASSWORD_FILE}"
+  redis_password=$(cat "$CAOS_REDIS_PASSWORD_FILE")
+  [ -n "$redis_password" ] || fail "empty Redis password file"
+  [ "$(REDISCLI_AUTH="$redis_password" redis-cli -e --raw -u "redis://$REDIS_ADDR" ping)" = PONG ] \
+    || fail "external Redis authentication/readiness failed"
+  policy=$(REDISCLI_AUTH="$redis_password" redis-cli -e --raw -u "redis://$REDIS_ADDR" config get maxmemory-policy)
+  [ "$policy" = $'maxmemory-policy\nnoeviction' ] || fail "external server Redis must use noeviction"
+fi
+unset redis_password
+
+# A distinct, disposable tenant: no server key or credential ever enters it.
+WORKER_REDIS_ADDR=${CAOS_STACK_RUNNER_REDIS_ADDR:-}
+if [ "${CAOS_STACK_WORKER_REDIS:-no}" = yes ]; then
+  WORKER_REDIS_PORT=${CAOS_STACK_WORKER_REDIS_PORT:-6380}
+  start worker-redis redis-server --port "$WORKER_REDIS_PORT" --bind 0.0.0.0 \
+    --protected-mode no --save '' --maxmemory "${CAOS_STACK_WORKER_REDIS_MAXMEM:-2gb}" \
+    --maxmemory-policy allkeys-lru
+  WORKER_REDIS_ADDR=${CAOS_STACK_RUNNER_REDIS_ADDR:-127.0.0.1:$WORKER_REDIS_PORT}
 fi
 
 # --- registry: the image cache, when this placement owns one -----------------
 if [ "$CAOS_STACK_REGISTRY" = yes ]; then
   mkdir -p "$CAOS_STACK_STATE/registry"
+  # Authenticate the writer even on loopback: dev workers share that netns.
+  auth_dir="$CAOS_STACK_STATE/registry-auth"
+  mkdir -p "$auth_dir"
+  chmod 700 "$auth_dir"
+  if [ ! -s "$auth_dir/password" ]; then
+    (umask 077; od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$auth_dir/password")
+  fi
+  (umask 077
+    htpasswd -niB caos < "$auth_dir/password" > "$auth_dir/htpasswd"
+    auth=$(printf 'caos:%s' "$(cat "$auth_dir/password")" | base64 -w0)
+    printf '{"auths":{"caos-registry:5001":{"auth":"%s"},"127.0.0.1:5001":{"auth":"%s"}}}\n' "$auth" "$auth" > "$auth_dir/auth.json"
+  )
+  chmod 600 "$auth_dir/password" "$auth_dir/htpasswd" "$auth_dir/auth.json"
+  export REGISTRY_AUTH_FILE="$auth_dir/auth.json"
+  export CAOS_REGISTRY_PUSH_URL=http://127.0.0.1:5001
+  export CAOS_REGISTRY_WRITE_HTTP=127.0.0.1:5001
+  cat > "$CAOS_STACK_STATE/registry-write.yml" <<YML
+version: 0.1
+storage:
+  filesystem:
+    rootdirectory: $CAOS_STACK_STATE/registry
+http:
+  addr: :5001
+auth:
+  htpasswd:
+    realm: caos-writers
+    path: $auth_dir/htpasswd
+YML
+  start registry-write registry serve "$CAOS_STACK_STATE/registry-write.yml"
   cat > "$CAOS_STACK_STATE/registry.yml" <<YML
 version: 0.1
 storage:
+  maintenance:
+    uploadpurging:
+      enabled: false
+    readonly:
+      enabled: true
   filesystem:
     rootdirectory: $CAOS_STACK_STATE/registry
 http:
@@ -292,7 +343,9 @@ YML
     # -s, not -sS: every attempt before the registry is listening would
     # otherwise print a connection error, and a retry loop's noise reads like
     # a failure in the logs the FIRST real failure dumps.
-    if curl -s -o /dev/null "http://127.0.0.1:5000/v2/"; then ok=1; break; fi
+    read_status=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:5000/v2/" || true)
+    write_status=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:5001/v2/" || true)
+    if [ "$read_status" = 200 ] && [ "$write_status" = 401 ]; then ok=1; break; fi
     sleep 1
   done
   [ -n "$ok" ] || fail "registry never came up"
@@ -302,6 +355,7 @@ fi
 start server env \
   CAOS_GIT_DIR="$CAOS_STACK_STATE/git" \
   CAOS_REDIS_ADDR="$REDIS_ADDR" \
+  CAOS_REDIS_PASSWORD_FILE="${CAOS_REDIS_PASSWORD_FILE:-}" \
   CAOS_CACHE_NAMESPACE="${CAOS_CACHE_NAMESPACE:-}" \
   CAOS_REV="${CAOS_REV:-}" \
   CAOS_PENDING_TIMEOUT_SECS="${CAOS_PENDING_TIMEOUT_SECS:-900}" \
@@ -343,7 +397,7 @@ start_runnerd() { # <log-name> <slots> <require>
   local name=$1 slots=$2 require=$3 pid ok=""
   start "$name" env \
     CAOS_SERVER_URL="${CAOS_STACK_RUNNER_SERVER_URL:-$SERVER_URL}" \
-    CAOS_WORKER_REDIS_ADDR="${CAOS_STACK_RUNNER_REDIS_ADDR:-$REDIS_ADDR}" \
+    CAOS_WORKER_REDIS_ADDR="$WORKER_REDIS_ADDR" \
     CAOS_DOCKER_BIN="${CAOS_DOCKER_BIN:-docker}" \
     CAOS_RUNNER_SLOTS="$slots" \
     CAOS_RUNNER_REQUIRE="$require" \
@@ -447,7 +501,7 @@ if [ "${CAOS_STACK_RUNNER_TICKETS:-no}" = yes ]; then
   if [ "${CAOS_STACK_IROH:-no}" != yes ]; then
     fail "CAOS_STACK_RUNNER_TICKETS=yes needs CAOS_STACK_IROH=yes: the runner endpoints use its relay"
   fi
-  if [ "$CAOS_STACK_REGISTRY" != yes ] || [ "$CAOS_STACK_REDIS" != yes ]; then
+  if [ "$CAOS_STACK_REGISTRY" != yes ] || [ "${CAOS_STACK_WORKER_REDIS:-no}" != yes ]; then
     fail "CAOS_STACK_RUNNER_TICKETS=yes needs this group's own registry and redis to hand out"
   fi
   start_runner_endpoint() { # <service> <udp port> <to>
@@ -469,7 +523,7 @@ if [ "${CAOS_STACK_RUNNER_TICKETS:-no}" = yes ]; then
   }
   start_runner_endpoint server 11205 127.0.0.1:80
   start_runner_endpoint registry 11206 127.0.0.1:5000
-  start_runner_endpoint redis 11207 "127.0.0.1:$CAOS_STACK_REDIS_PORT"
+  start_runner_endpoint redis 11207 "127.0.0.1:$WORKER_REDIS_PORT"
 fi
 
 # --- core-seeder-runner: the bootstrap answerer, when this placement wants it -

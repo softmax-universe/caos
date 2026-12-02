@@ -524,6 +524,7 @@
             # curl -I with awk, and coreutils has none.
             linuxPkgs.gawk
             linuxPkgs.gitMinimal
+            linuxPkgs.apacheHttpd # htpasswd for registry writer authentication
             linuxPkgs.redis
             # The image cache, a member of the group in whichever placement
             # owns one (stack/serve). Replaces compose's stock `registry:2`.
@@ -1523,7 +1524,8 @@ sandbox = false''
                 -e CAOS_STACK_RUNNER_TICKETS="$RUNNER_TICKETS" \
                 -e CAOS_IROH_RELAY="''${CAOS_IROH_RELAY:-}" \
                 -e CAOS_STACK_RUNNER_SERVER_URL=http://caos-server \
-                -e CAOS_STACK_RUNNER_REDIS_ADDR=caos-redis:6379 \
+                -e CAOS_STACK_WORKER_REDIS=yes \
+                -e CAOS_STACK_RUNNER_REDIS_ADDR=caos-redis:6380 \
                 -e CAOS_REGISTRY_PULL_HOST="$REGISTRY" \
                 -e CAOS_DOCKER_NETWORK="$NET" \
                 -e "CAOS_RUNNER_SOCKET=$engine_socket" \

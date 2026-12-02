@@ -314,17 +314,25 @@ op_run_tests() {
       printf 'reader:@@=%s=dev/worker-test\n' "$at"
       printf 'reader:@@=%s=std/go\n' "$at"
     } > "$store/llm-mock"
+    # This stack has its own protected Redis and secrets store. Re-provision
+    # the existing writer capability ONLY to the approved builders below;
+    # never expose it to the mock-key readers (especially std/go).
+    [ -s /secret/registry-auth ] || fail "missing /secret/registry-auth for inner builders"
+    (umask 077
+      {
+        printf 'name=registry-auth\nvalue:@=/secret/registry-auth\n'
+        printf 'reader:@@=%s=std/flake-builder\n' "$at"
+        printf 'reader:@@=%s=dev/test-stack\n' "$at"
+      } > "$store/registry-writer"
+    )
     "$CLI" secrets-push --dir="$store" --server=http://127.0.0.1 >/dev/null || fail "pushing the test store"
     touch /tmp/secrets.pushed
     echo "==> granting llm-call, llm-step, dev/worker-test and std/go a mock key" >&2
   fi
 
-  # THE SUITE'S REQUEST, NAMED BEFORE IT RUNS, so the two stacks' traces join up.
-  # The dev stack writes its trace records to the SAME redis as the host — a trace
-  # key carries no cache namespace — so both sets already sit side by side; what
-  # was missing was an edge from this job to the suite's, and `caos trace-child`
-  # records exactly that. `prepare-request` forms and pushes the very ArgTree the
-  # `run` below will form, so the hash is known before any work starts.
+  # Name the suite request before it runs. Its trace now lives in this stack's
+  # private Redis; keep the parent edge and export a snapshot with the report.
+  # `prepare-request` forms the same ArgTree as `run` below.
   #
   # CAOS_SALT IS SET HERE, for the inner client, from this message's file. The
   # (A worker has no CAOS_SALT of its own; see the header.)
@@ -338,8 +346,7 @@ op_run_tests() {
     || fail "forming the suite request"
   caos trace-child suite "$suite_req" || fail "linking the suite's trace to this job"
   echo "==> suite request $suite_req (caos-cli status --all $suite_req)" >&2
-  echo "==> full trace JSON:" >&2
-  echo "    curl -s localhost:9090/status/$suite_req?all=1 | jless" >&2
+  echo "==> full trace JSON will be saved as trace.json in the result" >&2
 
   phase "running the suite"
   # A previous run's checkout is read-only, and this one is its replacement.
@@ -358,12 +365,12 @@ op_run_tests() {
   # stderr is relayed only when it FAILS, and the run you most want to take apart
   # is a green one that was slower than it should have been. The result tree is
   # a checkout, so its files are read-only.
-  chmod u+w /tmp/suite/report
+  chmod u+w /tmp/suite /tmp/suite/report
+  curl -fsS "http://127.0.0.1/status/$suite_req?all=1" -o /tmp/suite/trace.json \
+    || fail "exporting the private dev stack trace"
   {
     echo
-    echo "full trace (the host reads the dev stack's records — a trace key carries"
-    echo "no cache namespace, so both stacks write to the one redis):"
-    echo "  curl -s localhost:9090/status/$suite_req?all=1 | jless"
+    echo "full trace: trace.json in this result (dev Redis is private)."
     echo
     echo "and while a run is in flight, CAOS_WATCH_LINES=0 shows every node"
     echo "instead of the first 16."

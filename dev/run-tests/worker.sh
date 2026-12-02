@@ -213,7 +213,7 @@ summarize)
   # Its own assignment, not inline: `set -e` sees a failed `$( )` here, not in a word.
   start_time=$(cat /cas/args/start-time)
   mkdir -p /tmp/rep
-  passn=0 failn=0
+  passn=0 failn=0 skipn=0
   {
     names=() marks=() times=() hashes=() excerpts=()
     width=0
@@ -224,7 +224,9 @@ summarize)
       caos get "/cas/args/children/$t/seconds"
       s=$(cat "$c/seconds")
       excerpt=""
-      if grep -q "^RUN-TEST: PASS" "$c/verdict"; then
+      if grep -q "^RUN-TEST: SKIP$" "$c/verdict"; then
+        mark="SKIP"; skipn=$((skipn + 1))
+      elif grep -q "^RUN-TEST: PASS" "$c/verdict"; then
         mark="✓"; passn=$((passn + 1))
       else
         mark="✗"
@@ -250,9 +252,9 @@ summarize)
     done
     echo
     if [ "$failn" -eq 0 ]; then
-      echo "SUITE OK: $passn/$((passn + failn)) passed"
+      echo "SUITE OK: $passn/$((passn + failn + skipn)) passed, $skipn skipped, $failn failed"
     else
-      echo "SUITE FAILED: $passn/$((passn + failn)) passed"
+      echo "SUITE FAILED: $passn/$((passn + failn + skipn)) passed, $skipn skipped, $failn failed"
     fi
     echo "(times are each test's LAST ACTUAL RUN; an unchanged test is a cache"
     echo " hit and replays the time it recorded then."

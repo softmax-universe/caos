@@ -21,28 +21,23 @@
 # this needs no network-policy change at all.
 name: release
 
-# Builds AND releases on every push: the release is how an unauthenticated
-# machine gets the binary at all, so gating it on a tag meant no cloud session
-# could be tested without minting a version first. A tag names itself; a branch
-# build is named `build-<commit>`, by the commit alone.
-#
-# `caos/**` is excluded deliberately: the tui publishes each session to
-# `caos/<session-id>` (rust/crates/caos-cli/TUI.md), so building those
-# would fire a job per published session.
+# Only main and explicit tags publish public assets or populate the S3 cache.
+# Branch pushes and fork PRs use the secret-free CI workflow instead.
 on:
   push:
-    branches-ignore: ["caos/**"]
+    branches: [main]
     tags: ["*"]
   workflow_dispatch:
 
 permissions:
-  contents: write
-  # For the nix cache push below: GitHub OIDC assumes a role in the caos AWS
-  # account (metta: devops/tf/caos/ci.tf). No AWS credential is stored here.
-  id-token: write
+  contents: read
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   client:
+    needs: checks
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.stage.outputs.tag }}
@@ -69,7 +64,7 @@ jobs:
       # THE KEY HOLDS THE INPUTS OF THE DEPENDENCY BUILD, NOT THE SOURCE. Edits
       # to the workspace crates do not change it, so an ordinary push is an exact
       # hit that restores the store and saves nothing. A change to a lockfile or
-      # a .nix file makes a new key: the newest older entry restores through the
+      # a toolchain file makes a new key: the newest older entry restores through the
       # prefix, only what changed is rebuilt, and the result is saved under the
       # new key. GitHub keeps a branch's own caches and its default branch's, so
       # a branch's first run reads main's.
@@ -84,68 +79,15 @@ jobs:
 
       - uses: nix-community/cache-nix-action@v7
         with:
-          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock', '**/Cargo.lock', '**/*.nix') }}
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock', 'rust/Cargo.lock', 'rust/rust-toolchain.toml') }}
           restore-prefixes-first-match: nix-${{ runner.os }}-
           gc-max-store-size-linux: 5G
 
-      # ONE build feeds two consumers: the release assets below, and the
-      # hosts' binary cache. The hosts in prod/ (caosd-prod, watchdog-prod,
-      # runner-prod)
-      # never build caos -- the watchdog is a t3.small that cannot compile
-      # the workspace, and the server should not spend its deploy rebuilding
-      # 498 crates -- so every push also pushes the signed closures to the
-      # private S3 cache both hosts list as a substituter (prod/base.nix;
-      # the bucket and roles are metta's devops/tf/caos). A deploy then
-      # only fetches. caos-tools contains the caos-cli the release ships,
-      # plus git-remote-caos and caos-iroh; the deploy driver and the
-      # watchdog's and runners' whole system closures (so even a first boot
-      # from a bare AMI is a download) ride along. caosd-prod's own system closure is
-      # not built here: it takes a per-machine advertise address the driver
-      # reads off the host (prod/README.md), so its toplevel is impure, and
-      # caos-tools is nearly all of it anyway.
-      #
-      # The cache is read as well as written, so a branch does not rebuild
-      # what main already pushed, and content addressing means a branch
-      # cannot displace main's paths.
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: arn:aws:iam::109251245574:role/caos-github-nix-cache
-          aws-region: us-east-1
+      - name: Build the distributable client
+        run: nix build .#caos-client-x86_64-linux -o result-client
 
-      - name: Build
-        env:
-          CACHE: s3://caos-nix-cache-109251245574?region=us-east-1
-        run: |
-          set -euo pipefail
-          nix build --no-link --print-out-paths \
-            --option extra-substituters "$CACHE" \
-            --option extra-trusted-public-keys caos-cache-1:3BSj35RzBLAtUyTlJlLO3xa9b7uYFtIJIx17Jri8lPs= \
-            .#caos-cli .#caos-tools .#deploy-caosd-prod \
-            .#nixosConfigurations.watchdog-prod.config.system.build.toplevel \
-            .#nixosConfigurations.runner-prod.config.system.build.toplevel \
-            | tee paths
-          # `result` is what the staging step below reads.
-          nix build .#caos-cli
-
-      # The signing key touches disk for the length of one command and is
-      # removed whether or not the push succeeds. Nothing prints it.
-      - name: Push to the nix cache
-        env:
-          CACHE: s3://caos-nix-cache-109251245574?region=us-east-1
-        run: |
-          set -euo pipefail
-          key="$(mktemp)"
-          trap 'rm -f "$key"' EXIT
-          aws secretsmanager get-secret-value --secret-id caos/nix-cache-signing-key \
-            --query SecretString --output text > "$key"
-          # shellcheck disable=SC2046
-          nix copy --to "$CACHE&secret-key=$key" $(cat paths)
-          echo "pushed:"; cat paths
-
-      # `result/bin/caos-cli` is a WRAPPER script that sets CAOS_REV and execs
-      # the real binary elsewhere in the store. The wrapper is not distributable
-      # -- it names /nix/store paths that do not exist anywhere else -- so what
-      # ships is the inner executable, which is static and depends on nothing.
+      # This package exposes the static binaries directly; do not parse the
+      # host CLI wrapper (which embeds non-portable /nix/store paths).
       - name: Stage the assets
         id: stage
         run: |
@@ -164,9 +106,7 @@ jobs:
           else
             tag="build-$(git rev-parse HEAD | cut -c1-12)"
           fi
-          wrapper="$(readlink -f result/bin/caos-cli)"
-          inner="$(grep -o '/nix/store/[^"]*caos-cli-bin/bin/caos-cli' "$wrapper" | tail -1)"
-          test -n "$inner" || { echo "could not find the inner binary in $wrapper" >&2; exit 1; }
+          inner="$PWD/result-client/bin/caos"
           # `file` says "static-pie linked" for this binary and `ldd` says
           # "statically linked" -- accept either, and fail loudly rather than
           # publish something that needs an interpreter the target lacks.
@@ -203,7 +143,7 @@ jobs:
           # Both must at least compile, or the release is a session that dies in
           # its setup phase with a Go syntax error and no client.
           for f in dist/install.go dist/session.go; do
-            nix run nixpkgs#go -- vet "$f" || { echo "$f does not build"; exit 1; } >&2
+            nix develop --command go vet "$f" || { echo "$f does not build"; exit 1; } >&2
           done
 
           # Prove the thing we are about to publish actually runs, rather than
@@ -237,22 +177,81 @@ jobs:
           name: caos-client-${{ steps.stage.outputs.tag }}
           path: dist/
 
-      # EVERY build is a release, because a release is the only place GitHub
-      # will serve a file to an unauthenticated machine. Actions artifacts
-      # (above) need a token to download and they expire, so a cloud VM cannot
-      # use them; the binary is not in git; and building in the VM was the
-      # thing this exists to avoid. "Release" here is a file host, not a
-      # promise about a name -- the name is the commit.
+  # Neither the public release nor the signed production cache is written
+  # until both the independent checks and the stack suite have passed.
+  publish:
+    needs: [checks, client, test]
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: nixbuild/nix-quick-install-action@v30
+      - uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock', 'rust/Cargo.lock', 'rust/rust-toolchain.toml') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          gc-max-store-size-linux: 5G
+      - uses: actions/download-artifact@v4
+        with:
+          name: caos-client-${{ needs.client.outputs.tag }}
+          path: dist
+
+      # Build the production closures only after testing. These feed the
+      # hosts' binary cache, not a deployment. The hosts in prod/ (caosd-prod, watchdog-prod,
+      # runner-prod)
+      # never build caos -- the watchdog is a t3.small that cannot compile
+      # the workspace, and the server should not spend its deploy rebuilding
+      # 498 crates -- so every push also pushes the signed closures to the
+      # private S3 cache both hosts list as a substituter (prod/base.nix;
+      # the bucket and roles are metta's devops/tf/caos). A deploy then
+      # only fetches. caos-tools contains the caos-cli the release ships,
+      # plus git-remote-caos and caos-iroh; the deploy driver and the
+      # watchdog's and runners' whole system closures (so even a first boot
+      # from a bare AMI is a download) ride along. caosd-prod's own system closure is
+      # not built here: it takes a per-machine advertise address the driver
+      # reads off the host (prod/README.md), so its toplevel is impure, and
+      # caos-tools is nearly all of it anyway.
       #
-      # No tag has to exist first: publishing creates `tag_name` at this
-      # commit, and `stage` has already computed it as `build-<commit>`.
-      #
-      # Branch builds are prereleases, so `latest` keeps meaning the newest
-      # real version rather than whichever branch pushed most recently. Nothing
-      # resolves through `latest` any more -- bootstrap.go asks for a build by
-      # commit -- so this costs nothing and stops one branch's push from
-      # silently becoming everyone's default.
-      #
+      # The cache is read as well as written, so unchanged paths are fetched
+      # rather than rebuilt. No branch-only run gets AWS credentials.
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::109251245574:role/caos-github-nix-cache
+          aws-region: us-east-1
+
+      - name: Build
+        env:
+          CACHE: s3://caos-nix-cache-109251245574?region=us-east-1
+        run: |
+          set -euo pipefail
+          nix build --no-link --print-out-paths \
+            --option extra-substituters "$CACHE" \
+            --option extra-trusted-public-keys caos-cache-1:3BSj35RzBLAtUyTlJlLO3xa9b7uYFtIJIx17Jri8lPs= \
+            .#caos-cli .#caos-tools .#deploy-caosd-prod \
+            .#nixosConfigurations.watchdog-prod.config.system.build.toplevel \
+            .#nixosConfigurations.runner-prod.config.system.build.toplevel \
+            | tee paths
+
+      # The signing key touches disk for the length of one command and is
+      # removed whether or not the push succeeds. Nothing prints it.
+      - name: Push to the nix cache
+        env:
+          CACHE: s3://caos-nix-cache-109251245574?region=us-east-1
+        run: |
+          set -euo pipefail
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          aws secretsmanager get-secret-value --secret-id caos/nix-cache-signing-key \
+            --query SecretString --output text > "$key"
+          # shellcheck disable=SC2046
+          nix copy --to "$CACHE&secret-key=$key" $(cat paths)
+          echo "pushed:"; cat paths
+
+      # Main builds remain commit-named prereleases for bootstrap.go; tags
+      # name explicit releases. WIP branches never create public tags.
       # `--target` IS NOT OPTIONAL, whatever the name suggests. The Releases
       # API creates a missing tag at the DEFAULT BRANCH's head unless told
       # otherwise, so without it `build-<commit>` named one commit and pointed
@@ -291,7 +290,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           # Nothing but the answer on stdout: `lookup` reads it as a value.
           GH_NO_UPDATE_NOTIFIER: 1
-          TAG: ${{ steps.stage.outputs.tag }}
+          TAG: ${{ needs.client.outputs.tag }}
           PRERELEASE: ${{ github.ref_type != 'tag' }}
         run: |
           set -euo pipefail

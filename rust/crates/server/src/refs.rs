@@ -104,6 +104,52 @@ pub(crate) enum Expected {
     Is(Value),
 }
 
+/// Namespaces only this server writes, with `update-ref` in its own process:
+/// result pins, resolved-locator memos, the seed record and the secret store.
+/// A PUSH may not touch them (see [`push_refusal`]).
+pub(crate) const SERVER_OWNED: &[&str] = &[
+    "refs/caos/res/",
+    crate::locator::TREE_REF_PREFIX,
+    "refs/caos/seed/",
+    "refs/keys/",
+];
+
+/// Where a client pushes a request: `refs/caos/req/<hash>`, at `<hash>`.
+pub(crate) const REQUEST_PREFIX: &str = "refs/caos/req/";
+
+/// Why a push may not apply the update `_old -> new` to `refname`, if it may
+/// not. Run by the `pre-receive` hook over every command of every push
+/// (`loose::publish_quarantine`), so nothing that reaches receive-pack — HTTP,
+/// iroh, a hand-made command list — goes round it.
+///
+/// Two rules. A server-owned namespace ([`SERVER_OWNED`]: the prefix, or the
+/// name without its trailing `/`) is never a push's to create, move or delete:
+/// a client that could force `refs/caos/res/<tree>` to a tree of its choosing
+/// would answer every later caller of that request with it. And a request ref
+/// is named by its content, so it may only be set AT that content:
+/// `<hash>:refs/caos/req/<hash>`, the only shape any client pushes
+/// (`caos::push`, build-builtins, cloud bootstrap). That also refuses deleting
+/// one, which is the server's GC to do.
+pub(crate) fn push_refusal(_old: &str, new: &str, refname: &str) -> Option<String> {
+    if let Some(owned) = SERVER_OWNED
+        .iter()
+        .find(|prefix| refname.starts_with(*prefix) || refname == prefix.trim_end_matches('/'))
+    {
+        return Some(format!(
+            "{refname}: {owned} is written by the server only; a push may not change it"
+        ));
+    }
+    if let Some(hash) = refname.strip_prefix(REQUEST_PREFIX) {
+        if new != hash {
+            return Some(format!(
+                "{refname}: a request ref is named by its content and may only point at \
+                 {hash} (push `{hash}:{refname}`), not at {new}"
+            ));
+        }
+    }
+    None
+}
+
 /// Refuse a name outside [`REF_PREFIX`], or one git would not accept.
 pub(crate) fn validate_name(name: &str) -> Result<(), HttpError> {
     if !name.starts_with(REF_PREFIX) || name.len() == REF_PREFIX.len() {
@@ -496,6 +542,51 @@ mod tests {
                 .status,
             400
         );
+    }
+
+    #[test]
+    fn a_push_may_not_touch_a_server_owned_ref() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let zeros = "0".repeat(40);
+        for refname in [
+            format!("refs/caos/res/{a}"),
+            "refs/caos/res".to_string(),
+            format!("{}{a}", crate::locator::TREE_REF_PREFIX),
+            "refs/caos/seed".to_string(),
+            "refs/caos/seed/x".to_string(),
+            "refs/keys/k".to_string(),
+        ] {
+            for (old, new) in [(&zeros, &b), (&a, &b), (&a, &zeros)] {
+                assert!(
+                    push_refusal(old, new, &refname).is_some(),
+                    "{old} -> {new} on {refname} was allowed"
+                );
+            }
+        }
+        // A request ref only at its own content: created, re-set, never moved
+        // elsewhere or deleted.
+        let req = format!("refs/caos/req/{a}");
+        assert_eq!(push_refusal(&zeros, &a, &req), None);
+        assert_eq!(push_refusal(&a, &a, &req), None);
+        assert!(push_refusal(&zeros, &b, &req).is_some());
+        assert!(push_refusal(&a, &b, &req).is_some());
+        assert!(push_refusal(&a, &zeros, &req).is_some());
+        // Everything clients push today stays allowed.
+        for refname in [
+            "refs/heads/main",
+            "refs/heads/actors/x",
+            "refs/caos/dev",
+            "refs/caos/seedling",
+            "refs/caos/v4/sessions/abc/head",
+            "refs/caos/v4/users/u/sessions/active/abc",
+            "refs/caos/v3/conversations/abc/head",
+            "refs/caos/v2/users/u-1/conversations/active/c",
+            "refs/caos/test/push-fetch",
+        ] {
+            assert_eq!(push_refusal(&zeros, &b, refname), None, "{refname}");
+            assert_eq!(push_refusal(&a, &zeros, refname), None, "{refname}");
+        }
     }
 
     #[test]

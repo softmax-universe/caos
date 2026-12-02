@@ -95,7 +95,7 @@ pub(crate) fn get(config: &Config, tree: &str, variant: &str) -> Option<Value> {
     {
         return Some(hit);
     }
-    let stored = match crate::compute::hash_get(&config.redis_addr, &id.0, variant) {
+    let stored = match crate::redis::hash_get(&config.redis_addr, &id.0, variant) {
         Ok(stored) => stored?,
         Err(e) => {
             eprintln!("eval cache: reading {tree}: {e}");
@@ -110,7 +110,7 @@ pub(crate) fn get(config: &Config, tree: &str, variant: &str) -> Option<Value> {
 /// Record that `tree`'s expression evaluated to `value` under `variant`.
 pub(crate) fn put(config: &Config, tree: &str, variant: &str, value: &Value) {
     let id = (key(config, tree), variant.to_string());
-    if let Err(e) = crate::compute::hash_set(&config.redis_addr, &id.0, variant, &encode(value)) {
+    if let Err(e) = crate::redis::hash_set(&config.redis_addr, &id.0, variant, &encode(value)) {
         eprintln!("eval cache: recording {tree}: {e}");
     }
     remember(id, value.clone());
@@ -118,7 +118,7 @@ pub(crate) fn put(config: &Config, tree: &str, variant: &str, value: &Value) {
 
 /// Every value this server has recorded for `tree`, whatever the variant.
 pub(crate) fn values(config: &Config, tree: &str) -> Vec<Value> {
-    let texts = match crate::compute::hash_values(&config.redis_addr, &key(config, tree)) {
+    let texts = match crate::redis::hash_values(&config.redis_addr, &key(config, tree)) {
         Ok(texts) => texts,
         Err(e) => {
             eprintln!("eval cache: reading {tree}: {e}");

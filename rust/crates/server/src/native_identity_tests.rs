@@ -1,6 +1,6 @@
 //! Real compute + runner protocol, with a disposable Git store and RESP cache.
 use super::*;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Instant;

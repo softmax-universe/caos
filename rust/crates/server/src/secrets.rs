@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use caos_eval::EvalHost;
 use caos_world::secrets::Reader;
 
-use crate::compute::{list_append_many, list_read};
+use crate::redis::{list_append_many, list_read};
 use crate::secret_store::Stored;
 use crate::{Config, HttpError};
 

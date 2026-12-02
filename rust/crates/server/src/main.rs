@@ -68,6 +68,7 @@ mod locator;
 mod loose;
 mod mcp;
 mod push;
+mod redis;
 mod refs;
 mod remote_git;
 mod runner;

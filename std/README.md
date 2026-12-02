@@ -136,6 +136,7 @@ property of the container. A tool that has to fetch something can.
 | `bash` | The script worker: shell plus coreutils, `/worker` runs the `worker1` script curried onto it. Not the default for a new worker: that is `go`, below. Bash remains for the interpreters' own `/worker` scripts and for glue that only sequences other programs. |
 | `go` | The Go script worker: `/worker` `go run`s `worker1` against a primed build cache. A script imports `caos/w`: an error policy (`Main`, `Check`, `Must`, `True`) and the worker CLI (`Caos`, `Get`, `Read`, `Put`, `Hash`, `Exists`), so a script does not define its own. |
 | `cargo` | The cargo worker: pinned toolchain, baked dependencies, vendored registry. It builds `--offline` by choice, so a missing dep fails instead of being fetched; the container has the network. |
+| `go-build` | Compiles a single Go file against the `go` prelude once, returning a static worker curried onto `runner`; see [`go-build/README.md`](go-build/README.md). |
 | `rustc` | The worker factory that turns a Rust project into a runnable worker; part of the seeded core. |
 | `runner` | The pooled interpreter every compiled worker is curried onto; part of the seeded core. |
 | `deep-deps` | Mounts each directory's `DEPS` at `DEEP-DEPS/<name>`, which is what lets a subtree name things outside itself. |

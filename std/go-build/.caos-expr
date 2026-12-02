@@ -1,0 +1,2 @@
+# Compile once in std/go; the resulting curry runs without a Go toolchain.
+curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --runner:@=DEEP-DEPS/runner

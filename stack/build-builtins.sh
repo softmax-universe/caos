@@ -347,13 +347,10 @@ for name in "${image_names[@]}"; do
   bts "delta for $name"
 done
 
-# ---- the hand-deepen: SEED KEYS ONLY, never published -----------------------
+# ---- deepen the seed keys, never a separately published std library --------
 # A seeded core item's arg-tree `in` is its DEEPENED entry — what a root
-# `.caos-expr` produces — and bootstrap must know that hash before any stack
-# exists to compute it. So it hand-deepens here, and the hand-deepen must match
-# the deep-deps worker BYTE FOR BYTE or the seeder registers a key no caller ever
-# forms. Only `cargo` has DEPS among the seeded core (the rest are DEPS-free, so
-# their deepened form is identity), which is where that identity bites.
+# `.caos-expr` produces. Bootstrap needs that hash before a stack exists, so
+# worker-deep-deps has a local-filesystem mode of the same traversal.
 
 # The image loop above left git-docker deltas in hash_of[]. Capture them before
 # the deepen pass overwrites those entries with their source trees: each delta is
@@ -377,134 +374,24 @@ if [ -n "$runner_delta" ]; then
   done
 fi
 
-declare -A undeepened staged_sources is_file_dep
-
-# Stage a checked-in source into CLIENT and record it by dependency name. Most
-# are std/<name> directories; a DEPS path may point at source elsewhere, and
-# since deep-deps mounts a FILE dependency as-is (crates/worker-deep-deps), it
-# may also point at a file — the shared `flake.lock` every flake entry now
-# names instead of carrying a copy.
-#
-# `cp -RL`/`cp -L`: PROJECT may be an image layout of SYMLINKS into the nix
-# store (the test stack); dereference so what is published is the content.
-stage_source() { # <name> <source>
-  local name=$1 source=$2
-  rm -rf "${CLIENT:?}/$name"
-  if [ -d "$source" ]; then
-    cp -RL "$source" "$CLIENT/$name"
-    chmod -R u+w "$CLIENT/$name" # PROJECT may be a read-only store copy (caosd)
-    git -C "$CLIENT" add "$name"
-    undeepened[$name]=$(git -C "$CLIENT" write-tree --prefix="$name/")
-  else
-    # A FILE dep is a blob, not a tree: there is no `write-tree --prefix` for
-    # one, and nothing under it to deepen. Recorded as its blob oid, and
-    # emitted by deepen_entry as `100644 blob` — which is what the worker's
-    # `link()` + `caos put` produces for the same file.
-    cp -L "$source" "$CLIENT/$name"
-    chmod u+w "$CLIENT/$name"
-    undeepened[$name]=$(git -C "$CLIENT" hash-object -w "$CLIENT/$name")
-    is_file_dep[$name]=1
-  fi
-  staged_sources[$name]=1
-}
-
-# DEPS may also name source that is not itself a builtin. Its tree still
-# participates in the caller's deepened cache key, so bootstrap must stage it
-# before deepen_entry recurses into it. Follow paths from the declaring source
-# directory, like deep-deps, instead of maintaining a second name list.
-stage_source_closure() { # <name> <source>
-  local name=$1 source=$2 dep_path mount
-  if [ -n "${staged_sources[$name]:-}" ]; then return; fi
-  stage_source "$name" "$source"
-  # A file has no DEPS to follow.
-  if [ -f "$source/DEPS" ]; then
-    while read -r dep_path mount; do
-      if [ -n "$dep_path" ]; then
-        case "$dep_path" in
-          \#*) ;;
-          *) stage_source_closure "$(basename "$dep_path")" "$source/$dep_path" ;;
-        esac
-      fi
-    done < "$source/DEPS"
-  fi
-}
-
+# Bootstrap and runtime share the deep-deps traversal, including nested DEPS,
+# empty declarations and file modes. Resolve against PROJECT (not a basename
+# map): dependencies at different paths may legitimately have the same name.
+deep_deps="${bin_path[deep-deps]:?no worker-deep-deps binary}/bin/worker-deep-deps"
+seed_source="$CLIENT/seed-entries"
+rm -rf "${seed_source:?}"
+seed_roots=()
 for name in "${names[@]}"; do
-  # EVERY entry is a checked-in source dir, `runner` included: `std/rustc/DEPS`
-  # says `../runner`, and a tree cannot be self-resolving when a declared
-  # dependency is not IN it. Publishing runner as a bare delta would leave
-  # `std/runner` a name with no directory behind it; it is a `{.caos-expr}`
-  # sentinel, seeded like flake-builder (below).
-  stage_source_closure "$name" "$PROJECT/std/$name"
+  seed_roots+=("std/$name")
 done
-bts "staged ${#staged_sources[@]} local sources"
-
-# The hand-deepen — SEED KEYS ONLY, never published (see the block header).
-# deepen_entry(name) replaces the entry's top-level DEPS with a DEEP-DEPS/
-# subtree of its deepened local dependencies, recursively and memoized — so a
-# dep reached twice is ONE shared tree (git dedups the identical hash, matching
-# the deep-deps worker's
-# absolute-path sharing). An entry with no DEPS is identity (its subtrees are
-# DEPS-free, which the worker reproduces unchanged — so this matches byte for
-# byte). Divergence from the worker is not silent: the seeded key stops matching
-# the key resolution forms, the job falls through to the generic runner and dies
-# on a sentinel image, and every test that resolves the item goes red.
-declare -A deepened
-deepen_entry() { # <name> -> deepened tree hash (stdout)
-  local name=$1
-  if [ -n "${deepened[$name]:-}" ]; then echo "${deepened[$name]}"; return; fi
-  local tree=${undeepened[$name]} deps_oid="" meta file
-  while IFS=$'\t' read -r meta file; do
-    if [ "$file" = DEPS ]; then deps_oid=${meta##* }; fi
-  done < <(git -C "$CLIENT" ls-tree "$tree")
-
-  local result
-  if [ -z "$deps_oid" ]; then
-    result=$tree
-  else
-    # DEEP-DEPS/<mount> = deepened(declared path). DEPS lines are
-    # `<path> <name>`; comments/blank lines skipped. mktree sorts.
-    local dd_lines="" dep_path mount dep_name
-    while read -r dep_path mount; do
-      if [ -n "$dep_path" ]; then
-        case "$dep_path" in
-          \#*) ;;
-          # A FILE dep is mounted as-is, matching the worker: there is nothing
-          # under it to deepen. `100644 blob` is what `link()` + `caos put`
-          # record for a plain file, and a mode disagreement here would be a
-          # seed key that no caller ever forms.
-          *)
-            dep_name=$(basename "$dep_path")
-            if [ -n "${is_file_dep[$dep_name]:-}" ]; then
-              dd_lines+="100644 blob ${undeepened[$dep_name]}"$'\t'"$mount"$'\n'
-            else
-              dd_lines+="040000 tree $(deepen_entry "$dep_name")"$'\t'"$mount"$'\n'
-            fi
-            ;;
-        esac
-      fi
-    done < <(git -C "$CLIENT" cat-file blob "$deps_oid")
-    local dd_tree
-    dd_tree=$(printf '%s' "$dd_lines" | git -C "$CLIENT" mktree)
-    # The entry's own tree minus DEPS, plus the DEEP-DEPS subtree.
-    result=$(
-      {
-        git -C "$CLIENT" ls-tree "$tree" | while IFS=$'\t' read -r meta file; do
-          if [ "$file" != DEPS ]; then printf '%s\t%s\n' "$meta" "$file"; fi
-        done
-        printf '040000 tree %s\tDEEP-DEPS\n' "$dd_tree"
-      } | git -C "$CLIENT" mktree
-    )
-  fi
-  deepened[$name]=$result
-  echo "$result"
-}
-
+"$deep_deps" --local "$PROJECT" "$seed_source" "${seed_roots[@]}"
+chmod -R u+w "$seed_source"
+git -C "$CLIENT" add -f seed-entries
 for name in "${names[@]}"; do
-  hash_of[$name]=$(deepen_entry "$name")
+  hash_of[$name]=$(git -C "$CLIENT" write-tree --prefix="seed-entries/std/$name/")
   echo "$name: deepened entry (seed key) ${hash_of[$name]}" >&2
 done
-bts "hand-deepened ${#names[@]} entries"
+bts "deepened ${#names[@]} entries"
 
 # What a caller's `--in:@=.` actually resolves to: the entry MINUS its own
 # `.caos-expr`. eval-path hands an expression its directory excluding the

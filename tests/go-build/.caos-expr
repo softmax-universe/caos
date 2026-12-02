@@ -1,0 +1,2 @@
+# Evaluation builds the worker; execution uses the shared runner.
+run --base:@=DEEP-DEPS/go-build --src:@=worker.go

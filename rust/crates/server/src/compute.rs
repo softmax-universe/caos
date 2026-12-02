@@ -1018,20 +1018,29 @@ fn start_sub_run(
     let arg_tree = arg_tree.to_string();
     let stack = stack.to_vec();
     let secrets = secrets.clone();
-    std::thread::spawn(move || {
-        let result = run_work_request(
-            &config,
-            &WorkRequest {
-                arg_tree: &arg_tree,
-                stack: &stack,
-                secrets: &secrets,
-            },
-        );
-        match result {
-            Ok(result) => eprintln!("sub-run completed: arg_tree={arg_tree} -> {result}"),
-            Err(error) => eprintln!("sub-run failed: arg_tree={arg_tree}: {}", error.message()),
-        }
-    });
+    // An evaluating thread like any other (a child may promise, and its
+    // continuation evaluates on this thread), so it gets the evaluator's stack:
+    // on the default 2 MiB a deep walk overflows, which aborts the server.
+    std::thread::Builder::new()
+        .name("sub-run".into())
+        .stack_size(EVAL_STACK_BYTES)
+        .spawn(move || {
+            let result = run_work_request(
+                &config,
+                &WorkRequest {
+                    arg_tree: &arg_tree,
+                    stack: &stack,
+                    secrets: &secrets,
+                },
+            );
+            match result {
+                Ok(result) => eprintln!("sub-run completed: arg_tree={arg_tree} -> {result}"),
+                Err(error) => {
+                    eprintln!("sub-run failed: arg_tree={arg_tree}: {}", error.message())
+                }
+            }
+        })
+        .map_err(|e| HttpError::new(503, format!("cannot start sub-run: {e}")))?;
     Ok(())
 }
 
@@ -1724,62 +1733,30 @@ fn resolve_promise(
         let children: Vec<gix::objs::tree::Entry> = if input.mode.is_tree() {
             let kids = fetch_tree(config, &input.oid.to_string())
                 .map_err(|e| HttpError::new(500, format!("reading map source: {e}")))?;
-            let width = max_parallel.unwrap_or(kids.len()).min(kids.len()).max(1);
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            // One slot per child, filled by whichever thread takes that index —
-            // so results stay in the input's order however they interleave.
-            let slots: Vec<Mutex<Option<Result<gix::objs::tree::Entry, HttpError>>>> =
-                (0..kids.len()).map(|_| Mutex::new(None)).collect();
-            std::thread::scope(|scope| {
-                for _ in 0..width {
-                    let (kids, next, slots) = (&kids, &next, &slots);
-                    let img = img.as_str();
-                    std::thread::Builder::new()
-                        .stack_size(EVAL_STACK_BYTES)
-                        .spawn_scoped(scope, move || loop {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(kid) = kids.get(i) else { return };
-                            let outcome = (|| {
-                                let arg = named_entry("in", kid.mode, kid.oid);
-                                let result = run_image(
-                                    config,
-                                    img,
-                                    vec![arg],
-                                    salt,
-                                    stack,
-                                    secrets,
-                                    // The map entry's own name — which for the
-                                    // test suite is the test name, and is the
-                                    // only thing that gives a 29-way fan-out
-                                    // readable nodes. A `help` lookup cannot:
-                                    // children are curried from `base`, not
-                                    // from the tool's own ArgTree, so the
-                                    // tool's help is not in their lineage.
-                                    |arg_tree| {
-                                        crate::status::child(
-                                            config, parent, "map", &kid.name, arg_tree,
-                                        )
-                                    },
-                                )?;
-                                result_entry(&kid.name, &result)
-                            })();
-                            *slots[i].lock().expect("map result slot") = Some(outcome);
-                        })
-                        .expect("spawning a map thread");
-                }
-            });
-            let results: Vec<Result<gix::objs::tree::Entry, HttpError>> = slots
-                .into_iter()
-                .map(|slot| {
-                    slot.into_inner()
-                        .expect("map result slot")
-                        .unwrap_or_else(|| Err(HttpError::new(500, "a map worker thread panicked")))
-                })
-                .collect();
-            // Every child ran to completion (or failure) before we got here; the
-            // first failure fails the whole map, exactly like a failing child in
-            // the old blocking recursion.
-            results.into_iter().collect::<Result<Vec<_>, _>>()?
+            let width = max_parallel.unwrap_or_else(map_max_parallel);
+            let img = img.as_str();
+            // The first failure fails the whole map, exactly like a failing
+            // child in the old blocking recursion — and once it has, no child
+            // not yet started is started (`map_fail_fast`).
+            map_fail_fast(&kids, width, |kid| {
+                let arg = named_entry("in", kid.mode, kid.oid);
+                let result = run_image(
+                    config,
+                    img,
+                    vec![arg],
+                    salt,
+                    stack,
+                    secrets,
+                    // The map entry's own name — which for the test suite is
+                    // the test name, and is the only thing that gives a
+                    // 29-way fan-out readable nodes. A `help` lookup cannot:
+                    // children are curried from `base`, not from the tool's
+                    // own ArgTree, so the tool's help is not in their
+                    // lineage.
+                    |arg_tree| crate::status::child(config, parent, "map", &kid.name, arg_tree),
+                )?;
+                result_entry(&kid.name, &result)
+            })?
         } else {
             Vec::new()
         };
@@ -3711,6 +3688,224 @@ fn bundle_ticket(
     store_git_blob(config, canonical.to_string().as_bytes())
         .map(|id| id.to_string())
         .map_err(|e| HttpError::new(500, e))
+}
+
+/// How many of a map's children run at once when the map does not say
+/// (`--max-parallel`), unless `CAOS_MAP_MAX_PARALLEL` says otherwise.
+///
+/// Each child holds a thread with an evaluator's stack for its whole chain, so
+/// an unbounded fan-out over a wide tree was a thread per child — a 10 000-entry
+/// `in` asked for 10 000 threads at once. Wide enough that the suite's fan-out
+/// (tens of tests) is never throttled by it.
+pub(crate) const DEFAULT_MAP_MAX_PARALLEL: usize = 256;
+
+fn map_max_parallel() -> usize {
+    static WIDTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WIDTH.get_or_init(|| {
+        std::env::var("CAOS_MAP_MAX_PARALLEL")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAP_MAX_PARALLEL)
+    })
+}
+
+/// `run` over every item on at most `width` threads, results in the items'
+/// order; the FIRST failure (in time) is the answer, and once there is one no
+/// item not yet started is started.
+///
+/// A FIXED SET OF THREADS PULLING AN INDEX, not chunks of N: chunking would
+/// gate each group on its slowest member, which for a test suite is the
+/// difference between the cap costing nothing and costing the tail of every
+/// batch. Children already running when one fails are let finish — a run is
+/// not interruptible from here — but their results are not waited on for
+/// anything beyond that.
+///
+/// A thread that cannot be spawned is not a panic: the map runs on the threads
+/// it has, and fails only if it has none.
+fn map_fail_fast<T: Sync, R: Send>(
+    items: &[T],
+    width: usize,
+    run: impl Fn(&T) -> Result<R, HttpError> + Sync,
+) -> Result<Vec<R>, HttpError> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let width = width.min(items.len()).max(1);
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_error: Mutex<Option<HttpError>> = Mutex::new(None);
+    // One slot per item, filled by whichever thread takes that index — so
+    // results stay in the input's order however they interleave.
+    let slots: Vec<Mutex<Option<R>>> = (0..items.len()).map(|_| Mutex::new(None)).collect();
+    let fail = |error: HttpError| {
+        failed.store(true, Ordering::SeqCst);
+        let mut first = first_error.lock().unwrap_or_else(|e| e.into_inner());
+        first.get_or_insert(error);
+    };
+    std::thread::scope(|scope| {
+        let mut spawned = 0usize;
+        for _ in 0..width {
+            let (next, failed, slots, run, fail) = (&next, &failed, &slots, &run, &fail);
+            let worker = std::thread::Builder::new()
+                .stack_size(EVAL_STACK_BYTES)
+                .spawn_scoped(scope, move || loop {
+                    if failed.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(item) = items.get(i) else { return };
+                    match run(item) {
+                        Ok(result) => {
+                            *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(result)
+                        }
+                        Err(error) => {
+                            fail(error);
+                            return;
+                        }
+                    }
+                });
+            match worker {
+                Ok(_) => spawned += 1,
+                Err(error) => {
+                    eprintln!("map: cannot spawn a worker thread ({spawned} running): {error}");
+                    if spawned == 0 {
+                        fail(HttpError::new(
+                            503,
+                            format!("map: cannot spawn a thread: {error}"),
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+    });
+    if let Some(error) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(error);
+    }
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .ok_or_else(|| HttpError::new(500, "a map worker thread panicked"))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod map_fail_fast_tests {
+    use super::{map_fail_fast, HttpError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Opt-in scheduler microbenchmark, not an end-to-end worker/map run.
+    /// The baseline reference is the pull-index/slot loop at 3c7eb5ab: errors
+    /// are stored but never stop the workers. The new side calls production.
+    #[test]
+    #[ignore = "benchmark: explicit before/after child counts"]
+    fn bench_map_first_failure() {
+        use std::sync::Mutex;
+        for width in [1, 8] {
+            let items: Vec<usize> = (0..10_000).collect();
+            let started = AtomicUsize::new(0);
+            let work = |&i: &usize| {
+                started.fetch_add(1, Ordering::SeqCst);
+                if i == 0 {
+                    Err(HttpError::new(500, "first child failed"))
+                } else {
+                    Ok(i)
+                }
+            };
+            let next = AtomicUsize::new(0);
+            let slots: Vec<Mutex<Option<Result<usize, HttpError>>>> =
+                (0..items.len()).map(|_| Mutex::new(None)).collect();
+            std::thread::scope(|scope| {
+                for _ in 0..width {
+                    let (items, next, slots, work) = (&items, &next, &slots, &work);
+                    std::thread::Builder::new()
+                        .stack_size(super::EVAL_STACK_BYTES)
+                        .spawn_scoped(scope, move || loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(kid) = items.get(i) else { return };
+                            *slots[i].lock().unwrap() = Some(work(kid));
+                        })
+                        .unwrap();
+                }
+            });
+            let before = started.swap(0, Ordering::SeqCst);
+            assert!(map_fail_fast(&items, width, work).is_err());
+            let after = started.load(Ordering::SeqCst);
+            eprintln!("bench map: width={width} before={before} after={after}");
+            assert_eq!(before, items.len());
+            assert!(after <= width);
+        }
+    }
+
+    #[test]
+    fn results_keep_the_input_order() {
+        let items: Vec<usize> = (0..50).collect();
+        let out = map_fail_fast(&items, 7, |&i| Ok::<_, HttpError>(i * 2)).unwrap();
+        assert_eq!(out, items.iter().map(|i| i * 2).collect::<Vec<_>>());
+    }
+
+    /// One worker, so the order is known: item 3 fails, and no item after it
+    /// is ever started.
+    #[test]
+    fn no_child_starts_after_one_has_failed() {
+        let items: Vec<usize> = (0..100).collect();
+        let started = AtomicUsize::new(0);
+        let error = map_fail_fast(&items, 1, |&i| {
+            started.fetch_add(1, Ordering::SeqCst);
+            if i == 3 {
+                Err(HttpError::new(500, format!("child {i} failed")))
+            } else {
+                Ok(i)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.message(), "child 3 failed");
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            4,
+            "children 4.. were skipped"
+        );
+    }
+
+    /// With several workers, the ones already running finish but the rest of
+    /// a wide input is never started.
+    #[test]
+    fn a_failure_stops_a_wide_map_early() {
+        let items: Vec<usize> = (0..10_000).collect();
+        let started = AtomicUsize::new(0);
+        let result = map_fail_fast(&items, 8, |&i| {
+            started.fetch_add(1, Ordering::SeqCst);
+            if i == 0 {
+                Err(HttpError::new(500, "first child failed"))
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                Ok(i)
+            }
+        });
+        assert_eq!(result.unwrap_err().message(), "first child failed");
+        assert!(
+            started.load(Ordering::SeqCst) < 100,
+            "started {} of 10000",
+            started.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn width_bounds_the_children_in_flight() {
+        let items: Vec<usize> = (0..64).collect();
+        let (live, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        map_fail_fast(&items, 4, |&i| {
+            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            live.fetch_sub(1, Ordering::SeqCst);
+            Ok::<_, HttpError>(i)
+        })
+        .unwrap();
+        assert!(peak.load(Ordering::SeqCst) <= 4);
+    }
 }
 
 /// Stack for a thread that evaluates: a request, a ticket, a map child. Rust's

@@ -403,6 +403,7 @@ fn run_required_git(args: &[&str]) -> Result<(), String> {
     let mut last = String::new();
     for attempt in 0..GIT_LOCK_WAIT_STEPS {
         let output = std::process::Command::new("git")
+            .envs(git_env())
             .args(args)
             .output()
             .map_err(|error| format!("cannot run required command {command}: {error}"))?;

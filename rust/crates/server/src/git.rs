@@ -142,7 +142,9 @@ pub(crate) fn serve(config: &Config, mut request: Request) -> std::io::Result<()
     // (e.g. the `rustc` image's std closure) — buffering it whole here OOM-killed
     // the server. `data_length = None` makes tiny_http chunk the response, which
     // git's HTTP clients accept.
-    let (status, headers, leftover) = read_cgi_headers(&mut stdout)?;
+    // Reap the child on EVERY path out of here: returning early without a
+    // `wait` leaves a zombie per malformed response for the life of the server.
+    let (status, headers, leftover) = read_cgi_headers_or_reap(&mut child, &mut stdout)?;
     let body = std::io::Cursor::new(leftover).chain(stdout);
     let result = request.respond(Response::new(StatusCode(status), headers, body, None, None));
     let _ = child.wait();
@@ -240,6 +242,47 @@ fn respond_push_error(request: Request, message: &str, sideband: bool) -> std::i
             .with_status_code(StatusCode(200))
             .with_header(content_type),
     )
+}
+
+fn read_cgi_headers_or_reap(
+    child: &mut std::process::Child,
+    stdout: &mut impl Read,
+) -> std::io::Result<(u16, Vec<Header>, Vec<u8>)> {
+    match read_cgi_headers(stdout) {
+        Ok(parsed) => Ok(parsed),
+        Err(error) => {
+            // A broken pipe does not imply the producer has exited. Kill it
+            // before waiting, so malformed CGI cannot strand this thread.
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(error)
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod hygiene_tests {
+    use super::*;
+
+    #[test]
+    fn a_header_read_error_kills_and_reaps_the_backend() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("injected CGI read failure"))
+            }
+        }
+        let mut child = Command::new("git")
+            .args(["hash-object", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(read_cgi_headers_or_reap(&mut child, &mut Broken).is_err());
+        // A zombie still has /proc/<pid>; only wait() removes it.
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    }
 }
 
 /// Read just the CGI header block from the front of `stdout` — up to the first

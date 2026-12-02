@@ -129,7 +129,6 @@ pub fn cli_run_tool(t: &dyn Transport, args: &[String]) -> Result<(), String> {
     // The result's identity, on stdout, so a script can thread it onward — the
     // same "<kind> <hash>" line `caos-cli run` prints.
     println!("{kind} {result}");
-    eprintln!("1126 {name}: {result}");
     report_conventions(t, &name, &result)
 }
 
@@ -527,8 +526,7 @@ impl Transport for HttpTransport {
 
     fn get_object(&self, hash: &str) -> Result<(String, Vec<u8>), String> {
         let serialized = server_get(&self.base, &format!("/object/{hash}"))?;
-        let (kind, content) = parse_object(&serialized)?;
-        Ok((kind.to_string(), content.to_vec()))
+        checked_object(hash, &serialized)
     }
 
     fn has_object(&self, hash: &str) -> Result<bool, String> {
@@ -736,60 +734,28 @@ impl GitTransport {
     /// The 148s stall remains unattributed. This function is justified by the
     /// reproduction above, not by that measurement.
     ///
-    /// Processes, not threads, so the claim is a file. Bounded, and a stale claim
-    /// is ignored rather than honored — a killed pusher must not park every
-    /// later one — and if the wait runs out we push anyway, which is exactly the
-    /// behavior this replaces.
+    /// Processes, not threads, so use a kernel file lock. The file stays in
+    /// place: unlinking a lock file can split waiters across different inodes.
+    /// Dropping the handle (including on panic or process exit) releases it.
     fn with_push_claim<T>(&self, hash: &str, body: impl FnOnce() -> T) -> T {
-        /// Long enough to cover a large first push over a relayed path (measured:
-        /// 300 MB in 4m56s), because waiting out the winner is strictly cheaper
-        /// than racing it — the waiter's own push becomes a probe that skips.
-        const WAIT: std::time::Duration = std::time::Duration::from_secs(600);
-        const STEP: std::time::Duration = std::time::Duration::from_millis(200);
-
         let path = self.git_dir.join(format!("caos-push-{hash}.claim"));
-        let deadline = std::time::Instant::now() + WAIT;
-        let mut held = false;
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => {
-                    held = true;
-                    break;
-                }
-                // Someone else is pushing this. Wait for them rather than joining
-                // in -- unless the claim is old enough that its owner is gone.
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .map(|at| at.elapsed().unwrap_or_default() > WAIT)
-                        .unwrap_or(true);
-                    if stale {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        timing::record(
-                            "push-claim-expired",
-                            &format!("{hash}: waited {}s for another pusher", WAIT.as_secs()),
-                        );
-                        break;
-                    }
-                    std::thread::sleep(STEP);
-                }
-                // A claim we cannot create is not a reason to refuse the push.
-                Err(_) => break,
-            }
-        }
-        let outcome = body();
-        if held {
-            let _ = std::fs::remove_file(&path);
-        }
-        outcome
+        // A claim we cannot use is not a reason to refuse the push. Keep the
+        // handle alive through body(), rather than relying on file age to
+        // guess whether another pusher is still running.
+        let _claim = claim_file(&path).ok();
+        body()
     }
+}
+
+fn claim_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.lock()?;
+    Ok(file)
 }
 
 impl Transport for GitTransport {
@@ -1807,6 +1773,25 @@ fn server_get(base: &str, path: &str) -> Result<Vec<u8>, String> {
 // ---------------------------------------------------------------------------
 // Object model helpers.
 // ---------------------------------------------------------------------------
+
+/// Parse a served object and check it IS the object `hash` names: the id of
+/// its type and content, hashed here, must be `hash`. Whatever answered (a
+/// proxy, a confused or corrupt server, a truncated transfer that happens to
+/// parse) is not trusted to have returned what was asked for -- a CAS read that
+/// hands back other bytes under the requested name poisons everything built
+/// from them.
+fn checked_object(hash: &str, serialized: &[u8]) -> Result<(String, Vec<u8>), String> {
+    let (kind, content) = parse_object(serialized)?;
+    let want = gix::ObjectId::from_hex(hash.as_bytes())
+        .map_err(|e| format!("object id {hash:?} is not a hash: {e}"))?;
+    let got = hash_bytes(kind, content)?;
+    if got != want {
+        return Err(format!(
+            "GET /object/{hash}: the server returned a {kind} whose id is {got}, not {hash}"
+        ));
+    }
+    Ok((kind.to_string(), content.to_vec()))
+}
 
 /// Split a serialized git object (`<type> <size>\0<content>`) into its type and
 /// content, validating the declared size.
@@ -6087,5 +6072,196 @@ mod line_result_tests {
             })
         );
         assert!(parse_line_result("sleeping").is_err());
+    }
+}
+
+#[cfg(test)]
+mod object_check_tests {
+    use super::*;
+
+    fn served(kind: &str, content: &[u8]) -> Vec<u8> {
+        let mut out = format!("{kind} {}\0", content.len()).into_bytes();
+        out.extend_from_slice(content);
+        out
+    }
+
+    #[test]
+    fn http_transport_rejects_a_corrupt_response() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for content in [b"hello\n".as_slice(), b"wrong\n".as_slice()] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                    .unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    socket.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                assert!(
+                    request.starts_with(b"GET /object/ce013625030ba8dba906f756967f9e9ca394464a ")
+                );
+                let body = served("blob", content);
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                socket.write_all(&body).unwrap();
+            }
+        });
+        let transport = HttpTransport::new(&format!("http://{address}"));
+        let hash = "ce013625030ba8dba906f756967f9e9ca394464a";
+        assert_eq!(
+            transport.get_object(hash).unwrap(),
+            ("blob".into(), b"hello\n".to_vec())
+        );
+        assert!(transport
+            .get_object(hash)
+            .unwrap_err()
+            .contains("not ce0136"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_served_object_must_be_the_one_asked_for() {
+        // `git hash-object` of "hello\n".
+        let hello = "ce013625030ba8dba906f756967f9e9ca394464a";
+        let (kind, content) = checked_object(hello, &served("blob", b"hello\n")).unwrap();
+        assert_eq!(
+            (kind.as_str(), content.as_slice()),
+            ("blob", &b"hello\n"[..])
+        );
+
+        let wrong = checked_object(hello, &served("blob", b"goodbye\n")).unwrap_err();
+        assert!(wrong.contains("not ce0136"), "{wrong}");
+        // Same bytes, other type: a different object.
+        assert!(checked_object(hello, &served("tree", b"hello\n")).is_err());
+        assert!(checked_object("nope", &served("blob", b"hello\n")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod push_claim_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn claim_path(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("caos-claim-{tag}-{}-{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn a_waiter_takes_the_claim_only_when_the_holder_lets_go() {
+        let path = claim_path("handoff");
+        let first = claim_file(&path).unwrap();
+        let probe = std::fs::File::open(&path).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let claim = claim_file(&path).unwrap();
+                held_tx.send(()).unwrap();
+                claim
+            })
+        };
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(
+            held_rx.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        drop(first);
+        held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let second = waiter.join().unwrap();
+        // All waiters continue using the same persistent lock inode.
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(second);
+        probe.lock().unwrap();
+        drop(probe);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn claim_holder_subprocess() {
+        let Some(path) = std::env::var_os("CAOS_TEST_CLAIM_PATH") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        file.lock().unwrap();
+        use std::io::Write;
+        std::io::stdout().write_all(b"claim held\n").unwrap();
+        std::io::stdout().flush().unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+
+    #[test]
+    fn killing_a_holder_releases_its_kernel_lock() {
+        use std::io::BufRead;
+        let path = claim_path("killed");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "push_claim_tests::claim_holder_subprocess",
+                "--nocapture",
+            ])
+            .env("CAOS_TEST_CLAIM_PATH", &path)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+        loop {
+            let mut line = String::new();
+            assert_ne!(
+                output.read_line(&mut line).unwrap(),
+                0,
+                "child exited without locking"
+            );
+            if line.contains("claim held") {
+                break;
+            }
+        }
+        let probe = std::fs::File::open(&path).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(claim_file(&path).unwrap());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_dead_holders_leftover_file_is_no_claim() {
+        // A killed pusher leaves the file but not the lock.
+        let path = claim_path("leftover");
+        std::fs::write(&path, b"").unwrap();
+        drop(claim_file(&path).unwrap());
+        let _ = std::fs::remove_file(&path);
     }
 }

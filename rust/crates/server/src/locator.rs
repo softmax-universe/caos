@@ -271,6 +271,7 @@ fn git(git_dir: impl AsRef<std::ffi::OsStr>) -> Command {
         }
     }
     command
+        .envs(crate::git_env())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -310,5 +311,84 @@ impl Drop for Staging {
                 self.path.display()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod git_env_tests {
+    use super::*;
+
+    #[test]
+    fn store_subprocesses_use_server_git_settings() {
+        const CHILD: &str = "CAOS_GIT_ENV_REGRESSION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "locator::git_env_tests::store_subprocesses_use_server_git_settings",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        // Isolate the OnceLock in a child so parallel tests retain their normal
+        // settings. Force reflogs using only the server's environment, not the
+        // repository's config, and exercise each subprocess entry point.
+        crate::GIT_ENV
+            .set(crate::settings_env(&[(
+                "core.logAllRefUpdates",
+                "always".into(),
+            )]))
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("caos-git-env-{}", std::process::id()));
+        let repo = gix::init_bare(&dir).unwrap();
+        let path = dir.to_str().unwrap();
+        let output = git(&dir)
+            .args(["config", "--get", "core.logAllRefUpdates"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"always\n");
+        let tree = repo
+            .write_object(&gix::objs::Tree { entries: vec![] })
+            .unwrap()
+            .detach();
+        let output = git(&dir)
+            .args(["commit-tree", &tree.to_string(), "-m", "test"])
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let oid = String::from_utf8(output.stdout).unwrap().trim().to_string();
+        let name = "refs/heads/env-regression";
+        crate::refs::set(
+            path,
+            name,
+            &crate::refs::Value::Oid(oid.clone()),
+            &crate::refs::Expected::Is(crate::refs::Value::Absent),
+        )
+        .unwrap();
+        assert!(
+            dir.join("logs").join(name).exists(),
+            "refs::set lost git_env"
+        );
+        let pin = format!("{TREE_REF_PREFIX}{}", "a".repeat(40));
+        crate::run_required_git(&["--git-dir", path, "update-ref", &pin, &tree.to_string()])
+            .unwrap();
+        assert!(
+            dir.join("logs").join(pin).exists(),
+            "locator pin update lost git_env"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

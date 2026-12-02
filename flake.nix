@@ -199,24 +199,6 @@
           "CARGO_TARGET_${muslEnvTarget}_RUSTFLAGS" = "-Clinker-flavor=ld.lld -Clink-self-contained=yes ${vendorRemap}";
         };
 
-        # A musl C cross-compiler: rustc links musl self-contained, but
-        # C-carrying deps compile via cc-rs, which needs a real musl cc. It
-        # must be set identically here and in the bake below — it is part of
-        # the fingerprint, so a mismatch is the difference between one dep
-        # build and two. (Same expression as std/cargo/bake.nix, evaluated
-        # against each side's own package set: on Linux they are one
-        # derivation, on macOS the image's is built Linux-hosted by the remote
-        # builder, which is what BUILDING_ON_MACOS.md sets up.)
-        muslCrossCC =
-          if pkgs.stdenv.hostPlatform.isAarch64 then
-            pkgs.pkgsCross.aarch64-multiplatform-musl.stdenv.cc
-          else
-            pkgs.pkgsCross.musl64.stdenv.cc;
-        muslCCEnv = {
-          "CC_${builtins.replaceStrings [ "-" ] [ "_" ] muslTarget}" =
-            "${muslCrossCC}/bin/${muslCrossCC.targetPrefix}cc";
-        };
-
         # With the remap above there are no vendored store paths left in the
         # output, so crane's blanking pass has nothing to find. Verified after
         # the change: zero of the 498 vendor hashes appear in any binary, and
@@ -225,62 +207,55 @@
           doNotRemoveReferencesToVendorDir = true;
         };
 
-        commonArgs = {
-          inherit src cargoVendorDir;
-          RUSTFLAGS = vendorRemap;
-          strictDeps = true;
+        # THE WORKSPACE BUILD'S ARGUMENTS COME FROM ONE PLACE: std/cargo/bake.nix
+        # (`commonArgsFor`), the same definition the cargo worker's bake uses.
+        # They used to be written out twice -- here and there -- and drifted:
+        # `RUSTFLAGS = vendorRemap` was only here and the per-member warm loop
+        # only there, so `cargoArtifacts` and `cargoBake.deps` were two
+        # derivations compiling the same ~176 dependencies. Now there is one
+        # attrset and one dependency build (on Linux, `cargoArtifacts` IS
+        # `cargoBake.deps`; `cargoBakeParity` below fails evaluation if the
+        # root's crane/toolchain ever stops producing that same derivation).
+        #
+        # On macOS the host build is Darwin-hosted, so it takes the same file
+        # evaluated against the host package set, plus the rust-lld linker
+        # override the Darwin host needs (crossLinkerEnv).
+        hostBake =
+          if pkgs.stdenv.hostPlatform.isLinux then
+            cargoBake
+          else
+            import ./std/cargo/bake.nix {
+              inherit pkgs crane src;
+              toolchain = rustToolchain;
+            };
+        # `dev` everywhere except the prod hosts (`release`, see
+        # releaseWorkspaceBins): opt-level 0 for the 12 workspace crates is the
+        # fast-iteration profile, and the wrong one for a server.
+        commonArgsFor = profile: hostBake.commonArgsFor profile // crossLinkerEnv;
+        commonArgs = commonArgsFor "dev";
 
-          # Shared across deps + every crate so crane keys the dep cache the
-          # same way every time.
-          pname = "caos-workspace";
-          version = "0.1.0";
-
-          # These three exist to make cargoArtifacts and the cargo worker's
-          # bake (std/cargo/bake.nix, called below with this same `src` and
-          # toolchain) the SAME derivation. They used to differ only by these
-          # and the toolchain profile — never by what was compiled — so the
-          # same ~176 dependencies were built twice: once here for the
-          # binaries, once inside caos for the worker image.
-          cargoExtraArgs = "--locked --workspace";
-
-          # The two absolute paths cargo fingerprints against. The worker must
-          # materialize the workspace at exactly these locations: build-script
-          # executables and their OUT_DIRs are keyed on the target dir too.
-          postInstall = ''
-            wsroot=$(pwd -P)
-            echo -n "$wsroot" > $out/ws-root
-            targetdir="''${CARGO_TARGET_DIR:-target}"
-            case "$targetdir" in /*) ;; *) targetdir="$wsroot/$targetdir" ;; esac
-            echo -n "$targetdir" > $out/target-dir
-          '';
-
-          CARGO_BUILD_TARGET = muslTarget;
-
-          # Build everything at the dev profile (opt-level 0, no LTO, many
-          # codegen units). These are dev-stack / local artifacts, so we trade
-          # runtime speed and binary size for much faster builds — the whole
-          # point of this flake path. musl still links static at any profile
-          # (crt-static is on), so the binaries still run on any base.
-          # line-tables-only keeps file:line backtraces without baking full
-          # DWARF (plain dev debuginfo) into every image. This mirrors the cargo
-          # worker's bake (cargoBake.deps, std/cargo/bake.nix), which
-          # already builds dev.
-          CARGO_PROFILE = "dev";
-          CARGO_PROFILE_DEV_DEBUG = "line-tables-only";
-
-          # Native build inputs / runtime libs go here as the project grows,
-          # e.g. pkgs.openssl + pkgs.pkg-config for TLS. Note: C deps would
-          # need a musl cross-toolchain to stay static. (the server's gix
-          # uses default-features = false, so it stays pure-Rust / static.)
-          # buildInputs = [ ];
-          # nativeBuildInputs = [ ];
-        }
-        // crossLinkerEnv
-        // muslCCEnv;
-
-        # Build the compute/runtime workspace dependencies once and cache them
-        # separately from the crates.
-        cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+        # THE DEPENDENCY BUILD. On Linux it is literally the cargo worker's
+        # bake, warm loop included -- one compile serving the binaries and the
+        # cargo worker image.
+        cargoBakeParity =
+          let
+            mine = craneLib.buildDepsOnly (commonArgs // { postBuild = cargoBake.warmMembers; });
+          in
+          if mine.drvPath == cargoBake.deps.drvPath then
+            true
+          else
+            throw ''
+              flake.nix: the root's dependency build and std/cargo/bake.nix's `deps`
+              are DIFFERENT derivations (${mine.drvPath} vs ${cargoBake.deps.drvPath}),
+              so the ~176 workspace dependencies would compile twice. Something
+              outside bake.nix's commonArgsFor (crane, the toolchain, src) differs
+              between the two call sites.'';
+        cargoArtifacts =
+          if pkgs.stdenv.hostPlatform.isLinux then
+            assert cargoBakeParity;
+            cargoBake.deps
+          else
+            craneLib.buildDepsOnly commonArgs;
 
         # ONE build for every binary. Each crate used to be its own
         # `buildPackage (--package <name>)`, but all of them took the same
@@ -332,6 +307,23 @@
           }
         );
 
+        # THE PROD HOSTS' BUILD: Cargo.toml's [profile.release] (LTO, one
+        # codegen unit, stripped). caosd-prod and runner-prod used to run the
+        # `dev` workspace above -- opt-level 0 for every caos crate, including
+        # the server's hot paths -- because nothing else existed. Its own
+        # dependency build, since the profile is part of every fingerprint;
+        # only the prod deploy ever builds it, so the dev loop pays nothing.
+        releaseArgs = commonArgsFor "release";
+        releaseWorkspaceBins = craneLib.buildPackage (
+          releaseArgs
+          // noVendorRefsToRemove
+          // {
+            cargoArtifacts = craneLib.buildDepsOnly releaseArgs;
+            cargoExtraArgs = "--workspace";
+            doCheck = false;
+          }
+        );
+
         # Every crate's binary is selected (by name, at copy time) from the one
         # build above, so these are all the same derivation. The generic `caos`
         # worker and the user-facing `caos-cli` are separate Cargo
@@ -360,7 +352,7 @@
         # other std entry is a literal checked-in flake tree (std/bash —
         # design/flake-images.md part 2), each defining its
         # own /worker, or a curry(runner, worker1=<static musl binary>)
-        # (builtinWorkerBins below).
+        # (the binaries ride in `stackInputs`' bin/).
         #
         # Both are built CLEAN — no caos, no user db, no /tmp. The caos
         # additions (and the runner's /worker) are composed on at publish
@@ -437,22 +429,13 @@
         };
 
         # std/cargo as HOST-BUILT streamed core, like std/flake-builder and
-        # std/runner: we call the subflake's outputs directly — the standard
-        # subflake call, no path-input lock churn — passing OUR nixpkgs,
-        # rust-overlay and crane, plus the workspace source and the shared
-        # toolchain. Nothing resolves std/cargo as a flake TREE any more,
-        # which is what let its vendored copies of the manifests, lockfile and
-        # crate stubs go: a published tree must be self-contained, a streamed
-        # image need not be.
-        cargoDef =
-          ((import ./std/cargo/flake.nix).outputs {
-            self = null;
-            inherit nixpkgs rust-overlay crane;
-          }).lib.${linuxSystem}.imageFor
-            {
-              inherit src;
-              toolchain = mkRustToolchain linuxPkgs;
-            };
+        # std/runner. Its image definition is bake.nix's `image` -- the same
+        # attrset std/cargo/flake.nix's `lib.imageFor` returns -- taken from the
+        # ONE import above rather than a second import through the subflake.
+        # Nothing resolves std/cargo as a flake TREE any more, which is what
+        # let its vendored copies of the manifests, lockfile and crate stubs
+        # go: a published tree must be self-contained, a streamed image need
+        # not be.
         workerCargoImage = pkgs.dockerTools.buildLayeredImage {
           name = "caos-worker-cargo";
           tag = "latest";
@@ -462,8 +445,7 @@
           # toolchain and baked deps; it must depend on nothing in the
           # workspace, or every Rust edit re-tars and re-gzips all of it and
           # then pushes it again.
-          contents = cargoDef.contents;
-          config = cargoDef.config;
+          inherit (cargoBake.image) contents config;
           fakeRootCommands = cargoBake.inflateWith pkgs;
         };
 
@@ -477,10 +459,8 @@
         # the whole userland and `caosd up` re-ran `docker load`, all to move
         # binaries the image shares with nothing.
         #
-        # A TEST stack is not built here at all: caos-tools/build.sh assembles
-        # it inside caos, from compiled binaries, as one layer over
-        # `builderImage`. That is what lets the tree handed to the
-        # flake-builder be the reduced one.
+        # A TEST stack is not built here at all: dev/devbox runs the same
+        # bootstrap against `caos-test-stack-inputs`.
         hostStackRoot = pkgs.runCommand "caos-host-stack-root" { } ''
           # ONE SCRIPT, and it is the one that cannot come from anywhere else.
           # `bootstrap` is the entrypoint: it binds the store, builds the tree's
@@ -575,81 +555,8 @@ sandbox = false''
           # disagreeing is a worse failure than either being absent.
           "HOME=/root"
         ];
-        # THE image this flake defines (`#caosImage`, the flake-builder
-        # contract): the ENVIRONMENT a test stack is built and run in — never
-        # the stack itself.
-        #
-        # It carries no workspace binaries, no seed, and no source, which is
-        # the whole point: its inputs are the toolchain, the manifests and the
-        # lockfile, so `caos-tools/build.sh` can hand the flake-builder a
-        # REDUCED tree (flake + locks + manifests + zero-byte target stubs) and
-        # get a registry hit on every source edit. Verified: the reduced tree
-        # yields a byte-identical dep-bake derivation to the full tree, from
-        # 220 KB instead of 164 files.
-        #
-        # That retires `#depsImage` entirely. The deps memo existed only to
-        # carry a source-independent closure across a tree hash that moved on
-        # every edit; with the tree hash held still, there is nothing to carry.
-        #
-        # Both halves ride here because the build stage does both jobs in this
-        # one image: `cargoBake` to COMPILE the passed-in source, and
-        # `stackUserland` because the image it assembles must run a stack (and
-        # because cargo-check / cargo-self / rust-worker want a toolchain
-        # anyway). The assembled stack image bases on this one and adds only
-        # binaries, `serve`, `/worker` and the seed.
-        # /worker: the std/bash contract verbatim — fetch `worker1` and run it
-        # with bash. That is what lets caos-tools/build.sh be ONE staged
-        # script: stage 1 reduces the tree and tail-calls the flake-builder,
-        # stage 2 is `curry(<this image>, worker1=build.sh, stage=2, …)` and so
-        # runs the SAME script with the toolchain and the baked deps in scope.
-        # Copied rather than shared because std/bash is a published tree and
-        # this is a nix-built image; tests/lint keeps the rules honest
-        # elsewhere in the tree for the same reason.
-        builderWorker = pkgs.runCommand "caos-builder-worker" { } ''
-          mkdir -p $out
-          install -m 755 ${./std/bash/worker} $out/worker
-        '';
-        # The three CLEAN core images, as tarballs at a fixed path. std names
-        # them (runner, cargo, flake-builder), and the stage that publishes std
-        # runs in THIS image — so unlike the old arrangement, where the stack
-        # image carried them so a stack could publish from inside itself, they
-        # belong to the builder and never reach the assembled stack image.
-        #
-        # Safe for the reduced-tree key precisely because all three are
-        # source-independent: their /worker binaries ride as content-keyed
-        # publish-time layers, not baked in. Adding anything workspace-derived
-        # here would re-key the builder on every edit and undo the whole point.
-        builderImages = pkgs.runCommand "caos-builder-images" { } ''
-          mkdir -p $out/caos/images
-          ${pkgs.lib.concatMapStringsSep "\n" (i: "cp ${i} $out/caos/images/$(basename ${i})") builtinWorkerImages}
-        '';
-        builderImage = pkgs.dockerTools.buildLayeredImage {
-          name = "caos-test-stack-builder";
-          tag = "latest";
-          contents = [ builderWorker builderImages cargoBake.rootEnv ] ++ stackUserland;
-          config = {
-            Entrypoint = [ "/bin/caos" "runner" ];
-            # cargoBake.env's PATH already ends in /bin (where the caos
-            # additions land), so the stack-side vars append cleanly.
-            Env = cargoBake.env ++ [
-              "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
-              # Root, and the engine socket: the assembled stack image inherits
-              # this config, and it hosts a stack whose runnerd launches
-              # siblings. Only an image can ask for the socket.
-              "CAOS_WORKER_UID=0"
-              "CAOS_WORKER_GID=0"
-              "CAOS_GRANT_ENGINE_SOCKET=1"
-            ];
-          };
-          fakeRootCommands = cargoBake.inflateWith pkgs + ''
-            ln -sf bash bin/sh
-            # Workers scratch under /tmp; a bare nix root has none.
-            mkdir -p tmp
-            chmod 1777 tmp
-          '';
-        };
-        # The same image in the `host` world, which `caosd up` runs directly —
-        # so its entrypoint is the stack itself, not the runner protocol.
+        # The image `caosd up` runs directly -- so its entrypoint is the stack
+        # itself, not the runner protocol.
         hostStackImage = pkgs.dockerTools.buildLayeredImage {
           name = "caos-stack";
           tag = "latest";
@@ -941,22 +848,26 @@ sandbox = false''
           workerCargoImage
         ];
 
-        # The worker binaries build-builtins.sh needs at publish, to curry onto
-        # std/runner (rustc, deep-deps). Handed over prebuilt so caosd needs no
-        # runtime nix. It finds each binary under /bin, so these may share one
-        # consolidated output.
-        builtinWorkerBins = [
-          worker-deep-deps
-          # Not curried, and not reached from here at all: the test suite's own
-          # image pipeline stages these (std's runner bakes its /worker in
-          # workerRunnerImage; std/cargo compiles its own). They are listed so
-          # the deploy carries them, nothing more.
-          worker-cargo
-          worker-runner
-          # Published as curry(runner, worker1) with the cargo ref and the
-          # worker-common source curried in.
-          worker-rustc
-        ];
+        # THE SOURCE OF A HOST-SIDE GO PROGRAM: its own module directory plus
+        # the prelude its go.mod `replace`s caos/w with -- the two things the
+        # build reads -- and nothing else. Both programs used to take `./.`,
+        # the whole repository, so every commit (a doc edit, a Rust change)
+        # re-keyed them and rebuilt the deploy driver and watchdog-prod's whole
+        # system closure on every push. Only .go and go.mod/go.sum are kept,
+        # like integrations/delta/connector/package.nix.
+        goHostSource =
+          dir:
+          pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.intersection
+              (pkgs.lib.fileset.unions [
+                (./. + "/${dir}")
+                ./std/go/prelude
+              ])
+              (pkgs.lib.fileset.fileFilter (
+                f: f.hasExt "go" || f.name == "go.mod" || f.name == "go.sum"
+              ) ./.);
+          };
 
         # EVERYTHING A STACK BRING-UP NEEDS, in one derivation — so ONE
         # `nix build` produces all of it: the daemons under `bin/` and the
@@ -1443,6 +1354,19 @@ sandbox = false''
               # a cache-hit nix build; the reuse logic it replaces (bins_staged,
               # image-id compare, start-the-stopped-one) existed only to dodge
               # that cost and got the stale-deploy cases wrong in the process.
+              # WHICH BUILD OF THE WORKSPACE the stack runs. `dev` (the default)
+              # is the fast-compiling profile every local stack wants; the prod
+              # host sets CAOS_STACK_PROFILE=release (prod/caosd), which builds
+              # `caos-stack-inputs-release` instead -- LTO'd, optimized daemons.
+              # A different aggregate is a different out path, so it is also a
+              # different CAOS_CACHE_NAMESPACE (stack/bootstrap): switching
+              # profiles never reads the other build's cached answers.
+              case "''${CAOS_STACK_PROFILE:-dev}" in
+                dev) stack_inputs_attr=caos-stack-inputs ;;
+                release) stack_inputs_attr=caos-stack-inputs-release ;;
+                *) die "CAOS_STACK_PROFILE must be dev or release, not ''${CAOS_STACK_PROFILE}" ;;
+              esac
+
               load_once caos-stack ${hostStackImage}
               docker network inspect "$NET" >/dev/null 2>&1 \
                 || docker network create "$NET" >/dev/null
@@ -1504,7 +1428,7 @@ sandbox = false''
                 -e "DOCKER_HOST=unix://$engine_socket" \
                 -e CAOS_STACK_TREE=/state/tree \
                 -e "CAOS_REV=$CAOS_REV" \
-                -e CAOS_STACK_INPUTS_ATTR=caos-stack-inputs \
+                -e "CAOS_STACK_INPUTS_ATTR=$stack_inputs_attr" \
                 -e CAOS_STACK_STORE=/mounted-nix \
                 -e CAOS_STACK_STATE=/state \
                 -e CAOS_STACK_LOGS=/state/logs \
@@ -1769,7 +1693,7 @@ sandbox = false''
           deploy-caosd-prod = pkgs.buildGoModule {
             pname = "deploy-caosd-prod";
             version = "0.1.0";
-            src = ./.;
+            src = goHostSource "prod/caosd/deploy";
             modRoot = "prod/caosd/deploy";
             # The module is `caos-deploy`, so go names the binary that; the
             # flake attribute is the role it deploys. mainProgram is what makes
@@ -1805,7 +1729,7 @@ sandbox = false''
           caos-watchdog = pkgs.buildGoModule {
             pname = "caos-watchdog";
             version = "0.1.0";
-            src = ./.;
+            src = goHostSource "prod/watchdog";
             modRoot = "prod/watchdog";
             meta.mainProgram = "caos-watchdog";
             vendorHash = "sha256-hpilWVREkwmhu9LczVyfYMPZuaZRtm1iNJk62n+aRO4=";
@@ -1827,6 +1751,10 @@ sandbox = false''
           # The two stack-bring-up aggregates (see `stackInputs`): one nix
           # build each, and both are handed to the same build-builtins.
           caos-stack-inputs = stackInputs "caos-stack-inputs" workspaceBins;
+          # The prod hosts' aggregate: the same images, release binaries.
+          # caosd-prod selects it with CAOS_STACK_PROFILE=release.
+          caos-stack-inputs-release = stackInputs "caos-stack-inputs-release" releaseWorkspaceBins;
+          runnerd-release = releaseWorkspaceBins;
           caos-test-stack-inputs = stackInputs "caos-test-stack-inputs" testWorkspaceBins;
           # Agent-harness worker binaries (run as curry(runner, bin)).
           inherit worker-deep-deps;
@@ -1840,20 +1768,9 @@ sandbox = false''
           caos-worker-runner-docker = workerRunnerImage;
           # The cargo worker, host-built and streamed like the flake-builder
           # and the runner: std/cargo is no longer a published flake tree, so
-          # its image comes from here (see the cargoDef call above).
+          # its image comes from here (bake.nix's `image`, above).
           caos-worker-cargo-docker = workerCargoImage;
 
-          # The flake-builder contract (design/flake-images.md): handed a tree,
-          # the builder builds `#caosImage`. What this flake defines under that
-          # name is now the BUILD ENVIRONMENT, not the test stack — the stack
-          # is assembled from compiled binaries by caos-tools/build.sh, which
-          # is what lets the tree handed here be the reduced one.
-          #
-          # `#depsImage` is GONE, not renamed. It carried a source-independent
-          # closure across a tree hash that moved on every source edit; the
-          # reduced tree holds that hash still, so there is nothing left to
-          # carry. (design/flake-deps-image.md is retired with it.)
-          caosImage = builderImage;
         };
 
         apps = nixpkgs.lib.optionalAttrs (hermesGateway != null) {
@@ -1893,7 +1810,10 @@ sandbox = false''
             # rust-src is IDE-only (stdlib source for navigation), so it rides
             # here rather than in the build toolchain — where it would land in
             # every worker image for 51 MiB of nothing.
-            pkgs.rust-bin.stable.latest.rust-src
+            # From the PINNED channel: `latest` is whatever rust-overlay last
+            # saw, so rust-analyzer navigated a different stdlib than the one
+            # rust-toolchain.toml compiles against.
+            (if rustChannel == "stable" then pkgs.rust-bin.stable.latest else pkgs.rust-bin.stable.${rustChannel}).rust-src
             # NOTE: `caosd` is deliberately NOT on the dev-shell PATH. It used to
             # be a launcher that ran `nix run .#caosd` against the live tree, so
             # every `caosd up` silently rebuilt the image closure from whatever
@@ -1952,7 +1872,7 @@ sandbox = false''
           ./prod/runner/configuration.nix
           {
             networking.hostName = "runner-prod";
-            caos.runner.runnerd = self.packages.x86_64-linux.runnerd;
+            caos.runner.runnerd = self.packages.x86_64-linux.runnerd-release;
             caos.runner.irohVhost = self.packages.x86_64-linux.iroh-vhost;
           }
         ];

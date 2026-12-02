@@ -6,3 +6,4 @@
 ../../std/llm-stub llm-stub
 ../../std/llm-test-tool llm-test-tool
 ../../std/publish-source publish-source
+../../std/write write-tool

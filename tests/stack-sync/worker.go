@@ -135,7 +135,7 @@ func shell(id, cmd string, paths ...string) map[string]any {
 }
 
 func write(id, path, content string) map[string]any {
-	return use(id, "write", map[string]any{"file-path": path, "content": content})
+	return use(id, "run_tool", map[string]any{"path": "main/tools/write", "arguments": map[string]any{"root": path, "content": content}})
 }
 
 func sync(id string, args map[string]any) map[string]any {
@@ -202,6 +202,10 @@ func main() {
 
 		w.Must(os.MkdirAll("/tmp/ws", 0o755))
 		w.Must(os.WriteFile("/tmp/ws/base.txt", []byte("base\n"), 0o644))
+		w.Must(os.MkdirAll("/tmp/ws/tools/write", 0o755))
+		w.Must(os.WriteFile("/tmp/ws/tools/write/.caos-expr", []byte("curry --base:hash="+caos("hash", "/cas/args/write-tool")+"\n"), 0o644))
+		w.Must(os.MkdirAll("/tmp/ws/tools/ls", 0o755))
+		w.Must(os.WriteFile("/tmp/ws/tools/ls/.caos-expr", []byte("curry --base:hash="+caos("hash", "/cas/args/ls-tool")+"\n"), 0o644))
 		caos("put", "/tmp/ws", "/cas/ws")
 		commit := fmt.Sprintf("tree %s\nauthor caos <test@caos> 1700000000 +0000\ncommitter caos <test@caos> 1700000000 +0000\n\nbase (%s)\n",
 			caos("hash", "/cas/ws"), salt)
@@ -229,7 +233,7 @@ func main() {
 			sync("tu_notrunk", map[string]any{"root": "mystack", "repository": invalid}),
 			sync("tu_nowhere", map[string]any{"root": "nowhere", "repository": invalid, "trunk": "main"}),
 			sync("tu_badarg", map[string]any{"root": "mystack", "repository": invalid, "trunk": "main", "force": "true"}),
-			use("tu_ls", "ls", map[string]any{"path": "mystack"}))
+			use("tu_ls", "run_tool", map[string]any{"path": "main/tools/ls", "arguments": map[string]any{"root": "mystack"}}))
 		respond(4, map[string]any{"type": "text", "text": "synced"})
 
 		w.Step("the turn")

@@ -67,7 +67,9 @@ printf '%s\n' \
 dispatch_turn "write, run bash, edit, grep, and merge"
 # Several tool calls, a merge among them: under a full suite's load the turn has
 # taken longer than wait_turn's 120s default.
-wait_turn 240 || fail "the mixed turn never reached a terminal head"
+# Path tools are worker runs, queued alongside the full suite; this bounds the
+# queue, not a per-operation latency. wait-terminal exits 2 on timeout.
+wait_turn 600 || fail "the mixed turn never reached a terminal head"
 
 source_tree=$(source_tree_commit "$head")
 fetch_code "$source_tree" "fetching the mixed-tool source_tree"

@@ -5,3 +5,4 @@
 ../../std/llm-stub llm-stub
 ../../std/llm-test-tool llm-test-tool
 ../../std/stack-publish stack-publish
+../../std/write write-tool

@@ -52,8 +52,9 @@ wait_turn || fail "the turn never reached a terminal head"
 
 $TOOL tools --repo /tmp/repo --head "$head" > /tmp/tools.jsonl
 jq -s -e '
-  length == 10 and all(.[]; .status == "complete") and
-  all(.[] | select(.id != "tu_r4" and .id != "tu_r5"); .task != null)
+  length == 10 and
+  all(.[] | select(.id == "tu_r4" or .id == "tu_r5"); .status == "failed" and .task == null) and
+  all(.[] | select(.id != "tu_r4" and .id != "tu_r5"); .status == "complete" and .task != null)
 ' /tmp/tools.jsonl >/dev/null || { cat /tmp/tools.jsonl >&2; fail "tool records are wrong"; }
 [ ! -f /tmp/stub/request-3.json ] || fail "remove cost extra model rounds"
 

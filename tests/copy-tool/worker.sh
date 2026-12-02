@@ -40,7 +40,9 @@ start_stub /tmp/stub
 
 new_llm_session tools-copy "$STUB_PORT" "$ws"
 dispatch_turn "exercise copy"
-wait_turn || fail "the turn never reached a terminal head"
+# Path tools are worker runs, queued alongside the full suite; this bounds the
+# queue, not a per-operation latency. wait-terminal exits 2 on timeout.
+wait_turn 600 || fail "the turn never reached a terminal head"
 
 $TOOL tools --repo /tmp/repo --head "$head" > /tmp/tools.jsonl
 jq -s -e '

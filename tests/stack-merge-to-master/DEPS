@@ -6,3 +6,4 @@
 ../../std/llm-test-tool llm-test-tool
 ../../std/stack-merge-to-master stack-merge-to-master
 ../../std/ci-status ci-status
+../../std/write write-tool

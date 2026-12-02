@@ -198,7 +198,7 @@ impl GitStore {
         }
         let output = store.output(&["rev-parse", "--absolute-git-dir"])?;
         if !output.status.success() {
-            return Err((store.output_error("git rev-parse", &output)));
+            return Err(store.output_error("git rev-parse", &output));
         }
         let git_dir = String::from_utf8(output.stdout)
             .map_err(|_| "git rev-parse returned a non-UTF-8 Git directory".to_string())?;
@@ -258,14 +258,14 @@ impl GitStore {
         let found = self.ls_remote(remote, &names)?;
         if found.contains_key(refname) {
             // The ref is there, so the fetch failed for some other reason.
-            return Err((self.output_error("git fetch", &output)));
+            return Err(self.output_error("git fetch", &output));
         }
         let Some(legacy) = legacy.filter(|legacy| found.contains_key(legacy.as_str())) else {
             return Ok(None);
         };
         let output = self.fetch_into_local(remote, &legacy)?;
         if !output.status.success() {
-            return Err((self.output_error("git fetch", &output)));
+            return Err(self.output_error("git fetch", &output));
         }
         let head = self.fetched(&legacy)?;
         self.note_legacy(refname, head)
@@ -300,7 +300,7 @@ impl GitStore {
         arguments.extend_from_slice(names);
         let output = self.output(&arguments)?;
         if !output.status.success() {
-            return Err((self.output_error("git ls-remote", &output)));
+            return Err(self.output_error("git ls-remote", &output));
         }
         let stdout = String::from_utf8(output.stdout)
             .map_err(|_| "git ls-remote returned non-UTF-8 output".to_string())?;
@@ -361,7 +361,7 @@ impl GitStore {
         if output.status.success() {
             Ok(())
         } else {
-            Err((self.output_error("git fetch", &output)))
+            Err(self.output_error("git fetch", &output))
         }
     }
 
@@ -555,7 +555,7 @@ impl GitStore {
             }
             Ok(())
         } else {
-            Err((self.output_error("git push", &output)))
+            Err(self.output_error("git push", &output))
         }
     }
 
@@ -574,7 +574,7 @@ impl GitStore {
             &format!("{base}{suffix}^{{commit}}"),
         ])?;
         if !output.status.success() {
-            return Err((self.output_error("git rev-parse", &output)));
+            return Err(self.output_error("git rev-parse", &output));
         }
         Oid::parse_line(&output.stdout, "resolved revision")
     }
@@ -593,7 +593,7 @@ impl GitStore {
         match output.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
-            _ => Err((self.output_error("git merge-base --is-ancestor", &output))),
+            _ => Err(self.output_error("git merge-base --is-ancestor", &output)),
         }
     }
 
@@ -605,7 +605,7 @@ impl GitStore {
         match output.status.code() {
             Some(0) => Oid::parse_line(&output.stdout, "merge base").map(Some),
             Some(1) => Ok(None),
-            _ => Err((self.output_error("git merge-base", &output))),
+            _ => Err(self.output_error("git merge-base", &output)),
         }
     }
 
@@ -652,7 +652,7 @@ impl GitStore {
         }
         let output = self.output(&arguments)?;
         if !output.status.success() {
-            return Err((self.output_error("reading Git history", &output)));
+            return Err(self.output_error("reading Git history", &output));
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
@@ -660,7 +660,7 @@ impl GitStore {
     pub fn git_version(&self) -> Result<String, Error> {
         let output = self.output(&["version"])?;
         if !output.status.success() {
-            return Err((self.output_error("git version", &output)));
+            return Err(self.output_error("git version", &output));
         }
         let stdout = String::from_utf8(output.stdout)
             .map_err(|_| "git version returned non-UTF-8 output".to_string())?;
@@ -752,7 +752,7 @@ impl GitStore {
                 Ok(Some(Oid::parse(stdout.trim(), "local ref oid")?))
             }
             Some(1) => Ok(None),
-            _ => Err((self.output_error("git rev-parse", &output))),
+            _ => Err(self.output_error("git rev-parse", &output)),
         }
     }
 
@@ -789,7 +789,7 @@ impl GitStore {
         if output.status.success() {
             Ok(())
         } else {
-            Err((self.output_error("git update-ref", &output)))
+            Err(self.output_error("git update-ref", &output))
         }
     }
 
@@ -1081,7 +1081,7 @@ impl CodeOps for GitStore {
         match output.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
-            _ => Err((self.output_error("git merge-base", &output))),
+            _ => Err(self.output_error("git merge-base", &output)),
         }
     }
 
@@ -1202,7 +1202,7 @@ impl GitStore {
             theirs.as_str(),
         ])?;
         if !matches!(output.status.code(), Some(0 | 1)) {
-            return Err((self.output_error("git merge-tree", &output)));
+            return Err(self.output_error("git merge-tree", &output));
         }
         let stdout = String::from_utf8(output.stdout)
             .map_err(|_| "git merge-tree returned non-UTF-8 output".to_string())?;

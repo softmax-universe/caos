@@ -1693,7 +1693,7 @@ fn launch_resolved_tool(
             let site = CallSite::at(&turn.request, &call, &current.message_id);
             site.failed(
                 state,
-                &error_block(id, &(&error).to_string()),
+                &error_block(id, &error.to_string()),
                 source_tree_name.map(|name| (name, commit)),
             )?;
             return resume(cfg, state, turn);
@@ -1809,7 +1809,7 @@ fn launch_root_tool(
     let task = match task {
         Ok(task) => task,
         Err(error) => {
-            site.failed(state, &error_block(id, &(&error).to_string()), None)?;
+            site.failed(state, &error_block(id, &error.to_string()), None)?;
             return resume(cfg, state, turn);
         }
     };
@@ -2600,7 +2600,7 @@ fn spawn_agent_call(
                 Ok(entry) => seed.put_oid(path, entry.mode, entry.oid),
                 Err(error) => {
                     drop(view);
-                    site.fail(state, &(&error).to_string())?;
+                    site.fail(state, &error.to_string())?;
                     return Ok(true);
                 }
             }
@@ -2893,7 +2893,7 @@ fn harvest_agent_call(state: &mut progress::State, site: &CallSite<'_>) -> Resul
                 (Ok(None), Ok(None)) => {
                     return site.fail(state, &format!("no child content at {path:?}"))
                 }
-                (Err(error), _) | (_, Err(error)) => return site.fail(state, &(&error).to_string()),
+                (Err(error), _) | (_, Err(error)) => return site.fail(state, &error.to_string()),
                 _ => {}
             }
         }

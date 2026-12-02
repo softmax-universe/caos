@@ -40,7 +40,7 @@ pub fn request(call: &Value) -> Result<&str, Value> {
         ));
     };
     if let Err(error) = Oid::parse(request, "async subrequest") {
-        return Err(error_block(id, &(&error).to_string()));
+        return Err(error_block(id, &error.to_string()));
     }
     Ok(request)
 }

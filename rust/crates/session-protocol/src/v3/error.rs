@@ -131,6 +131,18 @@ mod tests {
         assert_eq!(String::from(error), format!("missing object {oid}"));
     }
 
+    #[cfg(feature = "git-cli")]
+    #[test]
+    fn repository_open_reports_typed_git_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let error = crate::v3::GitStore::open(directory.path(), None)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, Error::Git { action, status: Some(128), .. } if action == "git rev-parse")
+        );
+    }
+
     #[test]
     fn git_failures_preserve_status_without_parsing_diagnostics() {
         let error = Error::Git {

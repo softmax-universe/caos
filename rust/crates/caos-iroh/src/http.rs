@@ -221,7 +221,10 @@ pub async fn exchange(
 /// So read until the headers are complete, then until the BODY is complete by
 /// whichever rule the headers give: the chunked terminator, `Content-Length`, or
 /// end-of-stream if neither.
-async fn read_response(recv: &mut RecvStream, method: &str) -> Result<Response, String> {
+async fn read_response(
+    recv: &mut (impl tokio::io::AsyncRead + Unpin),
+    method: &str,
+) -> Result<Response, String> {
     let mut raw = Vec::new();
     // Where the next search for the end of the head starts. Each read only
     // searches what it added (plus three bytes of overlap for a terminator
@@ -317,7 +320,10 @@ async fn read_response(recv: &mut RecvStream, method: &str) -> Result<Response, 
 }
 
 /// Append whatever arrives next. False at end of stream.
-async fn read_more(recv: &mut RecvStream, into: &mut Vec<u8>) -> Result<bool, String> {
+async fn read_more(
+    recv: &mut (impl tokio::io::AsyncRead + Unpin),
+    into: &mut Vec<u8>,
+) -> Result<bool, String> {
     let mut buf = vec![0u8; 64 * 1024];
     let read = read_some(recv, &mut buf).await?;
     into.extend_from_slice(&buf[..read]);
@@ -325,7 +331,10 @@ async fn read_more(recv: &mut RecvStream, into: &mut Vec<u8>) -> Result<bool, St
 }
 
 /// One read into `buf`. Zero at end of stream.
-async fn read_some(recv: &mut RecvStream, buf: &mut [u8]) -> Result<usize, String> {
+async fn read_some(
+    recv: &mut (impl tokio::io::AsyncRead + Unpin),
+    buf: &mut [u8],
+) -> Result<usize, String> {
     // The TOKIO `read`, spelled out: the stream carries an inherent one with a
     // different signature, and picking that up by accident would compile into
     // something subtly different.
@@ -624,6 +633,10 @@ fn parse_chunk_size(line: &[u8]) -> Result<usize, String> {
     }
     Ok(size)
 }
+
+#[cfg(test)]
+#[path = "http_benchmark.rs"]
+mod benchmark;
 
 #[cfg(test)]
 mod tests {

@@ -58,6 +58,7 @@
 //! [`mod git`]; this file is the entry point, the shared [`Config`]/[`HttpError`],
 //! and the request router.
 
+mod admission;
 mod approved;
 mod compute;
 mod eval_cache;
@@ -321,7 +322,8 @@ fn main() {
         repo,
     });
 
-    let server = match Server::http(addr.as_str()) {
+    let limits = *admission::limits();
+    let server = match bind(&addr, &limits) {
         Ok(server) => server,
         Err(err) => {
             eprintln!("fatal: cannot bind {addr}: {err}");
@@ -330,8 +332,15 @@ fn main() {
     };
     eprintln!(
         "caos-server listening on http://{addr} (storage + compute), \
-         git repo {}, registry push {} / pull {}, redis {}",
-        config.git_dir, config.registry_push_url, config.registry_pull_host, config.redis_addr,
+         git repo {}, registry push {} / pull {}, redis {}; at most {} requests at once, \
+         bodies up to {} bytes (uploads {})",
+        config.git_dir,
+        config.registry_push_url,
+        config.registry_pull_host,
+        config.redis_addr,
+        limits.max_connections,
+        limits.max_body_bytes,
+        limits.max_upload_bytes,
     );
 
     spawn_request_ref_pruner(config.git_dir.clone());
@@ -342,18 +351,110 @@ fn main() {
     // in flight at once. Threads are cheap here: each mostly blocks (compute
     // fans out its own threads for parallel promise maps — see
     // compute::resolve_promise).
+    //
+    // BOUNDED, though (`mod admission`): past `CAOS_MAX_CONNECTIONS` a request
+    // is answered `503` without a thread, and a thread that cannot be spawned
+    // is a `503` for that request, never a panic of this loop — which is the
+    // only thing accepting connections.
+    let admission = admission::Admission::new(limits.max_connections);
+    let refuse = spawn_refusers();
     for request in server.incoming_requests() {
+        let Some(permit) = admission.try_admit() else {
+            refuse(
+                request,
+                "server busy: too many requests in flight; retry shortly",
+            );
+            continue;
+        };
         let config = Arc::clone(&config);
-        std::thread::Builder::new()
+        // Held outside the closure too, so a failed spawn can still answer it.
+        let slot = Arc::new(std::sync::Mutex::new(Some(request)));
+        let inner = Arc::clone(&slot);
+        let spawned = std::thread::Builder::new()
             .stack_size(compute::EVAL_STACK_BYTES)
             .spawn(move || {
+                let _permit = permit;
+                let Some(request) = inner.lock().ok().and_then(|mut slot| slot.take()) else {
+                    return;
+                };
                 if let Err(err) = handle(config, request) {
                     // Only reachable if writing the response itself fails.
                     eprintln!("failed to send response: {err}");
                 }
-            })
-            .expect("spawning a request thread");
+            });
+        if let Err(error) = spawned {
+            eprintln!(
+                "cannot spawn a request thread ({} in flight): {error}",
+                admission.active()
+            );
+            if let Some(request) = slot.lock().ok().and_then(|mut slot| slot.take()) {
+                refuse(
+                    request,
+                    "server cannot start a thread for this request; retry shortly",
+                );
+            }
+        }
     }
+}
+
+/// Listen on `addr` with the connection timeouts of [`admission::configure_listener`].
+fn bind(
+    addr: &str,
+    limits: &admission::Limits,
+) -> Result<Server, Box<dyn std::error::Error + Send + Sync + 'static>> {
+    let listener = std::net::TcpListener::bind(addr)?;
+    if let Err(error) = admission::configure_listener(&listener, limits.tcp_idle_timeout_secs) {
+        eprintln!("warning: cannot set connection timeouts on {addr}: {error}");
+    }
+    Server::from_listener(listener, None)
+}
+
+/// How a refused request is answered: `503` with `Retry-After`, on one of a few
+/// small threads kept for it rather than on the accept loop.
+///
+/// Not inline, because answering is not the end of it: tiny_http then DRAINS
+/// whatever body the client is still sending (to keep the connection usable),
+/// and a large upload refused on the accept loop would stall every connection
+/// behind it. When those threads are themselves backed up, the accept loop
+/// answers inline after all — slower, but still an answer.
+fn spawn_refusers() -> impl Fn(Request, &'static str) {
+    const REFUSERS: usize = 4;
+    let (send, receive) = std::sync::mpsc::sync_channel::<(Request, &'static str)>(256);
+    let receive = Arc::new(std::sync::Mutex::new(receive));
+    for n in 0..REFUSERS {
+        let receive = Arc::clone(&receive);
+        let spawned = std::thread::Builder::new()
+            .name(format!("refuse-{n}"))
+            .stack_size(256 * 1024)
+            .spawn(move || loop {
+                let next = receive.lock().map(|r| r.recv());
+                match next {
+                    Ok(Ok((request, why))) => answer_busy(request, why),
+                    _ => return,
+                }
+            });
+        if let Err(error) = spawned {
+            eprintln!("warning: cannot spawn a request-refusing thread: {error}");
+        }
+    }
+    move |request, why| {
+        if let Err(
+            std::sync::mpsc::TrySendError::Full((request, why))
+            | std::sync::mpsc::TrySendError::Disconnected((request, why)),
+        ) = send.try_send((request, why))
+        {
+            answer_busy(request, why);
+        }
+    }
+}
+
+fn answer_busy(request: Request, why: &str) {
+    let response = Response::from_string(format!("{why}\n"))
+        .with_status_code(StatusCode(503))
+        .with_header(
+            tiny_http::Header::from_bytes(&b"Retry-After"[..], &b"1"[..]).expect("a static header"),
+        );
+    let _ = request.respond(response);
 }
 
 /// How long a required Git command waits out another process's lock, and how
@@ -736,6 +837,16 @@ fn handle(config: Arc<Config>, mut request: Request) -> std::io::Result<()> {
     // Git smart-HTTP (the `caos` remote) is served by a separate CGI delegate that
     // sets its own status/headers, so it bypasses the `route` -> `from_data` path.
     let path = request.url().split('?').next().unwrap_or("").to_string();
+    // A body declared bigger than this server takes is refused before any of
+    // it is read; one that does not declare its size is bounded as it is read
+    // (`read_body`). See `mod admission`.
+    let cap = admission::limits().body_cap(admission::body_class(request.method(), &path));
+    if let Err(err) = admission::check_declared_length(request.body_length(), cap) {
+        return request.respond(
+            Response::from_string(format!("{}\n", err.message))
+                .with_status_code(StatusCode(err.status)),
+        );
+    }
     if git::is_git_path(&path) {
         return git::serve(&config, request);
     }
@@ -827,13 +938,15 @@ fn serve_mcp(config: &Arc<Config>, mut request: Request) -> std::io::Result<()> 
             .and_then(|count| count.trim().parse().ok())
             .unwrap_or(mcp::DEFAULT_MAX_RESULT_CHARS),
     };
-    let mut body = String::new();
-    if let Err(error) = request.as_reader().read_to_string(&mut body) {
-        return request.respond(
-            Response::from_string(format!("reading request: {error}\n"))
-                .with_status_code(StatusCode(400)),
-        );
-    }
+    let body = match read_body_string(&mut request) {
+        Ok(body) => body,
+        Err(error) => {
+            return request.respond(
+                Response::from_string(format!("reading request: {}\n", error.message))
+                    .with_status_code(StatusCode(error.status)),
+            )
+        }
+    };
     match mcp::handle(config, &caller, &body) {
         Some(message) => request.respond(
             Response::from_string(message.to_string()).with_header(
@@ -867,9 +980,22 @@ fn secret_context(config: &Config, request: &Request) -> Result<secrets::Context
 /// An expression's parameters: the query string, plus a form-style body when
 /// the request has one.
 fn expression_params(request: &mut Request, query: &str) -> Result<String, HttpError> {
-    let mut body = String::new();
-    request.as_reader().read_to_string(&mut body)?;
+    let body = read_body_string(request)?;
     Ok(join_params(query, &body))
+}
+
+/// A request's whole body, refused with `413` past its class's cap
+/// ([`admission::body_class`]).
+fn read_body(request: &mut Request) -> Result<Vec<u8>, HttpError> {
+    let path = request.url().split('?').next().unwrap_or("").to_string();
+    let cap = admission::limits().body_cap(admission::body_class(request.method(), &path));
+    admission::read_capped(request.as_reader(), cap)
+}
+
+/// [`read_body`] as UTF-8 text.
+fn read_body_string(request: &mut Request) -> Result<String, HttpError> {
+    String::from_utf8(read_body(request)?)
+        .map_err(|_| HttpError::new(400, "request body is not UTF-8"))
 }
 
 /// `query` and `body` as one parameter string. A body is
@@ -956,8 +1082,7 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
         Method::Post if path == "/start" => {
             let secrets = secret_context(config, request)?;
             let token = git_token(request)?;
-            let mut body = Vec::new();
-            request.as_reader().read_to_end(&mut body)?;
+            let body = read_body(request)?;
             compute::start_bundle(config, &body, &secrets, token.as_deref())
         }
         Method::Get if path.starts_with("/wait/") => {
@@ -979,8 +1104,7 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
         Method::Post if path == "/submit" => {
             let secrets = secret_context(config, request)?;
             let token = git_token(request)?;
-            let mut body = Vec::new();
-            request.as_reader().read_to_end(&mut body)?;
+            let body = read_body(request)?;
             compute::submit(config, &body, &secrets, token.as_deref())
         }
         // Named mutable refs under refs/heads/ (`caos ref-get` / `ref-set`):
@@ -996,31 +1120,26 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
             _ => Err(HttpError::new(404, "not found")),
         },
         Method::Post if path == "/object/" || path == "/object" => {
-            let mut body = Vec::new();
-            request.as_reader().read_to_end(&mut body)?;
+            let body = read_body(request)?;
             storage::post_object(config, &body)
         }
         Method::Post if path == "/ref" => {
-            let mut body = String::new();
-            request.as_reader().read_to_string(&mut body)?;
+            let body = read_body_string(request)?;
             refs::set_endpoint(config, &body)
         }
         Method::Post if path == "/git/import" => import::endpoint(config, request),
         Method::Post if path == "/git/push" => push::endpoint(config, request),
         Method::Post if path == "/secrets/push" => secret_store::push_endpoint(config, request),
         Method::Post if path == "/secrets/commits" => {
-            let mut body = Vec::new();
-            request.as_reader().read_to_end(&mut body)?;
+            let body = read_body(request)?;
             grant_history::commits_endpoint(config, &body)
         }
         Method::Post if path == "/sub-run" => {
-            let mut body = String::new();
-            request.as_reader().read_to_string(&mut body)?;
+            let body = read_body_string(request)?;
             runner::sub_run(&body)
         }
         Method::Post if path == "/trace/child" => {
-            let mut body = String::new();
-            request.as_reader().read_to_string(&mut body)?;
+            let body = read_body_string(request)?;
             runner::trace_child(config, &body)
         }
         Method::Post
@@ -1031,8 +1150,7 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
                 .iter()
                 .find(|h| h.field.to_string().eq_ignore_ascii_case("authorization"))
                 .map(|h| h.value.to_string());
-            let mut body = String::new();
-            request.as_reader().read_to_string(&mut body)?;
+            let body = read_body_string(request)?;
             if path == "/runner/poll" {
                 runner::poll(authorization.as_deref(), &body)
             } else if path == "/runner/lease" {

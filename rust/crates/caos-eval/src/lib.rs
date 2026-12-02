@@ -216,6 +216,93 @@ pub trait EvalHost {
 /// the tree it walks (the server gives its own evaluating threads the same).
 const ARG_EVAL_STACK_BYTES: usize = 64 * 1024 * 1024;
 
+/// How many `.caos-expr` evaluations may be nested inside one another before
+/// the walk gives up, unless `CAOS_EVAL_MAX_DEPTH` says otherwise.
+///
+/// Evaluation RECURSES: an expression's `:@=`/`:@@=` args and base are
+/// themselves evaluated, each on the thread that asked. Nothing else bounded
+/// that, so an expression nested deeply enough (or a chain of `:@@=` locators
+/// that never bottoms out) ran the thread off its stack, and a stack overflow is
+/// not an error but an ABORT of the whole process — on the server, every
+/// request in flight. Real nesting is tens of levels (a tool's DEEP-DEPS chain);
+/// this is far above that and far below what [`ARG_EVAL_STACK_BYTES`] holds.
+pub const DEFAULT_MAX_EVAL_DEPTH: usize = 200;
+
+/// The depth cap in force: `CAOS_EVAL_MAX_DEPTH`, read once, or
+/// [`DEFAULT_MAX_EVAL_DEPTH`].
+fn max_eval_depth() -> usize {
+    static DEPTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *DEPTH.get_or_init(|| {
+        std::env::var("CAOS_EVAL_MAX_DEPTH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_EVAL_DEPTH)
+    })
+}
+
+thread_local! {
+    /// The trees whose `.caos-expr` is being evaluated on THIS thread, outermost
+    /// first: the current path through nested evaluations. A tree already on it
+    /// is a cycle — evaluating it needs its own value — and is refused by name
+    /// rather than recursed into until the stack runs out. A thread that
+    /// evaluates on another's behalf (a concurrent arg, see `eval_expr_args`)
+    /// starts from a copy of its parent's path, so a cycle that crosses
+    /// threads is still seen.
+    static IN_PROGRESS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One tree's evaluation, on [`IN_PROGRESS`] while it is alive.
+struct Evaluating;
+
+impl Drop for Evaluating {
+    fn drop(&mut self) {
+        IN_PROGRESS.with(|path| {
+            path.borrow_mut().pop();
+        });
+    }
+}
+
+/// Enter the evaluation of `tree`'s expression, refusing a cycle or a nesting
+/// deeper than `max_depth`.
+fn enter_evaluation(tree: &str, max_depth: usize) -> Result<Evaluating, String> {
+    IN_PROGRESS.with(|path| {
+        let mut path = path.borrow_mut();
+        if let Some(start) = path.iter().position(|t| t == tree) {
+            let cycle: Vec<&str> = path[start..]
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once(tree))
+                .collect();
+            return Err(format!(
+                "eval-path: evaluation cycle: the .caos-expr of tree {tree} needs its own \
+                 value; trees being evaluated: {}",
+                cycle.join(" -> ")
+            ));
+        }
+        if path.len() >= max_depth {
+            return Err(format!(
+                "eval-path: expressions nested more than {max_depth} deep \
+                 (CAOS_EVAL_MAX_DEPTH) evaluating tree {tree}; outermost {}",
+                path.first().map(String::as_str).unwrap_or("?")
+            ));
+        }
+        path.push(tree.to_string());
+        Ok(Evaluating)
+    })
+}
+
+/// This thread's evaluation path, for a thread it spawns to evaluate on its
+/// behalf ([`adopt_evaluation_path`]).
+fn evaluation_path() -> Vec<String> {
+    IN_PROGRESS.with(|path| path.borrow().clone())
+}
+
+fn adopt_evaluation_path(inherited: Vec<String>) {
+    IN_PROGRESS.with(|path| *path.borrow_mut() = inherited);
+}
+
 /// Which question a memoized answer answers. The two are *different* questions
 /// and both pay, which is why the walk asks at both granularities:
 ///
@@ -353,6 +440,7 @@ fn eval_node(host: &dyn EvalHost, tree: &str) -> Result<Option<(String, String)>
     if let Some(hit) = host.memo_get(MemoKind::Node, tree) {
         return Ok(Some(hit));
     }
+    let _evaluating = enter_evaluation(tree, max_eval_depth())?;
     let input = strip_caos_expr(host, tree)?;
     let result = eval_expr(host, &input, &expr.to_string())?;
     host.memo_put(MemoKind::Node, tree, &result);
@@ -775,13 +863,18 @@ fn eval_expr_args(
             })
             .collect();
         if pending.len() > 1 {
+            let inherited = evaluation_path();
             std::thread::scope(|scope| {
                 let handles: Vec<_> = pending
                     .iter()
                     .map(|&(i, value)| {
+                        let inherited = inherited.clone();
                         let handle = std::thread::Builder::new()
                             .stack_size(ARG_EVAL_STACK_BYTES)
-                            .spawn_scoped(scope, move || eval_expr_path(shared, input_tree, value))
+                            .spawn_scoped(scope, move || {
+                                adopt_evaluation_path(inherited);
+                                eval_expr_path(shared, input_tree, value)
+                            })
                             .map_err(|e| format!("eval-path: spawning an arg's evaluation: {e}"));
                         (i, handle)
                     })
@@ -1208,6 +1301,7 @@ mod evaluated_tests {
     struct Memory {
         objects: RefCell<HashMap<String, (String, Vec<u8>)>>,
         seen: RefCell<Vec<String>>,
+        remotes: RefCell<HashMap<String, String>>,
     }
 
     impl Memory {
@@ -1265,6 +1359,24 @@ mod evaluated_tests {
         fn dispatch(&self, _: &str, _: Vec<Entry>) -> Result<(String, String), String> {
             Err("no runs here".into())
         }
+        /// `:@@=<name>`: the tree registered under `name`, evaluated — the
+        /// shape of the server's locator, which descends by evaluation.
+        fn eval_remote(
+            &self,
+            value: &str,
+        ) -> Result<(gix::objs::tree::EntryMode, gix::ObjectId), String> {
+            let tree = self
+                .remotes
+                .borrow()
+                .get(value)
+                .cloned()
+                .ok_or(format!("no remote {value}"))?;
+            let (kind, oid) = eval_path(self, &tree, "")?;
+            Ok((
+                super::mode_of_kind(&kind),
+                gix::ObjectId::from_hex(oid.as_bytes()).unwrap(),
+            ))
+        }
         fn evaluated(
             &self,
             node: &str,
@@ -1292,5 +1404,72 @@ mod evaluated_tests {
         eval_path(&host, &tool.to_string(), "").unwrap();
         let seen = host.seen.borrow();
         assert_eq!(seen.as_slice(), &[tool.to_string(), tool.to_string()]);
+    }
+
+    /// A tree whose `.caos-expr` names, through a locator, ITSELF: evaluating
+    /// it needs its own value. It used to recurse until the stack overflowed,
+    /// which aborts the process; now it is an error naming the cycle.
+    #[test]
+    fn a_cyclic_expression_is_an_error_naming_the_cycle() {
+        let host = Memory::default();
+        let a_expr = host.put(gix::objs::Kind::Blob, b"curry --base:@@=b\n".to_vec());
+        let b_expr = host.put(gix::objs::Kind::Blob, b"curry --base:@@=a\n".to_vec());
+        let a = host.tree(vec![(".caos-expr", false, a_expr)]);
+        let b = host.tree(vec![(".caos-expr", false, b_expr)]);
+        host.remotes.borrow_mut().insert("a".into(), a.to_string());
+        host.remotes.borrow_mut().insert("b".into(), b.to_string());
+
+        let error = eval_path(&host, &a.to_string(), "").unwrap_err();
+        assert!(error.contains("evaluation cycle"), "{error}");
+        assert!(
+            error.contains(&format!("{a} -> {b} -> {a}")),
+            "the cycle is named: {error}"
+        );
+        // The failed walk leaves nothing behind on this thread's path.
+        assert!(super::evaluation_path().is_empty());
+    }
+
+    /// A chain of nested expressions deeper than the cap fails with an error
+    /// that names the cap, instead of running the thread off its stack.
+    #[test]
+    fn nesting_deeper_than_the_cap_is_an_error() {
+        let host = Memory::default();
+        let depth = super::DEFAULT_MAX_EVAL_DEPTH + 5;
+        let leaf_expr = host.put(
+            gix::objs::Kind::Blob,
+            b"curry --base:docker=img@sha256:00\n".to_vec(),
+        );
+        let mut next = host.tree(vec![(".caos-expr", false, leaf_expr)]);
+        host.remotes
+            .borrow_mut()
+            .insert("t0".into(), next.to_string());
+        for i in 1..depth {
+            let expr = host.put(
+                gix::objs::Kind::Blob,
+                format!("curry --base:@@=t{}\n", i - 1).into_bytes(),
+            );
+            next = host.tree(vec![(".caos-expr", false, expr)]);
+            host.remotes
+                .borrow_mut()
+                .insert(format!("t{i}"), next.to_string());
+        }
+        let top = next.to_string();
+        // On a stack the size an evaluating thread gets, so the only failure
+        // this can see is the cap's.
+        let outcome = std::thread::Builder::new()
+            .stack_size(super::ARG_EVAL_STACK_BYTES)
+            .spawn(move || {
+                let deep = eval_path(&host, &top, "");
+                // Within the cap, the same chain evaluates.
+                let shallow = eval_path(&host, &host.remotes.borrow()["t10"].clone(), "");
+                (deep, shallow)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        let error = outcome.0.unwrap_err();
+        assert!(error.contains("nested more than"), "{error}");
+        assert!(error.contains("CAOS_EVAL_MAX_DEPTH"), "{error}");
+        outcome.1.expect("a chain within the cap evaluates");
     }
 }

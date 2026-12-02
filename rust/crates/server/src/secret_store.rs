@@ -75,8 +75,10 @@ pub(crate) fn push_endpoint(
     let signature = unhex::<64>(&signature)
         .map(|bytes| Signature::from_bytes(&bytes))
         .ok_or_else(|| HttpError::new(400, "signature is not 128 hex characters"))?;
-    let mut body = Vec::new();
-    std::io::Read::read_to_end(request.as_reader(), &mut body)?;
+    let body = crate::admission::read_capped(
+        request.as_reader(),
+        crate::admission::limits().max_body_bytes,
+    )?;
     let secrets = parse_body(&body).map_err(|e| HttpError::new(400, e))?;
 
     let dir = &config.secrets_git;

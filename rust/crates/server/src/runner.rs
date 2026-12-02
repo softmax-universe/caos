@@ -2362,4 +2362,61 @@ mod tests {
             .filter(|job| matches!(job.phase, Phase::Inflight))
             .count()
     }
+
+    /// Bench/evidence for PR #518: a runner claims an ordinary job and dies
+    /// without posting. Measures how long the caller's `dispatch` waits. On
+    /// main it never returns (this reports "still waiting" at the bound);
+    /// with holders it fails once the lease (`CAOS_LEASE_SECS`, 15s) lapses.
+    /// Run: `cargo test --release -p server dead_runner_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn dead_runner_bench() {
+        let unique = format!("{:040x}", std::process::id() as u128 * 7919 + 12345);
+        let entries = args(&[("base", "bench-image-dead-runner")]);
+        let started = Instant::now();
+        let (done_tx, done_rx) = mpsc::channel();
+        {
+            let unique = unique.clone();
+            std::thread::spawn(move || {
+                let r = dispatch(
+                    &unique,
+                    entries,
+                    "img",
+                    false,
+                    Vec::new(),
+                    |_| Ok(()),
+                    |_| {},
+                );
+                let _ = done_tx.send(r.map(|_| ()).map_err(|e| e.message));
+            });
+        }
+        // A runnerd slot claims it under a holder, then its process is killed:
+        // no renewal, no release, no result.
+        let body = serde_json::json!({
+            "required": {"base": "bench-image-dead-runner"},
+            "lineage": [], "ttl_ms": 5000, "holder": "feedfacefeedfacefeedfacefeedface",
+        });
+        let claimed = poll(None, &body.to_string()).expect("poll");
+        assert!(
+            String::from_utf8_lossy(&claimed).contains(&unique),
+            "the poll claimed the job"
+        );
+        let bound = Duration::from_secs(
+            std::env::var("BENCH_BOUND_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60),
+        );
+        match done_rx.recv_timeout(bound) {
+            Ok(Err(message)) => println!(
+                "BENCH dead_runner: caller failed after {:.1}s: {message}",
+                started.elapsed().as_secs_f64()
+            ),
+            Ok(Ok(())) => panic!("a dead runner's job succeeded"),
+            Err(_) => println!(
+                "BENCH dead_runner: caller STILL WAITING after {:.1}s (wedged)",
+                started.elapsed().as_secs_f64()
+            ),
+        }
+    }
 }

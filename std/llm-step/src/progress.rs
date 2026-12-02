@@ -807,6 +807,56 @@ mod tests {
     }
 
     #[test]
+    fn model_reply_racing_a_notification_is_discarded_then_committed_once() {
+        let mut objects = MemoryStore::new();
+        let root = root(&mut objects).unwrap();
+        let store = RacingStore {
+            objects,
+            head: root.clone(),
+            race_once: true,
+            lost_ack: false,
+            pushes: 0,
+        };
+        let mut state = State::from_store(
+            store,
+            "refs/caos/v4/sessions/session/head".to_string(),
+            root.clone(),
+        )
+        .unwrap();
+        let reply = |id| {
+            let mut reply = entry(id, "parent done");
+            reply.role = session_protocol::v3::Role::Assistant;
+            Transition::MessageAppend {
+                entry: reply,
+                payloads: Vec::new(),
+            }
+        };
+        // This is llm_round's single-attempt append, NOT append's automatic
+        // rebase: a model must see the notification before answering again.
+        assert!(matches!(
+            state
+                .try_append_at(&root, reply("11111111111111111111111111111111"))
+                .unwrap(),
+            TryAppend::HeadChanged(_)
+        ));
+        assert_eq!(state.session().unwrap().transcript_len().unwrap(), 1);
+        let refreshed = state.head().clone();
+        assert!(matches!(
+            state
+                .try_append_at(&refreshed, reply("33333333333333333333333333333333"))
+                .unwrap(),
+            TryAppend::Appended(_)
+        ));
+        let view = state.session().unwrap();
+        assert_eq!(view.transcript_len().unwrap(), 2);
+        let accepted = view.transcript_entry(1).unwrap().unwrap().1;
+        assert_eq!(accepted.role, session_protocol::v3::Role::Assistant);
+        assert_eq!(accepted.message_id, "33333333333333333333333333333333");
+        assert_eq!(accepted.blocks, entry("unused", "parent done").blocks);
+        assert_eq!(state.store().pushes, 2);
+    }
+
+    #[test]
     fn append_pair_mints_two_commits_with_one_push() {
         for lost_ack in [false, true] {
             let mut objects = MemoryStore::new();

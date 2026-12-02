@@ -217,7 +217,13 @@ dump_session() {
   echo "--- diagnostics: parent and child state ---" >&2; parent_tip=$(remote_tip "$parent_ref") || parent_tip=""
   $TOOL fetch --repo /tmp/repo --ref "$parent_ref" >&2 || true;
   $TOOL tools --repo /tmp/repo --head "$parent_tip" > /tmp/parent-tools.jsonl 2>&2 || true; cat /tmp/parent-tools.jsonl >&2 || true
-  echo "--- parent tool observations ---" >&2; jq -r '.result.observation // .result.error // empty' /tmp/parent-tools.jsonl 2>/dev/null | while read -r payload; do echo "[$payload]" >&2; $TOOL read --repo /tmp/repo --head "$parent_tip" --path "$payload" >&2 || true; echo >&2; done || true
+  # Observations live in execution events, not necessarily in the snapshot tree.
+  echo "--- parent tool observations ---" >&2
+  jq -r 'select(.result.observation != null or .result.error != null) | .id' /tmp/parent-tools.jsonl 2>/dev/null | while read -r id; do
+    echo "[tool $id]" >&2
+    $TOOL tool-observation --repo /tmp/repo --head "$parent_tip" --id "$id" >&2 || true
+    echo >&2
+  done || true
   echo "--- parent transcript ---" >&2; $TOOL transcript --repo /tmp/repo --head "$parent_tip" >&2 || true
   echo "--- parent run trace ---" >&2; curl -s "$CAOS_SERVER_URL/status/$parent_request?all=1" 2>/dev/null | head -c 6000 >&2 || true; echo >&2
   $TOOL children --repo /tmp/repo --head "$parent_tip" > /tmp/children.jsonl 2>&2 || true; cat /tmp/children.jsonl >&2 || true; child_id=$(jq -r '.id' /tmp/children.jsonl 2>/dev/null | head -1) || true

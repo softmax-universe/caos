@@ -30,56 +30,17 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 
+	"caos/stack"
 	"caos/w"
 )
 
-type refusal struct{ msg string }
-
-func refuse(format string, a ...any) { panic(refusal{fmt.Sprintf(format, a...)}) }
-
-// arg is an optional argument, trimmed; "" when the caller left it out.
-func arg(name string) string {
-	path := "/cas/args/" + name
-	if !w.Exists(path) {
-		return ""
-	}
-	return strings.TrimSpace(w.Read(path))
-}
-
-func flag(name string, fallback bool) bool {
-	switch strings.ToLower(arg(name)) {
-	case "":
-		return fallback
-	case "false", "0", "no":
-		return false
-	case "true", "1", "yes":
-		return true
-	}
-	refuse("%s is true or false, not %q", name, arg(name))
-	return false
-}
-
-// answer is the result under the root contract: `{stdout, failed?}`. A
-// reader: publishing changes nothing in the session.
-func answer(text string, failed bool) {
-	const dir = "/tmp/stack-publish-out"
-	w.Must(os.MkdirAll(dir, 0o755))
-	w.Must(os.WriteFile(filepath.Join(dir, "stdout"), []byte(text), 0o644))
-	if failed {
-		w.Must(os.WriteFile(filepath.Join(dir, "failed"), []byte("stack-publish failed\n"), 0o644))
-	}
-	w.Put(dir, "/cas/out")
-}
-
 var (
-	layerName = regexp.MustCompile(`^([0-9]{2})-(.+)$`)
-	hash      = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
-	githubURL = regexp.MustCompile(`(?i)^https://github\.com(:443)?/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(\.git)?/?$`)
+	hash = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+
 	remoteURL = regexp.MustCompile(`^https://[^/@\s]+/\S+$`)
 )
 
@@ -136,7 +97,7 @@ func next(stage string, ops []map[string]any, s *State) {
 	w.Put("/tmp/state.json", "/cas/state")
 	w.Must(os.WriteFile("/tmp/batch.json", w.Check(json.Marshal(ops)), 0o644))
 	w.Put("/tmp/batch.json", "/cas/batch")
-	id := arg("request-id")
+	id := w.Arg("request-id")
 	request := w.Caos("prepare-request", "--base:@=/cas/args/github", "--batch:@=/cas/batch",
 		"--request-id="+id+"-"+stage)
 	then := w.Caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
@@ -150,95 +111,7 @@ func load() *State {
 	return &s
 }
 
-// results is std/github's answer, one result per operation of the batch.
-func results(n int) []map[string]any {
-	var rs []map[string]any
-	text := w.Read("/cas/args/result")
-	if json.Unmarshal([]byte(text), &rs) != nil || len(rs) != n {
-		refuse("GitHub's answer was not %d results: %s", n, text)
-	}
-	return rs
-}
-
-func str(v any) string {
-	s, _ := v.(string)
-	return s
-}
-
-func num(v any) int64 {
-	f, _ := v.(float64)
-	return int64(f)
-}
-
-// why says why an operation is not ok: its error, or GitHub's answer.
-func why(r map[string]any) string {
-	if e := str(r["error"]); e != "" {
-		return e
-	}
-	if r["skipped"] == true {
-		return "not attempted: an operation before it failed"
-	}
-	message := ""
-	if body, ok := r["body"].(map[string]any); ok {
-		message = str(body["message"])
-		if errs, ok := body["errors"].([]any); ok {
-			for _, e := range errs {
-				if m, ok := e.(map[string]any); ok && str(m["message"]) != "" {
-					message += ": " + str(m["message"])
-				}
-			}
-		}
-	} else {
-		message = str(r["body"])
-	}
-	return strings.TrimSpace(fmt.Sprintf("%s %s: HTTP %v %s", str(r["method"]), str(r["path"]), r["status"], message))
-}
-
-func short(commit string) string { return commit[:12] }
-
 func kind(path string) string { return w.Caos("kind", path) }
-
-// description is a layer's PR text from its NN-<name>.pr.md: the first
-// non-empty line is the title (a leading `#` marker is dropped), the rest the
-// body.
-func description(name, text string) (string, string) {
-	lines := strings.Split(text, "\n")
-	for i, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		title := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "#"))
-		if title == "" {
-			refuse("%s.pr.md: the first line is a bare heading marker; the PR title goes there", name)
-		}
-		return title, strings.TrimSpace(strings.Join(lines[i+1:], "\n"))
-	}
-	refuse("%s.pr.md is empty; its first line is the PR title", name)
-	return "", ""
-}
-
-func checkBranch(what, branch string) {
-	if strings.HasPrefix(branch, "refs/") || exec.Command("git", "check-ref-format", "--branch", branch).Run() != nil {
-		refuse("%s %q is not a valid branch name", what, branch)
-	}
-}
-
-// trunk is the branch 00-base was imported from: the requested branch, or the
-// remote's default branch when none was requested. A commit or a tag names
-// none.
-func inferTrunk(requested, defaultBranch string) string {
-	switch {
-	case requested == "":
-		return defaultBranch
-	case hash.MatchString(requested):
-		return ""
-	case strings.HasPrefix(requested, "refs/heads/"):
-		return strings.TrimPrefix(requested, "refs/heads/")
-	case strings.HasPrefix(requested, "refs/"):
-		return ""
-	}
-	return requested
-}
 
 // containsBelow refuses a layer whose commit does not contain the one below
 // it (00-base for the first), reading the commit graph only, as std/merge.
@@ -270,7 +143,7 @@ func containsBelow(base string, s *State) {
 		cmd := exec.Command("git", "-C", repo, "merge-base", "--is-ancestor", tip, l.Commit)
 		err := cmd.Run()
 		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 {
-			refuse("%s does not contain %s (%s is not an ancestor of %s). Merge it first: run_tool(path=\"caos-std/merge\", arguments={\"root\": \"<stack>/%s\", \"theirs\": \"<stack>/%s\"})",
+			w.Refuse("%s does not contain %s (%s is not an ancestor of %s). Merge it first: run_tool(path=\"caos-std/merge\", arguments={\"root\": \"<stack>/%s\", \"theirs\": \"<stack>/%s\"})",
 				l.Name, below, tip, l.Commit, l.Name, below)
 		}
 		w.True(err == nil, "git merge-base: %v", err)
@@ -281,12 +154,12 @@ func containsBelow(base string, s *State) {
 // plan reads the stack at root and decides everything before the remote is
 // read: the layers to publish, their branches, bases and text.
 func plan() (*State, string) {
-	const root = "/cas/args/root"
+	const root = w.Root
 	if !w.Exists(root) {
-		refuse("nothing is at the root path: root is the stack directory, such as sources/repo")
+		w.Refuse("nothing is at the root path: root is the stack directory, such as sources/repo")
 	}
 	if k := kind(root); k != "tree" {
-		refuse("the root is a %s: stack-publish takes a stack directory, such as sources/repo", k)
+		w.Refuse("the root is a %s: stack-publish takes a stack directory, such as sources/repo", k)
 	}
 	w.Get(root)
 	type entry struct{ name, short, commit, title, body string }
@@ -294,41 +167,39 @@ func plan() (*State, string) {
 	var layers []*entry
 	descriptions := map[string]string{}
 	var described []string
-	for _, e := range w.Check(os.ReadDir(root)) {
-		name := e.Name()
-		path := filepath.Join(root, name)
-		if stem, ok := strings.CutSuffix(name, ".pr.md"); ok {
+	for _, e := range stack.Layout(root) {
+		name, path := e.Name, e.Path
+		if stem := e.Description; e.IsDescription {
 			if kind(path) != "blob" {
-				refuse("%s is not a file", name)
+				w.Refuse("%s is not a file", name)
 			}
 			descriptions[stem] = w.Read(path)
 			described = append(described, stem)
 			continue
 		}
-		m := layerName.FindStringSubmatch(name)
-		if m == nil {
+		if e.Number == "" {
 			continue
 		}
-		if m[1] == "00" {
+		if e.Number == "00" {
 			if name == "00-base" && kind(path) == "commit" {
 				base = w.Caos("hash", path)
 			}
 			continue
 		}
 		if kind(path) != "commit" {
-			refuse("%[1]s is named like a layer but is not a gitlink. A layer is a source tree; its description is %[1]s.pr.md beside it.", name)
+			w.Refuse("%[1]s is named like a layer but is not a gitlink. A layer is a source tree; its description is %[1]s.pr.md beside it.", name)
 		}
-		layers = append(layers, &entry{name: name, short: m[2], commit: w.Caos("hash", path)})
+		layers = append(layers, &entry{name: name, short: e.Branch, commit: w.Caos("hash", path)})
 	}
 	if base == "" {
-		refuse("the stack has no 00-base gitlink: import the upstream tip there first (std/GIT.md)")
+		w.Refuse("the stack has no 00-base gitlink: import the upstream tip there first (std/GIT.md)")
 	}
 	for _, stem := range described {
 		i := slices.IndexFunc(layers, func(l *entry) bool { return l.name == stem })
 		if i < 0 {
-			refuse("%[1]s.pr.md describes no layer: there is no gitlink %[1]s", stem)
+			w.Refuse("%[1]s.pr.md describes no layer: there is no gitlink %[1]s", stem)
 		}
-		layers[i].title, layers[i].body = description(stem, descriptions[stem])
+		layers[i].title, layers[i].body = stack.Description(stem, descriptions[stem])
 	}
 	undescribed := ""
 	for _, l := range layers {
@@ -336,7 +207,7 @@ func plan() (*State, string) {
 		case l.title == "":
 			undescribed = l.name
 		case undescribed != "":
-			refuse("%s has a description but %s below it has none, so its PR would have no branch to target. Write %s.pr.md, or take %s out of the stack.",
+			w.Refuse("%s has a description but %s below it has none, so its PR would have no branch to target. Write %s.pr.md, or take %s out of the stack.",
 				l.name, undescribed, undescribed, undescribed)
 		}
 	}
@@ -349,56 +220,56 @@ func plan() (*State, string) {
 			Default    string `json:"default_branch"`
 		}
 		if json.Unmarshal([]byte(w.Read(root+"/00-base.source.json")), &provenance) != nil {
-			refuse("00-base.source.json is not JSON")
+			w.Refuse("00-base.source.json is not JSON")
 		}
 		requested, defaultBranch, imported = provenance.Requested, provenance.Default, provenance.Repository
 	}
 	s := &State{
-		Repository:   arg("repository"),
-		Trunk:        arg("trunk"),
-		Force:        flag("force", false),
-		AllowIgnored: flag("allow-ignored", false),
-		Link:         flag("link", true),
-		Draft:        flag("draft", false),
+		Repository:   w.Arg("repository"),
+		Trunk:        w.Arg("trunk"),
+		Force:        w.ArgBool("force", false),
+		AllowIgnored: w.ArgBool("allow-ignored", false),
+		Link:         w.ArgBool("link", true),
+		Draft:        w.ArgBool("draft", false),
 	}
 	if s.Repository == "" {
 		s.Repository = imported
 	}
 	if s.Repository == "" {
-		refuse("no repository: 00-base.source.json names none, so pass repository")
+		w.Refuse("no repository: 00-base.source.json names none, so pass repository")
 	}
 	if !remoteURL.MatchString(s.Repository) {
-		refuse("repository must be an HTTPS URL without credentials, not %q", s.Repository)
+		w.Refuse("repository must be an HTTPS URL without credentials, not %q", s.Repository)
 	}
-	if m := githubURL.FindStringSubmatch(s.Repository); m != nil {
+	if m := stack.GitHubURL(s.Repository); m != nil {
 		s.Owner, s.Repo = m[2], m[3]
 	}
 	if s.Trunk == "" {
-		s.Trunk = inferTrunk(requested, defaultBranch)
+		s.Trunk = stack.InferTrunk(requested, defaultBranch)
 	}
 	if s.Trunk == "" {
-		refuse("no trunk: 00-base.source.json names no branch, so pass trunk")
+		w.Refuse("no trunk: 00-base.source.json names no branch, so pass trunk")
 	}
-	checkBranch("trunk", s.Trunk)
-	prefix := arg("branch-prefix")
+	stack.CheckBranch("trunk", s.Trunk)
+	prefix := w.Arg("branch-prefix")
 	below := s.Trunk
 	for _, l := range layers {
 		if l.title == "" {
 			continue
 		}
 		branch := prefix + l.short
-		checkBranch("layer "+l.name+"'s branch", branch)
+		stack.CheckBranch("layer "+l.name+"'s branch", branch)
 		if branch == s.Trunk {
-			refuse("layer %s would publish to the trunk %s itself; rename it or pass branch-prefix", l.name, s.Trunk)
+			w.Refuse("layer %s would publish to the trunk %s itself; rename it or pass branch-prefix", l.name, s.Trunk)
 		}
 		if slices.ContainsFunc(s.Layers, func(p Layer) bool { return p.Branch == branch }) {
-			refuse("two layers share the branch name %s: layers differ only in their numbers, rename one", branch)
+			w.Refuse("two layers share the branch name %s: layers differ only in their numbers, rename one", branch)
 		}
 		s.Layers = append(s.Layers, Layer{Name: l.name, Branch: branch, Base: below, Title: l.title, Body: l.body, Commit: l.commit})
 		below = branch
 	}
 	if len(s.Layers) == 0 {
-		refuse("no layer in the stack has a .pr.md description, so there is nothing to publish")
+		w.Refuse("no layer in the stack has a .pr.md description, so there is nothing to publish")
 	}
 	return s, base
 }
@@ -406,9 +277,9 @@ func plan() (*State, string) {
 // expected reads `expected`, the leases of a force push: one line per layer,
 // `<branch> <commit>` or `<branch> absent`, as a dry run prints them.
 func expected(s *State) {
-	text := arg("expected")
+	text := w.Arg("expected")
 	if text == "" {
-		refuse("a force push needs expected: one line `<branch> <head>` per layer, the heads you looked at (a full commit hash, or absent for a new branch). A dry run prints them.")
+		w.Refuse("a force push needs expected: one line `<branch> <head>` per layer, the heads you looked at (a full commit hash, or absent for a new branch). A dry run prints them.")
 	}
 	leases := map[string]string{}
 	for _, line := range strings.Split(text, "\n") {
@@ -417,7 +288,7 @@ func expected(s *State) {
 			continue
 		}
 		if len(fields) != 2 || (fields[1] != "absent" && !hash.MatchString(fields[1])) {
-			refuse("expected: %q is not `<branch> <full commit hash>` or `<branch> absent`", line)
+			w.Refuse("expected: %q is not `<branch> <full commit hash>` or `<branch> absent`", line)
 		}
 		leases[fields[0]] = strings.ToLower(fields[1])
 	}
@@ -425,13 +296,13 @@ func expected(s *State) {
 	for i, l := range s.Layers {
 		lease, ok := leases[l.Branch]
 		if !ok {
-			refuse("expected names no head for branch %s: give every layer's branch", l.Branch)
+			w.Refuse("expected names no head for branch %s: give every layer's branch", l.Branch)
 		}
 		s.Expected[i] = lease
 		delete(leases, l.Branch)
 	}
 	for branch := range leases {
-		refuse("expected names %s, which is no layer's branch", branch)
+		w.Refuse("expected names %s, which is no layer's branch", branch)
 	}
 }
 
@@ -457,24 +328,24 @@ func observe(s *State) ([]string, string) {
 	if s.Owner != "" {
 		skip = 1
 	}
-	rs := results(n + skip)
+	rs := stack.Results(n + skip)
 	if skip == 1 {
-		if rs[0]["ok"] != true {
-			return nil, "reading the repository: " + why(rs[0])
+		if !stack.OK(rs[0]) {
+			return nil, "reading the repository: " + stack.Why(rs[0])
 		}
 		if body, ok := rs[0]["body"].(map[string]any); ok {
 			owner, _ := body["owner"].(map[string]any)
-			if login, name := str(owner["login"]), str(body["name"]); login != "" && name != "" {
+			if login, name := stack.String(owner["login"]), stack.String(body["name"]); login != "" && name != "" {
 				s.Owner, s.Repo = login, name
 			}
 		}
 	}
 	var out []string
 	for i, r := range rs[skip:] {
-		if r["ok"] != true {
-			return nil, why(r) + " for branch " + s.Layers[i].Branch
+		if !stack.OK(r) {
+			return nil, stack.Why(r) + " for branch " + s.Layers[i].Branch
 		}
-		head := str(r["head"])
+		head := stack.String(r["head"])
 		if head == "" {
 			head = "absent"
 		}
@@ -485,12 +356,12 @@ func observe(s *State) ([]string, string) {
 
 func start() {
 	s, base := plan()
-	if !flag("dry-run", false) && s.Force {
+	if !w.ArgBool("dry-run", false) && s.Force {
 		expected(s)
 	}
 	containsBelow(base, s)
 	switch {
-	case flag("dry-run", false):
+	case w.ArgBool("dry-run", false):
 		next("dry", heads(s), s)
 	default:
 		next("push", heads(s), s)
@@ -506,7 +377,7 @@ func dry(s *State) {
 	var out strings.Builder
 	out.WriteString("dry run: nothing pushed or changed.\n" + header(s))
 	for _, l := range s.Layers {
-		fmt.Fprintf(&out, "%s  %s  %s  base %s  PR title: %s\n", l.Name, l.Branch, short(l.Commit), l.Base, l.Title)
+		fmt.Fprintf(&out, "%s  %s  %s  base %s  PR title: %s\n", l.Name, l.Branch, stack.Short(l.Commit), l.Base, l.Title)
 	}
 	if problem != "" {
 		fmt.Fprintf(&out, "the remote heads were not read: %s\n", problem)
@@ -516,13 +387,13 @@ func dry(s *State) {
 			fmt.Fprintf(&out, "%s %s\n", l.Branch, observed[i])
 		}
 	}
-	answer(out.String(), false)
+	w.Answer(out.String(), false)
 }
 
 func push(s *State) {
 	observed, problem := observe(s)
 	if problem != "" {
-		answer("stack-publish: "+problem+"; nothing was pushed\n", true)
+		w.Answer("stack-publish: "+problem+"; nothing was pushed\n", true)
 		return
 	}
 	if !s.Force {
@@ -541,34 +412,34 @@ func push(s *State) {
 // list reads the pushes, and for a fully pushed stack on github.com reads each
 // branch's open pull request.
 func list(s *State) {
-	rs := results(len(s.Layers))
+	rs := stack.Results(len(s.Layers))
 	var problem string
 	for i, l := range s.Layers {
 		r := rs[i]
-		line := fmt.Sprintf("%s  %s  %s  ", l.Name, l.Branch, short(l.Commit))
-		status := str(r["status"])
+		line := fmt.Sprintf("%s  %s  %s  ", l.Name, l.Branch, stack.Short(l.Commit))
+		status := stack.String(r["status"])
 		switch {
 		case r["skipped"] == true:
 			line += "not attempted"
-		case r["ok"] == true && s.Expected[i] == strings.ToLower(l.Commit):
+		case stack.OK(r) && s.Expected[i] == strings.ToLower(l.Commit):
 			line += "unchanged"
-		case r["ok"] == true && s.Expected[i] == "absent":
+		case stack.OK(r) && s.Expected[i] == "absent":
 			line += "created"
-		case r["ok"] == true && s.Force:
-			line += "pushed (leased on " + short(s.Expected[i]) + ")"
-		case r["ok"] == true:
+		case stack.OK(r) && s.Force:
+			line += "pushed (leased on " + stack.Short(s.Expected[i]) + ")"
+		case stack.OK(r):
 			line += "pushed (fast-forward)"
 		default:
 			what := "REJECTED"
 			if status == "uncertain" {
 				what = "UNCERTAIN"
 			}
-			reason := str(r["diagnostic"])
+			reason := stack.String(r["diagnostic"])
 			if reason == "" {
-				reason = str(r["kind"])
+				reason = stack.String(r["kind"])
 			}
 			if reason == "" {
-				reason = why(r)
+				reason = stack.Why(r)
 			}
 			line += what + " (" + reason + ")"
 			problem = fmt.Sprintf("the push of %s to %s was %s: %s. The layers above it were not pushed.",
@@ -601,11 +472,11 @@ func normalize(text string) string {
 }
 
 func stackOf(pr map[string]any) *StackRef {
-	stack, ok := pr["stack"].(map[string]any)
+	membership, ok := pr["stack"].(map[string]any)
 	if !ok {
 		return nil
 	}
-	return &StackRef{num(stack["number"]), num(stack["position"]), num(stack["size"])}
+	return &StackRef{stack.Number(membership["number"]), stack.Number(membership["position"]), stack.Number(membership["size"])}
 }
 
 // prs reads each branch's open pull request and plans the changes: open the
@@ -613,13 +484,13 @@ func stackOf(pr map[string]any) *StackRef {
 // line with the plan. A base change for a PR in a GitHub stack waits for the
 // link stage, which has to unstack it first.
 func prs(s *State) {
-	rs := results(len(s.Layers))
+	rs := stack.Results(len(s.Layers))
 	repo := fmt.Sprintf("/repos/%s/%s", s.Owner, s.Repo)
 	var creates, patches []map[string]any
 	s.PRs = make([]PR, len(s.Layers))
 	for i, l := range s.Layers {
-		if rs[i]["ok"] != true {
-			done(s, "the branches are pushed, but GitHub refused while handling the pull requests: "+why(rs[i]))
+		if !stack.OK(rs[i]) {
+			done(s, "the branches are pushed, but GitHub refused while handling the pull requests: "+stack.Why(rs[i]))
 			return
 		}
 		found, _ := rs[i]["body"].([]any)
@@ -630,15 +501,15 @@ func prs(s *State) {
 			continue
 		}
 		pr, _ := found[0].(map[string]any)
-		number := num(pr["number"])
+		number := stack.Number(pr["number"])
 		baseRef := ""
 		if b, ok := pr["base"].(map[string]any); ok {
-			baseRef = str(b["ref"])
+			baseRef = stack.String(b["ref"])
 		}
 		s.PRs[i] = PR{Number: number, Stack: stackOf(pr)}
 		var notes []string
 		patch := map[string]any{}
-		if strings.TrimSpace(str(pr["title"])) != strings.TrimSpace(l.Title) || normalize(str(pr["body"])) != normalize(l.Body) {
+		if strings.TrimSpace(stack.String(pr["title"])) != strings.TrimSpace(l.Title) || normalize(stack.String(pr["body"])) != normalize(l.Body) {
 			patch["title"], patch["body"] = l.Title, l.Body
 			notes = append(notes, "description updated from the .pr.md")
 		}
@@ -728,17 +599,17 @@ func stacks(prs []PR) []int64 {
 // link reads the PR changes, when there were any, and links the PRs as a
 // GitHub stack, or brings the one they are in up to date.
 func link(s *State) {
-	if arg("stage") == "link" {
-		rs := results(len(s.Creates) + s.Patches)
+	if w.Arg("stage") == "link" {
+		rs := stack.Results(len(s.Creates) + s.Patches)
 		for k, r := range rs {
-			if r["ok"] != true {
-				done(s, "the branches are pushed, but GitHub refused while handling the pull requests: "+why(r))
+			if !stack.OK(r) {
+				done(s, "the branches are pushed, but GitHub refused while handling the pull requests: "+stack.Why(r))
 				return
 			}
 			if k < len(s.Creates) {
 				i := s.Creates[k]
 				body, _ := r["body"].(map[string]any)
-				s.PRs[i] = PR{Number: num(body["number"])}
+				s.PRs[i] = PR{Number: stack.Number(body["number"])}
 				s.Lines[i] += fmt.Sprintf("  PR #%d created, base %s", s.PRs[i].Number, s.Layers[i].Base)
 			}
 		}
@@ -812,16 +683,16 @@ func link(s *State) {
 // names the stack.
 func linked(s *State) {
 	var rs []map[string]any
-	w.Must(json.Unmarshal([]byte(w.Read("/cas/args/result")), &rs))
+	w.Must(json.Unmarshal([]byte(w.ReadResult("/cas/args/result")), &rs))
 	for _, r := range rs {
-		if r["ok"] != true {
-			done(s, "the pull requests are up to date, but linking them as a stack failed: "+why(r))
+		if !stack.OK(r) {
+			done(s, "the pull requests are up to date, but linking them as a stack failed: "+stack.Why(r))
 			return
 		}
 	}
 	if body, ok := rs[len(rs)-1]["body"].(map[string]any); ok && body["number"] != nil &&
 		(strings.HasPrefix(s.StackLine, "linked") || strings.HasPrefix(s.StackLine, "recreated")) {
-		s.StackLine = fmt.Sprintf("stack %d: %s", num(body["number"]), s.StackLine)
+		s.StackLine = fmt.Sprintf("stack %d: %s", stack.Number(body["number"]), s.StackLine)
 	}
 	done(s, "")
 }
@@ -840,23 +711,12 @@ func done(s *State, problem string) {
 	if problem != "" {
 		out.WriteString("FAILED: " + problem + "\n")
 	}
-	answer(out.String(), problem != "")
+	w.Answer(out.String(), problem != "")
 }
 
 func main() {
-	w.Main(func() {
-		defer func() {
-			r := recover()
-			if r == nil {
-				return
-			}
-			no, ok := r.(refusal)
-			if !ok {
-				panic(r)
-			}
-			answer("stack-publish refused; nothing was pushed: "+no.msg+"\n", true)
-		}()
-		switch stage := arg("stage"); stage {
+	w.Tool("stack-publish refused; nothing was pushed: ", func() {
+		switch stage := w.Arg("stage"); stage {
 		case "":
 			start()
 		case "dry":
@@ -872,7 +732,7 @@ func main() {
 		case "done":
 			linked(load())
 		default:
-			refuse("unknown stage %q", stage)
+			w.Refuse("unknown stage %q", stage)
 		}
 	})
 }

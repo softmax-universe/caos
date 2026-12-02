@@ -63,6 +63,16 @@ func state(extra map[string]any) map[string]any {
 
 var cases = []testCase{
 	{
+		name: "GraphQL errors survive HTTP success", stage: "based", state: state(map[string]any{"k": 0}),
+		answer: `[{"op":"api","ok":true,"method":"POST","path":"/graphql","status":200,"body":{"errors":[{"message":"permission denied"}]}}]`,
+		failed: true,
+		says:   []string{"POST /graphql: HTTP 200", "permission denied", "The layers above it were not merged."},
+	},
+	{
+		name: "local refusal keeps its historical prefix", stage: "unknown", state: state(nil), answer: `[]`, failed: true,
+		says: []string{`stack-merge-to-master refused; nothing was merged: unknown stage "unknown"`},
+	},
+	{
 		name: "failing CI refuses everything", stage: "verdict", state: state(nil), answer: ci(pass, fail), failed: true,
 		says: []string{"01-a  a  PR #7  checks: 1 passing", "02-b  b  PR #8  checks: FAILING: build",
 			"refused; nothing was merged: CI is not passing on 02-b (PR #8): FAILING: build",
@@ -103,8 +113,9 @@ func launch(i int) {
 	w.Step(fmt.Sprintf("case %d: %s", i, c.name))
 	w.Must(os.WriteFile("/tmp/state", w.Check(json.Marshal(c.state)), 0o644))
 	w.Put("/tmp/state", "/cas/state")
-	w.Must(os.WriteFile("/tmp/answer", []byte(c.answer), 0o644))
-	w.Put("/tmp/answer", "/cas/answer")
+	w.Must(os.MkdirAll("/tmp/answer-tree", 0o755))
+	w.Must(os.WriteFile("/tmp/answer-tree/stdout", []byte(c.answer), 0o644))
+	w.Put("/tmp/answer-tree", "/cas/answer")
 	request := w.Caos("prepare-request", "--base:@=/cas/args/merge", "--stage="+c.stage,
 		"--state:@=/cas/state", "--result:@=/cas/answer",
 		fmt.Sprintf("--request-id=stack-merge-stages-%s-%d", salt(), i))

@@ -51,11 +51,14 @@ git fetch -q caos "+$(ref_of "cc/$session"):$(ref_of "cc/$session")" \
 head=$(git rev-parse --verify -q "$(ref_of "cc/$session")") \
   || fail "the session was never recorded"
 
-n=0
 read_conv() { # <tool args...> ; prints the tool's output
-  n=$((n + 1))
-  "$CAOS_CLI" run "out$n" --base:@=DEEP-DEPS/caos-session --hash="$head" "$@" >&2
-  cat "out$n"
+  # Calls run in command substitutions, so a counter increment would not
+  # survive in the parent. Never reuse a checkout containing old stdout.
+  local result
+  result="$(mktemp -d)/result"
+  "$CAOS_CLI" run "$result" --base:@=DEEP-DEPS/caos-session --hash="$head" "$@" >&2 || return
+  test ! -e "$result/failed" || return 1
+  cat "$result/stdout"
 }
 count() { grep -c "$1" <<<"$2" || true; }
 

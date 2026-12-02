@@ -67,7 +67,8 @@ func next(s int) string {
 func launch(i int) {
 	c := cases[i]
 	w.Step(fmt.Sprintf("case %d: %s", i, c.name))
-	w.Must(os.WriteFile("/tmp/answer", []byte(c.answer), 0o644))
+	w.Must(os.MkdirAll("/tmp/answer", 0o755))
+	w.Must(os.WriteFile("/tmp/answer/stdout", []byte(c.answer), 0o644))
 	w.Put("/tmp/answer", "/cas/answer")
 	request := w.Caos("prepare-request", "--base:@=/cas/args/ci-status", "--stage=check",
 		"--result:@=/cas/answer", "--repository=https://github.com/o/r", "--reference=feature",

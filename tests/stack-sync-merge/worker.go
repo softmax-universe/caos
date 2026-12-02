@@ -129,7 +129,8 @@ func launch(i int, base, trunk string, layers []layer, want map[string]string) {
 		"base": base, "trunk_head": trunk, "layers": layers}
 	w.Must(os.WriteFile("/tmp/state", w.Check(json.Marshal(state)), 0o644))
 	w.Put("/tmp/state", "/cas/state")
-	w.Must(os.WriteFile("/tmp/empty", []byte("[]"), 0o644))
+	w.Must(os.MkdirAll("/tmp/empty", 0o755))
+	w.Must(os.WriteFile("/tmp/empty/stdout", []byte("[]"), 0o644))
 	w.Put("/tmp/empty", "/cas/empty")
 	w.Must(os.WriteFile("/tmp/want", w.Check(json.Marshal(want)), 0o644))
 	w.Put("/tmp/want", "/cas/want")

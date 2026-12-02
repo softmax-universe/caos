@@ -35,13 +35,7 @@ pub const EVAL_PATH: &str = "eval_path";
 pub fn is_inline(name: &str) -> bool {
     matches!(
         name,
-        "read"
-            | "ls"
-            | "write"
-            | "edit"
-            | "copy"
-            | "move"
-            | "remove"
+        "read" | "ls" | "write" | "edit" | "copy" | "move" | "remove"
     )
 }
 
@@ -384,7 +378,6 @@ impl Bound {
             _ => None,
         }
     }
-
 }
 
 /// Parse one `@param` tag's payload (everything after the tag) into a
@@ -859,13 +852,15 @@ pub fn writer_result(result: &str) -> Result<WriterResult, String> {
     let prop = path(&prop).to_string();
     let kind = worker_common::cas_kind(&prop)?;
     if kind != "tree" && kind != "commit" {
-        return Err(format!("a writer's `prop` must be a tree or a commit, not a {kind}"));
+        return Err(format!(
+            "a writer's `prop` must be a tree or a commit, not a {kind}"
+        ));
     }
     // `out` is REQUIRED. Substituting a generic line for a tool that forgot it
     // would hide the tool's silence behind the harness's voice, and the whole
     // point of the entry is that the model learns what happened.
-    let out = blob("out")?
-        .ok_or("a writer's result has no `out` entry — the text for the model")?;
+    let out =
+        blob("out")?.ok_or("a writer's result has no `out` entry — the text for the model")?;
     Ok(WriterResult {
         prop,
         kind,
@@ -892,13 +887,22 @@ pub struct RootResult {
     pub commit_message: Option<String>,
 }
 
-/// Read a `@root` tool's result. Every mistake here is the TOOL's, answered to
+/// Read a tool's uniform result. Every mistake here is the TOOL's, answered to
 /// the model rather than failing the worker, as for [`writer_result`]. A writer
 /// that has not failed must say exactly one of `root` and `deleted`, so one
 /// that forgets its output can never delete its root.
 pub fn root_result(result: &str, writer: bool) -> Result<RootResult, String> {
     caos(["get", result])?;
-    let dir = Path::new(result);
+    read_root_result(Path::new(result), writer, |file| {
+        caos(["get", path(file)]).map(|_| ())
+    })
+}
+
+pub(super) fn read_root_result(
+    dir: &Path,
+    writer: bool,
+    fetch: impl Fn(&Path) -> Result<(), String>,
+) -> Result<RootResult, String> {
     if !dir.is_dir() {
         return Err("a result must be a tree holding `stdout`, not a blob".to_string());
     }
@@ -907,15 +911,15 @@ pub fn root_result(result: &str, writer: bool) -> Result<RootResult, String> {
         if !file.exists() {
             return Ok(None);
         }
-        caos(["get", path(&file)])?;
+        fetch(&file)?;
         let bytes = fs::read(&file).map_err(|e| format!("reading {name}: {e}"))?;
         Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
     };
     let stdout =
         blob("stdout")?.ok_or("the result has no `stdout` entry — the text for the model")?;
-    let failed = dir.join("failed").exists();
-    let has_root = dir.join("root").exists();
-    let deleted = dir.join("deleted").exists();
+    let failed = dir.join("failed").symlink_metadata().is_ok();
+    let has_root = dir.join("root").symlink_metadata().is_ok();
+    let deleted = dir.join("deleted").symlink_metadata().is_ok();
     if !writer && (has_root || deleted) {
         return Err(
             "the result holds `root` or `deleted`, but the tool does not declare @writer"
@@ -1072,11 +1076,7 @@ fn is_oid(value: &str) -> bool {
 /// A path cannot name a commit, because `caos resolve` traverses a gitlink to
 /// the tree inside it — so `{commit}` takes an oid, and says so when it does
 /// not get one.
-pub fn resolve_object(
-    value: &str,
-    want: &str,
-    session: Option<&str>,
-) -> Result<Bound, String> {
+pub fn resolve_object(value: &str, want: &str, session: Option<&str>) -> Result<Bound, String> {
     let materialized = fresh("arg-object");
     if is_oid(value) {
         caos(["get-hash", value, &materialized])
@@ -1141,45 +1141,12 @@ pub fn resolve_object(
     })
 }
 
-/// The tool_result block for a tree tool's result — a VALUE whose shape the
-/// tool chose, rendered by `caos-cli run-tool`'s conventions: a tree with a
-/// `report` shows the report (`is_error` when the tree carries a `failed`
-/// marker beside it — the verdict is that file, never a word in the report;
-/// SPEC, "CaosTools"); a plain blob shows its text; any other tree shows its
-/// top-level listing.
+/// Read the uniform reader ABI; malformed tools produce a correctable error.
 pub fn tree_tool_result_block(id: &str, result: &str) -> Result<Value, String> {
-    caos(["get", result])?;
-    let p = Path::new(result);
-    let (mut text, is_err) = if p.is_dir() {
-        let report = p.join("report");
-        if report.exists() {
-            caos(["get", path(&report)])?;
-            let text = fs::read_to_string(&report)
-                .map_err(|e| format!("reading {}: {e}", report.display()))?;
-            let marker = p.join("failed");
-            (text, marker.exists() || marker.is_symlink())
-        } else {
-            let mut names: Vec<String> = fs::read_dir(p)
-                .map_err(|e| format!("reading {}: {e}", p.display()))?
-                .filter_map(|e| e.ok())
-                .filter_map(|e| e.file_name().to_str().map(str::to_string))
-                .collect();
-            names.sort();
-            (format!("result tree: {}", names.join(" ")), false)
-        }
-    } else {
-        let bytes = fs::read(p).map_err(|e| format!("reading {}: {e}", p.display()))?;
-        (String::from_utf8_lossy(&bytes).into_owned(), false)
-    };
-    if text.len() > MAX_READ_BYTES {
-        // Keep the tail: reports and diagnostics put the summary last.
-        let mut cut = text.len() - MAX_READ_BYTES;
-        while !text.is_char_boundary(cut) {
-            cut += 1;
-        }
-        text = format!("[... truncated ...]\n{}", &text[cut..]);
-    }
-    Ok(result_block(id, text.trim_end(), is_err))
+    Ok(match root_result(result, false) {
+        Ok(value) => result_block(id, &keep_tail(&value.stdout), value.failed),
+        Err(error) => result_block(id, &format!("invalid tool result: {error}"), true),
+    })
 }
 
 /// Validate a grep call before its sub-run launches: the pattern must compile
@@ -1934,7 +1901,10 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(doc.contains("The tree to test."), "keeps the author's text");
-        assert!(doc.contains("session-relative path"), "says how to name one");
+        assert!(
+            doc.contains("session-relative path"),
+            "says how to name one"
+        );
         let doc = d["input_schema"]["properties"]["against"]["description"]
             .as_str()
             .unwrap();
@@ -2272,8 +2242,14 @@ mod tests {
         assert!(new_ws.is_none());
         assert_eq!(block["is_error"], json!(true));
         let text = block["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("edit takes no \"old_string\" argument"), "{text}");
-        assert!(text.contains("declared: file-path, old-string, new-string, replace-all"), "{text}");
+        assert!(
+            text.contains("edit takes no \"old_string\" argument"),
+            "{text}"
+        );
+        assert!(
+            text.contains("declared: file-path, old-string, new-string, replace-all"),
+            "{text}"
+        );
         // Plumbing the hook adds is not the model's mistake.
         let plumbing = json!({"name": "read",
             "input": {"file-path": "a", "caos_session": "s", "source_tree": "main"}});
@@ -2314,7 +2290,9 @@ mod tests {
             // name, as for write and edit.
             assert!(!props.contains_key("paths"), "{name}");
             assert!(!props.contains_key("message"), "{name}");
-            assert!(props.keys().all(|k| required.as_array().unwrap().contains(&json!(k))));
+            assert!(props
+                .keys()
+                .all(|k| required.as_array().unwrap().contains(&json!(k))));
         }
     }
 
@@ -2484,8 +2462,7 @@ mod tests {
 
         // Scalars are stringified, since a `{string}` arg reaches the script as
         // a blob.
-        let bound =
-            tree_tool_args(&call(json!({"word": 7, "suffix": true})), &tool, None).unwrap();
+        let bound = tree_tool_args(&call(json!({"word": 7, "suffix": true})), &tool, None).unwrap();
         assert_eq!(
             bound,
             vec![
@@ -2495,9 +2472,9 @@ mod tests {
         );
 
         for bad in [
-            json!({}),                             // required arg missing
+            json!({}),                            // required arg missing
             json!({"word": "x", "color": "red"}), // undeclared arg
-            json!({"word": ["banana"]}),           // non-scalar value
+            json!({"word": ["banana"]}),          // non-scalar value
         ] {
             let block = tree_tool_args(&call(bad), &tool, None).unwrap_err();
             assert_eq!(block["is_error"], true);

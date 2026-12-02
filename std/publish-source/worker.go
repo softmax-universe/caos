@@ -21,48 +21,11 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 
 	"caos/w"
 )
-
-type refusal struct{ msg string }
-
-func refuse(format string, a ...any) { panic(refusal{fmt.Sprintf(format, a...)}) }
-
-func arg(name string) string {
-	path := "/cas/args/" + name
-	if !w.Exists(path) {
-		return ""
-	}
-	return strings.TrimSpace(w.Read(path))
-}
-
-func flag(name string) bool {
-	switch strings.ToLower(arg(name)) {
-	case "", "false", "0", "no":
-		return false
-	case "true", "1", "yes":
-		return true
-	}
-	refuse("%s is true or false, not %q", name, arg(name))
-	return false
-}
-
-// answer is the result under the root contract: `{stdout, failed?}`. A reader:
-// publishing changes nothing in the session.
-func answer(text string, failed bool) {
-	const dir = "/tmp/publish-out"
-	w.Must(os.MkdirAll(dir, 0o755))
-	w.Must(os.WriteFile(filepath.Join(dir, "stdout"), []byte(text), 0o644))
-	if failed {
-		w.Must(os.WriteFile(filepath.Join(dir, "failed"), []byte("publish-source failed\n"), 0o644))
-	}
-	w.Put(dir, "/cas/out")
-}
 
 var hash = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 
@@ -70,13 +33,13 @@ var hash = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 // its `then`, carrying what that stage needs.
 func run(stage string, ops []map[string]any, carry ...string) {
 	batch := w.Check(json.Marshal(ops))
-	id := arg("request-id")
+	id := w.Arg("request-id")
 	request := w.Caos("prepare-request", "--base:@=/cas/args/github", "--batch="+string(batch),
 		"--request-id="+id+"-"+stage)
 	args := []string{"curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
 		"--github:@=/cas/args/github", "--stage=" + stage, "--request-id=" + id}
 	for _, name := range []string{"commit", "repository", "branch", "force", "allow-ignored"} {
-		args = append(args, "--"+name+"="+arg(name))
+		args = append(args, "--"+name+"="+w.Arg(name))
 	}
 	args = append(args, carry...)
 	w.Caos("run-request-then", request, "--then:hash="+w.Caos(args...))
@@ -84,9 +47,9 @@ func run(stage string, ops []map[string]any, carry ...string) {
 
 func push(expected string) []map[string]any {
 	return []map[string]any{{
-		"op": "push", "repository": arg("repository"), "branch": arg("branch"),
-		"commit": arg("commit"), "expected": expected,
-		"force": flag("force"), "allow_ignored": flag("allow-ignored"),
+		"op": "push", "repository": w.Arg("repository"), "branch": w.Arg("branch"),
+		"commit": w.Arg("commit"), "expected": expected,
+		"force": w.ArgBool("force"), "allow_ignored": w.ArgBool("allow-ignored"),
 	}}
 }
 
@@ -94,43 +57,43 @@ func push(expected string) []map[string]any {
 // be done at all.
 func result() map[string]any {
 	var results []map[string]any
-	text := w.Read("/cas/args/result")
+	text := w.ReadResult("/cas/args/result")
 	if json.Unmarshal([]byte(text), &results) != nil || len(results) != 1 {
-		refuse("GitHub's answer was not one result: %s", text)
+		w.Refuse("GitHub's answer was not one result: %s", text)
 	}
 	if message, _ := results[0]["error"].(string); message != "" {
-		refuse("%s", message)
+		w.Refuse("%s", message)
 	}
 	return results[0]
 }
 
 func start() {
-	const root = "/cas/args/root"
+	const root = w.Root
 	if !w.Exists(root) {
-		refuse("nothing is at the root path: root is the source tree to publish, such as sources/repo/01-layer")
+		w.Refuse("nothing is at the root path: root is the source tree to publish, such as sources/repo/01-layer")
 	}
 	if k := w.Caos("kind", root); k != "commit" {
-		refuse("the root is a %s, not a source tree: publish-source pushes a source tree's commit", k)
+		w.Refuse("the root is a %s, not a source tree: publish-source pushes a source tree's commit", k)
 	}
 	commit := w.Caos("hash", root)
-	if arg("repository") == "" || arg("branch") == "" {
-		refuse("repository and branch are required")
+	if w.Arg("repository") == "" || w.Arg("branch") == "" {
+		w.Refuse("repository and branch are required")
 	}
-	if strings.HasPrefix(arg("branch"), "refs/") {
-		refuse("branch must omit refs/heads/")
+	if strings.HasPrefix(w.Arg("branch"), "refs/") {
+		w.Refuse("branch must omit refs/heads/")
 	}
-	flag("allow-ignored")
+	w.ArgBool("allow-ignored")
 	// The commit rides along under its own name from here on.
-	if flag("force") {
-		expected := arg("expected")
+	if w.ArgBool("force") {
+		expected := w.Arg("expected")
 		if expected != "absent" && !hash.MatchString(expected) {
-			refuse("a force push needs expected: the branch's head as you saw it (a full commit hash), or `absent` for a new branch. Read it with caos-std/github, op head.")
+			w.Refuse("a force push needs expected: the branch's head as you saw it (a full commit hash), or `absent` for a new branch. Read it with caos-std/github, op head.")
 		}
 		runWithCommit(commit, "done", push2(commit, strings.ToLower(expected)))
 		return
 	}
 	runWithCommit(commit, "push", []map[string]any{{
-		"op": "head", "repository": arg("repository"), "branch": arg("branch"),
+		"op": "head", "repository": w.Arg("repository"), "branch": w.Arg("branch"),
 	}})
 }
 
@@ -144,13 +107,13 @@ func push2(commit, expected string) []map[string]any {
 // runWithCommit is `run` from the first stage, binding the commit it found.
 func runWithCommit(commit, stage string, ops []map[string]any) {
 	batch := w.Check(json.Marshal(ops))
-	id := arg("request-id")
+	id := w.Arg("request-id")
 	request := w.Caos("prepare-request", "--base:@=/cas/args/github", "--batch="+string(batch),
 		"--request-id="+id+"-"+stage)
 	args := []string{"curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
 		"--github:@=/cas/args/github", "--stage=" + stage, "--request-id=" + id, "--commit=" + commit}
 	for _, name := range []string{"repository", "branch", "force", "allow-ignored"} {
-		args = append(args, "--"+name+"="+arg(name))
+		args = append(args, "--"+name+"="+w.Arg(name))
 	}
 	w.Caos("run-request-then", request, "--then:hash="+w.Caos(args...))
 }
@@ -159,7 +122,7 @@ func runWithCommit(commit, stage string, ops []map[string]any) {
 func receipt(r map[string]any) {
 	var out strings.Builder
 	status, _ := r["status"].(string)
-	fmt.Fprintf(&out, "%s: %s %s to %s %s\n", status, r["kind"], arg("commit"), arg("repository"), arg("branch"))
+	fmt.Fprintf(&out, "%s: %s %s to %s %s\n", status, r["kind"], w.Arg("commit"), w.Arg("repository"), w.Arg("branch"))
 	fmt.Fprintf(&out, "leased on %v, observed %v\n", r["expected"], r["observed"])
 	if d, _ := r["diagnostic"].(string); d != "" {
 		out.WriteString(d + "\n")
@@ -167,23 +130,12 @@ func receipt(r map[string]any) {
 	if status == "uncertain" {
 		out.WriteString("The push may still have landed: read the branch (caos-std/github, op head) before acting again.\n")
 	}
-	answer(out.String(), status != "complete")
+	w.Answer(out.String(), status != "complete")
 }
 
 func main() {
-	w.Main(func() {
-		defer func() {
-			r := recover()
-			if r == nil {
-				return
-			}
-			no, ok := r.(refusal)
-			if !ok {
-				panic(r)
-			}
-			answer("publish-source: "+no.msg+"\n", true)
-		}()
-		switch arg("stage") {
+	w.Tool("publish-source: ", func() {
+		switch w.Arg("stage") {
 		case "":
 			start()
 		case "push":
@@ -196,7 +148,7 @@ func main() {
 		case "done":
 			receipt(result())
 		default:
-			refuse("unknown stage %q", arg("stage"))
+			w.Refuse("unknown stage %q", w.Arg("stage"))
 		}
 	})
 }

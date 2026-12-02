@@ -294,7 +294,8 @@ if [ "$gate" != none ]; then
     sleep 0.2
   done
 fi
-printf 'released %s' "$gate" > /tmp/out
+mkdir -p /tmp/out
+printf 'released %s' "$gate" > /tmp/out/stdout
 caos put /tmp/out /cas/out
 WORKER
 # A branch no one has made yet, and the push that makes it.

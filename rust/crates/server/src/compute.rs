@@ -2833,6 +2833,27 @@ fn apply_layer_metadata(dir: &Path) -> Result<(), String> {
         let dirent = dirent.map_err(|e| format!("{}: {e}", dir.display()))?;
         let name = dirent.file_name().to_string_lossy().into_owned();
         if let Some(target) = name.strip_suffix(META_SUFFIX) {
+            // The target is a SIBLING, named by one ordinary component: a
+            // sidecar called `.caosmeta` or `...caosmeta` would otherwise name
+            // this directory or its parent, which at the top is outside the
+            // layer altogether.
+            if target.is_empty() || target == "." || target == ".." || target.contains('/') {
+                return Err(format!(
+                    "{}: a {META_SUFFIX} sidecar must name a sibling entry",
+                    dirent.path().display()
+                ));
+            }
+            // And is itself a file, not a link this process would read through.
+            if !dirent
+                .file_type()
+                .map_err(|e| format!("{}: {e}", dirent.path().display()))?
+                .is_file()
+            {
+                return Err(format!(
+                    "{}: a {META_SUFFIX} sidecar must be a regular file",
+                    dirent.path().display()
+                ));
+            }
             sidecars.push((dirent.path(), dir.join(target)));
         } else if dirent
             .file_type()
@@ -2852,9 +2873,41 @@ fn apply_layer_metadata(dir: &Path) -> Result<(), String> {
             .and_then(|v| v.as_str())
             .and_then(|s| u32::from_str_radix(s, 8).ok())
             .ok_or_else(|| format!("{}: missing/invalid mode", sidecar.display()))?;
-        let uid = meta.get("uid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let gid = meta.get("gid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        std::os::unix::fs::chown(&target, Some(uid), Some(gid))
+        if mode > 0o7777 {
+            return Err(format!(
+                "{}: mode {mode:o} is not a permission mode",
+                sidecar.display()
+            ));
+        }
+        let id = |key: &str| -> Result<u32, String> {
+            match meta.get(key) {
+                None => Ok(0),
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| format!("{}: invalid {key}", sidecar.display())),
+            }
+        };
+        let (uid, gid) = (id("uid")?, id("gid")?);
+        // THIS RUNS AS ROOT, and `chown`/`chmod` follow symlinks: a layer
+        // shipping `x -> /etc/shadow` beside `x.caosmeta` would otherwise hand
+        // any file on the server to any owner and mode. `import-image` records
+        // metadata for regular files and directories only, so a sidecar on
+        // anything else is refused rather than skipped. The tree was just
+        // materialized into a private temp dir nothing else writes, so the
+        // check cannot be raced; `lchown` does not follow a link regardless.
+        let kind = std::fs::symlink_metadata(&target)
+            .map_err(|e| format!("{}: {e}", target.display()))?
+            .file_type();
+        if !(kind.is_file() || kind.is_dir()) {
+            return Err(format!(
+                "{}: a {META_SUFFIX} sidecar may only describe a regular file or \
+                 directory, and {} is not one",
+                sidecar.display(),
+                target.display()
+            ));
+        }
+        std::os::unix::fs::lchown(&target, Some(uid), Some(gid))
             .map_err(|e| format!("chown {}: {e}", target.display()))?;
         set_mode(&target, mode)?;
         std::fs::remove_file(&sidecar).map_err(|e| format!("{}: {e}", sidecar.display()))?;
@@ -2882,6 +2935,20 @@ fn temp_dir() -> Result<PathBuf, String> {
 fn materialize_tree(config: &Config, dir: &Path, tree_hash: &str) -> Result<(), String> {
     use gix::objs::tree::EntryKind;
     for entry in fetch_tree(config, tree_hash)? {
+        // A tree object reaches here from a client, so its names are checked
+        // like any other input: one ordinary path component each. `..`, `/` or
+        // an empty name would write outside `dir` — as root.
+        if entry.name.is_empty()
+            || entry.name == "."
+            || entry.name == ".."
+            || entry.name.contains('/')
+            || entry.name.contains('\0')
+        {
+            return Err(format!(
+                "tree {tree_hash} has an entry named {:?}, which is not a file name",
+                entry.name
+            ));
+        }
         let path = dir.join(&entry.name);
         match entry.mode.kind() {
             EntryKind::Tree => {
@@ -2896,7 +2963,15 @@ fn materialize_tree(config: &Config, dir: &Path, tree_hash: &str) -> Result<(), 
             }
             EntryKind::Blob | EntryKind::BlobExecutable => {
                 let content = fetch_blob(config, &entry.oid.to_string())?;
-                std::fs::write(&path, content).map_err(|e| format!("{}: {e}", path.display()))?;
+                // `create_new` (O_EXCL), so a tree naming one entry twice — a
+                // symlink to `/etc/passwd`, then a blob — cannot write through
+                // the link it just made.
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .and_then(|mut file| file.write_all(&content))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
                 let mode = if entry.mode.kind() == EntryKind::BlobExecutable {
                     0o755
                 } else {
@@ -4665,5 +4740,121 @@ mod receipt_tests {
         assert_eq!(header(&response, "X-Caos-Cache"), Some("miss"));
         assert_eq!(header(&response, "X-Caos-Image"), None);
         assert_eq!(response.body, b"tree x\n");
+    }
+}
+
+#[cfg(test)]
+mod layer_metadata_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "caos-layer-meta-{name}-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A sidecar this test may apply without root: our own uid and gid.
+    fn sidecar(mode: &str, dir: &Path) -> String {
+        let me = std::fs::metadata(dir).unwrap();
+        format!(
+            r#"{{"mode":"{mode}","uid":{},"gid":{}}}"#,
+            me.uid(),
+            me.gid()
+        )
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    #[test]
+    fn a_sidecar_applies_to_its_regular_file() {
+        let dir = scratch("ok");
+        std::fs::write(dir.join("f"), "x").unwrap();
+        std::fs::write(dir.join("f.caosmeta"), sidecar("0600", &dir)).unwrap();
+        std::fs::create_dir(dir.join("d")).unwrap();
+        std::fs::write(dir.join("d.caosmeta"), sidecar("0700", &dir)).unwrap();
+        apply_layer_metadata(&dir).unwrap();
+        assert_eq!(mode(&dir.join("f")), 0o600);
+        assert_eq!(mode(&dir.join("d")), 0o700);
+        assert!(!dir.join("f.caosmeta").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The reported escalation: `x -> victim` beside `x.caosmeta`. The victim
+    /// (standing in for `/etc/shadow`) must keep its mode.
+    #[test]
+    fn a_sidecar_on_a_symlink_is_refused_and_the_target_untouched() {
+        let dir = scratch("link");
+        let outside = scratch("link-victim");
+        let victim = outside.join("shadow");
+        std::fs::write(&victim, "secret").unwrap();
+        set_mode(&victim, 0o600).unwrap();
+        let layer = dir.join("layer");
+        std::fs::create_dir(&layer).unwrap();
+        symlink(&victim, layer.join("x")).unwrap();
+        std::fs::write(layer.join("x.caosmeta"), sidecar("4777", &dir)).unwrap();
+        let error = apply_layer_metadata(&layer).unwrap_err();
+        assert!(error.contains("regular file or directory"), "{error}");
+        assert_eq!(mode(&victim), 0o600);
+        // A link to a directory, the same.
+        symlink(&outside, layer.join("y")).unwrap();
+        std::fs::remove_file(layer.join("x.caosmeta")).unwrap();
+        std::fs::write(layer.join("y.caosmeta"), sidecar("0777", &dir)).unwrap();
+        assert!(apply_layer_metadata(&layer).is_err());
+        assert_ne!(mode(&outside), 0o777);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    /// `.caosmeta` names the directory itself, `...caosmeta` its parent —
+    /// which at the top of a layer is the server's temp dir.
+    #[test]
+    fn a_sidecar_naming_dot_or_dot_dot_is_refused() {
+        for name in [".caosmeta", "...caosmeta", "..caosmeta"] {
+            let dir = scratch("dots");
+            let layer = dir.join("layer");
+            std::fs::create_dir(&layer).unwrap();
+            set_mode(&dir, 0o755).unwrap();
+            std::fs::write(layer.join(name), sidecar("0777", &dir)).unwrap();
+            // `..caosmeta` names `.`, the directory itself: not a sibling either.
+            assert!(apply_layer_metadata(&layer).is_err(), "{name}");
+            assert_eq!(mode(&dir), 0o755, "{name}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_symlinked_sidecar_is_refused() {
+        let dir = scratch("side-link");
+        let outside = scratch("side-link-src");
+        std::fs::write(outside.join("meta"), sidecar("0777", &dir)).unwrap();
+        std::fs::write(dir.join("f"), "x").unwrap();
+        set_mode(&dir.join("f"), 0o644).unwrap();
+        symlink(outside.join("meta"), dir.join("f.caosmeta")).unwrap();
+        assert!(apply_layer_metadata(&dir).is_err());
+        assert_eq!(mode(&dir.join("f")), 0o644);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn a_mode_beyond_permission_bits_or_an_id_beyond_u32_is_refused() {
+        for meta in [
+            r#"{"mode":"170777"}"#.to_string(),
+            r#"{"mode":"0644","uid":4294967296}"#.to_string(),
+            r#"{"mode":"0644","gid":-1}"#.to_string(),
+        ] {
+            let dir = scratch("range");
+            std::fs::write(dir.join("f"), "x").unwrap();
+            std::fs::write(dir.join("f.caosmeta"), &meta).unwrap();
+            assert!(apply_layer_metadata(&dir).is_err(), "{meta}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

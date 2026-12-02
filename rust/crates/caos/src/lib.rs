@@ -2919,7 +2919,14 @@ fn write_layer_metadata(layer_tar: &[u8], dir: &Path) -> Result<(), String> {
         let uid = header.uid().map_err(|e| format!("layer tar uid: {e}"))?;
         let gid = header.gid().map_err(|e| format!("layer tar gid: {e}"))?;
 
-        let rel = normalize_tar_path(&entry.path().map_err(|e| format!("layer tar path: {e}"))?);
+        let rel = entry.path().map_err(|e| format!("layer tar path: {e}"))?;
+        if rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!("layer entry {} escapes the layer", rel.display()));
+        }
+        let rel = normalize_tar_path(&rel);
         if rel.as_os_str().is_empty() {
             continue; // the layer root (".") — no parent to hold a sidecar
         }
@@ -2943,8 +2950,31 @@ fn write_layer_metadata(layer_tar: &[u8], dir: &Path) -> Result<(), String> {
         // a read-only nix store dir, so make it writable first — harmless, since a
         // git tree records no directory mode and the parent's own mode rides in
         // its own sidecar.
+        //
+        // The parent is reached through what the LAYER unpacked, so every
+        // component of it must be a real directory: a layer carrying `lnk ->
+        // /etc` and then a file `lnk/x` with odd perms would otherwise have this
+        // chmod `/etc` and write a sidecar into it.
         let entry_path = dir.join(&rel);
         let parent = entry_path.parent().unwrap_or(dir);
+        let mut walked = dir.to_path_buf();
+        for component in parent
+            .strip_prefix(dir)
+            .unwrap_or(Path::new(""))
+            .components()
+        {
+            walked.push(component);
+            let kind = std::fs::symlink_metadata(&walked)
+                .map_err(|e| format!("{}: {e}", walked.display()))?
+                .file_type();
+            if !kind.is_dir() {
+                return Err(format!(
+                    "layer entry {} is under {}, which is not a directory",
+                    rel.display(),
+                    walked.display()
+                ));
+            }
+        }
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("chmod {}: {e}", parent.display()))?;
         let name = entry_path
@@ -2954,7 +2984,18 @@ fn write_layer_metadata(layer_tar: &[u8], dir: &Path) -> Result<(), String> {
         let sidecar = parent.join(format!("{name}{META_SUFFIX}"));
         let json = serde_json::json!({ "mode": format!("{mode:04o}"), "uid": uid, "gid": gid });
         let bytes = serde_json::to_vec(&json).map_err(|e| format!("encoding metadata: {e}"))?;
-        std::fs::write(&sidecar, bytes).map_err(|e| format!("{}: {e}", sidecar.display()))?;
+        // A layer may list one path twice (the later entry wins), so a sidecar
+        // can already be here — but only one this loop wrote, since the layer
+        // itself may not use the suffix. Replace it, never write through it.
+        if std::fs::symlink_metadata(&sidecar).is_ok_and(|m| m.is_file()) {
+            std::fs::remove_file(&sidecar).map_err(|e| format!("{}: {e}", sidecar.display()))?;
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&sidecar)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
+            .map_err(|e| format!("{}: {e}", sidecar.display()))?;
     }
     Ok(())
 }
@@ -5838,6 +5879,109 @@ gpgsig -----BEGIN PGP SIGNATURE-----
             &client,
             &["cat-file", "-e", &format!("{target}^{{commit}}")],
         );
+    }
+}
+
+#[cfg(test)]
+mod layer_metadata_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "caos-write-layer-meta-{name}-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A tar with one entry per `(path, kind, mode)`; kind `l:<target>` is a
+    /// symlink. Paths are written raw, so `..` survives into the header.
+    fn layer(entries: &[(&str, &str, u32)]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, kind, mode) in entries {
+            let mut header = tar::Header::new_gnu();
+            {
+                let name = &mut header.as_old_mut().name;
+                name[..path.len()].copy_from_slice(path.as_bytes());
+            }
+            header.set_mode(*mode);
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_size(0);
+            match kind.strip_prefix("l:") {
+                Some(target) => {
+                    header.set_entry_type(tar::EntryType::Symlink);
+                    header.set_link_name(target).unwrap();
+                }
+                None if *kind == "d" => header.set_entry_type(tar::EntryType::Directory),
+                None => header.set_entry_type(tar::EntryType::Regular),
+            }
+            header.set_cksum();
+            builder.append(&header, std::io::empty()).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn an_odd_mode_gets_a_sidecar_beside_its_entry() {
+        let dir = scratch("ok");
+        std::fs::create_dir(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/su"), "").unwrap();
+        // A later entry for one path wins, replacing the earlier sidecar.
+        let tar = layer(&[("bin/su", "f", 0o4755), ("bin/su", "f", 0o4750)]);
+        write_layer_metadata(&tar, &dir).unwrap();
+        let meta = std::fs::read_to_string(dir.join("bin/su.caosmeta")).unwrap();
+        assert!(meta.contains("\"4750\""), "{meta}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The layer unpacked `lnk -> <outside>`; a later entry `lnk/x` with an
+    /// odd mode must not chmod the outside directory or drop a sidecar in it.
+    #[test]
+    fn an_entry_under_a_symlinked_directory_is_refused() {
+        let dir = scratch("link");
+        let outside = scratch("link-outside");
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // What unpack_tar left behind: `lnk -> outside`. The tar then lists a
+        // file "under" it.
+        std::os::unix::fs::symlink(&outside, dir.join("lnk")).unwrap();
+        let tar = layer(&[("lnk/x", "f", 0o4755)]);
+        let error = write_layer_metadata(&tar, &dir).unwrap_err();
+        assert!(error.contains("not a directory"), "{error}");
+        assert!(!outside.join("x.caosmeta").exists());
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn a_dot_dot_entry_is_refused() {
+        let dir = scratch("dots");
+        let error = write_layer_metadata(&layer(&[("../x", "f", 0o4755)]), &dir).unwrap_err();
+        assert!(error.contains("escapes"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A sidecar path that is already a symlink (the layer cannot name one —
+    /// the suffix is reserved — but nothing should write through it anyway).
+    #[test]
+    fn a_sidecar_is_never_written_through_a_link() {
+        let dir = scratch("side");
+        let outside = scratch("side-outside");
+        std::fs::write(dir.join("f"), "").unwrap();
+        std::fs::write(outside.join("victim"), "keep").unwrap();
+        std::os::unix::fs::symlink(outside.join("victim"), dir.join("f.caosmeta")).unwrap();
+        assert!(write_layer_metadata(&layer(&[("f", "f", 0o600)]), &dir).is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("victim")).unwrap(),
+            "keep"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(outside);
     }
 }
 

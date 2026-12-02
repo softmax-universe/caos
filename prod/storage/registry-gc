@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Explicit downtime operation, never scheduled. Defaults to dry-run.
+set -euo pipefail
+if [ "${1:-}" != --confirm-offline ] || [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+  echo 'usage: registry-gc --confirm-offline <stack-image-id> [--delete]' >&2; exit 2
+fi
+image=$2
+if [[ ! $image =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  echo 'Pass the stack image ID captured BEFORE stopping caosd.' >&2; exit 2
+fi
+args=(--dry-run)
+case "${3:-}" in '') ;; --delete) args=() ;; *) exit 2 ;; esac
+# Require an explicitly stopped unit, not failed/activating/restarting.
+state=$(systemctl show caosd.service -p ActiveState --value)
+if [ "$state" != inactive ]; then
+  echo 'Stop caosd.service for the whole maintenance window first.' >&2; exit 1
+fi
+# ExecStop removes caos-stack. Reject ANY running container mounting this state,
+# including stacks started by hand. Maintenance still needs operator exclusion
+# of external writers and concurrent starts; a snapshot check is not a lock.
+ids=$(docker ps -q)
+for id in $ids; do
+  info=$(docker inspect "$id")
+  if jq -e '.[0] | (.Name == "/caos-stack") or any(.Mounts[]?;
+      .Source as $s | ($s == "/data" or $s == "/data/caos" or
+      ($s | startswith("/data/caos/stack"))))' <<< "$info" >/dev/null; then
+    echo "Container $id can access stack state; refusing GC." >&2; exit 1
+  fi
+done
+docker image inspect "$image" >/dev/null
+config=$(mktemp)
+trap 'rm -f "$config"' EXIT
+cat > "$config" <<'YAML'
+version: 0.1
+storage:
+  filesystem:
+    rootdirectory: /registry
+YAML
+docker run --rm --network none --read-only --entrypoint /bin/registry \
+  --mount type=bind,src=/data/caos/stack/registry,dst=/registry \
+  --mount "type=bind,src=$config,dst=/gc.yml,readonly" \
+  "$image" garbage-collect "${args[@]}" /gc.yml
+# Deliberately do not restart: inspect the report before restoring service.

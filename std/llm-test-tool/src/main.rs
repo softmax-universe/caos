@@ -164,6 +164,12 @@ impl From<String> for ToolError {
     }
 }
 
+impl From<session_protocol::v3::Error> for ToolError {
+    fn from(error: session_protocol::v3::Error) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
 fn main() -> ExitCode {
     match parse_args(std::env::args().skip(1).collect()).and_then(run) {
         Ok(()) => ExitCode::SUCCESS,

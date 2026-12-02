@@ -55,7 +55,8 @@ n=0
 read_conv() { # <tool args...> ; prints the tool's output
   n=$((n + 1))
   "$CAOS_CLI" run "out$n" --base:@=DEEP-DEPS/caos-session --hash="$head" "$@" >&2
-  cat "out$n"
+  test ! -e "out$n/failed"
+  cat "out$n/stdout"
 }
 count() { grep -c "$1" <<<"$2" || true; }
 

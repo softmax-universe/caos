@@ -1,3 +1,4 @@
+use crate::v3::Error;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     SessionRoot,
@@ -50,17 +51,17 @@ impl Kind {
         }
     }
 
-    pub fn parse(name: &str) -> Result<Kind, String> {
+    pub fn parse(name: &str) -> Result<Kind, Error> {
         // The names a v6 session's commits carry, from before the rename.
         match name {
             "conversation.root" => return Ok(Kind::SessionRoot),
             "conversation.fork" => return Ok(Kind::SessionFork),
             _ => {}
         }
-        Self::ALL
+        Ok(Self::ALL
             .into_iter()
             .find(|kind| kind.as_str() == name)
-            .ok_or_else(|| format!("unregistered session kind {name:?}"))
+            .ok_or_else(|| format!("unregistered session kind {name:?}"))?)
     }
 
     pub fn message(self) -> Vec<u8> {
@@ -69,7 +70,7 @@ impl Kind {
         message
     }
 
-    pub fn parse_message(message: &[u8]) -> Result<Kind, String> {
+    pub fn parse_message(message: &[u8]) -> Result<Kind, Error> {
         super::events::decode(message).map(|(kind, _)| kind)
     }
 }

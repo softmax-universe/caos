@@ -57,7 +57,7 @@ pub fn execute(
                 "" | "HEAD" | "wc" | "@" => head.clone(),
                 _ => Oid::parse(&crate::lookup_theirs(refs, Some(base))?, "history revision")?,
             };
-            store.ancestor_revision(&base, suffix)
+            Ok(store.ancestor_revision(&base, suffix)?)
         };
         let revision = resolve(get(if name == "diff" { "to" } else { "rev" }).unwrap_or("HEAD"))?;
         let query = match name {
@@ -85,7 +85,7 @@ pub fn execute(
             }
             _ => unreachable!(),
         };
-        store.history(&revision, query, get("path"))
+        Ok(store.history(&revision, query, get("path"))?)
     };
     match run() {
         Ok(text) => crate::result_block(id, &text, false),

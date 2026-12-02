@@ -1,3 +1,4 @@
+use crate::v3::Error;
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -25,11 +26,12 @@ impl ObjectKind {
 }
 
 impl Oid {
-    pub fn parse(value: &str, what: &str) -> Result<Oid, String> {
+    pub fn parse(value: &str, what: &str) -> Result<Oid, Error> {
         if value.len() != 40 || !is_lower_hex(value) {
-            return Err(format!(
+            return Err((format!(
                 "{what} must be a lowercase 40-character hexadecimal hash, got {value:?}"
-            ));
+            ))
+            .into());
         }
         Ok(Self(value.to_string()))
     }
@@ -42,11 +44,12 @@ impl Oid {
         format!("{self}\n").into_bytes()
     }
 
-    pub fn parse_line(bytes: &[u8], what: &str) -> Result<Oid, String> {
+    pub fn parse_line(bytes: &[u8], what: &str) -> Result<Oid, Error> {
         if bytes.len() != 41 || bytes.last() != Some(&b'\n') {
-            return Err(format!(
+            return Err((format!(
                 "{what} must be exactly 40 lowercase hexadecimal characters plus LF"
-            ));
+            ))
+            .into());
         }
         let text =
             std::str::from_utf8(&bytes[..40]).map_err(|_| format!("{what} must be UTF-8"))?;
@@ -114,14 +117,10 @@ pub fn genesis_commit() -> CommitInfo {
     }
 }
 
-pub fn ensure_genesis(store: &mut dyn ObjectStore) -> Result<Oid, String> {
-    let minted = store
-        .write_commit(&genesis_commit())
-        .map_err(String::from)?;
+pub fn ensure_genesis(store: &mut dyn ObjectStore) -> Result<Oid, Error> {
+    let minted = store.write_commit(&genesis_commit()).map_err(Error::from)?;
     if minted.as_str() != G3 {
-        return Err(format!(
-            "genesis oid mismatch: minted {minted}, expected {G3}"
-        ));
+        return Err((format!("genesis oid mismatch: minted {minted}, expected {G3}")).into());
     }
     Ok(minted)
 }

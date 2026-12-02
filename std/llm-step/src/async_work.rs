@@ -40,7 +40,7 @@ pub fn request(call: &Value) -> Result<&str, Value> {
         ));
     };
     if let Err(error) = Oid::parse(request, "async subrequest") {
-        return Err(error_block(id, &error));
+        return Err(error_block(id, &error.to_string()));
     }
     Ok(request)
 }
@@ -59,7 +59,7 @@ pub fn prepare_task(
             ("target-ref", Arg::Lit(target_ref)),
         ],
     )?;
-    Oid::parse(&task, "async task")
+    Ok(Oid::parse(&task, "async task")?)
 }
 
 pub fn result_block(call_id: &str, task: &Oid, status: &str, result: Option<&str>) -> Value {

@@ -253,7 +253,7 @@ fn admit(state: &mut progress::State, head: &Oid) -> Result<u64, String> {
 }
 
 fn state_session_id(state: &progress::State) -> Result<String, String> {
-    session_protocol::v3::refs::parse_head_ref(state.refname())
+    Ok(session_protocol::v3::refs::parse_head_ref(state.refname())?)
 }
 
 fn last_matching<T>(
@@ -1004,7 +1004,7 @@ fn spill_oversized(
     }
     let blob = state
         .session()
-        .and_then(|view| view.snapshot().entry(&path))
+        .and_then(|view| Ok(view.snapshot().entry(&path)?))
         .ok()
         .flatten()
         .map(|entry| entry.oid.to_string())
@@ -1693,7 +1693,7 @@ fn launch_resolved_tool(
             let site = CallSite::at(&turn.request, &call, &current.message_id);
             site.failed(
                 state,
-                &error_block(id, &error),
+                &error_block(id, &error.to_string()),
                 source_tree_name.map(|name| (name, commit)),
             )?;
             return resume(cfg, state, turn);
@@ -1763,6 +1763,7 @@ fn launch_root_tool(
         Ok(root::Located::Session(components)) => state
             .store()
             .tree_of(&base)
+            .map_err(String::from)
             .and_then(|tree| root::resolve(state.store(), &tree, &components)),
         Ok(root::Located::Object(..)) if tool.writer => Err(format!(
             "root {root_path:?} names an object outside the session; a writer's root is a \
@@ -1808,7 +1809,7 @@ fn launch_root_tool(
     let task = match task {
         Ok(task) => task,
         Err(error) => {
-            site.failed(state, &error_block(id, &error), None)?;
+            site.failed(state, &error_block(id, &error.to_string()), None)?;
             return resume(cfg, state, turn);
         }
     };
@@ -2312,11 +2313,11 @@ fn plan_file_changes<S: ObjectStore + CodeOps>(
             .map(|entry| entry.map(|e| (e.mode, e.oid)));
         let current = match current {
             Ok(current) => current,
-            Err(error) if error.starts_with("path ") && error.ends_with(" is a file") => {
+            Err(session_protocol::v3::Error::NotDirectory { .. }) => {
                 conflicts.push(change.path.clone());
                 continue;
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.to_string()),
         };
         if current == change.after && source != Some(change.path.as_str()) {
             continue;
@@ -2594,12 +2595,12 @@ fn spawn_agent_call(
             let entry = view
                 .snapshot()
                 .entry(path)
-                .and_then(|entry| entry.ok_or_else(|| format!("no content at {path:?}")));
+                .and_then(|entry| Ok(entry.ok_or_else(|| format!("no content at {path:?}"))?));
             match entry {
                 Ok(entry) => seed.put_oid(path, entry.mode, entry.oid),
                 Err(error) => {
                     drop(view);
-                    site.fail(state, &error)?;
+                    site.fail(state, &error.to_string())?;
                     return Ok(true);
                 }
             }
@@ -2714,13 +2715,13 @@ fn mint_detached(
     signature: &session_protocol::v3::Signature,
 ) -> Result<Oid, String> {
     let tree = apply(state.store_mut(), Some(parent), transition)?;
-    mint(
+    Ok(mint(
         state.store_mut(),
         parent,
         &tree,
         transition.kind(),
         signature,
-    )
+    )?)
 }
 
 fn newest_user_actor(view: &Session<'_>) -> Result<String, String> {
@@ -2892,7 +2893,7 @@ fn harvest_agent_call(state: &mut progress::State, site: &CallSite<'_>) -> Resul
                 (Ok(None), Ok(None)) => {
                     return site.fail(state, &format!("no child content at {path:?}"))
                 }
-                (Err(error), _) | (_, Err(error)) => return site.fail(state, &error),
+                (Err(error), _) | (_, Err(error)) => return site.fail(state, &error.to_string()),
                 _ => {}
             }
         }
@@ -3672,7 +3673,7 @@ mod tests {
     ) -> Result<Oid, String> {
         let applied = apply_transition(store, Some(parent), &transition)?;
         let signature = inherited_signature(store, parent)?;
-        mint(store, parent, &applied, transition.kind(), &signature)
+        Ok(mint(store, parent, &applied, transition.kind(), &signature)?)
     }
 
     fn root_with(
@@ -3694,13 +3695,13 @@ mod tests {
             content: Some(content.build(store)?),
         };
         let applied = apply_transition(store, None, &transition)?;
-        mint(
+        Ok(mint(
             store,
             &genesis,
             &applied,
             transition.kind(),
             &client_signature("test", "test@example.invalid", 1),
-        )
+        )?)
     }
 
     #[test]

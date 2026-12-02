@@ -98,7 +98,7 @@ fn commit_arg(at: &str, what: &str) -> Result<Oid, Failure> {
         )));
     }
     let hash = cas_hash(at).map_err(Infra)?;
-    Oid::parse(&hash, "the source tree's commit").map_err(Infra)
+    Oid::parse(&hash, "the source tree's commit").map_err(|e| Infra(e.to_string()))
 }
 
 /// A revision as git history takes it: `HEAD`/`wc`/`@` or a commit hash, then any
@@ -117,7 +117,7 @@ fn revision(store: &GitStore, head: &Oid, spec: &str) -> Result<Oid, Failure> {
     let base = match base {
         "" | "HEAD" | "wc" | "@" => head.clone(),
         hash if hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            Oid::parse(hash, "history revision").map_err(User)?
+            Oid::parse(hash, "history revision").map_err(|e| User(e.to_string()))?
         }
         name => {
             return Err(User(format!(
@@ -126,15 +126,15 @@ fn revision(store: &GitStore, head: &Oid, spec: &str) -> Result<Oid, Failure> {
             )))
         }
     };
-    store.ancestor_revision(&base, suffix).map_err(User)
+    store.ancestor_revision(&base, suffix).map_err(|e| User(e.to_string()))
 }
 
 fn history(op: &str) -> Result<String, Failure> {
     let head = source_commit()?;
     let server = std::env::var("CAOS_SERVER_URL")
         .map_err(|_| Infra("CAOS_SERVER_URL not set".to_string()))?;
-    let store = GitStore::scratch("history-git", server.trim_end_matches('/')).map_err(Infra)?;
-    store.ensure_local(&head).map_err(Infra)?;
+    let store = GitStore::scratch("history-git", server.trim_end_matches('/')).map_err(|e| Infra(e.to_string()))?;
+    store.ensure_local(&head).map_err(|e| Infra(e.to_string()))?;
     let at = |name: &str, default: &str| -> Result<Oid, Failure> {
         revision(
             &store,
@@ -160,7 +160,7 @@ fn history(op: &str) -> Result<String, Failure> {
             let from = match input("from")? {
                 _ if fs::symlink_metadata(&against).is_ok() => {
                     let commit = commit_arg(&against, "`against`")?;
-                    store.ensure_local(&commit).map_err(Infra)?;
+                    store.ensure_local(&commit).map_err(|e| Infra(e.to_string()))?;
                     commit
                 }
                 Some(spec) => revision(&store, &head, &spec)?,
@@ -180,5 +180,5 @@ fn history(op: &str) -> Result<String, Failure> {
     };
     store
         .history(&target, query, scope.as_deref())
-        .map_err(User)
+        .map_err(|e| User(e.to_string()))
 }

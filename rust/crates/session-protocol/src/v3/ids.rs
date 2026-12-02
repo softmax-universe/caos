@@ -1,12 +1,13 @@
+use crate::v3::Error;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::canonical::{canonical_bytes, canonical_object};
 use super::oid::{hex_lower, is_lower_hex, Oid};
 
-pub fn protocol_id(tag: &str, fields: &Value) -> Result<String, String> {
+pub fn protocol_id(tag: &str, fields: &Value) -> Result<String, Error> {
     if tag.is_empty() || !tag.is_ascii() || tag.as_bytes().contains(&0) {
-        return Err(format!("invalid protocol id tag {tag:?}"));
+        return Err((format!("invalid protocol id tag {tag:?}")).into());
     }
     let mut hasher = Sha256::new();
     hasher.update(b"caos-v3-id\0");
@@ -16,7 +17,7 @@ pub fn protocol_id(tag: &str, fields: &Value) -> Result<String, String> {
     Ok(hex_lower(&hasher.finalize()))
 }
 
-pub fn child_id(parent: &str, tool: &str) -> Result<String, String> {
+pub fn child_id(parent: &str, tool: &str) -> Result<String, Error> {
     let fields = canonical_object(&[
         ("parent", Value::String(parent.to_string())),
         ("tool", Value::String(tool.to_string())),
@@ -24,7 +25,7 @@ pub fn child_id(parent: &str, tool: &str) -> Result<String, String> {
     Ok(format!("subagent-{}", protocol_id("subagent", &fields)?))
 }
 
-pub fn projection_id(descriptor: &Value) -> Result<String, String> {
+pub fn projection_id(descriptor: &Value) -> Result<String, Error> {
     protocol_id("projection", descriptor)
 }
 
@@ -36,7 +37,7 @@ pub fn publication_id(
     repository: &str,
     refname: &str,
     expected_old: Option<&Oid>,
-) -> Result<String, String> {
+) -> Result<String, Error> {
     let fields = canonical_object(&[
         ("conversation", Value::String(session.to_string())),
         ("key", Value::String(key.to_string())),
@@ -57,11 +58,12 @@ pub fn publication_id(
     protocol_id("publication", &fields)
 }
 
-pub fn validate_client_key(key: &str) -> Result<(), String> {
+pub fn validate_client_key(key: &str) -> Result<(), Error> {
     if key.len() != 32 || !is_lower_hex(key) {
-        return Err(format!(
+        return Err((format!(
             "client key must be 32 lowercase hexadecimal characters, got {key:?}"
-        ));
+        ))
+        .into());
     }
     Ok(())
 }

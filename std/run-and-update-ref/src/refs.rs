@@ -10,11 +10,11 @@ use session_protocol::v3::{
 const MAX_CAS_ATTEMPTS: usize = 32;
 
 pub fn validate_target_ref(refname: &str) -> Result<(), String> {
-    session_refs::parse_head_ref(refname).map(|_| ())
+    session_refs::parse_head_ref(refname).map(|_| ()).map_err(String::from)
 }
 
 pub fn validate_child(child: &str) -> Result<(), String> {
-    session_refs::head_ref(child).map(|_| ())
+    session_refs::head_ref(child).map(|_| ()).map_err(String::from)
 }
 
 pub fn append_status(refname: &str, task: &str, status: &str, result: &str) -> Result<(), String> {
@@ -225,26 +225,26 @@ trait RefStore: ObjectStore {
 
 impl RefStore for GitStore {
     fn fetch_head(&mut self, refname: &str) -> Result<Option<Oid>, String> {
-        self.fetch_ref(refname)
+        self.fetch_ref(refname).map_err(String::from)
     }
 
     fn push_head(&mut self, update: RefUpdate) -> Result<(), String> {
-        self.push(&[update])
+        self.push(&[update]).map_err(String::from)
     }
 
     fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<bool, String> {
-        CodeOps::is_ancestor(self, ancestor, descendant)
+        CodeOps::is_ancestor(self, ancestor, descendant).map_err(String::from)
     }
 }
 
 fn scratch_store() -> Result<GitStore, String> {
     let server =
         std::env::var("CAOS_SERVER_URL").map_err(|_| "CAOS_SERVER_URL not set".to_string())?;
-    GitStore::scratch("run-and-update-ref-git", server.trim_end_matches('/'))
+    GitStore::scratch("run-and-update-ref-git", server.trim_end_matches('/')).map_err(String::from)
 }
 
 pub(crate) fn validate_hash(hash: &str, what: &str) -> Result<(), String> {
-    Oid::parse(hash, what).map(|_| ())
+    Oid::parse(hash, what).map(|_| ()).map_err(String::from)
 }
 
 #[cfg(test)]

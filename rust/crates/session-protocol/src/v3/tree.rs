@@ -1,3 +1,4 @@
+use crate::v3::Error;
 use std::cell::{Ref, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -26,14 +27,14 @@ impl Mode {
         }
     }
 
-    pub fn parse(octal: &str) -> Result<Mode, String> {
+    pub fn parse(octal: &str) -> Result<Mode, Error> {
         match octal {
             "100644" => Ok(Mode::Blob),
             "120000" => Ok(Mode::Link),
             "100755" => Ok(Mode::Executable),
             "160000" => Ok(Mode::Commit),
             "40000" | "040000" => Ok(Mode::Tree),
-            _ => Err(format!("unsupported git tree mode {octal:?}")),
+            _ => Err((format!("unsupported git tree mode {octal:?}")).into()),
         }
     }
 }
@@ -83,6 +84,8 @@ impl fmt::Display for StoreError {
         }
     }
 }
+
+impl std::error::Error for StoreError {}
 
 impl From<StoreError> for String {
     fn from(error: StoreError) -> String {
@@ -150,7 +153,7 @@ pub fn canonical_tree_order(entries: &mut [TreeEntry]) {
     entries.sort_by(compare_entries);
 }
 
-fn read_tree_or_empty(store: &dyn ObjectStore, oid: &Oid) -> Result<Vec<TreeEntry>, String> {
+fn read_tree_or_empty(store: &dyn ObjectStore, oid: &Oid) -> Result<Vec<TreeEntry>, Error> {
     match store.read_tree(oid) {
         Ok(entries) => Ok(entries),
         Err(StoreError::Missing(_)) if oid == &empty_tree() => Ok(Vec::new()),
@@ -187,7 +190,7 @@ impl<'s> Snapshot<'s> {
         &self.root
     }
 
-    pub fn entry(&self, path: &str) -> Result<Option<TreeEntry>, String> {
+    pub fn entry(&self, path: &str) -> Result<Option<TreeEntry>, Error> {
         validate_tree_path(path)?;
         let components: Vec<&str> = path.split('/').collect();
         let mut tree = self.root.clone();
@@ -205,49 +208,59 @@ impl<'s> Snapshot<'s> {
             }
             if entry.mode != Mode::Tree {
                 let prefix = components[..=index].join("/");
-                return Err(format!("path {path}: {prefix} is a file"));
+                return Err(Error::NotDirectory {
+                    path: path.to_string(),
+                    component: prefix,
+                });
             }
             tree = entry.oid;
         }
         unreachable!()
     }
 
-    pub fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+    pub fn read(&self, path: &str) -> Result<Option<Vec<u8>>, Error> {
         match self.entry(path)? {
             None => Ok(None),
-            Some(entry) if entry.mode == Mode::Tree => Err(format!("path {path}: is a directory")),
+            Some(entry) if entry.mode == Mode::Tree => {
+                Err((format!("path {path}: is a directory")).into())
+            }
             Some(entry) => self
                 .store
                 .read_blob(&entry.oid)
                 .map(Some)
-                .map_err(String::from),
+                .map_err(Error::from),
         }
     }
 
-    pub(crate) fn blob(&self, oid: &Oid) -> Result<Vec<u8>, String> {
-        self.store.read_blob(oid).map_err(String::from)
+    pub(crate) fn blob(&self, oid: &Oid) -> Result<Vec<u8>, Error> {
+        self.store.read_blob(oid).map_err(Error::from)
     }
 
-    pub fn list(&self, dir: &str) -> Result<Vec<TreeEntry>, String> {
+    pub fn list(&self, dir: &str) -> Result<Vec<TreeEntry>, Error> {
         if dir.is_empty() {
             return self
                 .tree_entries(&self.root)
                 .map(|entries| entries.to_vec());
         }
         match self.entry(dir)? {
-            None => Err(format!("directory {dir:?} does not exist")),
-            Some(entry) if entry.mode != Mode::Tree => Err(format!("path {dir}: is a file")),
+            None => Err(Error::NoSuchPath {
+                path: dir.to_string(),
+            }),
+            Some(entry) if entry.mode != Mode::Tree => Err(Error::NotDirectory {
+                path: dir.to_string(),
+                component: dir.to_string(),
+            }),
             Some(entry) => self
                 .tree_entries(&entry.oid)
                 .map(|entries| entries.to_vec()),
         }
     }
 
-    pub fn exists(&self, path: &str) -> Result<bool, String> {
+    pub fn exists(&self, path: &str) -> Result<bool, Error> {
         self.entry(path).map(|entry| entry.is_some())
     }
 
-    fn tree_entries(&self, oid: &Oid) -> Result<Ref<'_, [TreeEntry]>, String> {
+    fn tree_entries(&self, oid: &Oid) -> Result<Ref<'_, [TreeEntry]>, Error> {
         if !self.trees.borrow().contains_key(oid) {
             let entries = read_tree_or_empty(self.store, oid)?;
             self.trees.borrow_mut().insert(oid.clone(), entries);
@@ -292,7 +305,7 @@ impl TreeBuilder {
         self.operations.push(Operation::Delete(path.to_string()));
     }
 
-    pub fn build(self, store: &mut dyn ObjectStore) -> Result<Oid, String> {
+    pub fn build(self, store: &mut dyn ObjectStore) -> Result<Oid, Error> {
         if self.operations.is_empty() {
             return Ok(self.base.unwrap_or_else(empty_tree));
         }
@@ -352,7 +365,7 @@ pub fn diff(
     store: &dyn ObjectStore,
     before: Option<&Oid>,
     after: &Oid,
-) -> Result<Vec<Change>, String> {
+) -> Result<Vec<Change>, Error> {
     let mut changes = Vec::new();
     match before {
         Some(before) if before == after => {}
@@ -412,14 +425,14 @@ impl Directory {
         Directory::from_oid(None)
     }
 
-    fn load(&mut self, store: &dyn ObjectStore) -> Result<(), String> {
+    fn load(&mut self, store: &dyn ObjectStore) -> Result<(), Error> {
         if self.loaded {
             return Ok(());
         }
         let oid = self.oid.as_ref().expect("unloaded directory has an oid");
         let entries = read_tree_or_empty(store, oid)?;
         if !is_canonical_tree_order(&entries) {
-            return Err(format!("tree {oid} is not in canonical order"));
+            return Err((format!("tree {oid} is not in canonical order")).into());
         }
         for entry in entries {
             let node = if entry.mode == Mode::Tree {
@@ -465,17 +478,17 @@ fn put_path(
     mode: Mode,
     value: PutValue,
     explicitly_deleted: &HashSet<String>,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     directory.load(store)?;
     if components.len() == 1 {
         if matches!(directory.entries.get(components[0]), Some(Node::Tree(_)))
             && !explicitly_deleted.contains(full_path)
         {
-            return Err(format!("path {full_path}: is a directory"));
+            return Err((format!("path {full_path}: is a directory")).into());
         }
         let node = if mode == Mode::Tree {
             let PutValue::Oid(oid) = value else {
-                return Err(format!("path {full_path}: tree content requires an oid"));
+                return Err((format!("path {full_path}: tree content requires an oid")).into());
             };
             Node::Tree(Directory::from_oid(Some(oid)))
         } else {
@@ -503,7 +516,7 @@ fn put_path(
                 .take(depth + 1)
                 .collect::<Vec<_>>()
                 .join("/");
-            Err(format!("path {full_path}: {prefix} is a file"))
+            Err((format!("path {full_path}: {prefix} is a file")).into())
         }
         Node::Tree(child) => {
             put_path(
@@ -525,7 +538,7 @@ fn delete_path(
     directory: &mut Directory,
     store: &dyn ObjectStore,
     components: &[&str],
-) -> Result<bool, String> {
+) -> Result<bool, Error> {
     directory.load(store)?;
     if components.len() == 1 {
         let changed = directory.entries.remove(components[0]).is_some();
@@ -549,7 +562,7 @@ fn write_directory(
     mut directory: Directory,
     store: &mut dyn ObjectStore,
     root: bool,
-) -> Result<Option<Oid>, String> {
+) -> Result<Option<Oid>, Error> {
     if !directory.dirty {
         return Ok(directory.oid.or_else(|| root.then(empty_tree)));
     }
@@ -559,7 +572,7 @@ fn write_directory(
         match node {
             Node::Blob { mode, value } => {
                 let oid = match value {
-                    PutValue::Bytes(bytes) => store.write_blob(&bytes).map_err(String::from)?,
+                    PutValue::Bytes(bytes) => store.write_blob(&bytes).map_err(Error::from)?,
                     PutValue::Oid(oid) => oid,
                 };
                 entries.push(TreeEntry { name, mode, oid });
@@ -581,7 +594,7 @@ fn write_directory(
         return Ok(root.then(empty_tree));
     }
     canonical_tree_order(&mut entries);
-    store.write_tree(&entries).map(Some).map_err(String::from)
+    store.write_tree(&entries).map(Some).map_err(Error::from)
 }
 
 fn diff_trees(
@@ -590,7 +603,7 @@ fn diff_trees(
     after: Option<&Oid>,
     prefix: &str,
     changes: &mut Vec<Change>,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     if before == after {
         return Ok(());
     }
@@ -634,7 +647,7 @@ fn diff_entries(
     after: Option<&TreeEntry>,
     path: &str,
     changes: &mut Vec<Change>,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     match (before, after) {
         (Some(before), Some(after)) if before.mode == Mode::Tree && after.mode == Mode::Tree => {
             diff_trees(store, Some(&before.oid), Some(&after.oid), path, changes)
@@ -665,7 +678,7 @@ fn emit_leaves(
     path: &str,
     added: bool,
     changes: &mut Vec<Change>,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let Some(entry) = entry else {
         return Ok(());
     };
@@ -678,7 +691,7 @@ fn emit_leaves(
         });
         return Ok(());
     }
-    for child in store.read_tree(&entry.oid).map_err(String::from)? {
+    for child in store.read_tree(&entry.oid).map_err(Error::from)? {
         emit_leaves(
             store,
             Some(&child),
@@ -690,10 +703,7 @@ fn emit_leaves(
     Ok(())
 }
 
-fn read_optional_tree(
-    store: &dyn ObjectStore,
-    oid: Option<&Oid>,
-) -> Result<Vec<TreeEntry>, String> {
+fn read_optional_tree(store: &dyn ObjectStore, oid: Option<&Oid>) -> Result<Vec<TreeEntry>, Error> {
     match oid {
         None => Ok(Vec::new()),
         Some(oid) => read_tree_or_empty(store, oid),
@@ -864,9 +874,9 @@ pub fn parse_tree_bytes(oid: &Oid, bytes: &[u8]) -> Result<Vec<TreeEntry>, Store
             .map_err(|_| StoreError::Other(format!("invalid tree object {oid}")))?;
         entries.push(TreeEntry {
             name: name.to_string(),
-            mode: Mode::parse(mode).map_err(StoreError::Other)?,
+            mode: Mode::parse(mode).map_err(StoreError::from)?,
             oid: Oid::parse(&hex_lower(&bytes[nul + 1..nul + 21]), "tree entry")
-                .map_err(StoreError::Other)?,
+                .map_err(StoreError::from)?,
         });
         offset = nul + 21;
     }
@@ -902,7 +912,7 @@ pub fn parse_commit_bytes(oid: &Oid, bytes: &[u8]) -> Result<CommitInfo, StoreEr
         &value(headers.next().ok_or_else(invalid)?, b"tree ")?,
         "commit tree",
     )
-    .map_err(StoreError::Other)?;
+    .map_err(StoreError::from)?;
     let mut parents = Vec::new();
     while headers
         .peek()
@@ -913,13 +923,13 @@ pub fn parse_commit_bytes(oid: &Oid, bytes: &[u8]) -> Result<CommitInfo, StoreEr
                 &value(headers.next().unwrap(), b"parent ")?,
                 "commit parent",
             )
-            .map_err(StoreError::Other)?,
+            .map_err(StoreError::from)?,
         );
     }
     let author = parse_signature(&value(headers.next().ok_or_else(invalid)?, b"author ")?)
-        .map_err(StoreError::Other)?;
+        .map_err(StoreError::from)?;
     let committer = parse_signature(&value(headers.next().ok_or_else(invalid)?, b"committer ")?)
-        .map_err(StoreError::Other)?;
+        .map_err(StoreError::from)?;
     let mut extra_headers = Vec::new();
     for line in headers {
         if line.starts_with(b" ") {
@@ -988,7 +998,7 @@ fn write_signature(output: &mut Vec<u8>, kind: &str, signature: &Signature) {
     );
 }
 
-fn parse_signature(value: &str) -> Result<Signature, String> {
+fn parse_signature(value: &str) -> Result<Signature, Error> {
     let (name, rest) = value
         .rsplit_once(" <")
         .ok_or_else(|| format!("invalid git signature {value:?}"))?;
@@ -1098,7 +1108,7 @@ mod tests {
         builder.put("a/b", Mode::Blob, b"nested".to_vec());
         assert_eq!(
             builder.build(&mut store),
-            Err("path a/b: a is a file".to_string())
+            Err("path a/b: a is a file".into())
         );
 
         let mut builder = TreeBuilder::from(None);
@@ -1106,7 +1116,7 @@ mod tests {
         builder.put("a", Mode::Blob, b"file".to_vec());
         assert_eq!(
             builder.build(&mut store),
-            Err("path a: is a directory".to_string())
+            Err("path a: is a directory".into())
         );
 
         let mut builder = TreeBuilder::from(None);

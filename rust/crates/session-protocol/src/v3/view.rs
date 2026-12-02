@@ -1,4 +1,5 @@
 use super::events::Event;
+use crate::v3::Error;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
@@ -36,12 +37,12 @@ pub struct Session<'s> {
 }
 
 impl<'s> Session<'s> {
-    pub fn open(store: &'s dyn ObjectStore, commit: &Oid) -> Result<Session<'s>, String> {
-        let info = store.read_commit(commit).map_err(String::from)?;
+    pub fn open(store: &'s dyn ObjectStore, commit: &Oid) -> Result<Session<'s>, Error> {
+        let info = store.read_commit(commit).map_err(Error::from)?;
         // The FIRST parent is the session's spine; a fork that merged a
         // content commit in carries that commit as a second parent.
         if info.parents.is_empty() {
-            return Err(format!("session commit {commit} must have a parent"));
+            return Err((format!("session commit {commit} must have a parent")).into());
         }
         let mut session = Session {
             store,
@@ -59,7 +60,7 @@ impl<'s> Session<'s> {
         Ok(session)
     }
 
-    pub fn open_tree(store: &'s dyn ObjectStore, tree: &Oid) -> Result<Session<'s>, String> {
+    pub fn open_tree(store: &'s dyn ObjectStore, tree: &Oid) -> Result<Session<'s>, Error> {
         let session = Session {
             store,
             execution: OnceCell::new(),
@@ -73,12 +74,12 @@ impl<'s> Session<'s> {
         Ok(session)
     }
 
-    pub(crate) fn current_events(&self) -> Result<Vec<Event>, String> {
+    pub(crate) fn current_events(&self) -> Result<Vec<Event>, Error> {
         let head = self
             .commit
             .as_ref()
             .ok_or("execution history requires a commit")?;
-        let info = self.store.read_commit(head).map_err(String::from)?;
+        let info = self.store.read_commit(head).map_err(Error::from)?;
         super::events::decode(&info.message).map(|(_, events)| events)
     }
 
@@ -102,7 +103,7 @@ impl<'s> Session<'s> {
         &self.snapshot
     }
 
-    pub fn identity(&self) -> Result<Identity, String> {
+    pub fn identity(&self) -> Result<Identity, Error> {
         let mut value = super::canonical::parse_canonical(&self.required_blob(paths::IDENTITY)?)?;
         value["kind"] = serde_json::json!("root");
         // Absence, unlike null, identifies the legacy on-disk identity.
@@ -122,12 +123,12 @@ impl<'s> Session<'s> {
         Identity::from_value(&value)
     }
 
-    pub fn title(&self) -> Result<String, String> {
+    pub fn title(&self) -> Result<String, Error> {
         parse_title(&self.required_blob(paths::TITLE)?)
     }
 
-    pub fn source_tree_names(&self) -> Result<Vec<String>, String> {
-        fn walk(view: &Session<'_>, dir: &str, names: &mut Vec<String>) -> Result<(), String> {
+    pub fn source_tree_names(&self) -> Result<Vec<String>, Error> {
+        fn walk(view: &Session<'_>, dir: &str, names: &mut Vec<String>) -> Result<(), Error> {
             for entry in view.snapshot.list(dir)? {
                 if dir.is_empty() && entry.name == ".caos" {
                     continue;
@@ -151,7 +152,7 @@ impl<'s> Session<'s> {
         Ok(names)
     }
 
-    pub fn source_tree(&self, name: &str) -> Result<Option<SourceTreeRecord>, String> {
+    pub fn source_tree(&self, name: &str) -> Result<Option<SourceTreeRecord>, Error> {
         paths::validate_source_tree_name(name)?;
         let Some(entry) = self.snapshot.entry(name)? else {
             return Ok(None);
@@ -164,7 +165,7 @@ impl<'s> Session<'s> {
 
     /// The first value at this path in the current session context.
     /// Read it from history only when a comparison or harvest needs a base.
-    pub fn reference_start(&self, name: &str) -> Result<Oid, String> {
+    pub fn reference_start(&self, name: &str) -> Result<Oid, Error> {
         paths::validate_source_tree_name(name)?;
         let mut initial = self
             .snapshot
@@ -174,7 +175,7 @@ impl<'s> Session<'s> {
             .oid;
         let mut current = self.commit.clone();
         while let Some(head) = current {
-            let info = self.store.read_commit(&head).map_err(String::from)?;
+            let info = self.store.read_commit(&head).map_err(Error::from)?;
             let entry = Snapshot::new(self.store, info.tree).entry(name)?;
             match entry {
                 Some(entry) if entry.mode == Mode::Commit => initial = entry.oid,
@@ -191,7 +192,7 @@ impl<'s> Session<'s> {
         Ok(initial)
     }
 
-    pub fn previous_reference(&self, name: &str) -> Result<Option<(String, Oid)>, String> {
+    pub fn previous_reference(&self, name: &str) -> Result<Option<(String, Oid)>, Error> {
         let (dir, leaf) = name.rsplit_once('/').unwrap_or(("", name));
         let mut previous = None;
         for entry in self.snapshot.list(dir)? {
@@ -213,24 +214,24 @@ impl<'s> Session<'s> {
         Ok(None)
     }
 
-    pub fn source_trees(&self) -> Result<BTreeMap<String, SourceTreeRecord>, String> {
+    pub fn source_trees(&self) -> Result<BTreeMap<String, SourceTreeRecord>, Error> {
         self.source_tree_names()?
             .into_iter()
             .map(|name| {
                 self.source_tree(&name)?
                     .map(|record| (name.clone(), record))
-                    .ok_or_else(|| format!("source tree {name:?} disappeared"))
+                    .ok_or_else(|| Error::NoSuchPath { path: name.clone() })
             })
             .collect()
     }
 
-    fn execution(&self) -> Result<&Execution, String> {
+    fn execution(&self) -> Result<&Execution, Error> {
         if self.execution.get().is_none() {
             let mut result = Execution::default();
             let mut current = self.commit.clone();
             let mut in_context = true;
             while let Some(head) = current {
-                let info = self.store.read_commit(&head).map_err(String::from)?;
+                let info = self.store.read_commit(&head).map_err(Error::from)?;
                 let (kind, events) = super::events::decode(&info.message)?;
                 for event in events.into_iter().rev() {
                     match event {
@@ -278,16 +279,16 @@ impl<'s> Session<'s> {
 
     /// The record of the call with this id, in this session or inherited by
     /// a fork. A call id is unique within a session.
-    pub fn tool(&self, id: &str) -> Result<Option<CallRecord>, String> {
+    pub fn tool(&self, id: &str) -> Result<Option<CallRecord>, Error> {
         Ok(self.execution()?.tools.get(id).cloned())
     }
 
     /// Every call record, by id.
-    pub fn tools(&self) -> Result<Vec<CallRecord>, String> {
+    pub fn tools(&self) -> Result<Vec<CallRecord>, Error> {
         Ok(self.execution()?.tools.values().cloned().collect())
     }
 
-    pub fn transcript_len(&self) -> Result<u64, String> {
+    pub fn transcript_len(&self) -> Result<u64, Error> {
         let index = self.transcript_index(
             paths::TRANSCRIPT_DIR,
             &self.list_optional(paths::TRANSCRIPT_DIR)?,
@@ -301,7 +302,7 @@ impl<'s> Session<'s> {
     pub fn transcript_entry(
         &self,
         ordinal: u64,
-    ) -> Result<Option<(String, TranscriptEntry)>, String> {
+    ) -> Result<Option<(String, TranscriptEntry)>, Error> {
         let index = self.transcript_index(
             paths::TRANSCRIPT_DIR,
             &self.list_optional(paths::TRANSCRIPT_DIR)?,
@@ -316,7 +317,7 @@ impl<'s> Session<'s> {
         &self,
         dir: &str,
         entries: &[TreeEntry],
-    ) -> Result<BTreeMap<u64, (String, String)>, String> {
+    ) -> Result<BTreeMap<u64, (String, String)>, Error> {
         let mut index = BTreeMap::new();
         for entry in entries {
             if entry.mode == Mode::Tree {
@@ -325,7 +326,7 @@ impl<'s> Session<'s> {
             let path = format!("{dir}/{}", entry.name);
             let (ordinal, message_id) = paths::parse_transcript_entry_path(&path)?;
             if index.insert(ordinal, (message_id, path)).is_some() {
-                return Err(format!("multiple transcript entries for ordinal {ordinal}"));
+                return Err((format!("multiple transcript entries for ordinal {ordinal}")).into());
             }
         }
         Ok(index)
@@ -335,12 +336,10 @@ impl<'s> Session<'s> {
         &self,
         path: &str,
         message_id: &str,
-    ) -> Result<(String, TranscriptEntry), String> {
+    ) -> Result<(String, TranscriptEntry), Error> {
         let entry = TranscriptEntry::parse(&self.required_blob(path)?)?;
         if entry.message_id != message_id {
-            return Err(format!(
-                "transcript entry {path:?} has mismatched message_id"
-            ));
+            return Err((format!("transcript entry {path:?} has mismatched message_id")).into());
         }
         Ok((message_id.to_string(), entry))
     }
@@ -349,7 +348,7 @@ impl<'s> Session<'s> {
         &self,
         from: u64,
         to: u64,
-    ) -> Result<Vec<(u64, String, TranscriptEntry)>, String> {
+    ) -> Result<Vec<(u64, String, TranscriptEntry)>, Error> {
         if from > to {
             return Err("invalid transcript range".into());
         }
@@ -368,29 +367,29 @@ impl<'s> Session<'s> {
             .collect()
     }
 
-    pub fn payload(&self, path: &str) -> Result<Vec<u8>, String> {
+    pub fn payload(&self, path: &str) -> Result<Vec<u8>, Error> {
         paths::validate_tree_path(path)?;
         if let Some(bytes) = self.execution()?.payloads.get(path) {
             return Ok(bytes.clone());
         }
-        self.snapshot
-            .read(path)?
-            .ok_or_else(|| format!("required path {path} is absent"))
+        self.snapshot.read(path)?.ok_or_else(|| Error::NoSuchPath {
+            path: path.to_string(),
+        })
     }
 
-    pub fn async_task(&self, task: &Oid) -> Result<Option<AsyncRecord>, String> {
+    pub fn async_task(&self, task: &Oid) -> Result<Option<AsyncRecord>, Error> {
         Ok(self.execution()?.tasks.get(task).cloned())
     }
 
-    pub fn async_tasks(&self) -> Result<Vec<AsyncRecord>, String> {
+    pub fn async_tasks(&self) -> Result<Vec<AsyncRecord>, Error> {
         Ok(self.execution()?.tasks.values().cloned().collect())
     }
 
-    pub fn child(&self, id: &str) -> Result<Option<ChildRecord>, String> {
+    pub fn child(&self, id: &str) -> Result<Option<ChildRecord>, Error> {
         Ok(self.execution()?.children.get(id).map(|(_, r)| r.clone()))
     }
 
-    pub fn children(&self) -> Result<Vec<ChildRecord>, String> {
+    pub fn children(&self) -> Result<Vec<ChildRecord>, Error> {
         Ok(self
             .execution()?
             .children
@@ -400,7 +399,7 @@ impl<'s> Session<'s> {
             .collect())
     }
 
-    pub fn tasks(&self) -> Result<Vec<super::TaskRecord>, String> {
+    pub fn tasks(&self) -> Result<Vec<super::TaskRecord>, Error> {
         Ok(self
             .async_tasks()?
             .into_iter()
@@ -409,7 +408,7 @@ impl<'s> Session<'s> {
             .collect())
     }
 
-    pub fn task(&self, computation: &Oid) -> Result<Option<super::TaskRecord>, String> {
+    pub fn task(&self, computation: &Oid) -> Result<Option<super::TaskRecord>, Error> {
         if let Some(task) = self.async_task(computation)? {
             return Ok(Some(super::TaskRecord::Computation(task)));
         }
@@ -420,16 +419,16 @@ impl<'s> Session<'s> {
             .map(super::TaskRecord::Session))
     }
 
-    pub fn publication(&self, id: &str) -> Result<Option<PublicationRecord>, String> {
+    pub fn publication(&self, id: &str) -> Result<Option<PublicationRecord>, Error> {
         Ok(self.execution()?.publications.get(id).cloned())
     }
 
-    pub fn publications(&self) -> Result<Vec<PublicationRecord>, String> {
+    pub fn publications(&self) -> Result<Vec<PublicationRecord>, Error> {
         Ok(self.execution()?.publications.values().cloned().collect())
     }
 
     /// Latest publication states, newest creation first within this context.
-    pub fn publications_by_creation(&self) -> Result<Vec<PublicationRecord>, String> {
+    pub fn publications_by_creation(&self) -> Result<Vec<PublicationRecord>, Error> {
         let execution = self.execution()?;
         if execution.publication_order.len() != execution.publications.len() {
             return Err(
@@ -443,42 +442,43 @@ impl<'s> Session<'s> {
             .collect())
     }
 
-    pub fn file(&self, relative: &str) -> Result<Option<Vec<u8>>, String> {
+    pub fn file(&self, relative: &str) -> Result<Option<Vec<u8>>, Error> {
         paths::validate_tree_path(relative)?;
         self.snapshot.read(&paths::files_path(relative))
     }
 
-    fn require_format(&self) -> Result<(), String> {
+    fn require_format(&self) -> Result<(), Error> {
         self.format().map(|_| ())
     }
 
     /// v7, or v6 for a session recorded before the rename.
-    pub fn format(&self) -> Result<paths::Format, String> {
+    pub fn format(&self) -> Result<paths::Format, Error> {
         paths::parse_format(&self.required_blob(paths::FORMAT)?)
     }
 
-    fn optional_blob(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+    fn optional_blob(&self, path: &str) -> Result<Option<Vec<u8>>, Error> {
         match self.snapshot.entry(path)? {
             None => Ok(None),
-            Some(entry) if entry.mode == Mode::Blob => self
+            Some(entry) if entry.mode == Mode::Blob => Ok(self
                 .snapshot
                 .blob(&entry.oid)
                 .map(Some)
-                .map_err(|error| format!("reading {path}: {error}")),
-            Some(_) => Err(format!("path {path} is not a mode 100644 blob")),
+                .map_err(|error| format!("reading {path}: {error}"))?),
+            Some(_) => Err((format!("path {path} is not a mode 100644 blob")).into()),
         }
     }
 
-    fn required_blob(&self, path: &str) -> Result<Vec<u8>, String> {
-        self.optional_blob(path)?
-            .ok_or_else(|| format!("required path {path} is absent"))
+    fn required_blob(&self, path: &str) -> Result<Vec<u8>, Error> {
+        self.optional_blob(path)?.ok_or_else(|| Error::NoSuchPath {
+            path: path.to_string(),
+        })
     }
 
-    fn list_optional(&self, dir: &str) -> Result<Vec<TreeEntry>, String> {
+    fn list_optional(&self, dir: &str) -> Result<Vec<TreeEntry>, Error> {
         match self.snapshot.entry(dir)? {
             None => Ok(Vec::new()),
             Some(entry) if entry.mode == Mode::Tree => self.snapshot.list(dir),
-            Some(_) => Err(format!("path {dir} is not a directory")),
+            Some(_) => Err((format!("path {dir} is not a directory")).into()),
         }
     }
 }

@@ -76,7 +76,7 @@ fn children(store: &dyn ObjectStore, root: &Oid, path: &str) -> Result<Vec<TreeE
     if entry.mode != Mode::Tree {
         return Ok(Vec::new());
     }
-    Snapshot::new(store, entry.oid).list("")
+    Ok(Snapshot::new(store, entry.oid).list("")?)
 }
 
 // Feature boundaries are sibling gitlinks in descending filename order.

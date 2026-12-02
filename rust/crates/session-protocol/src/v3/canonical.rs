@@ -1,10 +1,11 @@
+use crate::v3::Error;
 use serde_json::Value;
 
 use super::paths::MAX_JSON_INT;
 
-pub fn canonical_bytes(value: &Value) -> Result<Vec<u8>, String> {
+pub fn canonical_bytes(value: &Value) -> Result<Vec<u8>, Error> {
     if !value.is_object() {
-        return Err("canonical JSON must be an object".to_string());
+        return Err("canonical JSON must be an object".into());
     }
     let mut bytes = Vec::new();
     encode(value, &mut bytes)?;
@@ -12,10 +13,10 @@ pub fn canonical_bytes(value: &Value) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-pub fn parse_canonical(bytes: &[u8]) -> Result<Value, String> {
+pub fn parse_canonical(bytes: &[u8]) -> Result<Value, Error> {
     let value: Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     if canonical_bytes(&value)? != bytes {
-        return Err("non-canonical JSON".to_string());
+        return Err("non-canonical JSON".into());
     }
     Ok(value)
 }
@@ -28,16 +29,16 @@ pub fn canonical_object(pairs: &[(&str, Value)]) -> Value {
     Value::Object(object)
 }
 
-fn encode(value: &Value, output: &mut Vec<u8>) -> Result<(), String> {
+fn encode(value: &Value, output: &mut Vec<u8>) -> Result<(), Error> {
     match value {
         Value::Null => output.extend_from_slice(b"null"),
         Value::Bool(value) => output.extend_from_slice(if *value { b"true" } else { b"false" }),
         Value::Number(number) => {
             let Some(value) = number.as_u64() else {
-                return Err(format!("non-integer or out-of-range number: {number}"));
+                return Err((format!("non-integer or out-of-range number: {number}")).into());
             };
             if value > MAX_JSON_INT {
-                return Err(format!("non-integer or out-of-range number: {number}"));
+                return Err((format!("non-integer or out-of-range number: {number}")).into());
             }
             output.extend_from_slice(number.to_string().as_bytes());
         }

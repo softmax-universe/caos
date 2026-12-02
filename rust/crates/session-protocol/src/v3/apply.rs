@@ -1,3 +1,4 @@
+use crate::v3::Error;
 use std::collections::BTreeSet;
 
 use super::events::Event;
@@ -114,21 +115,18 @@ pub fn apply(
     store: &mut dyn ObjectStore,
     parent_head: Option<&Oid>,
     transition: &Transition,
-) -> Result<Applied, String> {
+) -> Result<Applied, Error> {
     if matches!(transition, Transition::SessionRoot { .. }) {
         if parent_head.is_some() {
-            return Err("session root requires no parent tree".to_string());
+            return Err("session root requires no parent tree".into());
         }
     } else if parent_head.is_none() {
-        return Err(format!(
-            "{} requires a parent tree",
-            transition.kind().as_str()
-        ));
+        return Err((format!("{} requires a parent tree", transition.kind().as_str())).into());
     }
     let parent_tree = parent_head
         .map(|head| store.read_commit(head).map(|info| info.tree))
         .transpose()
-        .map_err(String::from)?;
+        .map_err(Error::from)?;
     let mut builder = TreeBuilder::from(parent_tree);
     let mut events = Vec::new();
     let mut ordinal = None;
@@ -141,7 +139,7 @@ pub fn apply(
         } => {
             canonical_shape(identity, "identity")?;
             if !matches!(identity.kind, IdentityKind::Root) {
-                return Err("session root identity must have root kind".to_string());
+                return Err("session root identity must have root kind".into());
             }
             builder.put(
                 paths::FORMAT,
@@ -167,7 +165,7 @@ pub fn apply(
             let session = parent(store, parent_head)?;
             canonical_shape(identity, "identity")?;
             if !matches!(identity.kind, IdentityKind::Fork { .. }) {
-                return Err("session fork identity must have fork kind".to_string());
+                return Err("session fork identity must have fork kind".into());
             }
             if identity.kind
                 != (IdentityKind::Fork {
@@ -177,15 +175,15 @@ pub fn apply(
                 return Err("session fork identity does not name its source".into());
             }
             if identity.id == session.identity()?.id {
-                return Err("session fork identity id must differ from its source".to_string());
+                return Err("session fork identity id must differ from its source".into());
             }
-            validate_fork_quiescence(&session)?;
+            // Forks copy unfinished calls as-is; the resuming driver owns recovery.
             if let Some(merged) = content {
                 // Everything outside .caos/ is replaced by the merged tree's
                 // entries. .caos/ is the fork's own record, never merged.
                 let incoming = super::tree::Snapshot::new(store, merged.clone()).list("")?;
                 if incoming.iter().any(|entry| entry.name == paths::CAOS_DIR) {
-                    return Err("fork content must not contain .caos".to_string());
+                    return Err("fork content must not contain .caos".into());
                 }
                 // Every one of them, including those the merge keeps: a put onto
                 // a directory the source has is refused unless that path was
@@ -223,7 +221,7 @@ pub fn apply(
         Transition::TitleSet { title } => {
             let session = parent(store, parent_head)?;
             if session.title()? == *title {
-                return Err("no-op".to_string());
+                return Err("no-op".into());
             }
             builder.put(paths::TITLE, Mode::Blob, encode_title(title)?);
         }
@@ -232,7 +230,7 @@ pub fn apply(
             if entry.role == Role::Assistant {
                 validate_declared_calls(&session, entry)?;
             } else if entry.tool_uses().next().is_some() {
-                return Err("only an assistant message declares tool calls".to_string());
+                return Err("only an assistant message declares tool calls".into());
             }
             let next = session.transcript_len()?;
             validate_entry_resolution(&session, entry, &mut builder)?;
@@ -243,10 +241,10 @@ pub fn apply(
             let session = parent(store, parent_head)?;
             canonical_shape(record, "tool")?;
             if record.status != CallStatus::Started {
-                return Err("tool.start requires started status".to_string());
+                return Err("tool.start requires started status".into());
             }
             if session.tool(&record.id)?.is_some() {
-                return Err(format!("tool {:?} already exists", record.id));
+                return Err((format!("tool {:?} already exists", record.id)).into());
             }
             validate_tool_source_tree(&session, record)?;
             validate_new_tool_payloads(&session, record, payloads)?;
@@ -265,10 +263,10 @@ pub fn apply(
             let session = parent(store, parent_head)?;
             canonical_shape(record, "async record")?;
             if record.status != TaskStatus::Pending {
-                return Err("async.start requires pending status".to_string());
+                return Err("async.start requires pending status".into());
             }
             if session.async_task(&record.task)?.is_some() {
-                return Err(format!("async task {} already exists", record.task));
+                return Err((format!("async task {} already exists", record.task)).into());
             }
             put_async(&mut events, record);
         }
@@ -297,7 +295,7 @@ pub fn apply(
             canonical_shape(tool, "tool")?;
             canonical_shape(child, "child")?;
             if session.tool(&tool.id)?.is_some() {
-                return Err(format!("tool {:?} already exists", tool.id));
+                return Err((format!("tool {:?} already exists", tool.id)).into());
             }
             let Some(ToolResult::Complete {
                 observation,
@@ -305,8 +303,9 @@ pub fn apply(
             }) = &tool.result
             else {
                 return Err(
-                    "subagent spawn requires a startless complete tool without a proposal"
-                        .to_string(),
+                    ("subagent spawn requires a startless complete tool without a proposal"
+                        .to_string())
+                    .into(),
                 );
             };
             if tool.task.as_ref().is_some_and(|task| task != &child.relay)
@@ -316,32 +315,32 @@ pub fn apply(
                 || tool.files_outcome.is_some()
             {
                 return Err(
-                    "subagent spawn requires a startless complete tool without a proposal"
-                        .to_string(),
+                    ("subagent spawn requires a startless complete tool without a proposal"
+                        .to_string())
+                    .into(),
                 );
             }
             if child.status != TaskStatus::Pending {
-                return Err("subagent spawn requires a running child".to_string());
+                return Err("subagent spawn requires a running child".into());
             }
             let expected = ids::child_id(&session.identity()?.id, &tool.id)?;
             if child.id != expected {
-                return Err(format!(
+                return Err((format!(
                     "subagent child id mismatch: got {:?}, expected {expected:?}",
                     child.id
-                ));
+                ))
+                .into());
             }
             if child.spawn_intent.tool != tool.id {
-                return Err("subagent spawn intent does not match tool".to_string());
+                return Err("subagent spawn intent does not match tool".into());
             }
             if session.child(&child.id)?.is_some() {
-                return Err(format!("subagent {:?} already exists", child.id));
+                return Err((format!("subagent {:?} already exists", child.id)).into());
             }
             validate_new_tool_payloads(&session, tool, payloads)?;
             let payload_paths = put_tool_payloads(&mut events, tool, payloads)?;
             if !payload_paths.contains(observation) {
-                return Err(
-                    "subagent tool observation is not supplied by this transition".to_string(),
-                );
+                return Err("subagent tool observation is not supplied by this transition".into());
             }
             put_tool(&mut events, tool);
             put_child(&mut events, child);
@@ -363,10 +362,10 @@ pub fn apply(
             canonical_shape(record, "publication")?;
             paths::validate_protocol_id_component(&record.id)?;
             if record.status != PublicationStatus::Pending {
-                return Err("publication.pending requires pending status".to_string());
+                return Err("publication.pending requires pending status".into());
             }
             if session.publication(&record.id)?.is_some() {
-                return Err(format!("publication {:?} already exists", record.id));
+                return Err((format!("publication {:?} already exists", record.id)).into());
             }
             let projection = ids::projection_id(&record.descriptor.to_value())?;
             let expected = ids::publication_id(
@@ -379,7 +378,7 @@ pub fn apply(
                 record.expected_old.as_ref(),
             )?;
             if record.id != expected {
-                return Err("publication id does not derive from its record".to_string());
+                return Err("publication id does not derive from its record".into());
             }
             put_publication(&mut events, record);
         }
@@ -394,10 +393,10 @@ pub fn apply(
                 .publication(publication)?
                 .ok_or_else(|| format!("publication {publication:?} does not exist"))?;
             if record.status != PublicationStatus::Pending {
-                return Err("publication terminal requires pending status".to_string());
+                return Err("publication terminal requires pending status".into());
             }
             if *status == PublicationStatus::Pending {
-                return Err("publication terminal status must be terminal".to_string());
+                return Err("publication terminal status must be terminal".into());
             }
             Evidence::from_value(&evidence.to_value())?;
             record.status = *status;
@@ -408,7 +407,7 @@ pub fn apply(
         Transition::FilesApply { files } => {
             let session = parent(store, parent_head)?;
             if files.is_empty() {
-                return Err("files.apply requires at least one file".to_string());
+                return Err("files.apply requires at least one file".into());
             }
             apply_files(&session, &mut builder, files, "file path")?;
         }
@@ -421,23 +420,13 @@ pub fn apply(
     })
 }
 
-fn validate_fork_quiescence(_session: &Session<'_>) -> Result<(), String> {
-    // A session is a flat transcript; a fork copies it as it stands, with
-    // no outstanding-work check. A call that started and never finished is just
-    // a tool_use with no tool_result, which a reader renders as unfinished and a
-    // resuming driver decides what to do with. (Formerly refused an active
-    // request, a started tool, or a pending async task or publication, which is
-    // why a session that died mid-turn had to be "settled" before it could fork.)
-    Ok(())
-}
-
 pub fn mint(
     store: &mut dyn ObjectStore,
     parent: &Oid,
     applied: &Applied,
     kind: Kind,
     signature: &Signature,
-) -> Result<Oid, String> {
+) -> Result<Oid, Error> {
     mint_with_parents(store, parent, &[], applied, kind, signature)
 }
 
@@ -456,24 +445,25 @@ pub fn mint_with_parents(
     applied: &Applied,
     kind: Kind,
     signature: &Signature,
-) -> Result<Oid, String> {
+) -> Result<Oid, Error> {
     if kind == Kind::SessionRoot {
         if parent != &super::oid::g3() && is_session_commit(store, parent)? {
             return Err(
-                "a session root parents G3 or the commit its content came from, \
+                ("a session root parents G3 or the commit its content came from, \
                  not a session commit"
-                    .to_string(),
+                    .to_string())
+                .into(),
             );
         }
     } else if parent == &super::oid::g3() {
-        return Err("only a session root may parent G3".to_string());
+        return Err("only a session root may parent G3".into());
     }
     if !merged.is_empty() && kind != Kind::SessionFork {
-        return Err("only a session fork merges another commit in".to_string());
+        return Err("only a session fork merges another commit in".into());
     }
     for commit in merged {
         if is_session_commit(store, commit)? {
-            return Err("a fork merges a content commit in, not a session commit".to_string());
+            return Err("a fork merges a content commit in, not a session commit".into());
         }
     }
     store
@@ -485,21 +475,21 @@ pub fn mint_with_parents(
             extra_headers: Vec::new(),
             message: super::events::encode(kind, &applied.events),
         })
-        .map_err(String::from)
+        .map_err(Error::from)
 }
 
 /// Whether a commit's message names a session transition, which is what
 /// makes it part of a session rather than content.
-pub fn is_session_commit(store: &dyn ObjectStore, commit: &Oid) -> Result<bool, String> {
-    let info = store.read_commit(commit).map_err(String::from)?;
+pub fn is_session_commit(store: &dyn ObjectStore, commit: &Oid) -> Result<bool, Error> {
+    let info = store.read_commit(commit).map_err(Error::from)?;
     Ok(Kind::parse_message(&info.message).is_ok())
 }
 
-pub fn inherited_signature(store: &dyn ObjectStore, parent: &Oid) -> Result<Signature, String> {
+pub fn inherited_signature(store: &dyn ObjectStore, parent: &Oid) -> Result<Signature, Error> {
     store
         .read_commit(parent)
         .map(|commit| commit.committer)
-        .map_err(String::from)
+        .map_err(Error::from)
 }
 
 pub fn client_signature(name: &str, email: &str, unix_time: i64) -> Signature {
@@ -511,13 +501,13 @@ pub fn client_signature(name: &str, email: &str, unix_time: i64) -> Signature {
     }
 }
 
-fn parent<'s>(store: &'s dyn ObjectStore, tree: Option<&Oid>) -> Result<Session<'s>, String> {
+fn parent<'s>(store: &'s dyn ObjectStore, tree: Option<&Oid>) -> Result<Session<'s>, Error> {
     Session::open(store, tree.expect("non-root transition has parent commit"))
 }
 
-fn canonical_shape<T: Record + PartialEq>(record: &T, what: &str) -> Result<(), String> {
+fn canonical_shape<T: Record + PartialEq>(record: &T, what: &str) -> Result<(), Error> {
     if T::from_value(&record.to_value())? != *record {
-        return Err(format!("{what} does not have a canonical record shape"));
+        return Err((format!("{what} does not have a canonical record shape")).into());
     }
     Ok(())
 }
@@ -544,7 +534,7 @@ fn put_transcript(
     ordinal: u64,
     entry: &TranscriptEntry,
     payloads: &[(String, Vec<u8>)],
-) -> Result<(), String> {
+) -> Result<(), Error> {
     TranscriptEntry::from_value(&entry.to_value())?;
     paths::validate_protocol_id_component(&entry.message_id)?;
     let payload_paths = put_payloads(
@@ -565,13 +555,13 @@ fn put_payloads(
     builder: &mut TreeBuilder,
     dir: &str,
     payloads: &[(String, Vec<u8>)],
-) -> Result<BTreeSet<String>, String> {
+) -> Result<BTreeSet<String>, Error> {
     let mut paths_set = BTreeSet::new();
     for (name, bytes) in payloads {
         paths::validate_component(name)?;
         let full_path = format!("{dir}/{name}");
         if !paths_set.insert(full_path.clone()) {
-            return Err(format!("duplicate payload name {name:?}"));
+            return Err((format!("duplicate payload name {name:?}")).into());
         }
         builder.put(&full_path, Mode::Blob, bytes.clone());
     }
@@ -581,7 +571,7 @@ fn put_payloads(
 fn validate_entry_payloads(
     entry: &TranscriptEntry,
     payload_paths: &BTreeSet<String>,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     for block in &entry.blocks {
         let referenced = match block {
             Block::Payload { path } => Some(path),
@@ -590,9 +580,10 @@ fn validate_entry_payloads(
         };
         if let Some(path) = referenced {
             if !payload_paths.contains(path) {
-                return Err(format!(
+                return Err((format!(
                     "transcript payload reference {path:?} is not supplied by this transition"
-                ));
+                ))
+                .into());
             }
         }
     }
@@ -602,12 +593,12 @@ fn validate_entry_payloads(
 /// An assistant message's `tool_use` ids are the ids its calls are recorded
 /// under, so they are unique: within the message, and against every call the
 /// session has already recorded.
-fn validate_declared_calls(session: &Session<'_>, entry: &TranscriptEntry) -> Result<(), String> {
+fn validate_declared_calls(session: &Session<'_>, entry: &TranscriptEntry) -> Result<(), Error> {
     let ids: Vec<String> = entry.tool_uses().map(|(id, _, _)| id.to_string()).collect();
     paths::validate_unique(&ids, "declared call id")?;
     for id in &ids {
         if session.tool(id)?.is_some() {
-            return Err(format!("call {id:?} is already recorded"));
+            return Err((format!("call {id:?} is already recorded")).into());
         }
     }
     Ok(())
@@ -617,7 +608,7 @@ fn validate_entry_resolution(
     session: &Session<'_>,
     entry: &TranscriptEntry,
     builder: &mut TreeBuilder,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let proposal = entry
         .proposal
         .as_ref()
@@ -627,7 +618,7 @@ fn validate_entry_resolution(
                 .ok_or_else(|| {
                     format!("source tree {:?} does not exist", proposal.source_tree_name)
                 })?;
-            Ok::<(&Proposal, SourceTreeRecord), String>((proposal, source_tree))
+            Ok::<(&Proposal, SourceTreeRecord), Error>((proposal, source_tree))
         })
         .transpose()?;
     let Some(resolution) = &entry.source_tree_resolution else {
@@ -645,9 +636,9 @@ fn validate_entry_resolution(
     Ok(())
 }
 
-fn validate_tool_source_tree(session: &Session<'_>, record: &CallRecord) -> Result<(), String> {
+fn validate_tool_source_tree(session: &Session<'_>, record: &CallRecord) -> Result<(), Error> {
     if record.source_tree_name.is_some() && record.input_commit.is_none() {
-        return Err("a selected source tree requires an input commit".to_string());
+        return Err("a selected source tree requires an input commit".into());
     }
     if record.source_tree_name.is_none() {
         if let Some(input) = &record.input_commit {
@@ -661,7 +652,7 @@ fn validate_tool_source_tree(session: &Session<'_>, record: &CallRecord) -> Resu
             .source_tree(name)?
             .ok_or_else(|| format!("source tree {name:?} does not exist"))?;
         if source_tree.commit != *input {
-            return Err("tool input_commit is stale".to_string());
+            return Err("tool input_commit is stale".into());
         }
     }
     Ok(())
@@ -675,15 +666,15 @@ fn validate_tool_completion(
     files: &[(String, Option<(Mode, Vec<u8>)>)],
     builder: &mut TreeBuilder,
     events: &mut Vec<Event>,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     canonical_shape(record, "tool")?;
     if record.status == CallStatus::Started {
-        return Err("tool.complete requires a terminal status".to_string());
+        return Err("tool.complete requires a terminal status".into());
     }
     let existing = session.tool(&record.id)?;
     if let Some(started) = &existing {
         if started.status != CallStatus::Started {
-            return Err("tool.complete requires an absent or started tool record".to_string());
+            return Err("tool.complete requires an absent or started tool record".into());
         }
         if started.name != record.name
             || started.declaration_message != record.declaration_message
@@ -691,11 +682,11 @@ fn validate_tool_completion(
             || started.input_commit != record.input_commit
             || started.task != record.task
         {
-            return Err("tool.complete identity fields do not match tool.start".to_string());
+            return Err("tool.complete identity fields do not match tool.start".into());
         }
     } else if let Some(task) = &record.task {
         if session.task(task)?.is_none() {
-            return Err("startless tool.complete must refer to an existing task".to_string());
+            return Err("startless tool.complete must refer to an existing task".into());
         }
     }
     if existing.is_none() {
@@ -707,7 +698,7 @@ fn validate_tool_completion(
         .ok_or_else(|| "tool.complete requires a result".to_string())?;
     if CallRecord::expected_status(result, record.source_tree_resolution.as_ref()) != record.status
     {
-        return Err("tool status does not match result and resolution".to_string());
+        return Err("tool status does not match result and resolution".into());
     }
     validate_new_tool_payloads(session, record, payloads)?;
     let payload_paths = put_tool_payloads(events, record, payloads)?;
@@ -718,15 +709,15 @@ fn validate_tool_completion(
     };
     if let Some(path) = result_path {
         if !payload_paths.contains(path) {
-            return Err(format!(
-                "tool result path {path:?} is not supplied by this transition"
-            ));
+            return Err(
+                (format!("tool result path {path:?} is not supplied by this transition")).into(),
+            );
         }
     }
     let mut supplied: Vec<String> = files.iter().map(|(path, _)| path.clone()).collect();
     supplied.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
     if supplied != record.files {
-        return Err("tool.complete files do not match record.files".to_string());
+        return Err("tool.complete files do not match record.files".into());
     }
     apply_files(session, builder, files, "tool file path")?;
     if let Some(resolution) = &record.source_tree_resolution {
@@ -755,12 +746,12 @@ fn move_source_tree_pointer(
     current: &Oid,
     pointer: Option<&Oid>,
     what: &str,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let Some(pointer) = pointer else {
         return Ok(());
     };
     if pointer == current {
-        return Err(format!("{what} is a no-op"));
+        return Err((format!("{what} is a no-op")).into());
     }
     builder.put_oid(name, Mode::Commit, pointer.clone());
     Ok(())
@@ -770,7 +761,7 @@ fn put_tool_payloads(
     events: &mut Vec<Event>,
     record: &CallRecord,
     payloads: &[(String, Vec<u8>)],
-) -> Result<BTreeSet<String>, String> {
+) -> Result<BTreeSet<String>, Error> {
     let dir = paths::call_payload_dir(&record.id);
     let mut paths = BTreeSet::new();
     for (name, bytes) in payloads {
@@ -791,13 +782,13 @@ fn validate_new_tool_payloads(
     session: &Session<'_>,
     record: &CallRecord,
     payloads: &[(String, Vec<u8>)],
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let dir = paths::call_payload_dir(&record.id);
     for (name, _) in payloads {
         paths::validate_component(name)?;
         let path = format!("{dir}/{name}");
         if session.snapshot().exists(&path)? {
-            return Err(format!("tool payload {path:?} already exists"));
+            return Err((format!("tool payload {path:?} already exists")).into());
         }
     }
     Ok(())
@@ -809,7 +800,7 @@ fn apply_files(
     builder: &mut TreeBuilder,
     files: &[(String, Option<(Mode, Vec<u8>)>)],
     unique_what: &str,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let names: Vec<String> = files.iter().map(|(path, _)| path.clone()).collect();
     paths::validate_unique(&names, unique_what)?;
     for (relative, value) in files {
@@ -844,8 +835,8 @@ fn apply_files(
     Ok(())
 }
 
-fn require_child(session: &Session<'_>, child: &str) -> Result<ChildRecord, String> {
-    session
+fn require_child(session: &Session<'_>, child: &str) -> Result<ChildRecord, Error> {
+    Ok(session
         .child(child)?
-        .ok_or_else(|| format!("subagent {child:?} does not exist"))
+        .ok_or_else(|| format!("subagent {child:?} does not exist"))?)
 }

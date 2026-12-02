@@ -1,4 +1,5 @@
 pub use super::tasks::TaskStatus;
+use crate::v3::Error;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -19,16 +20,16 @@ fn value_str(value: &str) -> Value {
     Value::String(value.to_string())
 }
 
-fn path(value: &str, what: &str) -> Result<(), String> {
+fn path(value: &str, what: &str) -> Result<(), Error> {
     validate_tree_path(value)?;
     if !value.starts_with(".caos/") {
-        return Err(format!("{what} must start with .caos/, got {value:?}"));
+        return Err((format!("{what} must start with .caos/, got {value:?}")).into());
     }
     Ok(())
 }
 
-fn relative_path(value: &str, what: &str) -> Result<(), String> {
-    validate_tree_path(value).map_err(|_| format!("invalid {what} {value:?}"))
+fn relative_path(value: &str, what: &str) -> Result<(), Error> {
+    Ok(validate_tree_path(value).map_err(|_| format!("invalid {what} {value:?}"))?)
 }
 
 fn encode_record(value: Value) -> Vec<u8> {
@@ -94,7 +95,7 @@ mod arguments_path {
 
 pub(crate) trait Record: Sized {
     fn to_value(&self) -> Value;
-    fn from_value(value: &Value) -> Result<Self, String>;
+    fn from_value(value: &Value) -> Result<Self, Error>;
 }
 
 macro_rules! impl_record {
@@ -104,7 +105,7 @@ macro_rules! impl_record {
                 serde_json::to_value(self).expect("record serialization is infallible")
             }
 
-            pub fn from_value(value: &Value) -> Result<Self, String> {
+            pub fn from_value(value: &Value) -> Result<Self, Error> {
                 let record: Self =
                     serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
                 $(record.$validate()?;)?
@@ -115,7 +116,7 @@ macro_rules! impl_record {
                 encode_record(self.to_value())
             }
 
-            pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+            pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
                 Self::from_value(&parse_canonical(bytes)?)
             }
         }
@@ -125,7 +126,7 @@ macro_rules! impl_record {
                 <$type>::to_value(self)
             }
 
-            fn from_value(value: &Value) -> Result<Self, String> {
+            fn from_value(value: &Value) -> Result<Self, Error> {
                 <$type>::from_value(value)
             }
         }
@@ -169,18 +170,18 @@ struct RawIdentity {
 }
 
 impl TryFrom<RawIdentity> for Identity {
-    type Error = String;
+    type Error = Error;
 
     fn try_from(raw: RawIdentity) -> Result<Self, Self::Error> {
         let kind = match (raw.kind.as_str(), raw.source) {
             ("root", None) => IdentityKind::Root,
-            ("root", Some(_)) => return Err("identity source is forbidden for root".to_string()),
+            ("root", Some(_)) => return Err("identity source is forbidden for root".into()),
             ("fork", Some(source)) => IdentityKind::Fork { source },
-            ("fork", None) => return Err("identity source is required for fork".to_string()),
-            (kind, _) => return Err(format!("invalid identity kind {kind:?}")),
+            ("fork", None) => return Err("identity source is required for fork".into()),
+            (kind, _) => return Err((format!("invalid identity kind {kind:?}")).into()),
         };
         if raw.owner.is_some() && !matches!(kind, IdentityKind::Root) {
-            return Err("identity owner is only allowed for root".to_string());
+            return Err("identity owner is only allowed for root".into());
         }
         Ok(Identity {
             id: raw.id,
@@ -226,17 +227,17 @@ pub struct SourceTreeRecord {
 
 impl_record!(SourceTreeRecord);
 
-pub fn encode_title(title: &str) -> Result<Vec<u8>, String> {
+pub fn encode_title(title: &str) -> Result<Vec<u8>, Error> {
     if title.is_empty()
         || title.len() > paths::MAX_TITLE
         || title.bytes().any(|byte| matches!(byte, 0 | b'\r' | b'\n'))
     {
-        return Err(format!("invalid session title {title:?}"));
+        return Err((format!("invalid session title {title:?}")).into());
     }
     Ok(format!("{title}\n").into_bytes())
 }
 
-pub fn parse_title(bytes: &[u8]) -> Result<String, String> {
+pub fn parse_title(bytes: &[u8]) -> Result<String, Error> {
     let title = bytes
         .strip_suffix(b"\n")
         .ok_or_else(|| "session title must end with LF".to_string())?;
@@ -244,7 +245,7 @@ pub fn parse_title(bytes: &[u8]) -> Result<String, String> {
         .map_err(|_| "session title must be UTF-8".to_string())?
         .to_string();
     if encode_title(&title)? != bytes {
-        return Err("invalid session title encoding".to_string());
+        return Err("invalid session title encoding".into());
     }
     Ok(title)
 }
@@ -512,7 +513,7 @@ struct RawCallRecord {
 }
 
 impl TryFrom<RawCallRecord> for CallRecord {
-    type Error = String;
+    type Error = Error;
 
     fn try_from(raw: RawCallRecord) -> Result<Self, Self::Error> {
         let (files, files_outcome) = if raw.status == CallStatus::Started {
@@ -521,12 +522,12 @@ impl TryFrom<RawCallRecord> for CallRecord {
                 || raw.files.is_some()
                 || raw.files_outcome.is_some()
             {
-                return Err("started tool carries invalid fields".to_string());
+                return Err("started tool carries invalid fields".into());
             }
             (Vec::new(), None)
         } else {
             if raw.result.is_none() {
-                return Err("terminal tool requires result".to_string());
+                return Err("terminal tool requires result".into());
             }
             (
                 raw.files
@@ -573,15 +574,15 @@ impl From<CallRecord> for RawCallRecord {
 }
 
 impl CallRecord {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Error> {
         if let Some(source_tree_name) = &self.source_tree_name {
             paths::validate_source_tree_name(source_tree_name)?;
         }
         if self.source_tree_name.is_some() && self.input_commit.is_none() {
-            return Err("a selected source tree requires an input commit".to_string());
+            return Err("a selected source tree requires an input commit".into());
         }
         if self.source_tree_resolution.is_some() && self.source_tree_name.is_none() {
-            return Err("tool source_tree_resolution requires source_tree_name".to_string());
+            return Err("tool source_tree_resolution requires source_tree_name".into());
         }
         if self.status == CallStatus::Started {
             if self.result.is_some()
@@ -589,7 +590,7 @@ impl CallRecord {
                 || !self.files.is_empty()
                 || self.files_outcome.is_some()
             {
-                return Err("started tool carries terminal fields".to_string());
+                return Err("started tool carries terminal fields".into());
             }
         } else {
             let result = self
@@ -597,7 +598,7 @@ impl CallRecord {
                 .as_ref()
                 .ok_or_else(|| "terminal tool requires result".to_string())?;
             if Self::expected_status(result, self.source_tree_resolution.as_ref()) != self.status {
-                return Err("tool status does not match result".to_string());
+                return Err("tool status does not match result".into());
             }
         }
         match (&self.result, &self.source_tree_resolution) {
@@ -610,10 +611,10 @@ impl CallRecord {
             | (Some(ToolResult::Complete { .. }), None)
             | (None, None) => {}
             (Some(ToolResult::Complete { proposal: None, .. }), Some(_)) => {
-                return Err("tool source_tree_resolution requires proposal".to_string())
+                return Err("tool source_tree_resolution requires proposal".into())
             }
             (_, Some(_)) => {
-                return Err("tool source_tree_resolution requires complete result".to_string())
+                return Err("tool source_tree_resolution requires complete result".into())
             }
             _ => {}
         }
@@ -793,19 +794,17 @@ struct RawPublicationRecord {
 }
 
 impl TryFrom<RawPublicationRecord> for PublicationRecord {
-    type Error = String;
+    type Error = Error;
 
     fn try_from(raw: RawPublicationRecord) -> Result<Self, Self::Error> {
         let observed = if raw.status == PublicationStatus::Pending {
             if raw.evidence.is_some() || raw.observed.is_some() {
-                return Err("pending publication forbids terminal fields".to_string());
+                return Err("pending publication forbids terminal fields".into());
             }
             None
         } else {
             if raw.evidence.is_none() || raw.observed.is_none() {
-                return Err(
-                    "publication evidence is required iff status is not pending".to_string()
-                );
+                return Err("publication evidence is required iff status is not pending".into());
             }
             raw.observed
                 .expect("terminal observation presence was checked")
@@ -848,18 +847,16 @@ impl From<PublicationRecord> for RawPublicationRecord {
 }
 
 impl PublicationRecord {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Error> {
         paths::validate_source_tree_name(&self.source_tree_name)?;
         self.descriptor.validate()?;
         match self.status {
             PublicationStatus::Pending if self.evidence.is_none() && self.observed.is_none() => {}
             PublicationStatus::Pending => {
-                return Err("pending publication forbids terminal fields".to_string())
+                return Err("pending publication forbids terminal fields".into())
             }
             _ if self.evidence.is_some() => {}
-            _ => {
-                return Err("publication evidence is required iff status is not pending".to_string())
-            }
+            _ => return Err("publication evidence is required iff status is not pending".into()),
         }
         if let Some(evidence) = &self.evidence {
             evidence.validate()?;
@@ -870,15 +867,15 @@ impl PublicationRecord {
 impl_record!(PublicationRecord);
 
 impl Owner {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Error> {
         Ok(())
     }
 }
 
 impl Identity {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Error> {
         if self.owner.is_some() && !matches!(self.kind, IdentityKind::Root) {
-            return Err("identity owner is only allowed for root".to_string());
+            return Err("identity owner is only allowed for root".into());
         }
         if let Some(owner) = &self.owner {
             owner.validate()?;
@@ -888,7 +885,7 @@ impl Identity {
 }
 
 impl Block {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Error> {
         match self {
             Block::Text { .. } => Ok(()),
             Block::Payload { path: value } => path(value, "payload path"),
@@ -900,15 +897,15 @@ impl Block {
 }
 
 impl Proposal {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Error> {
         paths::validate_source_tree_name(&self.source_tree_name)
     }
 }
 
 impl MergeInfo {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Error> {
         if self.output.is_some() == self.conflict_paths.is_some() {
-            return Err("merge requires exactly one of output or conflict_paths".to_string());
+            return Err("merge requires exactly one of output or conflict_paths".into());
         }
         if let Some(paths) = &self.conflict_paths {
             for item in paths {
@@ -920,7 +917,7 @@ impl MergeInfo {
 }
 
 impl SourceTreeResolution {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Error> {
         match self {
             SourceTreeResolution::Merged { merge, .. }
             | SourceTreeResolution::Conflict {
@@ -932,7 +929,7 @@ impl SourceTreeResolution {
 }
 
 impl TranscriptEntry {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Error> {
         for block in &self.blocks {
             block.validate()?;
         }
@@ -947,7 +944,7 @@ impl TranscriptEntry {
 }
 
 impl ToolResult {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Error> {
         match self {
             ToolResult::Complete { observation, .. } => path(observation, "tool observation path"),
             ToolResult::Failed { error } => path(error, "tool error path"),
@@ -957,7 +954,7 @@ impl ToolResult {
 }
 
 impl FilesOutcome {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Error> {
         for item in self.applied.iter().chain(&self.conflicted) {
             relative_path(item, "files outcome path")?;
         }
@@ -966,7 +963,7 @@ impl FilesOutcome {
 }
 
 impl AsyncRecord {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Error> {
         let valid = match self.status {
             TaskStatus::Pending => self.result.is_none() && self.reason.is_none(),
             TaskStatus::Complete | TaskStatus::Failed => {
@@ -975,30 +972,30 @@ impl AsyncRecord {
             TaskStatus::Cancelled => self.result.is_none() && self.reason.is_some(),
         };
         if !valid {
-            return Err("async terminal fields do not match status".to_string());
+            return Err("async terminal fields do not match status".into());
         }
         Ok(())
     }
 }
 
 impl SpawnIntent {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Error> {
         path(&self.prompt, "spawn prompt path")?;
         if self.configuration.is_empty() {
-            return Err("spawn configuration must not be empty".to_string());
+            return Err("spawn configuration must not be empty".into());
         }
         Ok(())
     }
 }
 
 impl ChildRecord {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Error> {
         if self.status == TaskStatus::Pending {
             if self.terminal_head.is_some() {
-                return Err("running child forbids terminal fields".to_string());
+                return Err("running child forbids terminal fields".into());
             }
         } else if self.terminal_head.is_none() {
-            return Err("child terminal fields are required iff status is not running".to_string());
+            return Err("child terminal fields are required iff status is not running".into());
         }
         self.spawn_intent.validate()?;
         Ok(())
@@ -1006,16 +1003,16 @@ impl ChildRecord {
 }
 
 impl Descriptor {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Error> {
         if !matches!(self.policy.as_str(), "squash" | "preserve" | "force") {
-            return Err(format!("invalid descriptor policy {:?}", self.policy));
+            return Err((format!("invalid descriptor policy {:?}", self.policy)).into());
         }
         Ok(())
     }
 }
 
 impl Evidence {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Error> {
         if !matches!(
             self.kind.as_str(),
             "push-success"
@@ -1027,7 +1024,7 @@ impl Evidence {
                 | "ambiguous"
                 | "operator-resolution"
         ) {
-            return Err(format!("invalid evidence kind {:?}", self.kind));
+            return Err((format!("invalid evidence kind {:?}", self.kind)).into());
         }
         Ok(())
     }

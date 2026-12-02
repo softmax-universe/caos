@@ -194,7 +194,7 @@ fn mint_prompt(
         payloads: Vec::new(),
     };
     let applied = apply(store, Some(parent), &transition)?;
-    mint(store, parent, &applied, transition.kind(), signature)
+    Ok(mint(store, parent, &applied, transition.kind(), signature)?)
 }
 
 /// The commit a content locator names, in `store` with its history. The server
@@ -349,7 +349,7 @@ fn create_fork(session: &str, request: &Request, from: &Oid) -> Result<Option<St
     // Negotiated: the content commit's history is on the server under no
     // advertised ref, and only negotiation keeps it out of the pack.
     let created = create_or_join(state.store(), &refname, || {
-        state.store().push_negotiating(&[
+        Ok(state.store().push_negotiating(&[
             RefUpdate {
                 refname: refname.clone(),
                 expected: None,
@@ -365,7 +365,7 @@ fn create_fork(session: &str, request: &Request, from: &Oid) -> Result<Option<St
                 expected: None,
                 new: None,
             },
-        ])
+        ])?)
     })
     .map_err(|error| format!("forking into {refname}: {error}"))?;
     if created {
@@ -447,11 +447,11 @@ fn create(session: &str, request: &Request) -> Result<Option<State>, String> {
     let claimed = mint_prompt(state.store_mut(), &root, session, request, &signature)?;
     // the server under no advertised ref.
     let created = create_or_join(state.store(), &refname, || {
-        state.store().push_negotiating(&[RefUpdate {
+        Ok(state.store().push_negotiating(&[RefUpdate {
             refname: refname.clone(),
             expected: None,
             new: Some(claimed.clone()),
-        }])
+        }])?)
     })
     .map_err(|error| format!("creating {refname}: {error}"))?;
     if created {

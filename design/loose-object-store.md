@@ -233,11 +233,17 @@ path:
 
 1. The objects are already written and verified in a staging directory on the
    same filesystem.
-2. `syncfs` once, so every staged byte is durable.
+2. Make every staged byte durable: `fdatasync` each staged object
+   (`CAOS_LOOSE_SYNC=targeted`, the default), or `syncfs` the whole
+   filesystem once (`full`, the original scheme).
 3. Rename each object into `objects/` in children-first order: a depth-first
    walk that renames an object only after every object it references that is
    also in staging.
-4. `syncfs` once more, then return.
+4. Make the names durable, then return: `fsync` each fan-out directory the
+   batch renamed into, and `objects/` (`targeted`), or `syncfs` once more
+   (`full`). On ext4 the first directory fsync commits the journal with every
+   earlier rename in it (section 3). `none` skips steps 2 and 4, for
+   disposable dev stores.
 
 A reader can then never see a parent without its children, and on ext4 a
 crash leaves a closure-complete subset (section 3). The closure check stays as
@@ -266,7 +272,9 @@ repository runs for this server's pushes.
 `loose::write_durable` fsyncs each object and its directory: 5.9 ms an object
 single-threaded and 767 objects/s at 8 writers on ext4 (section 2.5). That is
 the same two fsyncs `sync_loose_object` paid per object before; the batch
-paths (push, import, locator) flush once per batch with `syncfs`. If it shows
+paths (push, import, locator) fsync exactly the files and directories they
+wrote (`loose::SyncMode`); a whole-filesystem `syncfs` per batch stalled
+concurrent pushes behind each other's flushes. If per-object cost shows
 up, the fix is group commit in `storage.rs`: concurrent writes share one
 `syncfs` per few milliseconds and each request is answered only after its
 sync.

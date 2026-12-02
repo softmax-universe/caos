@@ -470,6 +470,7 @@ impl<S: RefStore> State<S> {
         self.try_append_many_at(expected, vec![transition])
     }
 
+    #[cfg(test)]
     pub fn try_append_pair_at(
         &mut self,
         expected: &Oid,
@@ -581,15 +582,13 @@ impl<S: RefStore> State<S> {
             }
             Transition::ToolStart { record, payloads } => {
                 let directory = paths::call_payload_dir(&record.id);
-                view.tool(&record.id)?.as_ref()
-                    == Some(record)
+                view.tool(&record.id)?.as_ref() == Some(record)
                     && payloads.iter().all(|(name, bytes)| {
                         view.payload(&format!("{directory}/{name}")).as_ref() == Ok(bytes)
                     })
             }
             Transition::ToolComplete { record, .. } => {
-                view.tool(&record.id)?.as_ref()
-                    == Some(record)
+                view.tool(&record.id)?.as_ref() == Some(record)
             }
             _ => false,
         };

@@ -13,6 +13,9 @@ mkdir -p /tmp/ws/dir/sub
 echo "alpha" > /tmp/ws/a.txt
 echo "ex" > /tmp/ws/dir/x.txt
 echo "why" > /tmp/ws/dir/sub/y.txt
+mkdir -p /tmp/ws/tools/copy
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/copy-tool)" > /tmp/ws/tools/copy/.caos-expr
+
 ws=$(publish_tree /tmp/ws /cas/ws "publishing the source tree")
 
 # One batch, run in order. Inside `main`: a copy that must create its parents, a
@@ -20,13 +23,13 @@ ws=$(publish_tree /tmp/ws /cas/ws "publishing the source tree")
 # Across the source tree boundary: copy the whole source tree (`main` -> `review`),
 # then copy a file INTO it.
 CALLS='[
- {"id":"tu_c1","input":{"from":"main/a.txt","to":"main/copies/deep/a.txt"},"name":"copy","type":"tool_use"},
- {"id":"tu_c2","input":{"from":"main/a.txt","to":"main/dir/x.txt"},"name":"copy","type":"tool_use"},
- {"id":"tu_c3","input":{"from":"main/nothing.txt","to":"main/z.txt"},"name":"copy","type":"tool_use"},
- {"id":"tu_c4","input":{"from":"main/dir","to":"main/dir2"},"name":"copy","type":"tool_use"},
- {"id":"tu_c5","input":{"from":"main/a.txt","to":".caos/a.txt"},"name":"copy","type":"tool_use"},
- {"id":"tu_s1","input":{"from":"main","to":"review"},"name":"copy","type":"tool_use"},
- {"id":"tu_s2","input":{"from":"main/dir/x.txt","to":"review/extra/x.txt"},"name":"copy","type":"tool_use"}]'
+ {"id":"tu_c1","input":{"path":"main/tools/copy","arguments":{"root":".","from":"main/a.txt","to":"main/copies/deep/a.txt"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_c2","input":{"path":"main/tools/copy","arguments":{"root":".","from":"main/a.txt","to":"main/dir/x.txt"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_c3","input":{"path":"main/tools/copy","arguments":{"root":".","from":"main/nothing.txt","to":"main/z.txt"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_c4","input":{"path":"main/tools/copy","arguments":{"root":".","from":"main/dir","to":"main/dir2"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_c5","input":{"path":"main/tools/copy","arguments":{"root":".","from":"main/a.txt","to":".caos/a.txt"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_s1","input":{"path":"main/tools/copy","arguments":{"root":".","from":"main","to":"review"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_s2","input":{"path":"main/tools/copy","arguments":{"root":".","from":"main/dir/x.txt","to":"review/extra/x.txt"}},"name":"run_tool","type":"tool_use"}]'
 mkdir -p /tmp/stub
 printf '{"content":%s,"stop_reason":"tool_use"}' \
   "$(printf '%s' "$CALLS" | tr -d '\n')" > /tmp/stub/response-1.json
@@ -41,7 +44,7 @@ wait_turn || fail "the turn never reached a terminal head"
 
 $TOOL tools --repo /tmp/repo --head "$head" > /tmp/tools.jsonl
 jq -s -e '
-  length == 7 and all(.[]; .status == "complete" and .task == null)
+  length == 7 and all(.[]; .status == "complete" and .task != null)
 ' /tmp/tools.jsonl >/dev/null || { cat /tmp/tools.jsonl >&2; fail "tool records are wrong"; }
 [ ! -f /tmp/stub/request-3.json ] || fail "copy cost extra model rounds"
 

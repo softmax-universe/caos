@@ -11,6 +11,9 @@ llm_test_setup
 rm -rf /tmp/ws
 mkdir -p /tmp/ws
 echo "hello" > /tmp/ws/original.txt
+mkdir -p /tmp/ws/tools/write
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/write-tool)" > /tmp/ws/tools/write/.caos-expr
+
 ws=$(publish_tree /tmp/ws /cas/ws "publishing the source tree")
 
 # The three operations are tools like any other: a directory whose `.caos-expr` names
@@ -27,10 +30,10 @@ PROMPT="write child-output.txt with the delegated result"
 rm -rf /tmp/stub
 mkdir -p /tmp/stub
 jq -n --arg s "$spawn_img" --arg w "$wait_img" --arg h "$harvest_img" --arg a "$async_img" --arg request "$async_request" --arg prompt "$PROMPT" '{content:[
-  {type:"tool_use",id:"stage_spawn",name:"write",input:{"file-path":"tools/agent-spawn/.caos-expr",content:("curry --base:hash=" + $s + "\n")}},
-  {type:"tool_use",id:"stage_wait",name:"write",input:{"file-path":"tools/agent-wait/.caos-expr",content:("curry --base:hash=" + $w + "\n")}},
-  {type:"tool_use",id:"stage_harvest",name:"write",input:{"file-path":"tools/agent-harvest/.caos-expr",content:("curry --base:hash=" + $h + "\n")}},
-  {type:"tool_use",id:"stage_async",name:"write",input:{"file-path":"tools/run-async/.caos-expr",content:("curry --base:hash=" + $a + "\n")}},
+  {type:"tool_use",id:"stage_spawn",name:"run_tool",input:{path:"main/tools/write",arguments:{root:"tools/agent-spawn/.caos-expr",content:("curry --base:hash=" + $s + "\n")}}},
+  {type:"tool_use",id:"stage_wait",name:"run_tool",input:{path:"main/tools/write",arguments:{root:"tools/agent-wait/.caos-expr",content:("curry --base:hash=" + $w + "\n")}}},
+  {type:"tool_use",id:"stage_harvest",name:"run_tool",input:{path:"main/tools/write",arguments:{root:"tools/agent-harvest/.caos-expr",content:("curry --base:hash=" + $h + "\n")}}},
+  {type:"tool_use",id:"stage_async",name:"run_tool",input:{path:"main/tools/write",arguments:{root:"tools/run-async/.caos-expr",content:("curry --base:hash=" + $a + "\n")}}},
   {type:"tool_use",id:"toolu_help",name:"tool_help",input:{path:"tools/agent-spawn"}},
   {type:"tool_use",id:"toolu_async",name:"run_tool",input:{path:"tools/run-async",arguments:{request:$request}}},
   {type:"tool_use",id:"toolu_spawn",name:"run_tool",input:{path:"tools/agent-spawn",arguments:{prompt:$prompt}}}],
@@ -85,7 +88,7 @@ rule 01-child-reports \
   '{"content":[{"text":"child done","type":"text"}],"stop_reason":"end_turn"}' \
   "$CHILD_SYSTEM" '"tool_use_id":"toolu_child_write"'
 rule 02-child-writes \
-  '{"content":[{"id":"toolu_child_write","input":{"content":"written by child\n","file-path":"main/child-output.txt"},"name":"write","type":"tool_use"}],"stop_reason":"tool_use"}' \
+  '{"content":[{"id":"toolu_child_write","input":{"path":"main/tools/write","arguments":{"content":"written by child\n","root":"main/child-output.txt"}},"name":"run_tool","type":"tool_use"}],"stop_reason":"tool_use"}' \
   "$CHILD_SYSTEM"
 # The parent, furthest along first: after harvest, report; after wait, harvest; and
 # otherwise (after the first batch) wait.

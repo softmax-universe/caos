@@ -7,4 +7,4 @@
 ../../std/llm-test-tool llm-test-tool
 ../../dev/worker-test worker-test
 ../../std/run-async run-async
-../../std/hello hello
+../../std/hello hello../../std/write write

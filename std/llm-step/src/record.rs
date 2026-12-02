@@ -76,7 +76,11 @@ impl Request {
             "prompt" => Kind::Prompt,
             "stop" => Kind::Stop,
             "failure" => Kind::Failure,
-            other => return Err(format!("--record is prompt, stop or failure, not {other:?}")),
+            other => {
+                return Err(format!(
+                    "--record is prompt, stop or failure, not {other:?}"
+                ))
+            }
         };
         let message_id = read_arg("message-id")?.trim().to_string();
         session_protocol::v3::ids::validate_client_key(&message_id)
@@ -93,7 +97,10 @@ impl Request {
             message_id,
             text: read_arg_opt("text")?.unwrap_or_default(),
             actor: read_arg("actor")?.trim().to_string(),
-            model: read_arg_opt("model")?.unwrap_or_default().trim().to_string(),
+            model: read_arg_opt("model")?
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
             content,
             from,
         }))
@@ -108,7 +115,14 @@ pub(crate) fn run(session: &str, request: &Request) -> Result<(), String> {
                 // Another prompt may create it between our look and our push; the
                 // loser opens the winner's.
                 if let Some(state) = create(session, request)? {
-                    return forward(&state, if request.from.is_some() { "forked" } else { "created" });
+                    return forward(
+                        &state,
+                        if request.from.is_some() {
+                            "forked"
+                        } else {
+                            "created"
+                        },
+                    );
                 }
             }
             None => {
@@ -247,7 +261,7 @@ fn seed_tree(store: &mut GitStore, head: &Oid) -> Result<Oid, String> {
     let root = legacy::session_root(store, head)?;
     let mut tree = TreeBuilder::from(Some(store.read_commit(&root).map_err(String::from)?.tree));
     tree.delete(paths::CAOS_DIR);
-    Ok(tree.build(store)?)
+    tree.build(store)
 }
 
 /// Make the session as a FORK of `from`, with its first prompt: the fork,
@@ -318,7 +332,9 @@ fn create_fork(session: &str, request: &Request, from: &Oid) -> Result<Option<St
             Some(commit) => commit.clone(),
             None => ensure_genesis(&mut store)?,
         };
-        legacy::migrate_v5(&mut store, from, session, &title, content, &parent, &signature)?
+        legacy::migrate_v5(
+            &mut store, from, session, &title, content, &parent, &signature,
+        )?
     } else {
         let transition = Transition::SessionFork {
             identity: Identity {
@@ -344,8 +360,7 @@ fn create_fork(session: &str, request: &Request, from: &Oid) -> Result<Option<St
     let mut state = State::from_store(store, refname.clone(), forked.clone())?;
     let claimed = mint_prompt(state.store_mut(), &forked, session, request, &signature)?;
     let active = session_protocol::v3::refs::active_membership_ref(&request.actor, session)?;
-    let archived =
-        session_protocol::v3::refs::archived_membership_ref(&request.actor, session)?;
+    let archived = session_protocol::v3::refs::archived_membership_ref(&request.actor, session)?;
     // Negotiated: the content commit's history is on the server under no
     // advertised ref, and only negotiation keeps it out of the pack.
     let created = create_or_join(state.store(), &refname, || {
@@ -475,11 +490,7 @@ fn stop(session: &str, state: &mut State, request: &Request) -> Result<&'static 
     append(session, state, request, Role::Assistant, "stop")
 }
 
-fn failure(
-    session: &str,
-    state: &mut State,
-    request: &Request,
-) -> Result<&'static str, String> {
+fn failure(session: &str, state: &mut State, request: &Request) -> Result<&'static str, String> {
     append(session, state, request, Role::System, "failure")
 }
 

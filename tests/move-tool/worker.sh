@@ -13,6 +13,13 @@ mkdir -p /tmp/ws/dir/sub
 echo "alpha" > /tmp/ws/a.txt
 echo "ex" > /tmp/ws/dir/x.txt
 echo "why" > /tmp/ws/dir/sub/y.txt
+mkdir -p /tmp/ws/tools/move
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/move-tool)" > /tmp/ws/tools/move/.caos-expr
+mkdir -p /tmp/ws/tools/copy
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/copy-tool)" > /tmp/ws/tools/copy/.caos-expr
+mkdir -p /tmp/ws/tools/ls
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/ls-tool)" > /tmp/ws/tools/ls/.caos-expr
+
 ws=$(publish_tree /tmp/ws /cas/ws "publishing the source tree")
 
 # One batch, run in order. Inside `main`: a rename, a directory move that must
@@ -21,18 +28,18 @@ ws=$(publish_tree /tmp/ws /cas/ws "publishing the source tree")
 # boundary: `copy` makes a second source tree (setup, not the subject), `move`
 # renames the whole source tree, then moves a file from `main` into it.
 CALLS='[
- {"id":"tu_m1","input":{"from":"main/a.txt","to":"main/b.txt"},"name":"move","type":"tool_use"},
- {"id":"tu_m2","input":{"from":"main/dir","to":"main/moved/dir"},"name":"move","type":"tool_use"},
- {"id":"tu_m3","input":{"from":"main/b.txt","to":"main/moved/dir/x.txt"},"name":"move","type":"tool_use"},
- {"id":"tu_m4","input":{"from":"main/moved","to":"main/moved/inner"},"name":"move","type":"tool_use"},
- {"id":"tu_m5","input":{"from":"main/b.txt","to":"main/b.txt"},"name":"move","type":"tool_use"},
- {"id":"tu_m6","input":{"from":"main/nothing.txt","to":"main/z.txt"},"name":"move","type":"tool_use"},
- {"id":"tu_m7","input":{"from":"main/b.txt","to":".caos/b.txt"},"name":"move","type":"tool_use"},
- {"id":"tu_m8","input":{"from":".caos/a.txt","to":"main/c.txt"},"name":"move","type":"tool_use"},
- {"id":"tu_s0","input":{"from":"main","to":"review"},"name":"copy","type":"tool_use"},
- {"id":"tu_s1","input":{"from":"review","to":"review2"},"name":"move","type":"tool_use"},
- {"id":"tu_s2","input":{"from":"main/moved/dir/sub/y.txt","to":"review2/y.txt"},"name":"move","type":"tool_use"},
- {"id":"tu_ls","input":{"path":"."},"name":"ls","type":"tool_use"}]'
+ {"id":"tu_m1","input":{"path":"main/tools/move","arguments":{"root":".","from":"main/a.txt","to":"main/b.txt"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_m2","input":{"path":"main/tools/move","arguments":{"root":".","from":"main/dir","to":"main/moved/dir"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_m3","input":{"path":"main/tools/move","arguments":{"root":".","from":"main/b.txt","to":"main/moved/dir/x.txt"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_m4","input":{"path":"main/tools/move","arguments":{"root":".","from":"main/moved","to":"main/moved/inner"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_m5","input":{"path":"main/tools/move","arguments":{"root":".","from":"main/b.txt","to":"main/b.txt"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_m6","input":{"path":"main/tools/move","arguments":{"root":".","from":"main/nothing.txt","to":"main/z.txt"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_m7","input":{"path":"main/tools/move","arguments":{"root":".","from":"main/b.txt","to":".caos/b.txt"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_m8","input":{"path":"main/tools/move","arguments":{"root":".","from":".caos/a.txt","to":"main/c.txt"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_s0","input":{"path":"main/tools/copy","arguments":{"root":".","from":"main","to":"review"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_s1","input":{"path":"main/tools/move","arguments":{"root":".","from":"review","to":"review2"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_s2","input":{"path":"main/tools/move","arguments":{"root":".","from":"main/moved/dir/sub/y.txt","to":"review2/y.txt"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_ls","input":{"path":"main/tools/ls","arguments":{"root":"."}},"name":"run_tool","type":"tool_use"}]'
 mkdir -p /tmp/stub
 printf '{"content":%s,"stop_reason":"tool_use"}' \
   "$(printf '%s' "$CALLS" | tr -d '\n')" > /tmp/stub/response-1.json
@@ -47,7 +54,7 @@ wait_turn || fail "the turn never reached a terminal head"
 
 $TOOL tools --repo /tmp/repo --head "$head" > /tmp/tools.jsonl
 jq -s -e '
-  length == 12 and all(.[]; .status == "complete" and .task == null)
+  length == 12 and all(.[]; .status == "complete" and .task != null)
 ' /tmp/tools.jsonl >/dev/null || { cat /tmp/tools.jsonl >&2; fail "tool records are wrong"; }
 [ ! -f /tmp/stub/request-3.json ] || fail "move cost extra model rounds"
 

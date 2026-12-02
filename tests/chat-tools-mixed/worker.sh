@@ -11,6 +11,15 @@ llm_test_setup
 
 mkdir -p /tmp/ws
 echo "fixture" > /tmp/ws/original.txt
+
+# Path tools use the std implementations, never an inline harness copy.
+mkdir -p /tmp/ws/tools/write
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/write-tool)" > /tmp/ws/tools/write/.caos-expr
+mkdir -p /tmp/ws/tools/edit
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/edit-tool)" > /tmp/ws/tools/edit/.caos-expr
+mkdir -p /tmp/ws/tools/grep
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/grep-tool)" > /tmp/ws/tools/grep/.caos-expr
+
 ws=$(publish_tree /tmp/ws /cas/ws "publishing the source tree")
 cp -R /tmp/ws /tmp/feat
 echo "merged" > /tmp/feat/feature.txt
@@ -40,16 +49,16 @@ git push -q caos "$feature:refs/caos/req/$feature" || fail "pushing feature clos
 # `@root` in its help. `theirs` is a commit hash, the one thing the tool cannot
 # find for itself.
 MIXED_CALLS='[
- {"id":"tu_tool","input":{"file-path":"tools/sh/.caos-expr","content":"curry --base:hash='"$bash_tool_img"'\n"},"name":"write","type":"tool_use"},
- {"id":"tu_mtool","input":{"file-path":"tools/merge/.caos-expr","content":"curry --base:hash='"$merge_img"'\n"},"name":"write","type":"tool_use"},
- {"id":"tu_mw","input":{"file-path":"main/mix.txt","content":"hello"},"name":"write","type":"tool_use"},
+ {"id":"tu_tool","input":{"path":"main/tools/write","arguments":{"root":"tools/sh/.caos-expr","content":"curry --base:hash='"$bash_tool_img"'\n"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_mtool","input":{"path":"main/tools/write","arguments":{"root":"tools/merge/.caos-expr","content":"curry --base:hash='"$merge_img"'\n"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_mw","input":{"path":"main/tools/write","arguments":{"root":"main/mix.txt","content":"hello"}},"name":"run_tool","type":"tool_use"},
  {"id":"tu_create","input":{"arguments":{"root":".","cmd":"cp -a main side; mkdir -p memories; echo remembered > memories/test.txt","paths":["main"]},"path":"tools/sh"},"name":"run_tool","type":"tool_use"},
  {"id":"tu_mb","input":{"arguments":{"root":".","cmd":"tr a-z A-Z < side/mix.txt > main/mix3.txt; echo second > side/second.txt; mv side review; cp -a review side","paths":["main","side"]},"path":"tools/sh"},"name":"run_tool","type":"tool_use"},
- {"id":"tu_me","input":{"source_tree":"main","file-path":"mix.txt","old-string":"hello","new-string":"world"},"name":"edit","type":"tool_use"},
- {"id":"tu_mg","input":{"pattern":"world"},"name":"grep","type":"tool_use"},
+ {"id":"tu_me","input":{"path":"main/tools/edit","arguments":{"root":"main/mix.txt","old-string":"hello","new-string":"world"}},"name":"run_tool","type":"tool_use"},
+ {"id":"tu_mg","input":{"path":"main/tools/grep","arguments":{"pattern":"world","root":"."}},"name":"run_tool","type":"tool_use"},
  {"id":"tu_mm","input":{"arguments":{"root":"main","theirs":"'"$feature"'"},"path":"tools/merge"},"name":"run_tool","type":"tool_use"},
  {"id":"tu_mp","input":{"arguments":{"root":"main","theirs":"side"},"path":"tools/merge"},"name":"run_tool","type":"tool_use"},
- {"id":"tu_side","input":{"source_tree":"side","file-path":"side.txt","content":"isolated"},"name":"write","type":"tool_use"}]'
+ {"id":"tu_side","input":{"path":"main/tools/write","arguments":{"root":"side/side.txt","content":"isolated"}},"name":"run_tool","type":"tool_use"}]'
 printf '{"content":%s,"stop_reason":"tool_use"}' \
   "$(printf '%s' "$MIXED_CALLS" | tr -d '\n')" > /tmp/stub/response-1.json
 printf '%s\n' \
@@ -65,7 +74,7 @@ fetch_code "$source_tree" "fetching the mixed-tool source_tree"
 [ "$(git show "$source_tree:mix.txt")" = "world" ] \
   || fail "post-bash edit did not land"
 [ "$(git show "$source_tree:mix3.txt")" = "HELLO" ] \
-  || fail "bash did not see inline write"
+  || fail "bash did not see the path-tool write"
 [ "$(git show "$source_tree:feature.txt")" = "merged" ] \
   || fail "feature file did not land"
 git merge-base --is-ancestor "$feature" "$source_tree" \

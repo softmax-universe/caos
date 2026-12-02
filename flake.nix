@@ -142,7 +142,8 @@
               rel = pkgs.lib.removePrefix (toString ./rust + "/") (toString path);
               isCrateScript = pkgs.lib.hasPrefix "crates/" rel && pkgs.lib.hasSuffix ".sh" rel;
             in
-            craneLib.filterCargoSources path type || isCrateScript;
+            craneLib.filterCargoSources path type || isCrateScript
+            || rel == "crates/caos-cli/src/content-guide.md";
         };
 
         # THE VENDORED CRATE SOURCES, named here rather than left to crane so

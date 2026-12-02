@@ -7,4 +7,6 @@
 ../../std/llm-test-tool llm-test-tool
 # The image this client test runs in, with the client-repo setup as its
 # /worker: a dependency, not a harness.
-../../dev/worker-test worker-test
+../../dev/worker-test worker-test../../std/move move
+../../std/copy copy
+../../std/ls ls

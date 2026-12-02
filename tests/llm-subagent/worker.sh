@@ -11,6 +11,9 @@ llm_test_setup
 rm -rf /tmp/ws
 mkdir -p /tmp/ws/notes
 echo "hello notes" > /tmp/ws/notes/todo.txt
+mkdir -p /tmp/ws/tools/write
+printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/write-tool)" > /tmp/ws/tools/write/.caos-expr
+
 ws=$(publish_tree /tmp/ws /cas/ws "publishing the source tree")
 
 SUBAGENT_PROMPT="write child-output.txt with the delegated result"
@@ -48,7 +51,7 @@ for request_number in 2 3 4 5; do
     "/tmp/stub/request-$request_number.json" >/dev/null; then
     if [ "$child_write_sent" -eq 0 ]; then
       printf '%s\n' \
-        '{"content":[{"id":"toolu_child_write","input":{"content":"written by child\n","file-path":"main/child-output.txt"},"name":"write","type":"tool_use"},{"id":"toolu_child_note","input":{"content":"remember this\n","file-path":"memories/child.md"},"name":"write","type":"tool_use"}],"stop_reason":"tool_use"}' \
+        '{"content":[{"id":"toolu_child_write","input":{"path":"main/tools/write","arguments":{"content":"written by child\n","root":"main/child-output.txt"}},"name":"run_tool","type":"tool_use"},{"id":"toolu_child_note","input":{"path":"main/tools/write","arguments":{"content":"remember this\n","root":"memories/child.md"}},"name":"run_tool","type":"tool_use"}],"stop_reason":"tool_use"}' \
         > "/tmp/stub/response-$request_number.json"
       child_write_sent=1
     else
@@ -215,7 +218,7 @@ wait_for_file /tmp/stub/request-6.json || fail "harvest model request never arri
 # tree, which is what selects that scope. `write` stages the tool first -- a
 # directory whose `.caos-expr` names std/bash-tool's image, which nothing
 # registers.
-printf '{"content":[{"id":"toolu_tool","input":{"content":"curry --base:hash=%s\\n","file-path":"tools/sh/.caos-expr"},"name":"write","type":"tool_use"},{"id":"toolu_promote","input":{"arguments":{"root":".","cmd":"caos get-hash %s /cas/promoted && ln -s /cas/promoted review"},"path":"tools/sh"},"name":"run_tool","type":"tool_use"},{"id":"toolu_harvest","input":{"child":"%s"},"name":"harvest_agent","type":"tool_use"}],"stop_reason":"tool_use"}\n' \
+printf '{"content":[{"id":"toolu_tool","input":{"path":"main/tools/write","arguments":{"content":"curry --base:hash=%s\\n","root":"tools/sh/.caos-expr"}},"name":"run_tool","type":"tool_use"},{"id":"toolu_promote","input":{"arguments":{"root":".","cmd":"caos get-hash %s /cas/promoted && ln -s /cas/promoted review"},"path":"tools/sh"},"name":"run_tool","type":"tool_use"},{"id":"toolu_harvest","input":{"child":"%s"},"name":"harvest_agent","type":"tool_use"}],"stop_reason":"tool_use"}\n' \
   "$(caos hash /cas/args/bash-tool)" "$child_main" "$child" > /tmp/stub/response-6.json
 wait_turn || fail "the harvest turn never reached a terminal event"
 head2=$head

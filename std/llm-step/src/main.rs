@@ -10,8 +10,13 @@
 //! message's position, and "running" is a fact about this process, not about
 //! the session.
 
+mod model;
+use model::*;
+mod tool_results;
+use tool_results::*;
+mod agent_calls;
+use agent_calls::*;
 mod async_work;
-mod githist;
 mod progress;
 mod record;
 #[cfg(test)]
@@ -29,6 +34,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use llm_client::{post_messages, DEFAULT_BASE_URL};
+use serde_json::{json, Value};
 use session_protocol::v3::apply::{apply, inherited_signature, mint, Transition};
 use session_protocol::v3::canonical::canonical_bytes;
 use session_protocol::v3::ids;
@@ -39,8 +46,6 @@ use session_protocol::v3::{
     FilesOutcome, Identity, IdentityKind, Mode, ObjectStore, Oid, Owner, Role,
     SourceTreeResolution, SpawnIntent, TaskStatus, ToolResult, TranscriptEntry,
 };
-use llm_client::{post_messages, DEFAULT_BASE_URL};
-use serde_json::{json, Value};
 use worker_common::{
     arg, caos, caos_curry, caos_recurry, cas_hash, cas_kind, eval_then_catching, link,
     own_args_tree, path, prepare_request, read_arg, read_arg_opt, run_request_then_catching,
@@ -61,7 +66,6 @@ fn main() -> std::process::ExitCode {
 struct Config {
     api_key: String,
     system: String,
-    grep_image: Option<String>,
     run_and_update_ref_image: Option<String>,
     /// Run one call and STOP -- do not call the model.
     ///
@@ -94,7 +98,6 @@ struct Config {
     /// that drives the model itself has to publish these declarations to it,
     /// and they belong to the step that implements them.
     list_tools: bool,
-    merge_refs: Option<String>,
     model: String,
     base_url: String,
     session: String,
@@ -155,21 +158,22 @@ impl Config {
                 true => read_arg("system")?,
                 false => String::new(),
             },
-            grep_image: image_arg("grep-image")?,
             run_and_update_ref_image,
             tools_only,
             tool_call,
             max_result_chars,
             record,
             list_tools,
-            merge_refs: read_arg_opt("merge-refs")?,
             model: match answers_model {
                 true => read_arg("model")?,
                 false => String::new(),
             },
             base_url: read_arg_opt("base-url")?.unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
             // A listing describes tools, which no session owns.
-            session: match (read_arg_opt("session")?.or(read_arg_opt("conversation")?), list_tools) {
+            session: match (
+                read_arg_opt("session")?.or(read_arg_opt("conversation")?),
+                list_tools,
+            ) {
                 (Some(session), _) => session,
                 (None, true) => String::new(),
                 (None, false) => return Err("llm-step requires --session".to_string()),
@@ -578,8 +582,7 @@ fn close_pending_call(
                 Target::Files => None,
             },
         );
-    let stub =
-        existing.unwrap_or_else(|| CallSite::new(request, declaration, call).stub(target));
+    let stub = existing.unwrap_or_else(|| CallSite::new(request, declaration, call).stub(target));
     let record = completed_record(&stub, result(&stub), None);
     let expected = state.head().clone();
     let _ = state.try_append_at(
@@ -595,10 +598,7 @@ fn close_pending_call(
 /// declared: a harness that drives the model itself (Claude Code, through
 /// `caos mcp`) can move a slow call to the background and declare more calls
 /// while it runs.
-fn working_declaration(
-    cfg: &Config,
-    view: &Session<'_>,
-) -> Result<Option<Declaration>, String> {
+fn working_declaration(cfg: &Config, view: &Session<'_>) -> Result<Option<Declaration>, String> {
     if let Some(call) = &cfg.tools_only {
         return Ok(declaration_of(view, call)?.map(|mut declaration| {
             declaration.pending.retain(|pending| pending.id == *call);
@@ -647,408 +647,6 @@ fn declaration(view: &Session<'_>, entry: TranscriptEntry) -> Result<Declaration
         message_id: entry.message_id,
         pending,
     })
-}
-
-fn context_messages(view: &Session<'_>) -> Result<Vec<Value>, String> {
-    let mut messages = Vec::new();
-    for ordinal in 0..view.transcript_len()? {
-        let (_, entry) = view
-            .transcript_entry(ordinal)?
-            .ok_or_else(|| format!("missing transcript ordinal {ordinal}"))?;
-        match entry.role {
-            Role::User | Role::System => {
-                let text = entry
-                    .blocks
-                    .iter()
-                    .filter_map(|block| match block {
-                        Block::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                messages.push(user_text(&text));
-            }
-            Role::Assistant => {
-                let response_path = format!(
-                    "{}/response.json",
-                    paths::transcript_payload_dir(ordinal, &entry.message_id)
-                );
-                let response: Value = serde_json::from_slice(&view.payload(&response_path)?)
-                    .map_err(|error| format!("parsing {response_path}: {error}"))?;
-                let blocks = response
-                    .as_array()
-                    .cloned()
-                    .ok_or_else(|| format!("{response_path} is not a JSON array"))?;
-                messages.push(message("assistant", Value::Array(blocks)));
-                // Every `tool_use` is answered, in declaration order. A call that
-                // never finished -- its turn was interrupted, or the process
-                // driving it died -- is answered as such, so the model reads a
-                // well-formed history.
-                let mut results = Vec::new();
-                for (id, _, _) in entry.tool_uses() {
-                    let finished = view.tool(id)?.filter(CallRecord::is_terminal);
-                    let Some(tool) = finished else {
-                        results.push(error_block(id, "this call did not finish"));
-                        continue;
-                    };
-                    let observation =
-                        format!("{}/observation.json", paths::call_payload_dir(id));
-                    let observation: Value =
-                        serde_json::from_slice(&view.payload(&observation)?)
-                            .map_err(|error| format!("parsing {observation}: {error}"))?;
-                    results.push(render_tool_observation(view, &tool, observation)?);
-                }
-                if !results.is_empty() {
-                    messages.push(message("user", Value::Array(results)));
-                }
-            }
-        }
-    }
-    Ok(messages)
-}
-
-fn render_tool_observation(
-    view: &Session<'_>,
-    tool: &CallRecord,
-    observation: Value,
-) -> Result<Value, String> {
-    if observation.get("type").and_then(Value::as_str) == Some("tool_result") {
-        return Ok(observation);
-    }
-    if tool.name == subagents::SPAWN_TOOL {
-        let child_id = observation["child"]
-            .as_str()
-            .ok_or("spawn observation has no child")?;
-        let child = view
-            .child(child_id)?
-            .ok_or_else(|| format!("spawn tool {} has no child record {child_id}", tool.id))?;
-        return Ok(subagents::spawn_result(
-            &tool.id,
-            &child.id,
-            &child.request,
-            &child.relay,
-        ));
-    }
-    Ok(result_block(
-        &tool.id,
-        &observation.to_string(),
-        tool.status == CallStatus::Conflict,
-    ))
-}
-
-/// Ask the model for the next message and append it on top of `previous`. A
-/// message that lands on a moved head is not appended: the transcript changed
-/// under the model, and the caller looks again.
-fn llm_round(
-    cfg: &Config,
-    state: &mut progress::State,
-    messages: Vec<Value>,
-    source_trees: &[String],
-    previous: &Oid,
-) -> Result<(), String> {
-    let body = json!({
-        "model": cfg.model,
-        "max_tokens": MAX_TOKENS,
-        "thinking": {"type": "adaptive"},
-        "cache_control": {"type": "ephemeral"},
-        "system": format!("{}{}", cfg.system, format!("{}{}", source_trees::context(&state.session()?)?, source_trees::repository_context(&state.session()?, source_trees)?)),
-        "tools": registry(cfg)?,
-        "messages": messages,
-    });
-    let status = |text: &str| eprintln!("llm-step: {text}");
-    let mut messages = messages;
-    let mut blocks = Vec::new();
-    let mut continuation = 0u32;
-    let stop = loop {
-        if continuation == 0 {
-            status(&format!("calling {}…", cfg.model));
-        } else {
-            status(&format!(
-                "{} hit the {MAX_TOKENS}-token cap; continuing ({continuation}/{MAX_CONTINUATIONS})…",
-                cfg.model
-            ));
-        }
-        let mut request_body = body.clone();
-        request_body["messages"] = Value::Array(messages.clone());
-        let started = std::time::Instant::now();
-        let response = post_messages(&cfg.base_url, &cfg.api_key, &request_body, &status);
-        timing::phase(&format!("model call {}", cfg.model));
-        let response = response?;
-        status(&format!(
-            "{} answered in {:.1}s",
-            cfg.model,
-            started.elapsed().as_secs_f64()
-        ));
-        let stop = response["stop_reason"].as_str().unwrap_or("").to_string();
-        let round_blocks = response["content"]
-            .as_array()
-            .cloned()
-            .ok_or("API response has no content array")?;
-        blocks.extend(round_blocks.iter().cloned());
-        if stop == "max_tokens" && continuation < MAX_CONTINUATIONS {
-            append_max_tokens_prefill(&mut messages, round_blocks);
-            continuation += 1;
-        } else {
-            break stop;
-        }
-    };
-    let tool_uses: Vec<Value> = blocks
-        .iter()
-        .filter(|block| block["type"] == "tool_use")
-        .cloned()
-        .collect();
-    let durable = validated_tool_calls(&stop, &tool_uses)?;
-    if stop == "max_tokens" {
-        return Err(format!(
-            "LLM round still hit stop_reason \"max_tokens\" after {MAX_CONTINUATIONS} continuation(s); the response would not converge and the turn fails here"
-        ));
-    }
-    if !matches!(stop.as_str(), "end_turn" | "tool_use") {
-        return Err(format!(
-            "LLM round ended with stop_reason {stop:?} (only end_turn and tool_use are handled; the turn fails here by design for now)"
-        ));
-    }
-    let transition = model_transition(cfg, state, &blocks, durable.as_deref().unwrap_or(&[]))?;
-    let _ = state.try_append_at(previous, transition)?;
-    Ok(())
-}
-
-fn append_max_tokens_prefill(messages: &mut Vec<Value>, blocks: Vec<Value>) {
-    messages.push(message("assistant", Value::Array(blocks)));
-}
-
-fn model_transition(
-    cfg: &Config,
-    state: &progress::State,
-    blocks: &[Value],
-    calls: &[Value],
-) -> Result<Transition, String> {
-    model_transition_by(
-        &cfg.session,
-        &cfg.model,
-        Some(&cfg.model),
-        state,
-        blocks,
-        calls,
-    )
-}
-
-/// The assistant message for a model's response: its text, and a `tool_use`
-/// block per call with the call's arguments as a payload. With the author and
-/// model named, for a caller whose model is not this step's: a harness that
-/// answers the model itself.
-fn model_transition_by(
-    session: &str,
-    actor: &str,
-    model: Option<&str>,
-    state: &progress::State,
-    blocks: &[Value],
-    calls: &[Value],
-) -> Result<Transition, String> {
-    let message_id = client_key()?;
-    let ordinal = state.session()?.transcript_len()?;
-    let dir = paths::transcript_payload_dir(ordinal, &message_id);
-    let mut payloads = vec![(
-        "response.json".to_string(),
-        canonical_payload_bytes(&Value::Array(blocks.to_vec()))?,
-    )];
-    let mut entry_blocks = Vec::new();
-    let text = response_text(blocks);
-    if !text.is_empty() {
-        entry_blocks.push(Block::Text { text });
-    }
-    for call in calls {
-        let raw_id = call["id"]
-            .as_str()
-            .ok_or("durable tool call has no string id")?;
-        let name = call["name"]
-            .as_str()
-            .ok_or("durable tool call has no string name")?;
-        let admitted = paths::admit_external_id(raw_id);
-        let payload_name = format!("args-{admitted}.json");
-        payloads.push((
-            payload_name.clone(),
-            canonical_payload_bytes(call.get("args").unwrap_or(&Value::Null))?,
-        ));
-        entry_blocks.push(Block::ToolUse {
-            id: raw_id.to_string(),
-            name: name.to_string(),
-            arguments: format!("{dir}/{payload_name}"),
-        });
-    }
-    Ok(Transition::MessageAppend {
-        entry: TranscriptEntry {
-            message_id,
-            session: session.to_string(),
-            role: Role::Assistant,
-            actor: actor.to_string(),
-            model: model.map(str::to_string),
-            blocks: entry_blocks,
-            proposal: None,
-            source_tree_resolution: None,
-        },
-        payloads,
-    })
-}
-
-/// Declare `call` -- an assistant message carrying its `tool_use` -- unless a
-/// message already has.
-///
-/// This is the half of a tool call a harness that drives the model itself
-/// cannot record for itself: the model's `tool_use`, which the call's result
-/// answers. It is authored by the newest prompt's actor, as the harness's own
-/// declaration was, and names no model: the harness does not say which.
-fn declare_requested_call(
-    state: &mut progress::State,
-    call: &str,
-    name: &str,
-    arguments: &Value,
-) -> Result<(), String> {
-    loop {
-        let view = state.session()?;
-        if declaration_of(&view, call)?.is_some() {
-            return Ok(());
-        }
-        let actor = newest_user_actor(&view)?;
-        drop(view);
-        let blocks = [json!({"type": "tool_use", "id": call, "name": name, "input": arguments})];
-        let calls = [json!({"id": call, "name": name, "args": arguments})];
-        let transition = model_transition_by(
-            &state_session_id(state)?,
-            &actor,
-            None,
-            state,
-            &blocks,
-            &calls,
-        )?;
-        let expected = state.head().clone();
-        match state.try_append_at(&expected, transition)? {
-            progress::TryAppend::Appended(_) => return Ok(()),
-            progress::TryAppend::HeadChanged(_) => continue,
-        }
-    }
-}
-
-/// The result of a tools-only run: the call's own record, so a caller with only
-/// the run's result needs no access to the session to read it.
-///
-/// - `observation`: what the tool said, in the bytes the session holds. For
-///   a completed call that is the `tool_result` JSON the model would be shown;
-///   for a failed one, its error; for a cancelled one, the reason.
-/// - `status`: `complete`, `failed` or `cancelled` -- which of those the
-///   observation is.
-/// - `spilled`: present only when the call's text was longer than
-///   `--max-result-chars` and was saved in the session: the path, then the
-///   blob's hash, on two lines. `observation` is still the whole of it; deciding
-///   what a reader is shown instead is the caller's.
-/// - `session`: the session as it now stands.
-fn forward_tool_result(cfg: &Config, state: &mut progress::State, call: &str) -> Result<(), String> {
-    let view = state.session()?;
-    let tool = view
-        .tool(call)?
-        .ok_or_else(|| format!("no call {call} is recorded"))?;
-    let (status, observation) = match &tool.result {
-        Some(ToolResult::Complete { observation, .. }) => ("complete", view.payload(observation)?),
-        Some(ToolResult::Failed { error }) => ("failed", view.payload(error)?),
-        Some(ToolResult::Cancelled { reason }) => ("cancelled", reason.clone().into_bytes()),
-        None => return Err(format!("call {call} has no result to forward")),
-    };
-    drop(view);
-    // Saved BEFORE the result is forwarded, so the `session` it carries is
-    // the one that holds the file.
-    let spilled = match status {
-        "complete" => spill_oversized(cfg, state, call, &observation),
-        _ => None,
-    };
-    let mut files: Vec<(&str, &[u8])> =
-        vec![("status", status.as_bytes()), ("observation", observation.as_slice())];
-    if let Some(spilled) = &spilled {
-        files.push(("spilled", spilled.as_bytes()));
-    }
-    forward_files(state.head(), &files)
-}
-
-/// Where a tools-only run keeps a result too long to hand back: one file per
-/// call at the session's root. Plain files there are inert to everything
-/// that walks the tree -- only code references (`Mode::Commit`) are source
-/// trees -- and `read` reaches them like any other path.
-const RESULTS_DIR: &str = "tool-results";
-
-/// Save a completed call's text in the session when it is longer than
-/// `--max-result-chars`, and say where: `"<path>\n<blob hash>"`.
-///
-/// Claude Code refuses an MCP result past its token limit and writes the whole
-/// of it to a file on ITS disk, which the model usually cannot open. A file in
-/// the session is part of the commit this call leaves, so it travels with
-/// the session (a push, a fork, a resume) and `read` can fetch it wherever
-/// the session can be read -- by path, or by blob hash as a bare `root`.
-///
-/// `None` when there is nothing to save, or saving failed: a failure here never
-/// costs the caller its result, which is then returned whole as before.
-fn spill_oversized(
-    cfg: &Config,
-    state: &mut progress::State,
-    call: &str,
-    observation: &[u8],
-) -> Option<String> {
-    if cfg.max_result_chars == 0 {
-        return None;
-    }
-    let text = observation_text(observation)?;
-    if text.chars().count() <= cfg.max_result_chars {
-        return None;
-    }
-    let path = format!("{RESULTS_DIR}/{}.txt", paths::admit_external_id(call));
-    let files = vec![(path.clone(), Some((Mode::Blob, text.into_bytes())))];
-    if let Err(error) = state.append(Transition::FilesApply { files }) {
-        eprintln!("llm-step: could not save the result of {call} in the session: {error}");
-        return None;
-    }
-    let blob = state
-        .session()
-        .and_then(|view| view.snapshot().entry(&path))
-        .ok()
-        .flatten()
-        .map(|entry| entry.oid.to_string())
-        .unwrap_or_default();
-    Some(format!("{path}\n{blob}"))
-}
-
-/// The text of a completed call's observation, as a reader of it is shown it:
-/// the `content` of the `tool_result` JSON, its text blocks joined, or the JSON
-/// itself when it is neither. This mirrors `caos mcp`'s `tool_outcome`, which
-/// this crate cannot call, so the two agree on what "the text" is.
-fn observation_text(observation: &[u8]) -> Option<String> {
-    let value: Value = serde_json::from_slice(observation).ok()?;
-    let content = value.get("content").unwrap_or(&value);
-    if let Some(blocks) = content.as_array() {
-        let text: Vec<&str> = blocks
-            .iter()
-            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .collect();
-        if !text.is_empty() {
-            return Some(text.join("\n"));
-        }
-    }
-    Some(match content.as_str() {
-        Some(text) => text.to_string(),
-        None => content.to_string(),
-    })
-}
-
-/// The run's result: `files` and the session as it stands at `head`, under
-/// `session`. By reference, so the session itself is not copied.
-fn forward_files(head: &Oid, files: &[(&str, &[u8])]) -> Result<(), String> {
-    let dir = scratch("llm-step-result")?;
-    for (name, bytes) in files {
-        fs::write(dir.join(name), bytes)
-            .map_err(|error| format!("writing the result's {name}: {error}"))?;
-    }
-    let session_path = fresh("terminal-session");
-    caos(["get-hash", head.as_str(), &session_path])?;
-    link(&session_path, dir.join("session"))?;
-    caos(["put", path(&dir), "/cas/out"])
 }
 
 #[derive(Clone, Debug)]
@@ -1117,10 +715,7 @@ fn op_marker(call: &Call, op: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
 
 /// Where a started operation names itself, for the ones that pin nothing else.
 fn op_marker_path(site: &CallSite<'_>) -> String {
-    format!(
-        "{}/op.json",
-        paths::call_payload_dir(&site.call.id)
-    )
+    format!("{}/op.json", paths::call_payload_dir(&site.call.id))
 }
 
 /// The operation a STARTED `run_tool` call is in the middle of, as the marker in
@@ -1143,10 +738,7 @@ fn drive_call(
     call: &Call,
 ) -> Result<bool, String> {
     let site = CallSite::new(request, declaration, call);
-    if let Some(existing) = state
-        .session()?
-        .tool(&call.id)?
-    {
+    if let Some(existing) = state.session()?.tool(&call.id)? {
         if existing.status == CallStatus::Started {
             // A subagent join spans step invocations by design: the step
             // dispatches a join on the child's relay and is called back when
@@ -1187,6 +779,40 @@ fn drive_call(
         return Ok(true);
     }
 
+    if matches!(
+        call.name.as_str(),
+        "read"
+            | "ls"
+            | "write"
+            | "edit"
+            | "copy"
+            | "move"
+            | "remove"
+            | "grep"
+            | "log"
+            | "show"
+            | "diff"
+            | "bash"
+    ) {
+        let path = if call.name == "bash" {
+            "bash-tool"
+        } else {
+            &call.name
+        };
+        site.failed(
+            state,
+            &error_block(
+                &call.id,
+                &format!(
+                    "{} is a path tool now; use tool_help and run_tool at caos-std/{path}",
+                    call.name
+                ),
+            ),
+            None,
+        )?;
+        return Ok(true);
+    }
+
     let target = match resolve_target(&state.session()?, call) {
         Ok(target) => target,
         Err(error) => {
@@ -1196,26 +822,6 @@ fn drive_call(
         }
     };
 
-    if githist::is_builtin(&call.name) {
-        let (source, head) = match target {
-            Target::SourceTree { name, commit } => (Some(name), commit),
-            Target::Files => (None, state.head().clone()),
-        };
-        let block = githist::execute(
-            state.store(),
-            cfg.merge_refs.as_deref(),
-            &head,
-            &call_without_source_tree(call),
-            &call.name,
-        );
-        site.complete(state, block, source.map(|name| (name, head)), None, None)?;
-        return Ok(true);
-    }
-
-    if tools::is_inline(&call.name) {
-        execute_inline(state, &site, target)?;
-        return Ok(true);
-    }
     let (name, commit, scoped) = match target {
         Target::SourceTree { name, commit } => {
             let scoped = cfg.clone();
@@ -1236,7 +842,11 @@ fn drive_call(
         let display = call.input["path"].as_str().unwrap_or(relative);
         let block = match tools::static_tool(&ws, relative, display) {
             Ok(None) => None,
-            Ok(Some(tool)) => Some(result_block(&call.id, &tools::describe(&tool, display), false)),
+            Ok(Some(tool)) => Some(result_block(
+                &call.id,
+                &tools::describe(&tool, display),
+                false,
+            )),
             Err(error) => Some(error_block(&call.id, &error)),
         };
         if let Some(block) = block {
@@ -1245,48 +855,12 @@ fn drive_call(
         }
     }
     let session = state.session()?.tree().clone();
-    match prepare_compute(
-        &scoped,
-        &scoped_call,
-        &ws,
-        &wc,
-        session.as_str(),
-        request,
-    )? {
+    match prepare_compute(&scoped, &scoped_call, &ws, &wc, session.as_str(), request)? {
         Prepared::Result(block) => {
             site.complete(state, block, name.map(|name| (name, commit)), None, None)?;
             Ok(true)
         }
         Prepared::Evaluation => Ok(false),
-        Prepared::Task(task) => {
-            let record = CallRecord {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                declaration_message: declaration.message_id.clone(),
-                source_tree_name: name,
-                input_commit: Some(commit),
-                status: CallStatus::Started,
-                task: Some(task.clone()),
-                result: None,
-                source_tree_resolution: None,
-                files: Vec::new(),
-                files_outcome: None,
-            };
-            let expected = state.head().clone();
-            match state.try_append_at(
-                &expected,
-                Transition::ToolStart {
-                    payloads: Vec::new(),
-                    record: record.clone(),
-                },
-            )? {
-                progress::TryAppend::HeadChanged(_) => Ok(true),
-                progress::TryAppend::Appended(_) => {
-                    dispatch_started(request, call, &record)?;
-                    Ok(false)
-                }
-            }
-        }
     }
 }
 
@@ -1297,40 +871,32 @@ fn resolve_target(view: &Session<'_>, call: &Call) -> Result<Target, String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|name| !name.is_empty());
-    if requested.is_none() {
-        if matches!(call.name.as_str(), "bash" | "grep") {
+    if requested.is_none() && path_is_scoped(&call.name) {
+        // `eval_path` reads its own `root`: when the model gave one, that
+        // object IS the thing evaluated and no source tree selects it.
+        if call.name == tools::EVAL_PATH && eval_root(call).is_some() {
             return Ok(Target::Files);
         }
-        if tools::is_inline(&call.name) {
+        let path = scoped_path(call)?;
+        if path.is_empty() {
             return Ok(Target::Files);
         }
-        if path_is_scoped(&call.name) {
-            // `eval_path` reads its own `root`: when the model gave one, that
-            // object IS the thing evaluated and no source tree selects it.
-            if call.name == tools::EVAL_PATH && eval_root(call).is_some() {
-                return Ok(Target::Files);
+        paths::validate_tree_path(&path)?;
+        for name in view.source_tree_names()?.into_iter().rev() {
+            // The bare name is a match for `eval_path` and only for it:
+            // evaluating a source tree's own root is a question worth
+            // asking, while running the tree as a tool is not.
+            if path.starts_with(&format!("{name}/"))
+                || (path == name && call.name == tools::EVAL_PATH)
+            {
+                let commit = view
+                    .source_tree(&name)?
+                    .ok_or("reference disappeared")?
+                    .commit;
+                return Ok(Target::SourceTree { name, commit });
             }
-            let path = scoped_path(call)?;
-            if path.is_empty() {
-                return Ok(Target::Files);
-            }
-            paths::validate_tree_path(&path)?;
-            for name in view.source_tree_names()?.into_iter().rev() {
-                // The bare name is a match for `eval_path` and only for it:
-                // evaluating a source tree's own root is a question worth
-                // asking, while running the tree as a tool is not.
-                if path.starts_with(&format!("{name}/"))
-                    || (path == name && call.name == tools::EVAL_PATH)
-                {
-                    let commit = view
-                        .source_tree(&name)?
-                        .ok_or("reference disappeared")?
-                        .commit;
-                    return Ok(Target::SourceTree { name, commit });
-                }
-            }
-            return Ok(Target::Files);
         }
+        return Ok(Target::Files);
     }
     let (name, commit) = source_tree_target(view, requested)?
         .ok_or_else(|| "this session has no source tree".to_string())?;
@@ -1423,25 +989,6 @@ fn eval_root(call: &Call) -> Option<&str> {
         .filter(|hash| !hash.is_empty())
 }
 
-fn inline_files_path(call: &Call) -> Option<(&'static str, String)> {
-    if !tools::is_inline(&call.name) {
-        return None;
-    }
-    let key = if call.name == "ls" {
-        "path"
-    } else {
-        "file-path"
-    };
-    let path = call
-        .input
-        .get(key)
-        .and_then(Value::as_str)
-        .or_else(|| (call.name == "ls").then_some("."))?
-        .trim()
-        .trim_start_matches('/');
-    Some((key, path.to_string()))
-}
-
 fn materialize_source_tree(commit: &Oid) -> Result<(String, String), String> {
     static MATERIALIZED: OnceLock<Mutex<HashMap<Oid, (String, String)>>> = OnceLock::new();
     let mut memo = MATERIALIZED
@@ -1465,18 +1012,17 @@ fn materialize_source_tree(commit: &Oid) -> Result<(String, String), String> {
 enum Prepared {
     Result(Value),
     Evaluation,
-    Task(Oid),
 }
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_compute(
-    cfg: &Config,
+    _cfg: &Config,
     call: &Call,
     ws: &str,
     wc: &str,
     // The session tree oid: what a `{tree}`/`{commit}` ARGUMENT's path
     // resolves against, which is not the source tree the tool runs in.
-    session: &str,
+    _session: &str,
     request: &Oid,
 ) -> Result<Prepared, String> {
     let clean = call_without_source_tree(call);
@@ -1549,48 +1095,11 @@ fn prepare_compute(
             eval_then_catching(&start, &relative, Arg::Hash(&me))?;
             Ok(Prepared::Evaluation)
         }
-        "grep" if cfg.grep_image.is_some() => prepare_grep(cfg, &clean, ws),
         name => Ok(Prepared::Result(error_block(
             &call.id,
             &format!("unavailable tool {name:?}; use run_tool with its session-relative path"),
         ))),
     }
-}
-
-fn prepare_grep(cfg: &Config, call: &Value, ws: &str) -> Result<Prepared, String> {
-    let (scope, _) = match tools::grep_precheck(call, ws) {
-        Ok(scope) => scope,
-        Err(block) => return Ok(Prepared::Result(block)),
-    };
-    let pattern = call["input"]["pattern"]
-        .as_str()
-        .ok_or("grep precheck admitted no string pattern")?;
-    let image = cfg.grep_image.as_deref().ok_or("grep image is absent")?;
-    // The SCOPE, not the whole tree -- which is why a scoped grep is cheap, and
-    // the example every other reader now follows.
-    let curried = caos_curry(Arg::Hash(image), &[("pattern", Arg::Lit(pattern))])?;
-    prepared_request(&curried, &[], Some(&scope))
-}
-
-/// Form the runnable request. `input` is bound as `in` when there is one, and
-/// there is one only when the tool asked for it — the tree is the biggest thing
-/// that can enter an ArgTree, and the ArgTree is the cache key
-/// (SPEC, "CaosTools" — Receiving args).
-fn prepared_request(
-    image: &str,
-    args: &[(&str, Arg<'_>)],
-    input: Option<&str>,
-) -> Result<Prepared, String> {
-    let curried = if args.is_empty() {
-        image.to_string()
-    } else {
-        caos_curry(Arg::Hash(image), args)?
-    };
-    let bound: Vec<(&str, Arg<'_>)> = input
-        .map(|input| vec![("in", Arg::Path(input))])
-        .unwrap_or_default();
-    let task = prepare_request(Arg::Hash(&curried), &bound)?;
-    Ok(Prepared::Task(Oid::parse(&task, "tool task")?))
 }
 
 /// Resume with the evaluated tool image; describe it or validate and invoke it.
@@ -1739,9 +1248,7 @@ fn launch_resolved_tool(
         },
     )? {
         progress::TryAppend::HeadChanged(_) => resume(cfg, state, turn),
-        progress::TryAppend::Appended(_) => {
-            dispatch_started(&turn.request, &call, &started)
-        }
+        progress::TryAppend::Appended(_) => dispatch_started(&turn.request, &call, &started),
     }
 }
 
@@ -1866,7 +1373,6 @@ fn dispatch_started(request: &Oid, call: &Call, record: &CallRecord) -> Result<(
         ("current-tool", Arg::Lit(call.name.as_str())),
         ("ws", Arg::Path(ws.as_str())),
     ];
-    let clean = call_without_source_tree(call);
     // A repository tool that declared `@writer` — carried as its PATH, so
     // presence is the bit and the value is what an error message can name.
     // Read from the declaration here, at dispatch, because by the time the
@@ -1878,13 +1384,6 @@ fn dispatch_started(request: &Oid, call: &Call, record: &CallRecord) -> Result<(
     }
     if let Some(root) = &root_storage {
         extras.push(("tool-root", Arg::Lit(root)));
-    }
-    let scope_storage;
-    if call.name == "grep" {
-        let (_, prefix) = tools::grep_precheck(&clean, &ws)
-            .map_err(|_| "recorded grep task no longer passes its precheck".to_string())?;
-        scope_storage = prefix;
-        extras.push(("scope", Arg::Lit(&scope_storage)));
     }
     let me = self_curry(Some(&wc), request, &call.id, &extras)?;
     let task = record.task.as_ref().ok_or("started tool has no task")?;
@@ -1974,339 +1473,6 @@ fn dispatch_wait_started(
     timing::phase(&format!("tool dispatch {}", call.name));
     dispatched.map_err(|error| format!("joining subagent relay {relay}: {error}"))
 }
-
-fn callback_result(
-    state: &mut progress::State,
-    record: &CallRecord,
-) -> Result<(Value, Option<Oid>), String> {
-    // A DECLARED writer -- every writer, now. What is left in the match below
-    // are RENDERERS (`grep`'s sparse match tree) and the subagent join, not
-    // class decisions: no tool's ability to change the tree depends on its
-    // name any more.
-    if read_arg_opt("op")?.as_deref() == Some("agent-wait") {
-        return wait_callback_block(state, record);
-    }
-    if let Some(root) = read_arg_opt("tool-root")? {
-        let writer = read_arg_opt("tool-writer")?;
-        return root_callback(state, record, &root, writer.as_deref());
-    }
-    if let Some(tool) = read_arg_opt("tool-writer")? {
-        return writer_callback(state, record, &tool);
-    }
-    match record.name.as_str() {
-        subagents::WAIT_TOOL => wait_callback_block(state, record),
-        "grep" => {
-            let scope = read_arg_opt("scope")?.unwrap_or_default();
-            Ok((
-                tools::grep_result_block(&record.id, &arg("result"), &scope)?,
-                None,
-            ))
-        }
-        _ => Ok((
-            tools::tree_tool_result_block(&record.id, &arg("result"))?,
-            None,
-        )),
-    }
-}
-
-/// A declared writer's result: `{prop, out, message?, failed?}` becomes the
-/// model's tool_result plus a PROPOSAL for `complete_compute` to reconcile at
-/// whichever scope the call selected.
-///
-/// Every mistake a tool can make here is answered as an `is_error` tool_result
-/// NAMING THE TOOL, never a worker failure — a repository tool is code the
-/// model may have written moments ago, so a malformed result has to be
-/// correctable inside the turn.
-fn writer_callback(
-    state: &mut progress::State,
-    record: &CallRecord,
-    tool: &str,
-) -> Result<(Value, Option<Oid>), String> {
-    let fail = |message: String| Ok((error_block(&record.id, &message), None));
-    let result = match tools::writer_result(&arg("result")) {
-        Ok(result) => result,
-        Err(error) => return fail(format!("{tool}: {error}")),
-    };
-    let base = record
-        .input_commit
-        .as_ref()
-        .ok_or("a writer's tool.start has no input commit")?;
-    let proposal = match result.kind.as_str() {
-        // The common case: the tool hands back a tree and never has to know
-        // what a commit is. Parentage is ours, so it descends by construction.
-        "tree" => {
-            let tree = Oid::parse(&cas_hash(&result.prop)?, "writer result tree")?;
-            let message = result.message.as_deref().unwrap_or(tool);
-            mint_source_tree_commit(state, &tree, base, message.trim())?
-        }
-        // A commit the tool built itself, which only a second parent justifies.
-        // `reconcile` ERRORS rather than conflicts when a proposal does not
-        // descend from its base, so check it here, where the model can be told
-        // which two commits disagree instead of losing the turn to it.
-        _ => {
-            let proposal = Oid::parse(&cas_hash(&result.prop)?, "writer result commit")?;
-            state.fetch_object(&proposal)?;
-            let descends =
-                session_protocol::v3::CodeOps::is_ancestor(state.store(), base, &proposal)?;
-            if !descends {
-                return fail(format!(
-                    "{tool}: the returned commit {proposal} does not descend from the commit \
-                     it was given ({base}). A writer must build on its input; return a tree \
-                     instead and the commit will be made for you."
-                ));
-            }
-            proposal
-        }
-    };
-    Ok((
-        result_block(&record.id, result.out.trim_end(), result.failed),
-        Some(proposal),
-    ))
-}
-
-/// A `@root` tool's result (design/tool-contract.md, "The result"): the model
-/// reads `stdout`; a writer's `root` or `deleted` is put at its root path in
-/// the session as it was when the call started, everything above it rewritten
-/// (a child commit at each gitlink on the way), and that session is the
-/// proposal `complete_compute` reconciles with whatever happened since.
-///
-/// A tool's mistake is answered as an `is_error` tool_result naming it, as for
-/// any writer.
-fn root_callback(
-    state: &mut progress::State,
-    record: &CallRecord,
-    root_path: &str,
-    writer: Option<&str>,
-) -> Result<(Value, Option<Oid>), String> {
-    let fail = |message: String| Ok((error_block(&record.id, &message), None));
-    let result = match tools::root_result(&arg("result"), writer.is_some()) {
-        Ok(result) => result,
-        Err(error) => return fail(format!("{}: {error}", writer.unwrap_or("the tool"))),
-    };
-    let text = tools::keep_tail(&result.stdout);
-    let block = result_block(&record.id, &text, result.failed);
-    let Some(tool) = writer else {
-        return Ok((block, None));
-    };
-    if result.failed {
-        return Ok((block, None));
-    }
-    let base = record
-        .input_commit
-        .clone()
-        .ok_or("a root tool's start has no input commit")?;
-    let components = root::components(root_path)?;
-    let base_tree = state.store().tree_of(&base)?;
-    let old = root::resolve(state.store(), &base_tree, &components)?;
-    // Without a message of its own, the commit says which tool changed what.
-    let message = result
-        .commit_message
-        .as_deref()
-        .map(str::trim)
-        .filter(|message| !message.is_empty())
-        .map_or_else(|| format!("{tool} {root_path}"), str::to_string);
-    let new = if result.deleted {
-        None
-    } else {
-        // Read, not fetched: only which object the result's `root` names is
-        // wanted, and that object is then named by hash, never opened.
-        let result_tree = Oid::parse(&cas_hash(&arg("result"))?, "root tool result")?;
-        let entry = state
-            .store()
-            .read_tree(&result_tree)
-            .map_err(String::from)?
-            .into_iter()
-            .find(|entry| entry.name == "root")
-            .ok_or("the result has no root entry")?;
-        // A plain file keeps an executable bit it had: a tool that writes a
-        // file's content rarely means to change its mode.
-        let mode = match (entry.mode, &old) {
-            (Mode::Blob, Some((Mode::Executable, _))) => Mode::Executable,
-            (mode, _) => mode,
-        };
-        match (mode, &old) {
-            // A source tree's new code: the harness commits it, a child of the
-            // commit it replaces.
-            (Mode::Tree, Some((Mode::Commit, parent))) => {
-                let parent = parent.clone();
-                // The new tree is named BY HASH and never read; of the
-                // parent, only its own headers are.
-                let signature = inherited_signature(state.store(), &parent)?;
-                let minted = state.store_mut().commit(
-                    &entry.oid,
-                    std::slice::from_ref(&parent),
-                    &format!("{message}\n"),
-                    &signature,
-                )?;
-                state.publish_code(&minted)?;
-                Some((Mode::Commit, minted))
-            }
-            _ => Some((mode, entry.oid)),
-        }
-    };
-    if new == old {
-        return Ok((block, None));
-    }
-    // New content that is not a commit: named by hash so far, never read.
-    let content = match &new {
-        Some((mode, oid)) if *mode != Mode::Commit => Some(oid.clone()),
-        _ => None,
-    };
-    let rebuilt = root::replace(state.store_mut(), &base_tree, &components, new, &message)?;
-    // A gitlink's commit is not part of the closure of the tree that names it,
-    // so each commit made on the way goes up on its own, deepest first, before
-    // the proposal that names them.
-    for commit in &rebuilt.commits {
-        state.publish_code(commit)?;
-    }
-    // With no gitlink on the way the content sits in the session's own tree,
-    // which git pushes: there, and only there, it has to be local.
-    if rebuilt.commits.is_empty() {
-        if let Some(content) = &content {
-            state.fetch_object(content)?;
-        }
-    }
-    let proposal = mint_source_tree_commit(state, &rebuilt.tree, &base, &message)?;
-    state.push_code(&proposal)?;
-    Ok((block, Some(proposal)))
-}
-
-fn mint_source_tree_commit(
-    state: &mut progress::State,
-    tree: &Oid,
-    parent: &Oid,
-    message: &str,
-) -> Result<Oid, String> {
-    state.fetch_object(tree)?;
-    let signature = inherited_signature(state.store(), parent)?;
-    let commit = state.store_mut().commit(
-        tree,
-        std::slice::from_ref(parent),
-        &format!("{message}\n"),
-        &signature,
-    )?;
-    Ok(commit)
-}
-
-fn complete_compute(
-    state: &mut progress::State,
-    started: &CallRecord,
-    base_block: Value,
-    proposal: Option<Oid>,
-) -> Result<(), String> {
-    let Some(proposal) = proposal else {
-        let record = completed_record(
-            started,
-            ToolResult::Complete {
-                observation: observation_path(started),
-                proposal: None,
-            },
-            None,
-        );
-        state.append(tool_complete_transition(record, &base_block, Vec::new())?)?;
-        return Ok(());
-    };
-    state.publish_commit(&proposal)?;
-    let base = started
-        .input_commit
-        .as_ref()
-        .ok_or("tool has no input commit")?;
-    let changes = if let Some(name) = &started.source_tree_name {
-        vec![session_protocol::v3::tree::Change {
-            path: name.clone(),
-            before: Some((Mode::Commit, base.clone())),
-            after: Some((Mode::Commit, proposal.clone())),
-        }]
-    } else {
-        let base_tree = state.store().tree_of(base)?;
-        let proposed_tree = state.store().tree_of(&proposal)?;
-        session_protocol::v3::tree::diff(state.store(), Some(&base_tree), &proposed_tree)?
-    };
-    if changes
-        .iter()
-        .any(|c| c.path == ".caos" || c.path.starts_with(".caos/"))
-    {
-        return complete_started_failed(
-            state,
-            started,
-            &error_block(
-                &started.id,
-                ".caos is protocol metadata; the changes were not applied",
-            ),
-        );
-    }
-    for _ in 0..32 {
-        state.reload()?;
-        if state
-            .session()?
-            .tool(&started.id)?
-            .is_some_and(|record| record.is_terminal())
-        {
-            return Ok(());
-        }
-        let current_tree = state.session()?.tree().clone();
-        let FilePlan {
-            mut files,
-            conflicts,
-            source_resolution,
-        } = plan_file_changes(
-            state.store_mut(),
-            &changes,
-            &current_tree,
-            started.source_tree_name.as_deref(),
-        )?;
-        for (name, value) in &files {
-            if let Some((Mode::Commit, bytes)) = value {
-                let output = Oid::parse_line(bytes, "reconciled source tree")?;
-                if !changes
-                    .iter()
-                    .any(|c| c.path == *name && c.after == Some((Mode::Commit, output.clone())))
-                {
-                    state.push_code(&output)?;
-                }
-            }
-        }
-        let mut record = completed_record(
-            started,
-            ToolResult::Complete {
-                observation: observation_path(started),
-                proposal: Some(proposal.clone()),
-            },
-            source_resolution,
-        );
-        if started.source_tree_name.is_some() {
-            // Preserve the existing source-result record; its resolution applies the gitlink.
-            files.clear();
-        } else {
-            if started.task.is_none() {
-                record.input_commit = None;
-            }
-            record.files = files.iter().map(|(path, _)| path.clone()).collect();
-            record.files_outcome = Some(FilesOutcome {
-                applied: record.files.clone(),
-                conflicted: conflicts.clone(),
-            });
-        }
-        let observation = if conflicts.is_empty() {
-            base_block.clone()
-        } else {
-            error_block(&started.id, &format!(
-                "Concurrent changes conflict at {}. No changes were applied; proposal {proposal} was retained.",
-                conflicts.join(", ")))
-        };
-        let expected = state.head().clone();
-        match state.try_append_at(
-            &expected,
-            tool_complete_transition(record, &observation, files)?,
-        )? {
-            progress::TryAppend::Appended(_) => return Ok(()),
-            progress::TryAppend::HeadChanged(_) => continue,
-        }
-    }
-    Err("session kept changing while applying tool result".into())
-}
-
-type FileEdits = Vec<(String, Option<(Mode, Vec<u8>)>)>;
 
 struct FilePlan {
     files: FileEdits,
@@ -2415,7 +1581,8 @@ fn completed_record(
 }
 
 /// What a call left started by a step that stopped is answered with.
-const UNFINISHED: &str = "this call did not finish: the step running it stopped before it completed. \
+const UNFINISHED: &str =
+    "this call did not finish: the step running it stopped before it completed. \
 It was not run again. Call it again if you still need its result; for anything that changes \
 something outside caos (a push, an import, a GitHub request), look at the remote first.";
 
@@ -2469,10 +1636,7 @@ fn complete_started_failed(
 }
 
 fn observation_path(record: &CallRecord) -> String {
-    format!(
-        "{}/observation.json",
-        paths::call_payload_dir(&record.id)
-    )
+    format!("{}/observation.json", paths::call_payload_dir(&record.id))
 }
 
 #[allow(clippy::type_complexity)]
@@ -2491,76 +1655,7 @@ fn tool_complete_transition(
     })
 }
 
-/// Older file calls name a source tree separately. Translate that selector once;
-/// every inline tool then reads or edits the same session filesystem.
-fn normalize_inline_call(call: &Call, target: &Target) -> Call {
-    let mut normalized = call.clone();
-    if let Some(input) = normalized.input.as_object_mut() {
-        input.remove("source_tree");
-    }
-    if let Some((key, mut path)) = inline_files_path(call) {
-        let explicit_root = matches!(call.name.as_str(), "read" | "ls")
-            && call.input["root"]
-                .as_str()
-                .is_some_and(|root| !root.trim().is_empty());
-        // Leave missing/empty file paths to the tools' normal validation.
-        let has_path =
-            call.name == "ls" || path.split('/').any(|part| !part.is_empty() && part != ".");
-        if !explicit_root && has_path {
-            if let Target::SourceTree { name, .. } = target {
-                path = format!("{name}/{path}");
-            }
-        }
-        normalized.input[key] = json!(path);
-    }
-    normalized
-}
-
-fn execute_inline(
-    state: &mut progress::State,
-    site: &CallSite<'_>,
-    target: Target,
-) -> Result<(), String> {
-    let call = normalize_inline_call(site.call, &target);
-    if let Some((_, relative)) = inline_files_path(&call) {
-        if matches!(call.name.as_str(), "write" | "edit" | "remove")
-            && (relative == ".caos" || relative.starts_with(".caos/"))
-        {
-            return site.fail(
-                state,
-                ".caos is protocol metadata; use session commands to change it",
-            );
-        }
-    }
-    let root = materialize_files(state)?;
-    let (block, new_root) = tools::execute(&call.value(), &root)?;
-    let mut stub = site.stub(None);
-    if let Some(root) = new_root {
-        let base = state.head().clone();
-        stub.input_commit = Some(base.clone());
-        let tree = Oid::parse(&cas_hash(&root)?, "inline result tree")?;
-        let proposal = mint_source_tree_commit(state, &tree, &base, &call.name)?;
-        complete_compute(state, &stub, block, Some(proposal))?;
-    } else {
-        let record = completed_record(
-            &stub,
-            ToolResult::Complete {
-                observation: observation_path(&stub),
-                proposal: None,
-            },
-            None,
-        );
-        state.append(tool_complete_transition(record, &block, Vec::new())?)?;
-    }
-    Ok(())
-}
-
-fn materialize_files(state: &mut progress::State) -> Result<String, String> {
-    let output = fresh("session-files");
-    caos(["get-hash", state.session()?.tree().as_str(), &output])?;
-    Ok(output)
-}
-
+/// Strip the scope selector before validating a path-dispatch call.
 fn call_without_source_tree(call: &Call) -> Value {
     let mut input = call.input.clone();
     if let Some(object) = input.as_object_mut() {
@@ -2569,638 +1664,6 @@ fn call_without_source_tree(call: &Call) -> Value {
     json!({"type":"tool_use", "id":call.id, "name":call.name, "input":input})
 }
 
-fn spawn_agent_call(
-    cfg: &Config,
-    state: &mut progress::State,
-    site: &CallSite<'_>,
-) -> Result<bool, String> {
-    let call = site.call;
-    let prompt = match subagents::required_string(&call.value(), "prompt", subagents::SPAWN_TOOL) {
-        Ok(prompt) => prompt.to_string(),
-        Err(error) => {
-            site.fail(state, &error)?;
-            return Ok(true);
-        }
-    };
-    let selected_paths = match content_paths(call) {
-        Ok(paths) => paths,
-        Err(error) => {
-            site.fail(state, &error)?;
-            return Ok(true);
-        }
-    };
-    let run_and_update_ref_image = cfg
-        .run_and_update_ref_image
-        .as_deref()
-        .ok_or("spawn_agent was called without a run-and-update-ref image")?;
-    let parent_head = state.head().clone();
-    let parent_view = state.session()?;
-    let parent_id = parent_view.identity()?.id;
-    let actor = newest_user_actor(&parent_view)?;
-
-    let prompt_path = tool_arguments_path(&parent_view, &call.id)?;
-    drop(parent_view);
-    let child_id = ids::child_id(&parent_id, &call.id)?;
-    let signature = inherited_signature(state.store(), &parent_head)?;
-    let genesis = session_protocol::v3::oid::ensure_genesis(state.store_mut())?;
-    let view = state.session()?;
-    let mut seed = session_protocol::v3::tree::TreeBuilder::from(
-        selected_paths.is_none().then(|| view.tree().clone()),
-    );
-    if let Some(paths) = &selected_paths {
-        for path in paths {
-            let entry = view
-                .snapshot()
-                .entry(path)
-                .and_then(|entry| entry.ok_or_else(|| format!("no content at {path:?}")));
-            match entry {
-                Ok(entry) => seed.put_oid(path, entry.mode, entry.oid),
-                Err(error) => {
-                    drop(view);
-                    site.fail(state, &error)?;
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    seed.delete(".caos");
-    let content = seed.build(state.store_mut())?;
-    let root_transition = Transition::SessionRoot {
-        identity: Identity {
-            id: child_id.clone(),
-            kind: IdentityKind::Root,
-            owner: Some(Owner {
-                parent: parent_id,
-                parent_head: parent_head.clone(),
-                tool: call.id.clone(),
-            }),
-        },
-        title: subagents::agent_title(&prompt),
-        content: Some(content.clone()),
-    };
-    let root_tree = apply(state.store_mut(), None, &root_transition)?;
-    let root = mint(
-        state.store_mut(),
-        &genesis,
-        &root_tree,
-        root_transition.kind(),
-        &signature,
-    )?;
-    let prompt_message = ids::protocol_id("subagent-prompt", &json!({"child": child_id.as_str()}))?;
-    let prompt_transition = Transition::MessageAppend {
-        entry: TranscriptEntry {
-            message_id: prompt_message,
-            session: child_id.clone(),
-            role: Role::User,
-            actor,
-            model: None,
-            blocks: vec![Block::Text {
-                text: prompt.clone(),
-            }],
-            proposal: None,
-            source_tree_resolution: None,
-        },
-        payloads: Vec::new(),
-    };
-    let prompt_head = mint_detached(state, &root, &prompt_transition, &signature)?;
-    state.push_code(&prompt_head)?;
-    let (configuration, child_request) =
-        subagents::child_request(&child_id, &prompt_head, &cfg.system)?;
-
-    // The child's first commit is its prompt: the request it runs answers it.
-    let initial_head = prompt_head.clone();
-    validate_spine(state.store(), &initial_head, &mut HashSet::new()).map_err(String::from)?;
-    let relay = subagents::prepare_relay(
-        &child_request,
-        state.refname(),
-        &child_id,
-        run_and_update_ref_image,
-    )?;
-    let observation = subagents::spawn_observation(&child_id, &initial_head, &child_request);
-    let mut stub = site.stub(None);
-    stub.task = Some(relay.clone());
-    let tool = completed_record(
-        &stub,
-        ToolResult::Complete {
-            observation: observation_path(&stub),
-            proposal: None,
-        },
-        None,
-    );
-    let child = ChildRecord {
-        id: child_id.clone(),
-        initial_head: initial_head.clone(),
-        request: child_request.clone(),
-        relay: relay.clone(),
-        spawn_intent: SpawnIntent {
-            tool: call.id.clone(),
-            prompt: prompt_path,
-            model: cfg.model.clone(),
-            configuration: configuration.to_string(),
-            content,
-        },
-        status: TaskStatus::Pending,
-        terminal_head: None,
-    };
-    let transition = Transition::SubagentSpawn {
-        tool,
-        payloads: vec![(
-            "observation.json".to_string(),
-            canonical_payload_bytes(&observation)?,
-        )],
-        child: child.clone(),
-    };
-    match state.atomic_spawn(&parent_head, transition, &child)? {
-        progress::TryAppend::HeadChanged(_) => Ok(true),
-        progress::TryAppend::Appended(_) => {
-            let dispatched = subagents::dispatch(&relay);
-            timing::phase("tool dispatch spawn_agent");
-            if let Err(error) = dispatched {
-                eprintln!(
-                    "llm-step: could not dispatch subagent {child_id} relay {relay}: {error}; recovery will retry"
-                );
-            }
-            Ok(true)
-        }
-    }
-}
-
-fn mint_detached(
-    state: &mut progress::State,
-    parent: &Oid,
-    transition: &Transition,
-    signature: &session_protocol::v3::Signature,
-) -> Result<Oid, String> {
-    let tree = apply(state.store_mut(), Some(parent), transition)?;
-    mint(
-        state.store_mut(),
-        parent,
-        &tree,
-        transition.kind(),
-        signature,
-    )
-}
-
-fn newest_user_actor(view: &Session<'_>) -> Result<String, String> {
-    last_matching(view, |_, entry| {
-        (entry.role == Role::User).then_some(entry.actor)
-    })?
-    .ok_or_else(|| "request has no user actor in the transcript".to_string())
-}
-
-fn tool_arguments_path(view: &Session<'_>, tool: &str) -> Result<String, String> {
-    last_matching(view, |_, entry| {
-        if entry.role != Role::Assistant {
-            return None;
-        }
-        entry
-            .tool_uses()
-            .find(|(id, _, _)| *id == tool)
-            .map(|(_, _, arguments)| arguments.to_string())
-    })?
-    .ok_or_else(|| format!("declared call {tool} has no argument payload"))
-}
-
-fn wait_agent_call(state: &mut progress::State, site: &CallSite<'_>) -> Result<bool, String> {
-    let call = site.call;
-    let child_id = match subagents::required_string(&call.value(), "child", subagents::WAIT_TOOL) {
-        Ok(child) => child.to_string(),
-        Err(error) => {
-            site.fail(state, &error)?;
-            return Ok(true);
-        }
-    };
-    let Some(child) = state.session()?.child(&child_id)? else {
-        site.fail(state, &format!("unknown subagent {child_id}"))?;
-        return Ok(true);
-    };
-    validate_child_relay(state, &child)?;
-    let started = CallRecord {
-        id: call.id.clone(),
-        name: call.name.clone(),
-        declaration_message: site.declaration.to_string(),
-        source_tree_name: None,
-        input_commit: None,
-        status: CallStatus::Started,
-        task: Some(child.relay.clone()),
-        result: None,
-        source_tree_resolution: None,
-        files: Vec::new(),
-        files_outcome: None,
-    };
-    let expected = state.head().clone();
-    match state.try_append_at(
-        &expected,
-        Transition::ToolStart {
-            payloads: op_marker(call, "agent-wait")?,
-            record: started.clone(),
-        },
-    )? {
-        progress::TryAppend::HeadChanged(_) => Ok(true),
-        progress::TryAppend::Appended(_) => {
-            dispatch_wait_started(state, site.request, call, &started)?;
-            Ok(false)
-        }
-    }
-}
-
-fn validate_child_relay(state: &progress::State, child: &ChildRecord) -> Result<(), String> {
-    let (request, target_ref, relay_child) = subagents::relay_request(&child.relay)?;
-    if request != child.request || target_ref != state.refname() || relay_child != child.id {
-        return Err(format!(
-            "subagent {} relay {} does not match its recorded request and parent ref",
-            child.id, child.relay
-        ));
-    }
-    Ok(())
-}
-
-fn wait_callback_block(
-    state: &mut progress::State,
-    record: &CallRecord,
-) -> Result<(Value, Option<Oid>), String> {
-    let relay = record
-        .task
-        .as_ref()
-        .ok_or("wait_agent callback has no relay task")?;
-    let (_, target_ref, child_id) = subagents::relay_request(relay)?;
-    if target_ref != state.refname() {
-        return Err(format!(
-            "wait_agent relay {relay} targets {target_ref}, not {}",
-            state.refname()
-        ));
-    }
-    let child = state
-        .session()?
-        .child(&child_id)?
-        .ok_or_else(|| format!("subagent {child_id} disappeared"))?;
-    if child.status == TaskStatus::Pending {
-        return Ok((
-            error_block(
-                &record.id,
-                &format!("subagent {child_id} has not reported yet"),
-            ),
-            None,
-        ));
-    }
-    let terminal_head = child
-        .terminal_head
-        .as_ref()
-        .ok_or_else(|| format!("terminal subagent {child_id} has no terminal_head"))?;
-    Ok((
-        json!({
-            "child": child_id,
-            "status": child_status_text(child.status),
-            "terminal_head": terminal_head.as_str(),
-        }),
-        None,
-    ))
-}
-
-/// Select ordinary content paths, never protocol metadata.
-fn content_paths(call: &Call) -> Result<Option<Vec<String>>, String> {
-    let Some(value) = call.input.get("paths") else {
-        return Ok(None);
-    };
-    let paths = value
-        .as_array()
-        .ok_or("paths must be an array")?
-        .iter()
-        .map(|value| {
-            let path = value.as_str().ok_or("each path must be a string")?;
-            paths::validate_tree_path(path)?;
-            if path == ".caos" || path.starts_with(".caos/") {
-                return Err(".caos is protocol metadata".into());
-            }
-            Ok(path.to_string())
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    Ok(Some(paths))
-}
-
-fn harvest_agent_call(state: &mut progress::State, site: &CallSite<'_>) -> Result<(), String> {
-    let value = site.call.value();
-    let child_id = match subagents::required_string(&value, "child", subagents::HARVEST_TOOL) {
-        Ok(id) => id,
-        Err(error) => return site.fail(state, &error),
-    };
-    let selected = match content_paths(site.call) {
-        Ok(paths) => paths,
-        Err(error) => return site.fail(state, &error),
-    };
-    let Some(child) = state.session()?.child(child_id)? else {
-        return site.fail(state, &format!("unknown subagent {child_id}"));
-    };
-    let Some(terminal) = child.terminal_head else {
-        return site.fail(state, "subagent is still running");
-    };
-    state.fetch_object(&child.initial_head)?;
-    state.fetch_object(&terminal)?;
-    let base = state.store().tree_of(&child.initial_head)?;
-    let result = state.store().tree_of(&terminal)?;
-    if let Some(paths) = &selected {
-        for path in paths {
-            let before =
-                session_protocol::v3::tree::Snapshot::new(state.store(), base.clone())
-                    .entry(path);
-            let after =
-                session_protocol::v3::tree::Snapshot::new(state.store(), result.clone())
-                    .entry(path);
-            match (before, after) {
-                (Ok(None), Ok(None)) => {
-                    return site.fail(state, &format!("no child content at {path:?}"))
-                }
-                (Err(error), _) | (_, Err(error)) => return site.fail(state, &error),
-                _ => {}
-            }
-        }
-    }
-    let changes = session_protocol::v3::tree::diff(state.store(), Some(&base), &result)?;
-    let mut tree = session_protocol::v3::tree::TreeBuilder::from(Some(base));
-    for change in changes {
-        if change.path == ".caos" || change.path.starts_with(".caos/") {
-            continue;
-        }
-        if selected.as_ref().is_some_and(|paths| {
-            !paths
-                .iter()
-                .any(|path| change.path == *path || change.path.starts_with(&format!("{path}/")))
-        }) {
-            continue;
-        }
-        match change.after {
-            Some((mode, oid)) => tree.put_oid(&change.path, mode, oid),
-            None => tree.delete(&change.path),
-        }
-    }
-    let tree = tree.build(state.store_mut())?;
-    let proposal =
-        mint_source_tree_commit(state, &tree, &child.initial_head, "apply subagent content")?;
-    // This filtered tree was built locally; transfer its closure before recording it.
-    state.push_code(&proposal)?;
-    let mut stub = site.stub(None);
-    stub.input_commit = Some(child.initial_head);
-    complete_compute(
-        state,
-        &stub,
-        result_block(
-            &stub.id,
-            &format!("Applied content from subagent {child_id}"),
-            false,
-        ),
-        Some(proposal),
-    )
-}
-
-fn message_ordinal(view: &Session<'_>, message_id: &str) -> Result<Option<u64>, String> {
-    for ordinal in 0..view.transcript_len()? {
-        if view
-            .transcript_entry(ordinal)?
-            .is_some_and(|(_, entry)| entry.message_id == message_id)
-        {
-            return Ok(Some(ordinal));
-        }
-    }
-    Ok(None)
-}
-
-fn run_async_call(
-    cfg: &Config,
-    state: &mut progress::State,
-    site: &CallSite<'_>,
-) -> Result<(), String> {
-    let call = site.call;
-    let value = call.value();
-    let subrequest = match async_work::request(&value) {
-        Ok(request) => request,
-        Err(block) => return site.complete(state, block, None, None, None),
-    };
-    if let Some(error) = async_request_error(subrequest)? {
-        return site.fail(state, &error);
-    }
-    let image = cfg
-        .run_and_update_ref_image
-        .as_deref()
-        .ok_or("run_async was called without a run-and-update-ref image")?;
-    let task = async_work::prepare_task(subrequest, state.refname(), image)?;
-    let record = state.session()?.async_task(&task)?;
-    if record.is_none() {
-        state.append(Transition::AsyncStart {
-            record: AsyncRecord {
-                task: task.clone(),
-                status: TaskStatus::Pending,
-                target_ref: Some(state.refname().to_string()),
-                result: None,
-                reason: None,
-            },
-        })?;
-    }
-    let record = state
-        .session()?
-        .async_task(&task)?
-        .ok_or_else(|| format!("async task {task} disappeared"))?;
-    if record.target_ref.as_deref() != Some(state.refname()) {
-        return Err(format!(
-            "async task {task} targets {:?}, not {}",
-            record.target_ref,
-            state.refname()
-        ));
-    }
-    if record.status == TaskStatus::Pending {
-        let dispatched = async_work::dispatch(&task);
-        timing::phase("tool dispatch run_async");
-        if let Err(error) = dispatched {
-            eprintln!(
-                "llm-step: {error}; the durable task state will cause a later recovery to retry"
-            );
-        }
-    }
-    let (status, result) = async_status(&record);
-    let block = async_work::result_block(&call.id, &task, status, result.as_deref());
-    site.finish(state, &block, None, None, Some(task), |stub| {
-        ToolResult::Complete {
-            observation: observation_path(stub),
-            proposal: None,
-        }
-    })
-}
-
-fn async_request_error(request: &str) -> Result<Option<String>, String> {
-    let base =
-        std::env::var("CAOS_SERVER_URL").map_err(|_| "CAOS_SERVER_URL not set".to_string())?;
-    let url = format!("{}/object/{request}", base.trim_end_matches('/'));
-    let response = minreq::head(&url)
-        .with_timeout(30)
-        .send()
-        .map_err(|error| format!("HEAD {url}: {error}"))?;
-    match response.status_code {
-        200..=299 => {}
-        404 => {
-            return Ok(Some(format!(
-                "async request {request} is not stored in CAOS"
-            )))
-        }
-        status => return Err(format!("HEAD {url}: {status} {}", response.reason_phrase)),
-    }
-    let target = fresh("async-subrequest");
-    caos(["get-hash", request, &target])?;
-    if !Path::new(&target).is_dir() {
-        return Ok(Some(format!(
-            "async request {request} is not an ArgTree (its object is not a tree)"
-        )));
-    }
-    Ok(None)
-}
-
-fn async_status(record: &AsyncRecord) -> (&'static str, Option<String>) {
-    match record.status {
-        TaskStatus::Pending => ("pending", None),
-        TaskStatus::Complete => ("complete", record.result.as_ref().map(ToString::to_string)),
-        TaskStatus::Failed => ("failed", record.result.as_ref().map(ToString::to_string)),
-        TaskStatus::Cancelled => ("cancelled", None),
-    }
-}
-
-fn reconcile_background_tasks(state: &mut progress::State) -> Result<(), String> {
-    use session_protocol::v3::TaskRecord;
-    for task in state
-        .session()?
-        .tasks()?
-        .into_iter()
-        .filter(|task| task.is_pending())
-    {
-        match &task {
-            TaskRecord::Computation(task) => {
-                if task.target_ref.as_deref() != Some(state.refname()) {
-                    continue;
-                }
-                let (_, target) = async_work::task_request(&task.task)?;
-                if target != state.refname() {
-                    return Err(format!(
-                        "task {} targets {target}, not {}",
-                        task.task,
-                        state.refname()
-                    ));
-                }
-            }
-            TaskRecord::Session(child) => validate_child_relay(state, child)?,
-        }
-        if let Err(error) = async_work::dispatch(task.computation()) {
-            eprintln!(
-                "llm-step: could not re-admit task {} (pending): {error}",
-                task.computation()
-            );
-        }
-        timing::phase("background task recovery");
-    }
-    Ok(())
-}
-
-fn announce_background_tasks(
-    session_id: &str,
-    state: &mut progress::State,
-) -> Result<(), String> {
-    loop {
-        let view = state.session()?;
-        let notice = pending_task_notices(session_id, &view)?
-            .into_iter()
-            .next();
-        drop(view);
-        let Some(entry) = notice else {
-            return Ok(());
-        };
-        state.append(Transition::MessageAppend {
-            entry,
-            payloads: Vec::new(),
-        })?;
-    }
-}
-
-fn background_notice(session_id: &str, message_id: String, text: String) -> TranscriptEntry {
-    TranscriptEntry {
-        message_id,
-        session: session_id.to_string(),
-        role: Role::System,
-        actor: "caos".to_string(),
-        model: None,
-        blocks: vec![Block::Text { text }],
-        proposal: None,
-        source_tree_resolution: None,
-    }
-}
-
-fn pending_task_notices(
-    session_id: &str,
-    view: &Session<'_>,
-) -> Result<Vec<TranscriptEntry>, String> {
-    use session_protocol::v3::TaskRecord;
-    let tasks = view
-        .tasks()?
-        .into_iter()
-        .filter(|task| !task.is_pending())
-        .collect::<Vec<_>>();
-    if tasks.is_empty() {
-        return Ok(Vec::new());
-    }
-    let existing: HashSet<String> = view
-        .transcript(0, view.transcript_len()?)?
-        .into_iter()
-        .map(|(_, _, entry)| entry.message_id)
-        .collect();
-    let mut notices = Vec::new();
-    for task in tasks {
-        // Keep notice identities stable when reading historical records.
-        let (message_id, text) = match task {
-            TaskRecord::Computation(task) => {
-                let id = ids::protocol_id("async-notice", &json!({"task":task.task.as_str()}))?;
-                let (status, result) = async_status(&task);
-                (
-                    id,
-                    format!(
-                        "Independent task {} is {status}. Its result is {}.",
-                        task.task,
-                        result.unwrap_or_else(|| "null".into())
-                    ),
-                )
-            }
-            TaskRecord::Session(child) => {
-                let terminal = child
-                    .terminal_head
-                    .as_ref()
-                    .ok_or("terminal child has no head")?;
-                let id = ids::protocol_id(
-                    "subagent-notice",
-                    &json!({"child":child.id.as_str(),"terminal_head":terminal.as_str()}),
-                )?;
-                (
-                    id,
-                    format!(
-                        "Subagent {} is {}. Its result is {terminal}.",
-                        child.id,
-                        child_status_text(child.status)
-                    ),
-                )
-            }
-        };
-        if !existing.contains(&message_id) {
-            notices.push(background_notice(session_id, message_id, text));
-        }
-    }
-    Ok(notices)
-}
-
-fn child_status_text(status: TaskStatus) -> &'static str {
-    match status {
-        TaskStatus::Pending => "running",
-        TaskStatus::Complete => "completed",
-        TaskStatus::Failed => "failed",
-        TaskStatus::Cancelled => "cancelled",
-    }
-}
-
-/// Someone interrupted the turn: stop. The calls the latest message declared
-/// that have not finished are closed as cancelled, so the transcript the next
-/// turn reads back answers every `tool_use`; then the step is done.
 fn drain(cfg: &Config, state: &mut progress::State, turn: &Turn) -> Result<(), String> {
     loop {
         state.reload()?;
@@ -3300,10 +1763,6 @@ fn registry(cfg: &Config) -> Result<Vec<Value>, String> {
         registry.extend(subagents::declarations());
         registry.push(async_work::declaration());
     }
-    if cfg.grep_image.is_some() {
-        registry.push(tools::grep_declaration());
-    }
-    registry.extend(githist::declarations().into_iter().map(with_source_tree));
     registry.push(json!({
         "name":"run_tool",
         "description":"Run a repository tool by session-relative path, e.g. feature/dirty/caos-tools/test. The tool runs with the containing source tree as its input. Nothing lists the available tools: each repository documents its own, and `tool_help` at a path gives that tool's parameters. Pass them under `arguments` as strings.",
@@ -3332,66 +1791,6 @@ fn list_tools(cfg: &Config) -> Result<(), String> {
         .map_err(|error| format!("encoding the tool registry: {error}"))?;
     fs::write(&file, json).map_err(|error| format!("writing {}: {error}", file.display()))?;
     caos(["put", path(&file), "/cas/out"])
-}
-
-fn with_source_tree(mut declaration: Value) -> Value {
-    if let Some(properties) = declaration
-        .pointer_mut("/input_schema/properties")
-        .and_then(Value::as_object_mut)
-    {
-        properties.insert(
-            "source_tree".to_string(),
-            json!({
-                "type":"string",
-                "description":"Session-relative gitlink path to operate on, e.g. feature/dirty. Required even when only one source tree exists. Paths within this Git operation are relative to that source tree."
-            }),
-        );
-    }
-    let required = declaration["input_schema"]
-        .as_object_mut()
-        .unwrap()
-        .entry("required")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .unwrap();
-    if !required.iter().any(|value| value == "source_tree") {
-        required.push(json!("source_tree"));
-    }
-    declaration
-}
-
-fn lookup_theirs(refs: Option<&str>, theirs: Option<&str>) -> Result<String, String> {
-    let theirs = theirs
-        .ok_or_else(|| "merge needs a string `theirs` (a ref name or a commit hash)".to_string())?;
-    let mut names = Vec::new();
-    for line in refs.unwrap_or("").lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((name, hash)) = line.split_once(char::is_whitespace) {
-            let (name, hash) = (name.trim(), hash.trim());
-            if name == theirs {
-                return Ok(hash.to_string());
-            }
-            names.push(name.to_string());
-        }
-    }
-    if (theirs.len() == 40 || theirs.len() == 64)
-        && theirs
-            .chars()
-            .all(|character| character.is_ascii_hexdigit())
-    {
-        return Ok(theirs.to_string());
-    }
-    Err(format!(
-        "unknown merge target {theirs:?}; available refs: {}",
-        if names.is_empty() {
-            "(none)".to_string()
-        } else {
-            names.join(", ")
-        }
-    ))
 }
 
 fn failed_run_block(id: &str, tool: &str, error: &str) -> Value {
@@ -3597,1117 +1996,4 @@ pub(crate) fn fresh(prefix: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
-
-    use session_protocol::v3::apply::{apply as apply_transition, client_signature, mint};
-    use session_protocol::v3::oid::ensure_genesis;
-    use session_protocol::v3::{
-        GitStore, Identity, IdentityKind, MemoryStore, RefUpdate, TreeBuilder,
-    };
-
-    use super::*;
-
-    const SESSION: &str = "session";
-    const USER_ID: &str = "11111111111111111111111111111111";
-    const ASSISTANT_ID: &str = "22222222222222222222222222222222";
-
-    /// `observation_text` must agree with `caos mcp`'s `tool_outcome`, which is
-    /// what a reader of the result is shown: the length the step compares to
-    /// `--max-result-chars` is the length of the text that reader gets.
-    #[test]
-    fn observation_text_is_what_a_reader_is_shown() {
-        let text = |value: Value| observation_text(value.to_string().as_bytes());
-        assert_eq!(
-            text(json!({"content": "plain", "is_error": false})).as_deref(),
-            Some("plain")
-        );
-        assert_eq!(
-            text(json!({"content": [
-                {"type": "text", "text": "one"},
-                {"type": "image", "source": "ignored"},
-                {"type": "text", "text": "two"},
-            ]}))
-            .as_deref(),
-            Some("one\ntwo")
-        );
-        assert_eq!(text(json!("bare")).as_deref(), Some("bare"));
-        assert_eq!(observation_text(b"not json"), None);
-    }
-
-    struct Golden {
-        store: MemoryStore,
-        head: Oid,
-        request: Oid,
-    }
-
-    struct TestDirectory(PathBuf);
-
-    impl TestDirectory {
-        fn new(label: &str) -> Self {
-            let path = std::env::temp_dir().join(fresh_name(label));
-            fs::create_dir(&path).expect("create test directory");
-            Self(path)
-        }
-
-        fn child(&self, name: &str) -> PathBuf {
-            self.0.join(name)
-        }
-    }
-
-    impl Drop for TestDirectory {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).expect("remove test directory");
-        }
-    }
-
-    fn init_git(path: &Path, bare: bool) {
-        let mut command = Command::new("git");
-        command.args(["init", "--quiet", "--object-format=sha1"]);
-        if bare {
-            command.arg("--bare");
-        }
-        assert!(command.arg(path).status().expect("run git init").success());
-    }
-
-    fn add_git_remote(repository: &Path, remote: &Path) {
-        let remote = format!("file://{}", remote.display());
-        assert!(Command::new("git")
-            .arg("-C")
-            .arg(repository)
-            .args(["remote", "add", "caos", &remote])
-            .status()
-            .expect("add git remote")
-            .success());
-    }
-
-    fn append_memory(
-        store: &mut MemoryStore,
-        parent: &Oid,
-        transition: Transition,
-    ) -> Result<Oid, String> {
-        let applied = apply_transition(store, Some(parent), &transition)?;
-        let signature = inherited_signature(store, parent)?;
-        mint(store, parent, &applied, transition.kind(), &signature)
-    }
-
-    fn root_with(
-        store: &mut dyn ObjectStore,
-        source_trees: BTreeMap<String, Oid>,
-    ) -> Result<Oid, String> {
-        let genesis = ensure_genesis(store)?;
-        let mut content = TreeBuilder::from(None);
-        for (name, commit) in source_trees {
-            content.put_oid(&name, Mode::Commit, commit);
-        }
-        let transition = Transition::SessionRoot {
-            identity: Identity {
-                id: SESSION.to_string(),
-                kind: IdentityKind::Root,
-                owner: None,
-            },
-            title: "test session".to_string(),
-            content: Some(content.build(store)?),
-        };
-        let applied = apply_transition(store, None, &transition)?;
-        mint(
-            store,
-            &genesis,
-            &applied,
-            transition.kind(),
-            &client_signature("test", "test@example.invalid", 1),
-        )
-    }
-
-    #[test]
-    fn reconciles_remote_only_proposal_tree_as_merged() {
-        let directory = TestDirectory::new("llm-step-remote-tree");
-        let remote = directory.child("remote.git");
-        let writer = directory.child("writer");
-        let client = directory.child("client");
-        init_git(&remote, true);
-        init_git(&writer, false);
-        init_git(&client, false);
-        add_git_remote(&writer, &remote);
-        add_git_remote(&client, &remote);
-        assert!(Command::new("git")
-            .arg("-C")
-            .arg(&remote)
-            .args(["config", "uploadpack.allowAnySHA1InWant", "true"])
-            .status()
-            .expect("configure object fetch")
-            .success());
-
-        let mut writer_store = GitStore::open(&writer, Some("caos")).unwrap();
-        let base_tree = writer_store.write_tree(&[]).unwrap();
-        let signature = client_signature("test", "test@example.invalid", 1);
-        let base = writer_store
-            .commit(&base_tree, &[], "base\n", &signature)
-            .unwrap();
-        let mut current_builder = TreeBuilder::from(Some(base_tree.clone()));
-        current_builder.put("current", Mode::Blob, b"current\n".to_vec());
-        let current_tree = current_builder.build(&mut writer_store).unwrap();
-        let current = writer_store
-            .commit(
-                &current_tree,
-                std::slice::from_ref(&base),
-                "current\n",
-                &signature,
-            )
-            .unwrap();
-        let mut proposal_builder = TreeBuilder::from(Some(base_tree));
-        proposal_builder.put("proposal", Mode::Blob, b"proposal\n".to_vec());
-        let proposal_tree = proposal_builder.build(&mut writer_store).unwrap();
-        let root = root_with(&mut writer_store, BTreeMap::new()).unwrap();
-        let session_ref = session_protocol::v3::refs::head_ref(SESSION).unwrap();
-        writer_store
-            .push(&[
-                RefUpdate {
-                    refname: session_ref.clone(),
-                    expected: None,
-                    new: Some(root.clone()),
-                },
-                RefUpdate {
-                    refname: format!("refs/caos/req/{current}"),
-                    expected: None,
-                    new: Some(current.clone()),
-                },
-                RefUpdate {
-                    refname: format!("refs/caos/req/{proposal_tree}"),
-                    expected: None,
-                    new: Some(proposal_tree.clone()),
-                },
-            ])
-            .unwrap();
-
-        let client_store = GitStore::open(&client, Some("caos")).unwrap();
-        assert_eq!(
-            client_store.fetch_ref(&session_ref).unwrap(),
-            Some(root.clone())
-        );
-        client_store.fetch_object(&current).unwrap();
-        assert!(!client_store.has_local(&proposal_tree).unwrap());
-        let mut state = progress::State::from_store(client_store, session_ref, root).unwrap();
-        let proposal = mint_source_tree_commit(&mut state, &proposal_tree, &base, "bash").unwrap();
-        assert!(state.store().has_local(&proposal_tree).unwrap());
-        let resolution = reconcile(
-            state.store_mut(),
-            &base,
-            &proposal,
-            Some(&current),
-            &signature,
-        )
-        .unwrap();
-        assert!(matches!(resolution, SourceTreeResolution::Merged { .. }));
-
-        let refs = format!("base {base}");
-        let show = githist::execute(
-            state.store(),
-            Some(&refs),
-            &current,
-            &json!({"id":"history","input":{"rev":"base"}}),
-            "show",
-        );
-        assert_ne!(show["is_error"], true);
-        let invalid = githist::execute(
-            state.store(),
-            Some(&refs),
-            &current,
-            &json!({"id":"history","input":{"rev":"absent"}}),
-            "show",
-        );
-        assert_eq!(invalid["is_error"], true);
-
-        let mut before = TreeBuilder::from(None);
-        before.put_oid("code", Mode::Commit, base.clone());
-        before.put("memory", Mode::Blob, b"before".to_vec());
-        let before = before.build(state.store_mut()).unwrap();
-        let mut proposed = TreeBuilder::from(Some(before.clone()));
-        proposed.put_oid("code", Mode::Commit, proposal.clone());
-        proposed.put("memory", Mode::Blob, b"after".to_vec());
-        let proposed = proposed.build(state.store_mut()).unwrap();
-        let mut current_files = TreeBuilder::from(Some(before.clone()));
-        current_files.put_oid("code", Mode::Commit, current.clone());
-        current_files.put("unrelated", Mode::Blob, b"keep".to_vec());
-        let current_files = current_files.build(state.store_mut()).unwrap();
-        let changes =
-            session_protocol::v3::tree::diff(state.store(), Some(&before), &proposed).unwrap();
-        let FilePlan {
-            files, conflicts, ..
-        } = plan_file_changes(state.store_mut(), &changes, &current_files, None).unwrap();
-        assert!(conflicts.is_empty());
-        assert_eq!(
-            files
-                .iter()
-                .map(|(name, _)| name.as_str())
-                .collect::<Vec<_>>(),
-            ["code", "memory"]
-        );
-        let merged = Oid::parse_line(&files[0].1.as_ref().unwrap().1, "merged code").unwrap();
-        assert!(state.store().is_ancestor(&current, &merged).unwrap());
-        assert!(state.store().is_ancestor(&proposal, &merged).unwrap());
-        let source_changes = &changes[..1];
-        let FilePlan {
-            files,
-            conflicts,
-            source_resolution,
-        } = plan_file_changes(
-            state.store_mut(),
-            source_changes,
-            &current_files,
-            Some("code"),
-        )
-        .unwrap();
-        assert!(conflicts.is_empty());
-        let resolution = source_resolution.unwrap();
-        assert!(matches!(resolution, SourceTreeResolution::Merged { .. }));
-        assert_eq!(
-            Oid::parse_line(&files[0].1.as_ref().unwrap().1, "source result").unwrap(),
-            *resolution.new_pointer().unwrap()
-        );
-        let FilePlan {
-            files,
-            source_resolution,
-            ..
-        } = plan_file_changes(state.store_mut(), source_changes, &proposed, Some("code")).unwrap();
-        assert!(files.is_empty());
-        assert!(matches!(
-            source_resolution,
-            Some(SourceTreeResolution::AlreadyApplied { .. })
-        ));
-        let mut removed = TreeBuilder::from(Some(current_files.clone()));
-        removed.put("code", Mode::Blob, b"replaced".to_vec());
-        let removed = removed.build(state.store_mut()).unwrap();
-        assert!(
-            plan_file_changes(state.store_mut(), source_changes, &removed, Some("code")).is_err()
-        );
-        let mut collision = TreeBuilder::from(Some(current_files));
-        collision.put("memory", Mode::Blob, b"concurrent".to_vec());
-        let collision = collision.build(state.store_mut()).unwrap();
-        let FilePlan {
-            files, conflicts, ..
-        } = plan_file_changes(state.store_mut(), &changes, &collision, None).unwrap();
-        assert!(
-            files.is_empty(),
-            "a conflict must not apply half the shell result"
-        );
-        assert_eq!(conflicts, ["memory"]);
-    }
-
-    fn test_entry(message_id: &str, role: Role, blocks: Vec<Block>) -> TranscriptEntry {
-        TranscriptEntry {
-            message_id: message_id.to_string(),
-            session: SESSION.to_string(),
-            role,
-            actor: "test".to_string(),
-            model: None,
-            blocks,
-            proposal: None,
-            source_tree_resolution: None,
-        }
-    }
-
-    fn golden_two_calls() -> Result<Golden, String> {
-        golden_with_first("read", json!({"file-path":"files/a"}))
-    }
-
-    fn golden_with_first(first_name: &str, first_input: Value) -> Result<Golden, String> {
-        let mut store = MemoryStore::new();
-        let root = root_with(&mut store, BTreeMap::new())?;
-        let user = append_memory(
-            &mut store,
-            &root,
-            Transition::MessageAppend {
-                entry: test_entry(
-                    USER_ID,
-                    Role::User,
-                    vec![Block::Text {
-                        text: "  inspect this  ".to_string(),
-                    }],
-                ),
-                payloads: Vec::new(),
-            },
-        )?;
-        let request = Oid::parse(&"a".repeat(40), "request")?;
-        let first_args = format!(
-            "{}/args-first.json",
-            paths::transcript_payload_dir(1, ASSISTANT_ID)
-        );
-        let second_args = format!(
-            "{}/args-second.json",
-            paths::transcript_payload_dir(1, ASSISTANT_ID)
-        );
-        let response = vec![
-            json!({"type":"text", "text":"I will inspect it."}),
-            json!({"type":"tool_use", "id":"first", "name":first_name, "input":first_input}),
-            json!({"type":"tool_use", "id":"second", "name":"ls", "input":{"path":"files"}}),
-        ];
-        let head = append_memory(
-            &mut store,
-            &user,
-            Transition::MessageAppend {
-                entry: TranscriptEntry {
-                    message_id: ASSISTANT_ID.to_string(),
-                    session: SESSION.to_string(),
-                    role: Role::Assistant,
-                    actor: "test-model".to_string(),
-                    model: Some("test-model".to_string()),
-                    blocks: vec![
-                        Block::Text {
-                            text: "I will inspect it.".to_string(),
-                        },
-                        Block::ToolUse {
-                            id: "first".to_string(),
-                            name: first_name.to_string(),
-                            arguments: first_args,
-                        },
-                        Block::ToolUse {
-                            id: "second".to_string(),
-                            name: "ls".to_string(),
-                            arguments: second_args,
-                        },
-                    ],
-                    proposal: None,
-                    source_tree_resolution: None,
-                },
-                payloads: vec![
-                    (
-                        "response.json".to_string(),
-                        canonical_payload_bytes(&Value::Array(response))?,
-                    ),
-                    (
-                        "args-first.json".to_string(),
-                        canonical_bytes(&first_input)?,
-                    ),
-                    (
-                        "args-second.json".to_string(),
-                        canonical_bytes(&json!({"path":"files"}))?,
-                    ),
-                ],
-            },
-        )?;
-        Ok(Golden {
-            store,
-            head,
-            request,
-        })
-    }
-
-    fn terminal_tool(
-        request: &Oid,
-        id: &str,
-        name: &str,
-        result: ToolResult,
-        block: Value,
-    ) -> Result<Transition, String> {
-        let call = Call {
-            id: id.to_string(),
-            name: name.to_string(),
-            input: Value::Null,
-        };
-        let stub = CallSite::at(request, &call, ASSISTANT_ID).stub(None);
-        let record = completed_record(&stub, result, None);
-        tool_complete_transition(record, &block, Vec::new())
-    }
-
-    #[test]
-    fn durable_tool_calls_reject_unreplayable_ids() {
-        let valid = json!({"type":"tool_use","id":"same","name":"read","input":{}});
-        assert_eq!(
-            durable_tool_calls(std::slice::from_ref(&valid)).unwrap()[0]["id"],
-            "same"
-        );
-        let missing = json!({"type":"tool_use","name":"read","input":{}});
-        assert!(durable_tool_calls(&[missing])
-            .unwrap_err()
-            .contains("no string id"));
-        assert!(durable_tool_calls(&[valid.clone(), valid])
-            .unwrap_err()
-            .contains("repeats tool_use id"));
-    }
-
-    #[test]
-    fn terminal_response_rejects_tool_calls_before_recording() {
-        let call = json!({"type":"tool_use","id":"call","name":"read","input":{}});
-        assert!(validated_tool_calls("end_turn", &[]).unwrap().is_none());
-        assert!(
-            validated_tool_calls("end_turn", std::slice::from_ref(&call))
-                .unwrap_err()
-                .contains("end_turn")
-        );
-        assert_eq!(
-            validated_tool_calls("tool_use", &[call]).unwrap().unwrap()[0]["id"],
-            "call"
-        );
-    }
-
-    #[test]
-    fn max_token_continuation_prefills_the_partial_assistant_blocks() {
-        let mut messages = vec![user_text("prompt")];
-        let blocks = vec![json!({"type":"text","text":"partial"})];
-        append_max_tokens_prefill(&mut messages, blocks.clone());
-        assert_eq!(messages[1], json!({"role":"assistant","content":blocks}));
-    }
-
-    #[test]
-    fn context_rebuilds_a_complete_tool_batch_in_declaration_order() {
-        let mut golden = golden_two_calls().unwrap();
-        let first_block = json!({
-            "type":"tool_result", "tool_use_id":"first", "content":"one"
-        });
-        let first = terminal_tool(
-            &golden.request,
-            "first",
-            "read",
-            ToolResult::Complete {
-                observation: format!(
-                    "{}/observation.json",
-                    paths::call_payload_dir("first")
-                ),
-                proposal: None,
-            },
-            first_block.clone(),
-        )
-        .unwrap();
-        golden.head = append_memory(&mut golden.store, &golden.head, first).unwrap();
-        let view = Session::open(&golden.store, &golden.head).unwrap();
-        let pending = declaration_of(&view, "second").unwrap().unwrap().pending;
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].id, "second");
-        // The unfinished call is answered as unfinished, not cut from the context.
-        let messages = context_messages(&view).unwrap();
-        assert_eq!(messages.len(), 3);
-        assert_eq!(
-            messages[2],
-            message(
-                "user",
-                json!([
-                    first_block.clone(),
-                    error_block("second", "this call did not finish")
-                ])
-            )
-        );
-
-        let second_block = json!({
-            "type":"tool_result", "tool_use_id":"second", "content":"two"
-        });
-        let second = terminal_tool(
-            &golden.request,
-            "second",
-            "ls",
-            ToolResult::Complete {
-                observation: format!(
-                    "{}/observation.json",
-                    paths::call_payload_dir("second")
-                ),
-                proposal: None,
-            },
-            second_block.clone(),
-        )
-        .unwrap();
-        golden.head = append_memory(&mut golden.store, &golden.head, second).unwrap();
-        golden.head = append_memory(
-            &mut golden.store,
-            &golden.head,
-            Transition::MessageAppend {
-                entry: test_entry(
-                    "33333333333333333333333333333333",
-                    Role::System,
-                    vec![Block::Text {
-                        text: "Independent task finished.".to_string(),
-                    }],
-                ),
-                payloads: Vec::new(),
-            },
-        )
-        .unwrap();
-        let view = Session::open(&golden.store, &golden.head).unwrap();
-        assert!(declaration_of(&view, "first")
-            .unwrap()
-            .unwrap()
-            .pending
-            .is_empty());
-        let messages = context_messages(&view).unwrap();
-        assert_eq!(
-            messages[0],
-            json!({"role":"user", "content":"  inspect this"})
-        );
-        assert_eq!(
-            messages[2],
-            message("user", json!([first_block, second_block]))
-        );
-        assert_eq!(messages[3], user_text("Independent task finished."));
-    }
-
-    #[test]
-    fn drain_closes_every_pending_call() {
-        let mut golden = golden_two_calls().unwrap();
-        loop {
-            let view = Session::open(&golden.store, &golden.head).unwrap();
-            let declaration = declaration_of(&view, "first").unwrap().unwrap();
-            let Some(call) = declaration.pending.first() else {
-                break;
-            };
-            let reason = "interrupted before this tool ran";
-            let transition = terminal_tool(
-                &golden.request,
-                &call.id,
-                &call.name,
-                ToolResult::Cancelled {
-                    reason: reason.to_string(),
-                },
-                error_block(&call.id, reason),
-            )
-            .unwrap();
-            golden.head = append_memory(&mut golden.store, &golden.head, transition).unwrap();
-        }
-        let view = Session::open(&golden.store, &golden.head).unwrap();
-        for id in ["first", "second"] {
-            assert_eq!(
-                view.tool(id).unwrap().unwrap().status,
-                CallStatus::Cancelled
-            );
-        }
-    }
-
-    #[test]
-    fn async_notice_is_idempotent() {
-        let mut store = MemoryStore::new();
-        let root = root_with(&mut store, BTreeMap::new()).unwrap();
-        let task = Oid::parse(&"b".repeat(40), "task").unwrap();
-        let result = Oid::parse(&"c".repeat(40), "result").unwrap();
-        let pending = append_memory(
-            &mut store,
-            &root,
-            Transition::AsyncStart {
-                record: AsyncRecord {
-                    task: task.clone(),
-                    status: TaskStatus::Pending,
-                    target_ref: Some("refs/caos/v4/sessions/session/head".to_string()),
-                    result: None,
-                    reason: None,
-                },
-            },
-        )
-        .unwrap();
-        let terminal = append_memory(
-            &mut store,
-            &pending,
-            Transition::AsyncTerminal {
-                task: task.clone(),
-                status: TaskStatus::Failed,
-                result: Some(result),
-                reason: None,
-            },
-        )
-        .unwrap();
-        let view = Session::open(&store, &terminal).unwrap();
-        let notices = pending_task_notices(SESSION, &view).unwrap();
-        assert_eq!(notices.len(), 1);
-        let notice_id = ids::protocol_id("async-notice", &json!({"task":task.as_str()})).unwrap();
-        assert_eq!(notices[0].message_id, notice_id);
-        assert_eq!(
-            notices[0].blocks,
-            vec![Block::Text {
-                text: format!(
-                    "Independent task {task} is failed. Its result is {}.",
-                    "c".repeat(40)
-                )
-            }]
-        );
-        let announced = append_memory(
-            &mut store,
-            &terminal,
-            Transition::MessageAppend {
-                entry: notices[0].clone(),
-                payloads: Vec::new(),
-            },
-        )
-        .unwrap();
-        assert!(pending_task_notices(
-            SESSION,
-            &Session::open(&store, &announced).unwrap()
-        )
-        .unwrap()
-        .is_empty());
-    }
-
-    #[test]
-    fn subagent_notice_is_idempotent_and_names_the_checkpoint() {
-        let mut store = MemoryStore::new();
-        let fork = session_protocol::v3::fixtures::golden(&mut store);
-        let head = store.read_commit(&fork).unwrap().parents[0].clone();
-        let view = Session::open(&store, &head).unwrap();
-        let child = view.children().unwrap().into_iter().next().unwrap();
-        let terminal = child.terminal_head.clone().unwrap();
-        let notices = pending_task_notices("golden-conversation", &view).unwrap();
-        assert_eq!(notices.len(), 2);
-        let notice = notices
-            .iter()
-            .find(|entry| {
-                entry.message_id
-                    == ids::protocol_id(
-                        "subagent-notice",
-                        &json!({"child":child.id.as_str(),"terminal_head":terminal.as_str()}),
-                    )
-                    .unwrap()
-            })
-            .unwrap();
-        assert_eq!(
-            notice.blocks,
-            vec![Block::Text {
-                text: format!(
-                    "Subagent {} is completed. Its result is {terminal}.",
-                    child.id
-                )
-            }]
-        );
-        let mut announced = head.clone();
-        for notice in notices {
-            announced = append_memory(
-                &mut store,
-                &announced,
-                Transition::MessageAppend {
-                    entry: notice,
-                    payloads: Vec::new(),
-                },
-            )
-            .unwrap();
-        }
-        assert!(pending_task_notices(
-            "golden-conversation",
-            &Session::open(&store, &announced).unwrap()
-        )
-        .unwrap()
-        .is_empty());
-    }
-
-    #[test]
-    fn turn_state_is_read_from_the_transcript() {
-        let mut golden = golden_two_calls().unwrap();
-        let view = Session::open(&golden.store, &golden.head).unwrap();
-        let turn = Turn {
-            request: golden.request.clone(),
-            prompt: Some(0),
-        };
-        // The prompt's answer declared calls, so it is not the answer yet.
-        assert!(!answered(&view, 0).unwrap());
-        assert!(!interrupted(&view, &turn).unwrap());
-        // Neither call has a record: the model is shown each as unfinished.
-        let messages = context_messages(&view).unwrap();
-        assert_eq!(
-            messages[2],
-            message(
-                "user",
-                json!([
-                    error_block("first", "this call did not finish"),
-                    error_block("second", "this call did not finish")
-                ])
-            )
-        );
-
-        // A system notice does not answer a prompt.
-        append_text(&mut golden, "33333333333333333333333333333333", Role::System, "notice");
-        let view = Session::open(&golden.store, &golden.head).unwrap();
-        assert!(!answered(&view, 0).unwrap());
-        // A message with no call does, until a newer prompt arrives.
-        append_answer(&mut golden, "44444444444444444444444444444444");
-        let view = Session::open(&golden.store, &golden.head).unwrap();
-        assert!(answered(&view, 0).unwrap());
-        append_text(&mut golden, "55555555555555555555555555555555", Role::User, "and more");
-        let view = Session::open(&golden.store, &golden.head).unwrap();
-        assert!(!answered(&view, 0).unwrap());
-        // An interruption after the prompt stops the turn; one before it does not.
-        append_text(
-            &mut golden,
-            "66666666666666666666666666666666",
-            Role::System,
-            session_protocol::v3::INTERRUPT_TEXT,
-        );
-        let view = Session::open(&golden.store, &golden.head).unwrap();
-        assert!(interrupted(&view, &turn).unwrap());
-        append_text(&mut golden, "77777777777777777777777777777777", Role::User, "go on");
-        let view = Session::open(&golden.store, &golden.head).unwrap();
-        let later = Turn {
-            request: golden.request.clone(),
-            prompt: Some(6),
-        };
-        assert!(!interrupted(&view, &later).unwrap());
-    }
-
-    fn append_text(golden: &mut Golden, id: &str, role: Role, text: &str) {
-        golden.head = append_memory(
-            &mut golden.store,
-            &golden.head,
-            Transition::MessageAppend {
-                entry: test_entry(
-                    id,
-                    role,
-                    vec![Block::Text {
-                        text: text.to_string(),
-                    }],
-                ),
-                payloads: Vec::new(),
-            },
-        )
-        .unwrap();
-    }
-
-    fn append_answer(golden: &mut Golden, id: &str) {
-        let mut entry = test_entry(
-            id,
-            Role::Assistant,
-            vec![Block::Text {
-                text: "done".to_string(),
-            }],
-        );
-        entry.model = Some("test-model".to_string());
-        let response = json!([{"type":"text", "text":"done"}]);
-        golden.head = append_memory(
-            &mut golden.store,
-            &golden.head,
-            Transition::MessageAppend {
-                entry,
-                payloads: vec![(
-                    "response.json".to_string(),
-                    canonical_payload_bytes(&response).unwrap(),
-                )],
-            },
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn explicit_source_tree_files_paths_normalize_to_session_paths() {
-        let mut store = MemoryStore::default();
-        let head = root_with(&mut store, BTreeMap::from([("main".into(), test_oid('a'))])).unwrap();
-        let view = Session::open(&store, &head).unwrap();
-        let browse = Call {
-            id: "browse".into(),
-            name: "ls".into(),
-            input: json!({}),
-        };
-        assert!(matches!(
-            resolve_target(&view, &browse).unwrap(),
-            Target::Files
-        ));
-        let read = Call {
-            id: "read".into(),
-            name: "read".into(),
-            input: json!({"file-path":"main/README.md"}),
-        };
-        assert!(matches!(
-            resolve_target(&view, &read).unwrap(),
-            Target::Files
-        ));
-        for (name, path_arg) in [
-            ("read", "file-path"),
-            ("write", "file-path"),
-            ("edit", "file-path"),
-            ("ls", "path"),
-        ] {
-            let mut call = Call {
-                id: "call-1".into(),
-                name: name.into(),
-                input: json!({"source_tree":"main", path_arg:"files/config.json"}),
-            };
-            assert!(
-                matches!(
-                    resolve_target(&view, &call).unwrap(),
-                    Target::SourceTree { .. }
-                ),
-                "{name}"
-            );
-            let target = resolve_target(&view, &call).unwrap();
-            let normalized = normalize_inline_call(&call, &target);
-            assert_eq!(normalized.input[path_arg], "main/files/config.json");
-            assert!(normalized.input.get("source_tree").is_none());
-            assert!(matches!(
-                resolve_target(&view, &normalized).unwrap(),
-                Target::Files
-            ));
-            if matches!(name, "read" | "ls") {
-                call.input["root"] = json!(test_oid('b').as_str());
-                assert_eq!(
-                    normalize_inline_call(&call, &target).input[path_arg],
-                    "files/config.json"
-                );
-                call.input.as_object_mut().unwrap().remove("root");
-            }
-            call.input[path_arg] = json!(".");
-            assert_eq!(
-                normalize_inline_call(&call, &target).input[path_arg],
-                if name == "ls" { "main/." } else { "." }
-            );
-            call.input["source_tree"] = json!("missing");
-            assert!(resolve_target(&view, &call)
-                .unwrap_err()
-                .contains("unknown source tree"));
-            call.input.as_object_mut().unwrap().remove("source_tree");
-            assert!(
-                matches!(resolve_target(&view, &call).unwrap(), Target::Files),
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn tool_paths_select_the_original_input_independently_of_definitions() {
-        let mut store = MemoryStore::new();
-        let source = test_oid('a');
-        let head = root_with(
-            &mut store,
-            BTreeMap::from([("project/revision".into(), source.clone())]),
-        )
-        .unwrap();
-        let view = Session::open(&store, &head).unwrap();
-        for name in ["run_tool", "tool_help"] {
-            // The definition need not exist until evaluation. Input selection
-            // uses only stored source boundaries and has no code/dirty rule.
-            let mut call = Call {
-                id: "tool-path".into(),
-                name: name.into(),
-                input: json!({"path": "project/revision/generated/tool"}),
-            };
-            assert!(matches!(resolve_target(&view, &call).unwrap(),
-                Target::SourceTree { name, commit } if name == "project/revision" && commit == source));
-            call.input["path"] = json!("generated/tool");
-            assert!(matches!(
-                resolve_target(&view, &call).unwrap(),
-                Target::Files
-            ));
-        }
-    }
-
-    #[test]
-    fn filesystem_tools_use_the_root_with_zero_or_multiple_source_trees() {
-        let mut store = MemoryStore::new();
-        for trees in [
-            BTreeMap::new(),
-            BTreeMap::from([("api".into(), test_oid('a'))]),
-            BTreeMap::from([("api".into(), test_oid('a')), ("web".into(), test_oid('b'))]),
-        ] {
-            let head = root_with(&mut store, trees).unwrap();
-            let view = Session::open(&store, &head).unwrap();
-            let git_call = Call {
-                id: "git".into(),
-                name: "merge".into(),
-                input: json!({}),
-            };
-            assert!(resolve_target(&view, &git_call).is_err());
-            for name in ["bash", "grep", "read", "write", "ls"] {
-                let call = Call {
-                    id: "call".into(),
-                    name: name.into(),
-                    input: json!({}),
-                };
-                assert!(matches!(
-                    resolve_target(&view, &call).unwrap(),
-                    Target::Files
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn eval_path_scopes_a_session_path_and_yields_to_an_explicit_root() {
-        let mut store = MemoryStore::new();
-        let source = test_oid('a');
-        let head = root_with(
-            &mut store,
-            BTreeMap::from([("project/revision".into(), source.clone())]),
-        )
-        .unwrap();
-        let view = Session::open(&store, &head).unwrap();
-        let eval = |input| Call {
-            id: "eval".into(),
-            name: tools::EVAL_PATH.into(),
-            input,
-        };
-
-        // A path under a source tree selects it, and what is evaluated within
-        // it is the path MINUS the prefix -- the same rule `run_tool` follows,
-        // so the walk starts at the repository's own root expression.
-        let under = eval(json!({"path": "project/revision/tests/hello"}));
-        let target = resolve_target(&view, &under).unwrap();
-        assert!(matches!(&target,
-            Target::SourceTree { name, commit } if name == "project/revision" && *commit == source));
-        assert_eq!(
-            tool_path_in_scope(&under, Some("project/revision")).unwrap(),
-            "tests/hello"
-        );
-
-        // The BARE name is the source tree's own root: `eval_path` alone
-        // accepts it, and nothing is left to evaluate within the tree.
-        let bare = eval(json!({"path": "project/revision"}));
-        assert!(matches!(resolve_target(&view, &bare).unwrap(),
-            Target::SourceTree { name, .. } if name == "project/revision"));
-        assert_eq!(
-            tool_path_in_scope(&bare, Some("project/revision")).unwrap(),
-            ""
-        );
-        let as_tool = Call {
-            id: "run".into(),
-            name: "run_tool".into(),
-            input: json!({"path": "project/revision"}),
-        };
-        assert!(matches!(
-            resolve_target(&view, &as_tool).unwrap(),
-            Target::Files
-        ));
-
-        // No path at all is the session root, and is not an error the way
-        // it is for a tool that has nothing to run without one.
-        let root = eval(json!({}));
-        assert!(matches!(
-            resolve_target(&view, &root).unwrap(),
-            Target::Files
-        ));
-        assert_eq!(tool_path_in_scope(&root, None).unwrap(), "");
-        assert!(scoped_path(&as_tool).is_ok());
-        assert!(scoped_path(&Call {
-            id: "run".into(),
-            name: "run_tool".into(),
-            input: json!({}),
-        })
-        .is_err());
-
-        // An explicit `root` IS the object to evaluate, so no source tree gets
-        // to select it and the path stays relative to that root.
-        let rooted = eval(
-            json!({"path": "project/revision/tests/hello", "root": test_oid('b').to_string()}),
-        );
-        assert!(matches!(
-            resolve_target(&view, &rooted).unwrap(),
-            Target::Files
-        ));
-        assert_eq!(
-            tool_path_in_scope(&rooted, None).unwrap(),
-            "project/revision/tests/hello"
-        );
-        assert_eq!(eval_root(&rooted), Some(test_oid('b').to_string().as_str()));
-        assert_eq!(eval_root(&eval(json!({"root": "  "}))), None);
-    }
-
-    fn test_oid(character: char) -> Oid {
-        Oid::parse(&character.to_string().repeat(40), "test oid").unwrap()
-    }
-
-    #[test]
-    fn theirs_lookup() {
-        let a = "a".repeat(40);
-        let b = "b".repeat(40);
-        let refs = format!("main {a}\norigin/main {b}\n");
-        assert_eq!(lookup_theirs(Some(&refs), Some("main")).unwrap(), a);
-        assert_eq!(lookup_theirs(Some(&refs), Some("origin/main")).unwrap(), b);
-        let error = lookup_theirs(Some(&refs), Some("missing")).unwrap_err();
-        assert!(error.contains("main") && error.contains("origin/main"));
-    }
-    /// A call a previous step left started is answered as unfinished, never run
-    /// again; and a step that finds another one finished it first leaves that
-    /// answer alone.
-    #[test]
-    fn a_call_left_started_is_closed_as_unfinished() {
-        for concurrent in [false, true] {
-            let args = json!({"path":"caos-std/github","arguments":{}});
-            let golden = golden_with_first("run_tool", args.clone()).unwrap();
-            let call = Call {
-                id: "first".into(),
-                name: "run_tool".into(),
-                input: args,
-            };
-            let site = CallSite::at(&golden.request, &call, ASSISTANT_ID);
-            let mut started = site.stub(None);
-            started.status = CallStatus::Started;
-            let mut objects = golden.store;
-            let head = append_memory(
-                &mut objects,
-                &golden.head,
-                Transition::ToolStart {
-                    record: started.clone(),
-                    payloads: Vec::new(),
-                },
-            )
-            .unwrap();
-            // The other step's answer, landing between this step's look and its push.
-            let race = concurrent.then(|| {
-                let record = completed_record(
-                    &started,
-                    ToolResult::Complete {
-                        observation: observation_path(&started),
-                        proposal: None,
-                    },
-                    None,
-                );
-                tool_complete_transition(
-                    record,
-                    &result_block("first", "done", false),
-                    Vec::new(),
-                )
-                .unwrap()
-            });
-            let store = ImportStore {
-                objects,
-                head: head.clone(),
-                race,
-                lost_ack: false,
-            };
-            let mut state = progress::State::from_store(
-                store,
-                "refs/conversations/session/head".into(),
-                head,
-            )
-            .unwrap();
-            close_unfinished(&mut state, &started).unwrap();
-            state.reload().unwrap();
-            let record = state.session().unwrap().tool("first").unwrap().unwrap();
-            assert_eq!(
-                record.status,
-                if concurrent {
-                    CallStatus::Complete
-                } else {
-                    CallStatus::Failed
-                }
-            );
-            // Looking again changes nothing.
-            let before = state.head().clone();
-            close_unfinished(&mut state, &started).unwrap();
-            assert_eq!(*state.head(), before);
-        }
-    }
-
-    struct ImportStore {
-        objects: MemoryStore,
-        head: Oid,
-        race: Option<Transition>,
-        lost_ack: bool,
-    }
-    session_protocol::delegate_object_store!(ImportStore, objects);
-    impl progress::RefStore for ImportStore {
-        fn fetch_ref_value(&mut self, _: &str) -> Result<Option<Oid>, String> {
-            Ok(Some(self.head.clone()))
-        }
-        fn push_ref_value(
-            &mut self,
-            _: &str,
-            expected: Option<&Oid>,
-            new: Option<&Oid>,
-        ) -> Result<(), String> {
-            if let Some(race) = self.race.take() {
-                self.head = append_memory(&mut self.objects, &self.head, race)?;
-                return Err("concurrent writer".into());
-            }
-            if expected != Some(&self.head) {
-                return Err("stale head".into());
-            }
-            self.head = new.unwrap().clone();
-            if self.lost_ack {
-                self.lost_ack = false;
-                return Err("lost acknowledgment".into());
-            }
-            Ok(())
-        }
-    }
-}
+mod tests;

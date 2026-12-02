@@ -4,3 +4,4 @@
 ../../std/llm-test llm-test
 ../../std/llm-test-tool llm-test-tool
 ../../dev/worker-test worker-test
+../../std/read read

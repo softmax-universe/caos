@@ -43,6 +43,7 @@ keep_rule() {
     *.rs | *.toml | Cargo.lock | */Cargo.lock) return 0 ;;
     # Scripts a worker bakes into its binary are source, not data.
     crates/*.sh) return 0 ;;
+    crates/caos-cli/src/content-guide.md) return 0 ;;
   esac
   return 1
 }

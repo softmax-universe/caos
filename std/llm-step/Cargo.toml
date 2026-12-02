@@ -24,7 +24,6 @@ git-locator = { path = "git-locator" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 minreq = { version = "2", default-features = false, features = ["https-rustls"] }
-regex = "1"
 
 [dev-dependencies]
 session-protocol = { path = "session-protocol", features = ["memory-store"] }

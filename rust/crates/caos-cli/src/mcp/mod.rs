@@ -680,9 +680,13 @@ fn hook_message_id(payload: &Value) -> Result<String, String> {
     }
     let bytes = serde_json::to_vec(&json!(["caos-hook-v1", canonical(payload)]))
         .map_err(|error| format!("encoding hook identity: {error}"))?;
-    gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes)
+    // A message id is a session-protocol client key: exactly 32 lowercase hex
+    // (validate_client_key), so keep the first 128 bits of the digest.
+    let mut id = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes)
         .map(|oid| oid.to_string())
-        .map_err(|error| format!("hashing hook identity: {error}"))
+        .map_err(|error| format!("hashing hook identity: {error}"))?;
+    id.truncate(32);
+    Ok(id)
 }
 
 fn username() -> Result<String, String> {
@@ -857,6 +861,8 @@ mod tests {
     fn hook_ids_are_stable_and_cover_event_session_and_content() {
         let input = json!({"session_id":"a", "hook_event_name":"UserPromptSubmit", "prompt":"hello", "prompt_id":"p1"});
         let id = hook_message_id(&input).unwrap();
+        // llm-step rejects any --message-id that is not a valid client key.
+        session_protocol::v3::ids::validate_client_key(&id).unwrap();
         let reordered: Value = serde_json::from_str(r#"{"prompt_id":"p1","prompt":"hello","hook_event_name":"UserPromptSubmit","session_id":"a"}"#).unwrap();
         assert_eq!(id, hook_message_id(&reordered).unwrap());
         for (key, value) in [

@@ -745,6 +745,18 @@ fn handle(config: Arc<Config>, mut request: Request) -> std::io::Result<()> {
     if path == "/mcp" {
         return serve_mcp(&config, request);
     }
+    // Prometheus text, so it sets its own content type like the two above.
+    if path == "/metrics" && *request.method() == Method::Get {
+        return request.respond(
+            Response::from_string(runner::metrics()).with_header(
+                tiny_http::Header::from_bytes(
+                    &b"Content-Type"[..],
+                    &b"text/plain; version=0.0.4"[..],
+                )
+                .expect("static header"),
+            ),
+        );
+    }
     // The WORLD guard (design/test-stack-image.md): a caos client built for
     // the other world must not drive this stack. The dangerous crossing is
     // silent — a host client against the test stack passes until the tree

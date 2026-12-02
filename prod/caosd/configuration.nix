@@ -178,6 +178,23 @@ in
       "amazon-ssm-agent.service"
     ] ++ lib.optional cfg.relay.enable "iroh-relay.service";
 
+    # Queue depth: caosd's own GET /metrics (jobs by phase, parked polls). The
+    # server publishes :9090 on the host, so the agent scrapes the loopback.
+    # Yields caos.runner.jobs{phase} and caos.runner.parked_polls.
+    services.datadog-agent.checks.openmetrics = {
+      init_config = { };
+      instances = [
+        {
+          openmetrics_endpoint = "http://127.0.0.1:9090/metrics";
+          namespace = "caos";
+          metrics = [
+            { caos_runner_jobs = "runner.jobs"; }
+            { caos_runner_parked_polls = "runner.parked_polls"; }
+          ];
+        }
+      ];
+    };
+
     virtualisation.docker.daemon.settings.data-root = "/data/docker";
 
     fileSystems."/data" = {

@@ -94,7 +94,11 @@ in
                 args: final.python3Packages.buildPythonPackage (args // { dontCheckPythonMetadata = true; });
             };
           };
-        datadog-agent = prev.datadog-agent.override { pythonPackages = final.datadog-integrations-core { }; };
+        # openmetrics is not in nixpkgs' default set; caosd's queue-depth scrape
+        # (prod/caosd/configuration.nix) is a Python check.
+        datadog-agent = prev.datadog-agent.override {
+          pythonPackages = final.datadog-integrations-core { openmetrics = _: [ ]; };
+        };
       })
     ];
 

@@ -31,38 +31,15 @@ import (
 	"strings"
 	"time"
 
+	"caos/stack"
 	"caos/w"
 )
 
-type refusal struct{ msg string }
-
-func refuse(format string, a ...any) { panic(refusal{fmt.Sprintf(format, a...)}) }
-
-func arg(name string) string {
-	path := "/cas/args/" + name
-	if !w.Exists(path) {
-		return ""
-	}
-	return strings.TrimSpace(w.Read(path))
-}
-
-func flag(name string) bool {
-	switch strings.ToLower(arg(name)) {
-	case "", "false", "0", "no":
-		return false
-	case "true", "1", "yes":
-		return true
-	}
-	refuse("%s is true or false, not %q", name, arg(name))
-	return false
-}
-
-const root = "/cas/args/root"
+const root = w.Root
 
 var (
-	layerName = regexp.MustCompile(`^([0-9]{2})-(.+)$`)
-	hash      = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
-	githubURL = regexp.MustCompile(`(?i)^https://github\.com(:443)?/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(\.git)?/?$`)
+	hash = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+
 	remoteURL = regexp.MustCompile(`^https://[^/@\s]+/\S+$`)
 )
 
@@ -85,7 +62,7 @@ type State struct {
 	Base         string   `json:"base"`
 	TrunkHead    string   `json:"trunk_head"`
 	Layers       []Layer  `json:"layers"`
-	Notes        []string `json:"notes"` // per layer, what reading the remote found
+	Notes        []string `json:"notes"`   // per layer, what reading the remote found
 	Checked      []int    `json:"checked"` // the layers whose closed PRs the import batch lists, in op order
 	Imports      int      `json:"imports"`
 	RemoveMerged bool     `json:"remove_merged"`
@@ -99,17 +76,7 @@ func header(s *State) string {
 // answer is the writer's result: `stdout`, and the new directory as `root`
 // (the old one when nothing changed), or `failed` and nothing to apply.
 func answer(text, newRoot string, failed bool) {
-	const dir = "/tmp/stack-sync-out"
-	w.Must(os.RemoveAll(dir))
-	w.Must(os.MkdirAll(dir, 0o755))
-	w.Must(os.WriteFile(filepath.Join(dir, "stdout"), []byte(text), 0o644))
-	if failed {
-		w.Must(os.WriteFile(filepath.Join(dir, "failed"), []byte("stack-sync failed\n"), 0o644))
-	} else {
-		w.Must(os.Symlink(newRoot, filepath.Join(dir, "root")))
-		w.Must(os.WriteFile(filepath.Join(dir, "commit-message"), []byte("stack-sync\n"), 0o644))
-	}
-	w.Put(dir, "/cas/out")
+	w.AnswerRoot(newRoot, text, "stack-sync\n", failed)
 }
 
 // next hands std/github a batch and names `stage` as its `then`. The root
@@ -119,7 +86,7 @@ func next(stage string, ops []map[string]any, s *State) {
 	w.Put("/tmp/state.json", "/cas/state")
 	w.Must(os.WriteFile("/tmp/batch.json", w.Check(json.Marshal(ops)), 0o644))
 	w.Put("/tmp/batch.json", "/cas/batch")
-	id := arg("request-id")
+	id := w.Arg("request-id")
 	request := w.Caos("prepare-request", "--base:@=/cas/args/github", "--batch:@=/cas/batch",
 		"--request-id="+id+"-"+stage)
 	then := w.Caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
@@ -134,57 +101,7 @@ func load() *State {
 	return &s
 }
 
-func results(n int) []map[string]any {
-	var rs []map[string]any
-	text := w.Read("/cas/args/result")
-	if json.Unmarshal([]byte(text), &rs) != nil || len(rs) != n {
-		refuse("GitHub's answer was not %d results: %s", n, text)
-	}
-	return rs
-}
-
-func str(v any) string {
-	s, _ := v.(string)
-	return s
-}
-
-func why(r map[string]any) string {
-	if e := str(r["error"]); e != "" {
-		return e
-	}
-	if r["skipped"] == true {
-		return "not attempted: an operation before it failed"
-	}
-	message := str(r["body"])
-	if body, ok := r["body"].(map[string]any); ok {
-		message = str(body["message"])
-	}
-	return strings.TrimSpace(fmt.Sprintf("%s %s: HTTP %v %s", str(r["method"]), str(r["path"]), r["status"], message))
-}
-
-func short(commit string) string { return commit[:12] }
-
 func kind(path string) string { return w.Caos("kind", path) }
-
-func checkBranch(what, branch string) {
-	if strings.HasPrefix(branch, "refs/") || exec.Command("git", "check-ref-format", "--branch", branch).Run() != nil {
-		refuse("%s %q is not a valid branch name", what, branch)
-	}
-}
-
-func inferTrunk(requested, defaultBranch string) string {
-	switch {
-	case requested == "":
-		return defaultBranch
-	case hash.MatchString(requested):
-		return ""
-	case strings.HasPrefix(requested, "refs/heads/"):
-		return strings.TrimPrefix(requested, "refs/heads/")
-	case strings.HasPrefix(requested, "refs/"):
-		return ""
-	}
-	return requested
-}
 
 // provenance is 00-base.source.json, parsed; nil when there is none.
 func provenance() map[string]any {
@@ -194,7 +111,7 @@ func provenance() map[string]any {
 	}
 	var value map[string]any
 	if json.Unmarshal([]byte(w.Read(path)), &value) != nil {
-		refuse("00-base.source.json is not JSON")
+		w.Refuse("00-base.source.json is not JSON")
 	}
 	return value
 }
@@ -203,40 +120,38 @@ func provenance() map[string]any {
 // which layers are described (and so published).
 func start() {
 	if !w.Exists(root) {
-		refuse("nothing is at the root path: root is the stack directory, such as sources/repo")
+		w.Refuse("nothing is at the root path: root is the stack directory, such as sources/repo")
 	}
 	if k := kind(root); k != "tree" {
-		refuse("the root is a %s: stack-sync takes a stack directory, such as sources/repo", k)
+		w.Refuse("the root is a %s: stack-sync takes a stack directory, such as sources/repo", k)
 	}
 	w.Get(root)
-	s := &State{RemoveMerged: flag("remove-merged"), DryRun: flag("dry-run")}
+	s := &State{RemoveMerged: w.ArgBool("remove-merged"), DryRun: w.ArgBool("dry-run")}
 	described := map[string]bool{}
-	for _, e := range w.Check(os.ReadDir(root)) {
-		name := e.Name()
-		path := filepath.Join(root, name)
-		if stem, ok := strings.CutSuffix(name, ".pr.md"); ok {
+	for _, e := range stack.Layout(root) {
+		name, path := e.Name, e.Path
+		if stem := e.Description; e.IsDescription {
 			described[stem] = true
 			continue
 		}
-		m := layerName.FindStringSubmatch(name)
-		if m == nil {
+		if e.Number == "" {
 			continue
 		}
-		if m[1] == "00" {
+		if e.Number == "00" {
 			if name == "00-base" && kind(path) == "commit" {
 				s.Base = w.Caos("hash", path)
 			}
 			continue
 		}
 		if kind(path) != "commit" {
-			refuse("%[1]s is named like a layer but is not a gitlink. A layer is a source tree; its description is %[1]s.pr.md beside it.", name)
+			w.Refuse("%[1]s is named like a layer but is not a gitlink. A layer is a source tree; its description is %[1]s.pr.md beside it.", name)
 		}
-		s.Layers = append(s.Layers, Layer{Name: name, Branch: m[2], Commit: w.Caos("hash", path)})
+		s.Layers = append(s.Layers, Layer{Name: name, Branch: e.Branch, Commit: w.Caos("hash", path)})
 	}
 	if s.Base == "" {
-		refuse("the stack has no 00-base gitlink: import the upstream tip there first (std/GIT.md)")
+		w.Refuse("the stack has no 00-base gitlink: import the upstream tip there first (std/GIT.md)")
 	}
-	prefix := arg("branch-prefix")
+	prefix := w.Arg("branch-prefix")
 	for i := range s.Layers {
 		l := &s.Layers[i]
 		if !described[l.Name] {
@@ -245,32 +160,32 @@ func start() {
 		}
 		delete(described, l.Name)
 		l.Branch = prefix + l.Branch
-		checkBranch("layer "+l.Name+"'s branch", l.Branch)
+		stack.CheckBranch("layer "+l.Name+"'s branch", l.Branch)
 	}
 	for stem := range described {
-		refuse("%[1]s.pr.md describes no layer: there is no gitlink %[1]s", stem)
+		w.Refuse("%[1]s.pr.md describes no layer: there is no gitlink %[1]s", stem)
 	}
 	p := provenance()
-	s.Repository, s.Trunk = arg("repository"), arg("trunk")
+	s.Repository, s.Trunk = w.Arg("repository"), w.Arg("trunk")
 	if s.Repository == "" {
-		s.Repository = str(p["repository"])
+		s.Repository = stack.String(p["repository"])
 	}
 	if s.Repository == "" {
-		refuse("no repository: 00-base.source.json names none, so pass repository")
+		w.Refuse("no repository: 00-base.source.json names none, so pass repository")
 	}
 	if !remoteURL.MatchString(s.Repository) {
-		refuse("repository must be an HTTPS URL without credentials, not %q", s.Repository)
+		w.Refuse("repository must be an HTTPS URL without credentials, not %q", s.Repository)
 	}
-	if m := githubURL.FindStringSubmatch(s.Repository); m != nil {
+	if m := stack.GitHubURL(s.Repository); m != nil {
 		s.Owner, s.Repo = m[2], m[3]
 	}
 	if s.Trunk == "" {
-		s.Trunk = inferTrunk(str(p["requested_revision"]), str(p["default_branch"]))
+		s.Trunk = stack.InferTrunk(stack.String(p["requested_revision"]), stack.String(p["default_branch"]))
 	}
 	if s.Trunk == "" {
-		refuse("no trunk: 00-base.source.json names no branch, so pass trunk")
+		w.Refuse("no trunk: 00-base.source.json names no branch, so pass trunk")
 	}
-	checkBranch("trunk", s.Trunk)
+	stack.CheckBranch("trunk", s.Trunk)
 
 	var ops []map[string]any
 	if s.Owner != "" {
@@ -298,22 +213,22 @@ func importStage(s *State) {
 	if s.Owner != "" {
 		skip = 1
 	}
-	rs := results(skip + 1 + published)
+	rs := stack.Results(skip + 1 + published)
 	for _, r := range rs {
-		if r["ok"] != true {
-			answer("stack-sync: reading the remote failed; nothing changed: "+why(r)+"\n", "", true)
+		if !stack.OK(r) {
+			answer("stack-sync: reading the remote failed; nothing changed: "+stack.Why(r)+"\n", "", true)
 			return
 		}
 	}
 	if skip == 1 {
 		if body, ok := rs[0]["body"].(map[string]any); ok {
 			owner, _ := body["owner"].(map[string]any)
-			if login, name := str(owner["login"]), str(body["name"]); login != "" && name != "" {
+			if login, name := stack.String(owner["login"]), stack.String(body["name"]); login != "" && name != "" {
 				s.Owner, s.Repo = login, name
 			}
 		}
 	}
-	s.TrunkHead = str(rs[skip]["head"])
+	s.TrunkHead = stack.String(rs[skip]["head"])
 	if s.TrunkHead == "" {
 		answer(fmt.Sprintf("stack-sync refused; nothing changed: the trunk %s does not exist on %s\n", s.Trunk, s.Repository), "", true)
 		return
@@ -321,7 +236,7 @@ func importStage(s *State) {
 	k := skip + 1
 	for i := range s.Layers {
 		if s.Layers[i].Branch != "" {
-			s.Layers[i].Remote = str(rs[k]["head"])
+			s.Layers[i].Remote = stack.String(rs[k]["head"])
 			k++
 		}
 	}
@@ -487,11 +402,11 @@ func hint(layer, theirs string) string {
 // layer that cannot be synced stops it there: the layers below it are synced
 // and returned, the ones above are not touched.
 func sync(s *State) {
-	if arg("stage") == "sync" {
-		rs := results(len(s.Checked) + s.Imports)
+	if w.Arg("stage") == "sync" {
+		rs := stack.Results(len(s.Checked) + s.Imports)
 		for k, r := range rs {
-			if r["ok"] != true {
-				answer("stack-sync: reading the remote failed; nothing changed: "+why(r)+"\n", "", true)
+			if !stack.OK(r) {
+				answer("stack-sync: reading the remote failed; nothing changed: "+stack.Why(r)+"\n", "", true)
 				return
 			}
 			if k < len(s.Checked) {
@@ -524,9 +439,9 @@ func sync(s *State) {
 	changed := map[string]string{} // entry name -> new commit, "" to remove
 	below, belowName := s.Base, "00-base"
 	if s.TrunkHead == s.Base {
-		fmt.Fprintf(&out, "00-base  %s  %s  at the trunk's head\n", s.Trunk, short(s.Base))
+		fmt.Fprintf(&out, "00-base  %s  %s  at the trunk's head\n", s.Trunk, stack.Short(s.Base))
 	} else {
-		fmt.Fprintf(&out, "00-base  %s  %s -> %s  the trunk moved\n", s.Trunk, short(s.Base), short(s.TrunkHead))
+		fmt.Fprintf(&out, "00-base  %s  %s -> %s  the trunk moved\n", s.Trunk, stack.Short(s.Base), stack.Short(s.TrunkHead))
 		changed["00-base"] = s.TrunkHead
 		below = s.TrunkHead
 	}
@@ -558,14 +473,14 @@ func sync(s *State) {
 				switch {
 				case same == tip:
 					tip = l.Remote
-					notes = append(notes, fmt.Sprintf("%s: rewritten remotely with the same content, adopted %s", l.Branch, short(l.Remote)))
+					notes = append(notes, fmt.Sprintf("%s: rewritten remotely with the same content, adopted %s", l.Branch, stack.Short(l.Remote)))
 				case same != "":
 					commit, conflicts := merge(same, tip, l.Remote, "stack-sync: adopt the rewritten "+l.Branch)
 					if conflicts != nil {
 						stopped = fmt.Sprintf("%s: adopting the rewritten remote %s conflicts in %s. %s", l.Branch, l.Remote, strings.Join(conflicts, ", "), hint(l.Name, l.Remote))
 					} else {
 						tip = commit
-						notes = append(notes, fmt.Sprintf("%s: rewritten remotely, adopted %s under the local edits", l.Branch, short(l.Remote)))
+						notes = append(notes, fmt.Sprintf("%s: rewritten remotely, adopted %s under the local edits", l.Branch, stack.Short(l.Remote)))
 					}
 				default:
 					base := mergeBase(tip, l.Remote)
@@ -578,7 +493,7 @@ func sync(s *State) {
 						stopped = fmt.Sprintf("%s: merging the remote %s conflicts in %s. %s", l.Branch, l.Remote, strings.Join(conflicts, ", "), hint(l.Name, l.Remote))
 					} else {
 						tip = commit
-						notes = append(notes, fmt.Sprintf("%s: merged the remote's changes (%s)", l.Branch, short(l.Remote)))
+						notes = append(notes, fmt.Sprintf("%s: merged the remote's changes (%s)", l.Branch, stack.Short(l.Remote)))
 					}
 				}
 			}
@@ -654,19 +569,8 @@ func rebuild(s *State, changed map[string]string) string {
 }
 
 func main() {
-	w.Main(func() {
-		defer func() {
-			r := recover()
-			if r == nil {
-				return
-			}
-			no, ok := r.(refusal)
-			if !ok {
-				panic(r)
-			}
-			answer("stack-sync refused; nothing changed: "+no.msg+"\n", "", true)
-		}()
-		switch stage := arg("stage"); stage {
+	w.Tool("stack-sync refused; nothing changed: ", func() {
+		switch stage := w.Arg("stage"); stage {
 		case "":
 			start()
 		case "import":
@@ -676,7 +580,7 @@ func main() {
 			w.Get(root)
 			sync(load())
 		default:
-			refuse("unknown stage %q", stage)
+			w.Refuse("unknown stage %q", stage)
 		}
 	})
 }

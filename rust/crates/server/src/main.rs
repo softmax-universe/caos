@@ -42,7 +42,7 @@
 //! `caos-runnerd`, an ordinary poller with no required args.
 //!
 //! Compute results are cached in Redis (`CAOS_REDIS_ADDR`, default
-//! `caos-redis:6379`): the key is the arg-tree hash — the ArgTree itself, which
+//! `127.0.0.1:6379`, authenticated via `CAOS_REDIS_PASSWORD_FILE`): the key is the arg-tree hash — the ArgTree itself, which
 //! carries the worker image, std and salt — the value the
 //! result hash. A hit skips the worker entirely. Redis is best-effort — if
 //! it's unreachable we log and run uncached.
@@ -102,7 +102,7 @@ const DEFAULT_REGISTRY_PUSH_URL: &str = "http://caos-registry:5000";
 const DEFAULT_REGISTRY_PULL_HOST: &str = "localhost:5000";
 
 /// Redis (host:port) used to cache results. Override with `CAOS_REDIS_ADDR`.
-const DEFAULT_REDIS_ADDR: &str = "caos-redis:6379";
+const DEFAULT_REDIS_ADDR: &str = "127.0.0.1:6379";
 
 /// Runtime configuration, read once from the environment at startup. Cloning
 /// is cheap and lets admitted sub-runs outlive the request thread that launched

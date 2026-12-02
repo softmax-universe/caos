@@ -51,12 +51,10 @@
   # dev stack ran its workers as SIBLINGS on the host engine, which meant holding
   # a socket that is root-equivalent over it. It runs its own podman now.
   #
-  # NOT redis, and not by omission. Two redis servers cannot share a directory:
-  # both start, neither locks, and they interleave a single AOF between two
-  # datasets that disagree (measured). So a dev stack points at an existing
-  # redis — `CAOS_STACK_REDIS=no` — and what keeps its entries apart from
-  # everyone else's is `CAOS_CACHE_NAMESPACE`, a prefix identifying the build,
-  # rather than storage of its own.
+  # Server Redis is run-local, authenticated and non-evicting, never a shared
+  # directory (two Redis processes must not interleave one AOF). Only worker
+  # scratch Redis is shared through the host on :6380. CAOS_CACHE_NAMESPACE
+  # still identifies the build for result-cache keys.
   #
   # THE STORE IS SEEDED BY ./worker, NOT BY THE ENGINE. Mounting a fresh named
   # volume over a populated path WOULD make the engine copy the content in, but

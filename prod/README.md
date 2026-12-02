@@ -287,9 +287,12 @@ two units, `journalctl -u caos-watchdog-probe` the probe results.
 
 ## Runners on other machines
 
+See [storage isolation and rollout order](../design/storage-isolation.md) before
+upgrading Redis or remote runner pins.
+
 `runner-prod` adds compute without adding a server. Each such host runs the
 same runnerd caosd-prod's stack runs, and its workers see the same names —
-`caos-server`, `caos-registry:5000`, `caos-redis:6379`, and `localhost:5000`
+`caos-server`, `caos-registry:5000`, `caos-redis:6380` (scratch only), and `localhost:5000`
 for the docker daemon's pulls — but behind each is `iroh-vhost pin`, splicing
 to that service on caosd-prod over iroh. `runner/configuration.nix` has the
 diagram. No address and no VPC rule is involved, so a runner can be anywhere

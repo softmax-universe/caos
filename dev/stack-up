@@ -32,11 +32,10 @@
 #   /caos-images  a granted volume, this stack's podman store. Images are
 #                 digest-refs and containers/storage locks across processes, so
 #                 concurrent engines share it rather than each re-pulling std.
-#   redis         the HOST's, shared. Not a volume: two redis servers cannot
-#                 share a directory (both start, neither locks, and they
-#                 interleave one AOF between two disagreeing datasets), so
-#                 stacks that want one cache share the PROCESS. Keyed apart by
-#                 CAOS_CACHE_NAMESPACE, below.
+#   redis         only worker SCRATCH is shared (:6380). Each dev stack owns
+#                 an authenticated server Redis on :16379 in its own netns.
+#                 Workers share that netns too, so loopback alone is not isolation.
+#                 Credentials/configs live under this run, never in worker env.
 #   registry      the host's, by the name that resolves on caos-net. Content
 #                 addressed; design/test-stack-image.md argues sharing it
 #                 "cannot leak behavior — only work".
@@ -231,12 +230,13 @@ flock -s 8
 # severed and serve runs with none of it. Not a parse error, so `bash -n` passes
 # and it surfaces as a stack dying at bring-up over a variable that is right
 # there in the source (CLAUDE.md).
+ln -sfn "$state/git" "$run/git"
 phase "starting serve"
 ready=$run/stack.ready
 rm -f "$ready"
 echo "==> starting the dev stack $instance (namespace $namespace)" >&2
 echo "==> logs $run/logs, engine $engine_store" >&2
-CAOS_STACK_STATE="$state" \
+CAOS_STACK_STATE="$run" \
 CAOS_STACK_LOGS="$run/logs" \
 CAOS_STACK_READY="$ready" \
 CAOS_STACK_BIN="$inputs/bin" \
@@ -247,9 +247,8 @@ CAOS_CLI="$inputs/bin/caos-cli" \
 CAOS_CLIENT_REPO="$run/publish-client-repo" \
 CAOS_BUILTIN_IMAGES="$(echo "$inputs"/images/*)" \
 CAOS_BUILTIN_BINS="$inputs" \
-CAOS_STACK_REDIS=no \
-CAOS_STACK_REDIS_ADDR="${CAOS_DEV_REDIS_ADDR:-caos-redis:6379}" \
-CAOS_STACK_REDIS_PORT=6379 \
+CAOS_STACK_REDIS=yes \
+CAOS_STACK_REDIS_PORT=16379 \
 CAOS_STACK_REDIS_PERSIST=no \
 CAOS_STACK_REGISTRY=no \
 CAOS_STACK_RUNNERD=yes \
@@ -262,7 +261,7 @@ CAOS_DOCKER_ARGS="--root $engine_store/store --runroot $engine_run --transient-s
 CAOS_DOCKER_NETWORK=host \
 CAOS_STACK_RUNNER_SERVER_URL=http://127.0.0.1 \
 CAOS_REGISTRY_PULL_HOST="${CAOS_DEV_REGISTRY:-caos-registry:5000}" \
-CAOS_STACK_RUNNER_REDIS_ADDR="${CAOS_DEV_REDIS_ADDR:-caos-redis:6379}" \
+CAOS_STACK_RUNNER_REDIS_ADDR="${CAOS_DEV_REDIS_ADDR:-caos-redis:6380}" \
   bash ./stack/serve > "$run/logs/serve.log" 2>&1 &
 serve=$!
 

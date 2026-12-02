@@ -3078,6 +3078,10 @@ fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
+#[cfg(test)]
+#[path = "storage_isolation_tests.rs"]
+mod storage_isolation_tests;
+
 /// `GET key` from Redis, returning the value or None if the key is absent.
 fn cache_get(addr: &str, key: &str) -> Result<Option<String>, String> {
     let mut stream = redis_connect(addr)?;
@@ -3181,10 +3185,37 @@ pub(crate) fn list_read(addr: &str, key: &str) -> Result<Vec<String>, String> {
 
 /// Connect to Redis with read/write timeouts so a stuck server can't hang us.
 fn redis_connect(addr: &str) -> Result<TcpStream, String> {
-    let stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(REDIS_TIMEOUT));
     let _ = stream.set_write_timeout(Some(REDIS_TIMEOUT));
+    if let Ok(path) = std::env::var("CAOS_REDIS_PASSWORD_FILE") {
+        if !path.is_empty() {
+            let password = std::fs::read_to_string(path)
+                .map_err(|_| "cannot read Redis password file".to_string())?;
+            let password = password.trim_end_matches(['\r', '\n']);
+            if password.is_empty() {
+                return Err("empty Redis password file".to_string());
+            }
+            redis_auth(&mut stream, password)?;
+        }
+    }
     Ok(stream)
+}
+
+fn redis_auth(stream: &mut TcpStream, password: &str) -> Result<(), String> {
+    stream
+        .write_all(&resp_command(&["AUTH", password]))
+        .map_err(|e| format!("redis AUTH write: {e}"))?;
+    // Never include the password or Redis's response (which may echo input).
+    read_auth_reply(&mut BufReader::new(stream))
+}
+
+fn read_auth_reply(reader: &mut impl BufRead) -> Result<(), String> {
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(_) if line == "+OK\r\n" => Ok(()),
+        _ => Err("redis AUTH rejected".to_string()),
+    }
 }
 
 /// Encode a Redis command as a RESP array of bulk strings (binary-safe, so the

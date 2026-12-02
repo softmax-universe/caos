@@ -246,8 +246,11 @@ wrapper can use it to build `{state: <oid>}` the same way.
 
 The wrapper is a new std tool, `std/actor`: a single Go program run by `std/go`
 (Go is the language for new workers), with start and finish as two positions of
-one program like `std/run-and-update-ref`. It shells out to the `caos` CLI and,
-for the head read, to `git`. The sections above describe the first design, a
+one program like `std/run-and-update-ref`. It shells out to the `caos` CLI only:
+`ref-get` for the head, `resolve <head> state` for the state oid (two object
+reads, nothing fetched), and `ref-set` for the leased update. An earlier
+version read the state oid with a throwaway `git init` and a depth-1 `tree:0`
+fetch per message. The sections above describe the first design, a
 Rust wrapper that pushed from a scratch repository; the shipped wrapper replaced
 that with the direct receive-pack command described under open question 6.
 

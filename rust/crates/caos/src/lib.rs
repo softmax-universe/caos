@@ -6312,6 +6312,33 @@ mod put_git_tree_tests {
         assert!(err.contains("not a tree"), "{err}");
     }
 
+    /// std/actor reads its state oid with `caos resolve <head> state`, and
+    /// tells "this head has no state/" from a broken read by the message: a
+    /// missing entry under a COMMIT must say "no such path", before anything
+    /// is written to the CAS.
+    #[test]
+    fn resolve_through_a_commit_names_a_missing_entry() {
+        let store = Store::default();
+        let blob = store.put_object("blob", b"x").unwrap();
+        let mut buf = Vec::new();
+        gix::objs::Tree {
+            entries: vec![gix::objs::tree::Entry {
+                mode: eval::mode_of_kind("blob"),
+                filename: "other".into(),
+                oid: blob,
+            }],
+        }
+        .write_to(&mut buf)
+        .unwrap();
+        let tree = store.put_object("tree", &buf).unwrap();
+        let commit =
+            format!("tree {tree}\nauthor a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\n\nm\n");
+        let commit = store.put_object("commit", commit.as_bytes()).unwrap();
+        let err = gitlinks::resolve(&store, &commit.to_string(), "state", "/nonexistent/cas/x")
+            .unwrap_err();
+        assert!(err.contains("no such path"), "{err}");
+    }
+
     /// The real reader over a real repository: what `put-git-tree` opens.
     #[test]
     fn reads_a_real_repository() {

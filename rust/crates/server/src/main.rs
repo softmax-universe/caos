@@ -93,7 +93,7 @@ const DEFAULT_GIT_DIR: &str = "/git";
 /// Registry base URL converted git-docker images are pushed to, reachable from
 /// *this* container over the docker network. Override with
 /// `CAOS_REGISTRY_PUSH_URL`.
-const DEFAULT_REGISTRY_PUSH_URL: &str = "http://caos-registry:5001";
+const DEFAULT_REGISTRY_PUSH_URL: &str = "http://caos-registry:5000";
 
 /// How the docker daemon that actually runs workers (runnerd's) refers to that
 /// same registry — a published port on localhost, which docker treats as an

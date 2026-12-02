@@ -2,7 +2,7 @@
 // what std/github answered for a reference (its check runs and its combined
 // status), the verdict line, the order of the checks, and the refusal of an
 // answer that is an error. Each case runs the stage directly with a made-up
-// answer and a deadline already past, so it answers rather than reading again.
+// answer of std/github's `checks` operation, which has already done any wait.
 //
 // Staged: no run can be waited on, so each case is checked in the `then` of
 // its own run, which then starts the next case.
@@ -24,35 +24,35 @@ type testCase struct {
 	says   []string
 }
 
-func results(runs, statuses string) string {
-	return `[{"op":"api","ok":true,"status":200,"body":{"total_count":1,"check_runs":[` + runs + `]}},` +
-		`{"op":"api","ok":true,"status":200,"body":{"sha":"0123456789abcdef0123","statuses":[` + statuses + `]}}]`
+func results(runs, statuses string, settled bool) string {
+	return fmt.Sprintf(`[{"op":"checks","ok":true,"settled":%v,"reads":1,"commits":[{"reference":"feature",`+
+		`"check_runs":[%s],"status":{"sha":"0123456789abcdef0123","statuses":[%s]}}]}]`, settled, runs, statuses)
 }
 
 var cases = []testCase{
 	{
 		name:   "passing",
-		answer: results(`{"name":"build","status":"completed","conclusion":"success"},{"name":"lint","status":"completed","conclusion":"skipped"}`, `{"context":"ci/x","state":"success"}`),
+		answer: results(`{"name":"build","status":"completed","conclusion":"success"},{"name":"lint","status":"completed","conclusion":"skipped"}`, `{"context":"ci/x","state":"success"}`, true),
 		says:   []string{"checks: 3 passing", "head 0123456789ab", "branch feature"},
 	},
 	{
 		name:   "failing first, then pending",
-		answer: results(`{"name":"build","status":"completed","conclusion":"success"},{"name":"test","status":"in_progress"}`, `{"context":"deploy","state":"failure"}`),
+		answer: results(`{"name":"build","status":"completed","conclusion":"success"},{"name":"test","status":"in_progress"}`, `{"context":"deploy","state":"failure"}`, true),
 		says:   []string{"checks: FAILING: deploy; pending: test\n", "\nfailure          deploy\nin_progress      test\nsuccess          build\n"},
 	},
 	{
 		name:   "pending past the deadline says so",
-		answer: results(`{"name":"test","status":"queued"}`, ``),
+		answer: results(`{"name":"test","status":"queued"}`, ``, false),
 		says:   []string{"checks: pending: test (0 passing)", "still pending after waiting 1 min"},
 	},
 	{
 		name:   "no checks",
-		answer: results(``, ``),
+		answer: results(``, ``, true),
 		says:   []string{"checks: no checks"},
 	},
 	{
 		name:   "GitHub refused",
-		answer: `[{"op":"api","ok":false,"status":404,"path":"/repos/o/r/commits/feature/check-runs","body":{"message":"Not Found"}},{"op":"api","ok":false,"skipped":true}]`,
+		answer: `[{"op":"checks","ok":false,"reads":0,"error":"GitHub answered 404 Not Found to GET /repos/o/r/commits/feature/check-runs?per_page=100: {\"message\":\"Not Found\"}"}]`,
 		failed: true,
 		says:   []string{"GitHub answered 404"},
 	},
@@ -71,7 +71,7 @@ func launch(i int) {
 	w.Put("/tmp/answer", "/cas/answer")
 	request := w.Caos("prepare-request", "--base:@=/cas/args/ci-status", "--stage=check",
 		"--result:@=/cas/answer", "--repository=https://github.com/o/r", "--reference=feature",
-		"--deadline=1", "--read=0", "--wait-min=1",
+		"--wait-min=1",
 		"--request-id=ci-status-"+strings.TrimSpace(w.Read("/cas/args/test-salt"))+"-"+strconv.Itoa(i))
 	w.Caos("run-request-then", request, "--then:hash="+next(i))
 }

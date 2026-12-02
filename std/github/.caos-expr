@@ -28,6 +28,11 @@ the first that is not ok. Each is one of:
     push the commit, leased on expected (the head you saw); ok when the branch is at the commit
   {"op":"import","repository":"...","revision":"main"}
     fetch a branch, refs/... name or full hash into caos; ok with its commit
+  {"op":"checks","repository":"https://github.com/o/r","references":["topic","<hash>"],"until":<unix seconds>}
+    each reference's check runs and combined status, as commits:
+    [{reference, check_runs, status}]; read again in this one run, every 10s
+    growing to 60s, until a check fails or none is pending (settled true) or
+    until passes (settled false). Leave until out to read once.
 The result is a JSON array, one object per operation: op, ok, error when it
 could not be done, what it found, and skipped for those after a stop.
 

@@ -282,7 +282,7 @@ func main() {
 		w.True(done["status"] == "idle", "the turn ended with status %q", done["status"])
 
 		w.Step("the stacks were built")
-		for _, id := range []string{"tu_sh", "tu_setup"} {
+		for _, id := range []string{"tu_sh", "tu_setup", "tu_l2"} {
 			out := seen(2, id)
 			w.True(!strings.HasPrefix(out, "ERROR:"), "call %s failed: %s", id, out)
 		}

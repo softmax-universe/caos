@@ -67,13 +67,18 @@ placeholder="CAOS_MCP_ARGS_HERE"
 server_placeholder="CAOS_SERVER_ARG_HERE"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+shell_quote() {
+    local value=$1
+    value=${value//\'/\'\\\'\'}
+    printf "'%s'" "$value"
+}
 quoted=""
 for argument in "${mcp_args[@]}"; do
-    quoted+=" '${argument}'"
+    quoted+=" $(shell_quote "$argument")"
 done
 quoted_server=""
 for argument in "${server_args[@]}"; do
-    quoted_server+=" '${argument}'"
+    quoted_server+=" $(shell_quote "$argument")"
 done
 jq --arg quoted "${quoted# }" --arg p "$placeholder" \
     --arg server "${quoted_server# }" --arg sp "$server_placeholder" \

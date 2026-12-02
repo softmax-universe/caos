@@ -13,7 +13,7 @@ not a persistent agent.
 
 ## Entry points
 
-The CAOS entry is `integrations/delta`, with a fresh `request-id` and an optional
+The CAOS entry is `experimental/delta`, with a fresh `request-id` and an optional
 `registration-name`. Its credentials come only from a code-pinned secret grant.
 
 The native operator CLI is built from the same Go module:

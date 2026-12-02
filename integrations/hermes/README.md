@@ -10,9 +10,9 @@ what Claude Code's `UserPromptSubmit`/`PreToolUse`/`Stop` hooks do for the
 protocol both integrations share.
 
 ```
-distribution.yaml           manifest: name, version, env_requires (CAOS_SERVER, CAOS_BIN)
+distribution.yaml           manifest: name, version, env_requires (distribution path, server; optional binary/readers)
 config.yaml                 disabled_toolsets, mcp_servers.caos, plugins.enabled
-bin/caos-mcp-launch         resolves/builds the caos binary, execs `caos mcp serve`
+scripts/caos-mcp-launch         resolves/builds the caos binary, execs `caos mcp serve`
 plugins/caos-hooks/         pre_tool_call / pre_llm_call / post_llm_call hooks
 ```
 
@@ -25,14 +25,20 @@ not). From a local caos checkout:
 
 ```bash
 hermes profile install ~/path/to/caos/integrations/hermes --name caos-local --force -y
-# fill in CAOS_SERVER in ~/.hermes/profiles/caos-local/.env
+# fill in CAOS_HERMES_DIST_DIR and CAOS_MCP_DEFAULT_SERVER in
+# ~/.hermes/profiles/caos-local/.env (optional CAOS_BIN/CAOS_REPO for the binary)
 hermes -p caos-local chat
 ```
 
 `hermes profile update caos-local` re-reads the same local path later —
 picks up whatever this directory's `HEAD` currently is, same as
-`integrations/claude-code/run` does implicitly by being launched from
+`integrations/claude-code/cli/run` does implicitly by being launched from
 inside the checkout.
+
+The launcher is `${CAOS_HERMES_DIST_DIR}/scripts/caos-mcp-launch`; set that
+variable to the installed distribution root (or this source directory), not
+`${HERMES_HOME}`. The latter can name the global Hermes home rather than the
+selected profile. `gateway` sets the distribution path automatically.
 
 ## What's different from `claude-code/`
 
@@ -63,14 +69,6 @@ inside the checkout.
   dead session left open, the same self-healing a killed Claude Code
   process relies on — just a messier log on a crash than a clean `Stop`
   would leave.
-- **Unverified: `${HERMES_HOME}` substitution in `mcp_servers.caos.command`.**
-  Confirmed-working: `${VAR}` substitution in `config.yaml`'s `env:` values.
-  Not yet confirmed: whether `$HERMES_HOME` is a real exported env var at
-  the point `command:` itself gets resolved, vs. an internal-only
-  `get_hermes_home()` helper. `hermes mcp test caos` after a real install is
-  the fast way to check; if it fails to resolve, hardcode the profile's
-  absolute path instead (loses portability across machines, but is correct
-  immediately).
 - **Claude Code's `/fork-caos-session`
   slash command** has no Hermes equivalent yet — picking up a session
   by its commit hash in a new Hermes session needs the same verb,

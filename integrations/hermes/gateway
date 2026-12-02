@@ -135,7 +135,8 @@ if [ -z "$hermes_python" ]; then
   exit 1
 fi
 password_hash=$("$hermes_python" -c \
-  "from plugins.dashboard_auth.basic import hash_password; print(hash_password('$(cat "$password_file")'))")
+  'import sys; from plugins.dashboard_auth.basic import hash_password; print(hash_password(sys.stdin.read().rstrip("\n")))' \
+  <"$password_file")
 
 # Machine-level config: `hermes serve` reads its login gate from the root, never
 # from a profile, and `--profile` refuses every non-loopback bind in this build.
@@ -160,6 +161,22 @@ hermes_config plugins.enabled "$plugins"
 #
 # CAOS_SECRET_READERS is --secret-readers, empty when not given. It reaches both
 # `caos mcp serve` and `caos mcp hook` as their own --secret-readers.
+# python-dotenv single-quoted values: escape backslashes and apostrophes.
+# Reject multiline values (the preservation filter is line-oriented) and dotenv
+# interpolation, which would otherwise change a literal ${NAME} on loading.
+env_line() {
+  local key=$1 value=$2
+  # Literal dotenv interpolation opener, not a shell expansion.
+  # shellcheck disable=SC2016
+  case "$value" in
+    *$'\n'* | *$'\r'* | *'${'*)
+      printf 'hermes-gateway: %s contains a newline or dotenv interpolation\n' "$key" >&2
+      return 2 ;;
+  esac
+  value=${value//\\/\\\\}
+  value=${value//\'/\\\'}
+  printf "%s='%s'\n" "$key" "$value"
+}
 env_file="$hermes_home/.env"
 extra=""
 if [ -f "$env_file" ]; then
@@ -168,14 +185,12 @@ fi
 (
   umask 177
   {
-    cat <<ENV
-CAOS_HERMES_DIST_DIR=$profile
-CAOS_BIN=$cli
-CAOS_MCP_DEFAULT_SERVER=$server
-CAOS_SECRET_READERS=$readers
-SSL_CERT_FILE=${SSL_CERT_FILE:-}
-NIX_SSL_CERT_FILE=${NIX_SSL_CERT_FILE:-${SSL_CERT_FILE:-}}
-ENV
+    env_line CAOS_HERMES_DIST_DIR "$profile"
+    env_line CAOS_BIN "$cli"
+    env_line CAOS_MCP_DEFAULT_SERVER "$server"
+    env_line CAOS_SECRET_READERS "$readers"
+    env_line SSL_CERT_FILE "${SSL_CERT_FILE:-}"
+    env_line NIX_SSL_CERT_FILE "${NIX_SSL_CERT_FILE:-${SSL_CERT_FILE:-}}"
     if [ -n "$extra" ]; then
       printf '%s\n' "$extra"
     fi
@@ -205,6 +220,7 @@ if [ "$default_tools" = yes ]; then
   hermes_config mcp_single_query_discovery_timeout 180
   # --force: a second run is otherwise refused as replacing a whole section.
   # The ${VAR} forms are written literally; Hermes resolves them from .env.
+  # shellcheck disable=SC2016 # Hermes expands these placeholders, not bash.
   hermes_config mcp_servers '{"caos":{"command":"${CAOS_HERMES_DIST_DIR}/scripts/caos-mcp-launch","args":[],"env":{"CAOS_HERMES_DIST_DIR":"${CAOS_HERMES_DIST_DIR}","CAOS_REPO":"${CAOS_REPO}","CAOS_BIN":"${CAOS_BIN}","CAOS_MCP_DEFAULT_SERVER":"${CAOS_MCP_DEFAULT_SERVER}","CAOS_SECRET_READERS":"${CAOS_SECRET_READERS}","SSL_CERT_FILE":"${SSL_CERT_FILE}","NIX_SSL_CERT_FILE":"${NIX_SSL_CERT_FILE}"},"timeout":1800,"connect_timeout":300}}' --force
 fi
 
@@ -215,6 +231,9 @@ if [ ! -s "$iroh_secret" ]; then
 fi
 
 pids=()
+
+# Invoked indirectly by the EXIT trap.
+# shellcheck disable=SC2317
 cleanup() {
   kill "${pids[@]}" 2>/dev/null || true
 }

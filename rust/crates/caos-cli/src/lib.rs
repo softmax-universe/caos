@@ -266,7 +266,7 @@ fn short_hash(hash: &str) -> &str {
 }
 
 fn oid(value: &str, what: &str) -> Result<Oid, String> {
-    Oid::parse(value, what)
+    Ok(Oid::parse(value, what)?)
 }
 
 fn now_unix() -> Result<i64, String> {
@@ -285,7 +285,7 @@ fn signature(username: &str) -> Result<Signature, String> {
 }
 
 fn open_store(t: &GitTransport) -> Result<GitStore, String> {
-    GitStore::open(t.work_dir(), Some(t.remote()))
+    Ok(GitStore::open(t.work_dir(), Some(t.remote()))?)
 }
 
 /// The session's head as the server holds it, with its objects local.
@@ -316,7 +316,7 @@ fn mint_transition(
     signature: &Signature,
 ) -> Result<Oid, String> {
     let applied = apply(store, Some(parent), transition)?;
-    mint(store, parent, &applied, transition.kind(), signature)
+    Ok(mint(store, parent, &applied, transition.kind(), signature)?)
 }
 
 fn push_cas(
@@ -335,7 +335,7 @@ fn push_cas(
         Err(error) => {
             let observed = store.read_ref(refname)?;
             if observed.as_ref() == expected {
-                Err(error)
+                Err(error.to_string())
             } else {
                 Ok(false)
             }
@@ -577,7 +577,7 @@ fn mint_session_root(
         content,
     };
     let tree = apply(store, None, &transition)?;
-    mint(store, &genesis, &tree, transition.kind(), signature)
+    Ok(mint(store, &genesis, &tree, transition.kind(), signature)?)
 }
 
 /// Create a durable session before its first message, so attachments and
@@ -614,10 +614,10 @@ pub fn create_session(
     ];
     if let Err(error) = store.push(&updates) {
         let Some(remote) = store.fetch_ref(&refname)? else {
-            return Err(error);
+            return Err(error.to_string());
         };
         if !spine_contains(&store, remote.clone(), &head)? {
-            return Err(error);
+            return Err(error.to_string());
         }
         repair_creation_membership(&store, &user, id, &remote)?;
     }
@@ -890,7 +890,7 @@ where
                     }
                     Err(push_error) => {
                         let Some(remote_head) = store.read_ref(&refname)? else {
-                            return Err(push_error);
+                            return Err(push_error.to_string());
                         };
                         store.fetch_ref(&refname)?;
                         if spine_contains(&store, remote_head.clone(), &outcome.head)? {
@@ -1060,7 +1060,7 @@ fn repair_creation_membership(
     let archived = refs::archived_membership_ref(user, id)?;
     match (store.read_ref(&active)?, store.read_ref(&archived)?) {
         (Some(_), None) => Ok(()),
-        (None, None) => store.push(&[
+        (None, None) => Ok(store.push(&[
             RefUpdate {
                 refname: active,
                 expected: None,
@@ -1071,7 +1071,7 @@ fn repair_creation_membership(
                 expected: None,
                 new: None,
             },
-        ]),
+        ])?),
         (_, Some(_)) => Err(format!(
             "session {id:?} was created but its creator membership is archived"
         )),
@@ -1105,7 +1105,7 @@ pub fn interrupt_session(t: &GitTransport, id: &str) -> Result<String, String> {
 }
 
 pub fn session_ref(id: &str) -> Result<String, String> {
-    refs::head_ref(id)
+    Ok(refs::head_ref(id)?)
 }
 
 pub fn session_head(t: &GitTransport, id: &str) -> Result<Option<String>, String> {
@@ -1474,8 +1474,8 @@ pub fn publish_user_session(t: &GitTransport, user: &str, id: &str) -> Result<()
 
 fn membership_ref(user: &str, status: UserSessionStatus, id: &str) -> Result<String, String> {
     match status {
-        UserSessionStatus::Active => refs::active_membership_ref(user, id),
-        UserSessionStatus::Archived => refs::archived_membership_ref(user, id),
+        UserSessionStatus::Active => Ok(refs::active_membership_ref(user, id)?),
+        UserSessionStatus::Archived => Ok(refs::archived_membership_ref(user, id)?),
     }
 }
 
@@ -1520,7 +1520,7 @@ fn move_user_session(
                         if store.read_ref(&from_ref)?.is_some()
                             && store.read_ref(&to_ref)?.is_none()
                         {
-                            return Err(error);
+                            return Err(error.to_string());
                         }
                     }
                 }
@@ -1590,7 +1590,7 @@ pub fn list_user_sessions(
     for refname in memberships.keys() {
         let parsed = refs::parse_membership_ref(refname);
         let Ok((found_user, found_status, id)) = parsed else {
-            warn_skipped_session(refname, &parsed.expect_err("checked error"));
+            warn_skipped_session(refname, &parsed.expect_err("checked error").to_string());
             continue;
         };
         if found_user == user && found_status == wanted {
@@ -1950,7 +1950,7 @@ pub fn fork_session_in(
         Ok(()) => Ok(candidate.to_string()),
         Err(error) => {
             let Some(observed) = store.fetch_ref(&head_ref)? else {
-                return Err(error);
+                return Err(error.to_string());
             };
             let session = Session::open(&*store, &observed)?;
             let identity = session.identity()?;
@@ -2018,7 +2018,7 @@ pub fn origin_repository(t: &GitTransport) -> Result<String, String> {
     let url = t
         .git_capture(&["remote", "get-url", "origin"], None)
         .map_err(|error| format!("repository has no origin remote: {error}"))?;
-    normalize_repository_identity(&url)
+    Ok(normalize_repository_identity(&url)?)
 }
 
 fn validate_session_title(title: &str) -> Result<&str, String> {

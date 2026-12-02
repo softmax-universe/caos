@@ -1,6 +1,7 @@
 use super::oid::Oid;
 use super::records::{MergeInfo, SourceTreeResolution};
 use super::tree::Signature;
+use crate::v3::Error;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MergeOutcome {
@@ -9,16 +10,16 @@ pub enum MergeOutcome {
 }
 
 pub trait CodeOps {
-    fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<bool, String>;
-    fn tree_of(&self, commit: &Oid) -> Result<Oid, String>;
-    fn merge(&mut self, base: &Oid, ours: &Oid, theirs: &Oid) -> Result<MergeOutcome, String>;
+    fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<bool, Error>;
+    fn tree_of(&self, commit: &Oid) -> Result<Oid, Error>;
+    fn merge(&mut self, base: &Oid, ours: &Oid, theirs: &Oid) -> Result<MergeOutcome, Error>;
     fn commit(
         &mut self,
         tree: &Oid,
         parents: &[Oid],
         message: &str,
         signature: &Signature,
-    ) -> Result<Oid, String>;
+    ) -> Result<Oid, Error>;
     fn implementation(&self) -> String;
 }
 
@@ -30,7 +31,7 @@ pub fn reconcile(
     proposal: &Oid,
     current: Option<&Oid>,
     signature: &Signature,
-) -> Result<SourceTreeResolution, String> {
+) -> Result<SourceTreeResolution, Error> {
     let Some(current) = current else {
         return Ok(SourceTreeResolution::Conflict {
             current: None,
@@ -39,9 +40,7 @@ pub fn reconcile(
         });
     };
     if !ops.is_ancestor(base, proposal)? {
-        return Err(format!(
-            "proposal {proposal} does not descend from its base {base}"
-        ));
+        return Err((format!("proposal {proposal} does not descend from its base {base}")).into());
     }
     if proposal == base || proposal == current || ops.is_ancestor(proposal, current)? {
         return Ok(SourceTreeResolution::AlreadyApplied {
@@ -146,7 +145,7 @@ mod tests {
     }
 
     impl CodeOps for FakeOps {
-        fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<bool, String> {
+        fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<bool, Error> {
             self.touches.set(self.touches.get() + 1);
             let mut pending = vec![descendant.clone()];
             let mut seen = HashSet::new();
@@ -155,25 +154,24 @@ mod tests {
                     return Ok(true);
                 }
                 if seen.insert(commit.clone()) {
-                    let (_, parents) = self
-                        .dag
-                        .get(&commit)
-                        .ok_or_else(|| format!("unknown commit {commit}"))?;
+                    let (_, parents) = self.dag.get(&commit).ok_or_else(|| {
+                        Error::Store(crate::v3::StoreError::Missing(commit.clone()))
+                    })?;
                     pending.extend(parents.iter().cloned());
                 }
             }
             Ok(false)
         }
 
-        fn tree_of(&self, commit: &Oid) -> Result<Oid, String> {
+        fn tree_of(&self, commit: &Oid) -> Result<Oid, Error> {
             self.touches.set(self.touches.get() + 1);
             self.dag
                 .get(commit)
                 .map(|(tree, _)| tree.clone())
-                .ok_or_else(|| format!("unknown commit {commit}"))
+                .ok_or_else(|| Error::Store(crate::v3::StoreError::Missing(commit.clone())))
         }
 
-        fn merge(&mut self, base: &Oid, ours: &Oid, theirs: &Oid) -> Result<MergeOutcome, String> {
+        fn merge(&mut self, base: &Oid, ours: &Oid, theirs: &Oid) -> Result<MergeOutcome, Error> {
             self.touches.set(self.touches.get() + 1);
             self.merge_calls.push(MergeCall {
                 base: base.clone(),
@@ -189,7 +187,7 @@ mod tests {
             parents: &[Oid],
             message: &str,
             _signature: &Signature,
-        ) -> Result<Oid, String> {
+        ) -> Result<Oid, Error> {
             self.touches.set(self.touches.get() + 1);
             self.commit_calls.push(CommitCall {
                 tree: tree.clone(),
@@ -408,9 +406,7 @@ mod tests {
         ops.add(&current, &oid('3'), &[&base]);
         assert_eq!(
             reconcile(&mut ops, &base, &proposal, Some(&current), &signature()),
-            Err(format!(
-                "proposal {proposal} does not descend from its base {base}"
-            ))
+            Err(format!("proposal {proposal} does not descend from its base {base}").into())
         );
         assert!(ops.merge_calls.is_empty());
     }

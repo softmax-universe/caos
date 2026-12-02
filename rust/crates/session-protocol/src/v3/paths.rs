@@ -1,4 +1,5 @@
 use super::oid::hex_lower;
+use crate::v3::Error;
 
 pub const FORMAT: &str = ".caos/format";
 /// The format this build writes into every new session.
@@ -27,11 +28,11 @@ const MAX_TREE_DEPTH: usize = 64;
 pub const MAX_TITLE: usize = 1024;
 pub const MAX_JSON_INT: u64 = 9_007_199_254_740_991;
 
-pub fn validate_format(bytes: &[u8]) -> Result<(), String> {
+pub fn validate_format(bytes: &[u8]) -> Result<(), Error> {
     parse_format(bytes).map(|_| ())
 }
 
-pub fn parse_format(bytes: &[u8]) -> Result<Format, String> {
+pub fn parse_format(bytes: &[u8]) -> Result<Format, Error> {
     match bytes {
         bytes if bytes == FORMAT_BYTES.as_bytes() => Ok(Format::V7),
         bytes if bytes == V6_FORMAT_BYTES.as_bytes() => Ok(Format::V6),
@@ -41,7 +42,7 @@ pub fn parse_format(bytes: &[u8]) -> Result<Format, String> {
     }
 }
 
-pub fn validate_component(name: &str) -> Result<(), String> {
+pub fn validate_component(name: &str) -> Result<(), Error> {
     let lower = name.to_ascii_lowercase();
     if name.is_empty()
         || name.len() > MAX_PATH_COMPONENT
@@ -51,18 +52,18 @@ pub fn validate_component(name: &str) -> Result<(), String> {
         || lower == "git~1"
         || name.ends_with(['.', ' '])
     {
-        return Err(format!("invalid tree path component {name:?}"));
+        return Err((format!("invalid tree path component {name:?}")).into());
     }
     Ok(())
 }
 
-pub fn validate_tree_path(path: &str) -> Result<(), String> {
+pub fn validate_tree_path(path: &str) -> Result<(), Error> {
     if path.is_empty() || path.len() > MAX_PATH || path.starts_with('/') || path.ends_with('/') {
-        return Err(format!("invalid tree path {path:?}"));
+        return Err((format!("invalid tree path {path:?}")).into());
     }
     let components: Vec<&str> = path.split('/').collect();
     if components.len() > MAX_TREE_DEPTH {
-        return Err(format!("invalid tree path {path:?}"));
+        return Err((format!("invalid tree path {path:?}")).into());
     }
     for component in components {
         validate_component(component).map_err(|_| format!("invalid tree path {path:?}"))?;
@@ -70,17 +71,17 @@ pub fn validate_tree_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn validate_unique(values: &[String], what: &str) -> Result<(), String> {
+pub(crate) fn validate_unique(values: &[String], what: &str) -> Result<(), Error> {
     let mut seen = std::collections::BTreeSet::new();
     for value in values {
         if !seen.insert(value) {
-            return Err(format!("duplicate {what} {value:?}"));
+            return Err((format!("duplicate {what} {value:?}")).into());
         }
     }
     Ok(())
 }
 
-pub fn validate_source_tree_name(name: &str) -> Result<(), String> {
+pub fn validate_source_tree_name(name: &str) -> Result<(), Error> {
     validate_tree_path(name)?;
     if name == CAOS_DIR || name.starts_with(".caos/") {
         return Err("code references belong outside .caos".into());
@@ -88,7 +89,7 @@ pub fn validate_source_tree_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn validate_protocol_id_component(id: &str) -> Result<(), String> {
+pub fn validate_protocol_id_component(id: &str) -> Result<(), Error> {
     if id.is_empty()
         || id.len() > MAX_PATH_COMPONENT
         || id.starts_with('.')
@@ -96,7 +97,7 @@ pub fn validate_protocol_id_component(id: &str) -> Result<(), String> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     {
-        return Err(format!("invalid protocol id component {id:?}"));
+        return Err((format!("invalid protocol id component {id:?}")).into());
     }
     Ok(())
 }
@@ -131,7 +132,7 @@ pub fn files_path(relative: &str) -> String {
     relative.to_string()
 }
 
-pub fn parse_transcript_entry_path(path: &str) -> Result<(u64, String), String> {
+pub fn parse_transcript_entry_path(path: &str) -> Result<(u64, String), Error> {
     let invalid = || format!("invalid transcript entry path {path:?}");
     let rest = path
         .strip_prefix(&format!("{TRANSCRIPT_DIR}/"))
@@ -143,7 +144,7 @@ pub fn parse_transcript_entry_path(path: &str) -> Result<(u64, String), String> 
         || !ordinal.bytes().all(|byte| byte.is_ascii_digit())
         || validate_protocol_id_component(message_id).is_err()
     {
-        return Err(invalid());
+        return Err((invalid()).into());
     }
     let ordinal = ordinal.parse::<u64>().map_err(|_| invalid())?;
     Ok((ordinal, message_id.to_string()))

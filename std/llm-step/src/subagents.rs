@@ -149,7 +149,7 @@ pub fn prepare_relay(
             ("child", Arg::Lit(child)),
         ],
     )?;
-    Oid::parse(&relay, "subagent relay")
+    Ok(Oid::parse(&relay, "subagent relay")?)
 }
 
 /// Recovery verifies the immutable relay key before redispatching it.

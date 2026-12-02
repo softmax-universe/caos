@@ -1,3 +1,4 @@
+use crate::v3::Error;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -61,13 +62,13 @@ pub struct GitStore {
 /// Reads one object from wherever the store's remote keeps them: its kind
 /// (`blob`, `tree` or `commit`) and its content, without the
 /// `<kind> <size>\0` header.
-pub type ObjectFetcher = Box<dyn Fn(&Oid) -> Result<(String, Vec<u8>), String>>;
+pub type ObjectFetcher = Box<dyn Fn(&Oid) -> Result<(String, Vec<u8>), Error>>;
 
 static NEXT_OBJECT_TEMP: AtomicU64 = AtomicU64::new(1);
 
-fn quote_config_value(value: &str) -> Result<String, String> {
+fn quote_config_value(value: &str) -> Result<String, Error> {
     if value.contains('\0') {
-        return Err("Git remote URL contains NUL".to_string());
+        return Err("Git remote URL contains NUL".into());
     }
     let mut quoted = String::from("\"");
     for character in value.chars() {
@@ -107,14 +108,14 @@ fn fetch_arguments(tip: Option<&Oid>) -> Vec<String> {
     arguments
 }
 
-fn resolve_common_dir(git_dir: &Path) -> Result<PathBuf, String> {
+fn resolve_common_dir(git_dir: &Path) -> Result<PathBuf, Error> {
     let path = git_dir.join("commondir");
     let common = match fs::read_to_string(&path) {
         Ok(common) => common,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(git_dir.to_path_buf())
         }
-        Err(error) => return Err(format!("reading {}: {error}", path.display())),
+        Err(error) => return Err((format!("reading {}: {error}", path.display())).into()),
     };
     let common = Path::new(common.trim());
     let common = if common.is_absolute() {
@@ -122,12 +123,12 @@ fn resolve_common_dir(git_dir: &Path) -> Result<PathBuf, String> {
     } else {
         git_dir.join(common)
     };
-    fs::canonicalize(&common).map_err(|error| {
+    Ok(fs::canonicalize(&common).map_err(|error| {
         format!(
             "resolving Git common directory {}: {error}",
             common.display()
         )
-    })
+    })?)
 }
 
 struct BatchReader {
@@ -143,7 +144,7 @@ enum BatchResult {
 }
 
 impl GitStore {
-    pub fn scratch(name: &str, remote_url: &str) -> Result<GitStore, String> {
+    pub fn scratch(name: &str, remote_url: &str) -> Result<GitStore, Error> {
         let scratch = tempfile::Builder::new()
             .prefix(name)
             .tempdir()
@@ -171,7 +172,7 @@ impl GitStore {
         Ok(store)
     }
 
-    pub fn open(dir: &Path, remote: Option<&str>) -> Result<GitStore, String> {
+    pub fn open(dir: &Path, remote: Option<&str>) -> Result<GitStore, Error> {
         let dir = fs::canonicalize(dir)
             .map_err(|error| format!("resolving Git repository {}: {error}", dir.display()))?;
         let mut store = GitStore {
@@ -197,7 +198,7 @@ impl GitStore {
         }
         let output = store.output(&["rev-parse", "--absolute-git-dir"])?;
         if !output.status.success() {
-            return Err(store.output_error("git rev-parse", &output));
+            return Err((store.output_error("git rev-parse", &output)));
         }
         let git_dir = String::from_utf8(output.stdout)
             .map_err(|_| "git rev-parse returned a non-UTF-8 Git directory".to_string())?;
@@ -216,7 +217,7 @@ impl GitStore {
     /// go in ONE `ls-remote`: a ref that does not exist yet (every new session,
     /// polled until its first write) must cost no more round trips than it did
     /// before the rename.
-    pub fn read_ref(&self, refname: &str) -> Result<Option<Oid>, String> {
+    pub fn read_ref(&self, refname: &str) -> Result<Option<Oid>, Error> {
         let legacy = super::refs::legacy_ref(refname);
         let Some(remote) = &self.remote else {
             if let Some(found) = self.read_local_ref(refname)? {
@@ -242,7 +243,7 @@ impl GitStore {
     /// `fetch_ref`, with the same fallback as `read_ref`. A ref that exists costs
     /// one fetch. A miss costs what it did before the rename: the failed fetch,
     /// then one `ls-remote` that asks for both names.
-    pub fn fetch_ref(&self, refname: &str) -> Result<Option<Oid>, String> {
+    pub fn fetch_ref(&self, refname: &str) -> Result<Option<Oid>, Error> {
         let remote = self
             .remote
             .as_deref()
@@ -257,21 +258,21 @@ impl GitStore {
         let found = self.ls_remote(remote, &names)?;
         if found.contains_key(refname) {
             // The ref is there, so the fetch failed for some other reason.
-            return Err(self.output_error("git fetch", &output));
+            return Err((self.output_error("git fetch", &output)));
         }
         let Some(legacy) = legacy.filter(|legacy| found.contains_key(legacy.as_str())) else {
             return Ok(None);
         };
         let output = self.fetch_into_local(remote, &legacy)?;
         if !output.status.success() {
-            return Err(self.output_error("git fetch", &output));
+            return Err((self.output_error("git fetch", &output)));
         }
         let head = self.fetched(&legacy)?;
         self.note_legacy(refname, head)
     }
 
     /// Remember that `refname` was read under its legacy name, with `found`.
-    fn note_legacy(&self, refname: &str, found: Option<Oid>) -> Result<Option<Oid>, String> {
+    fn note_legacy(&self, refname: &str, found: Option<Oid>) -> Result<Option<Oid>, Error> {
         if let Some(oid) = &found {
             self.legacy_reads
                 .borrow_mut()
@@ -281,7 +282,7 @@ impl GitStore {
     }
 
     #[cfg(test)]
-    fn read_ref_exact(&self, refname: &str) -> Result<Option<Oid>, String> {
+    fn read_ref_exact(&self, refname: &str) -> Result<Option<Oid>, Error> {
         let Some(remote) = &self.remote else {
             return self.read_local_ref(refname);
         };
@@ -294,12 +295,12 @@ impl GitStore {
         &self,
         remote: &str,
         names: &[&str],
-    ) -> Result<std::collections::HashMap<String, Oid>, String> {
+    ) -> Result<std::collections::HashMap<String, Oid>, Error> {
         let mut arguments = vec!["ls-remote", "--refs", remote];
         arguments.extend_from_slice(names);
         let output = self.output(&arguments)?;
         if !output.status.success() {
-            return Err(self.output_error("git ls-remote", &output));
+            return Err((self.output_error("git ls-remote", &output)));
         }
         let stdout = String::from_utf8(output.stdout)
             .map_err(|_| "git ls-remote returned non-UTF-8 output".to_string())?;
@@ -313,7 +314,7 @@ impl GitStore {
                 .next()
                 .ok_or_else(|| "git ls-remote returned a malformed line".to_string())?;
             if fields.next().is_some() {
-                return Err("git ls-remote returned a malformed line".to_string());
+                return Err("git ls-remote returned a malformed line".into());
             }
             // A pattern also matches longer names that end with it; keep exact ones.
             if names.contains(&name) {
@@ -324,7 +325,7 @@ impl GitStore {
     }
 
     /// Run `git fetch` of `refname` into the same local ref.
-    fn fetch_into_local(&self, remote: &str, refname: &str) -> Result<Output, String> {
+    fn fetch_into_local(&self, remote: &str, refname: &str) -> Result<Output, Error> {
         let refspec = format!("{refname}:{refname}");
         let tip = self
             .read_local_ref(refname)?
@@ -336,7 +337,7 @@ impl GitStore {
     }
 
     /// The local value of a ref just fetched, remembered as the remote tip.
-    fn fetched(&self, refname: &str) -> Result<Option<Oid>, String> {
+    fn fetched(&self, refname: &str) -> Result<Option<Oid>, Error> {
         let head = self.read_local_ref(refname)?;
         if let Some(head) = &head {
             *self.remote_tip.borrow_mut() = Some(head.clone());
@@ -344,11 +345,11 @@ impl GitStore {
         Ok(head)
     }
 
-    pub fn fetch_object(&self, oid: &Oid) -> Result<(), String> {
+    pub fn fetch_object(&self, oid: &Oid) -> Result<(), Error> {
         self.fetch_object_with_tip(oid, None)
     }
 
-    pub fn fetch_object_with_tip(&self, oid: &Oid, tip: Option<&Oid>) -> Result<(), String> {
+    pub fn fetch_object_with_tip(&self, oid: &Oid, tip: Option<&Oid>) -> Result<(), Error> {
         let remote = self
             .remote
             .as_deref()
@@ -360,7 +361,7 @@ impl GitStore {
         if output.status.success() {
             Ok(())
         } else {
-            Err(self.output_error("git fetch", &output))
+            Err((self.output_error("git fetch", &output)))
         }
     }
 
@@ -375,7 +376,7 @@ impl GitStore {
         url: &str,
         commit: &Oid,
         token: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         let mut command = git_locator::locator::fetch_command(url, token)?;
         command.arg("-C").arg(&self.dir).args([
             "-c",
@@ -391,28 +392,29 @@ impl GitStore {
             .output()
             .map_err(|error| format!("failed to run git: {error}"))?;
         if !output.status.success() {
-            return Err(format!(
+            return Err((format!(
                 "git fetch of {commit} from {url} failed with {}",
                 output.status
-            ));
+            ))
+            .into());
         }
         if !self.has_local(commit)? {
-            return Err(format!("{url} did not supply {commit}"));
+            return Err((format!("{url} did not supply {commit}")).into());
         }
         Ok(())
     }
 
-    pub fn has_local(&self, oid: &Oid) -> Result<bool, String> {
+    pub fn has_local(&self, oid: &Oid) -> Result<bool, Error> {
         if self.batch_dirty.replace(false) {
             self.reset_batch();
         }
         for attempt in 0..2 {
-            match self.read_batch_once(oid, false).map_err(String::from)? {
+            match self.read_batch_once(oid, false).map_err(Error::from)? {
                 BatchResult::Object { .. } => return Ok(true),
                 BatchResult::Missing => return Ok(false),
                 BatchResult::Dead(_) if attempt == 0 => self.reset_batch(),
                 BatchResult::Dead(error) => {
-                    return Err(format!("git cat-file batch reader died: {error}"))
+                    return Err((format!("git cat-file batch reader died: {error}")).into())
                 }
             }
         }
@@ -426,7 +428,7 @@ impl GitStore {
     /// object fetcher (then its closure is fetched now) or is a commit written
     /// here (then it is whole when its parents are). A commit written here
     /// may name a tree that was never read: see `ensure_whole_tree`.
-    pub fn ensure_local(&self, oid: &Oid) -> Result<(), String> {
+    pub fn ensure_local(&self, oid: &Oid) -> Result<(), Error> {
         let mut pending = vec![oid.clone()];
         let mut seen = HashSet::new();
         while let Some(oid) = pending.pop() {
@@ -438,7 +440,7 @@ impl GitStore {
                 self.fetch_object(&oid)?;
                 self.single_objects.borrow_mut().remove(&oid);
             } else if self.written_commits.borrow().contains(&oid) {
-                let commit = self.read_commit(&oid).map_err(String::from)?;
+                let commit = self.read_commit(&oid).map_err(Error::from)?;
                 pending.extend(commit.parents);
             }
         }
@@ -453,7 +455,7 @@ impl GitStore {
 
     /// Bring one missing object in for a read: singly when the store has an
     /// object fetcher, with its closure otherwise.
-    fn fetch_missing(&self, oid: &Oid) -> Result<(), String> {
+    fn fetch_missing(&self, oid: &Oid) -> Result<(), Error> {
         let fetched = match self.object_fetcher.borrow().as_ref() {
             Some(fetcher) => fetcher(oid)?,
             None => return self.fetch_object(oid),
@@ -463,11 +465,11 @@ impl GitStore {
             "blob" => ObjectKind::Blob,
             "tree" => ObjectKind::Tree,
             "commit" => ObjectKind::Commit,
-            other => return Err(format!("{oid} was fetched as an unknown kind {other:?}")),
+            other => return Err((format!("{oid} was fetched as an unknown kind {other:?}")).into()),
         };
-        let written = self.write_object(kind, &bytes).map_err(String::from)?;
+        let written = self.write_object(kind, &bytes).map_err(Error::from)?;
         if written != *oid {
-            return Err(format!("the object fetched as {oid} hashes to {written}"));
+            return Err((format!("the object fetched as {oid} hashes to {written}")).into());
         }
         self.single_objects.borrow_mut().insert(oid.clone());
         Ok(())
@@ -476,7 +478,7 @@ impl GitStore {
     /// Make every object under `tree` local, for a command that reads files.
     /// With an object fetcher a tree can be present without what it names, so
     /// presence proves nothing and the closure is fetched.
-    fn ensure_whole_tree(&self, tree: &Oid) -> Result<(), String> {
+    fn ensure_whole_tree(&self, tree: &Oid) -> Result<(), Error> {
         if self.object_fetcher.borrow().is_some() {
             self.fetch_object(tree)
         } else {
@@ -484,14 +486,14 @@ impl GitStore {
         }
     }
 
-    pub fn ensure_local_with_tip(&self, oid: &Oid, tip: &Oid) -> Result<(), String> {
+    pub fn ensure_local_with_tip(&self, oid: &Oid, tip: &Oid) -> Result<(), Error> {
         if !self.has_local(oid)? {
             self.fetch_object_with_tip(oid, Some(tip))?;
         }
         Ok(())
     }
 
-    pub fn push(&self, updates: &[RefUpdate]) -> Result<(), String> {
+    pub fn push(&self, updates: &[RefUpdate]) -> Result<(), Error> {
         self.push_with(updates, false)
     }
 
@@ -501,11 +503,11 @@ impl GitStore {
     /// commit its content came from -- this is what keeps the pack to the new
     /// commits; a remote that cannot negotiate gets the whole history, which is
     /// correct and merely larger.
-    pub fn push_negotiating(&self, updates: &[RefUpdate]) -> Result<(), String> {
+    pub fn push_negotiating(&self, updates: &[RefUpdate]) -> Result<(), Error> {
         self.push_with(updates, true)
     }
 
-    fn push_with(&self, updates: &[RefUpdate], negotiate: bool) -> Result<(), String> {
+    fn push_with(&self, updates: &[RefUpdate], negotiate: bool) -> Result<(), Error> {
         if updates.is_empty() {
             return Ok(());
         }
@@ -553,17 +555,17 @@ impl GitStore {
             }
             Ok(())
         } else {
-            Err(self.output_error("git push", &output))
+            Err((self.output_error("git push", &output)))
         }
     }
 
     /// Resolve ancestry syntax against an explicit commit, never ambient refs.
-    pub fn ancestor_revision(&self, base: &Oid, suffix: &str) -> Result<Oid, String> {
+    pub fn ancestor_revision(&self, base: &Oid, suffix: &str) -> Result<Oid, Error> {
         if !suffix
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'^' | b'~'))
         {
-            return Err(format!("invalid ancestry suffix {suffix:?}"));
+            return Err((format!("invalid ancestry suffix {suffix:?}")).into());
         }
         self.ensure_local(base)?;
         let output = self.output(&[
@@ -572,14 +574,14 @@ impl GitStore {
             &format!("{base}{suffix}^{{commit}}"),
         ])?;
         if !output.status.success() {
-            return Err(self.output_error("git rev-parse", &output));
+            return Err((self.output_error("git rev-parse", &output)));
         }
         Oid::parse_line(&output.stdout, "resolved revision")
     }
 
     /// Whether `ancestor` is `descendant` or reachable from it. Both are
     /// fetched first if the store lacks them, as `ancestor_revision` does.
-    pub fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<bool, String> {
+    pub fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<bool, Error> {
         self.ensure_local(descendant)?;
         self.ensure_local(ancestor)?;
         let output = self.output(&[
@@ -591,19 +593,19 @@ impl GitStore {
         match output.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
-            _ => Err(self.output_error("git merge-base --is-ancestor", &output)),
+            _ => Err((self.output_error("git merge-base --is-ancestor", &output))),
         }
     }
 
     /// The best common ancestor of two commits, or None when they share none.
-    pub fn merge_base(&self, a: &Oid, b: &Oid) -> Result<Option<Oid>, String> {
+    pub fn merge_base(&self, a: &Oid, b: &Oid) -> Result<Option<Oid>, Error> {
         self.ensure_local(a)?;
         self.ensure_local(b)?;
         let output = self.output(&["merge-base", a.as_str(), b.as_str()])?;
         match output.status.code() {
             Some(0) => Oid::parse_line(&output.stdout, "merge base").map(Some),
             Some(1) => Ok(None),
-            _ => Err(self.output_error("git merge-base", &output)),
+            _ => Err((self.output_error("git merge-base", &output))),
         }
     }
 
@@ -614,7 +616,7 @@ impl GitStore {
         head: &Oid,
         query: HistoryQuery,
         path: Option<&str>,
-    ) -> Result<String, String> {
+    ) -> Result<String, Error> {
         self.ensure_local(head)?;
         let count;
         let from;
@@ -650,23 +652,23 @@ impl GitStore {
         }
         let output = self.output(&arguments)?;
         if !output.status.success() {
-            return Err(self.output_error("reading Git history", &output));
+            return Err((self.output_error("reading Git history", &output)));
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    pub fn git_version(&self) -> Result<String, String> {
+    pub fn git_version(&self) -> Result<String, Error> {
         let output = self.output(&["version"])?;
         if !output.status.success() {
-            return Err(self.output_error("git version", &output));
+            return Err((self.output_error("git version", &output)));
         }
         let stdout = String::from_utf8(output.stdout)
             .map_err(|_| "git version returned non-UTF-8 output".to_string())?;
-        stdout
+        Ok(stdout
             .trim()
             .strip_prefix("git version ")
             .map(str::to_string)
-            .ok_or_else(|| format!("unexpected git version output {stdout:?}"))
+            .ok_or_else(|| format!("unexpected git version output {stdout:?}"))?)
     }
 
     fn command(&self) -> Command {
@@ -680,32 +682,32 @@ impl GitStore {
         command
     }
 
-    fn output(&self, arguments: &[&str]) -> Result<Output, String> {
-        self.command()
+    fn output(&self, arguments: &[&str]) -> Result<Output, Error> {
+        Ok(self
+            .command()
             .args(arguments)
             .output()
-            .map_err(|error| format!("failed to run git: {error}"))
+            .map_err(|error| format!("failed to run git: {error}"))?)
     }
 
-    fn output_error(&self, action: &str, output: &Output) -> String {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if stderr.is_empty() {
-            format!("{action} failed with {}", output.status)
-        } else {
-            stderr
+    fn output_error(&self, action: &str, output: &Output) -> Error {
+        Error::Git {
+            action: action.to_string(),
+            status: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         }
     }
 
-    fn read_local_ref(&self, refname: &str) -> Result<Option<Oid>, String> {
+    fn read_local_ref(&self, refname: &str) -> Result<Option<Oid>, Error> {
         if !self.git_dir.join("reftable").exists() {
             return self.read_files_ref(refname, 0);
         }
         self.read_local_ref_with_git(refname)
     }
 
-    fn read_files_ref(&self, refname: &str, depth: usize) -> Result<Option<Oid>, String> {
+    fn read_files_ref(&self, refname: &str, depth: usize) -> Result<Option<Oid>, Error> {
         if depth > 8 {
-            return Err(format!("symbolic ref {refname:?} is too deep"));
+            return Err((format!("symbolic ref {refname:?} is too deep")).into());
         }
         let path = self.loose_ref_path(refname)?;
         match fs::read_to_string(&path) {
@@ -717,20 +719,22 @@ impl GitStore {
                 return Oid::parse(value, "local ref oid").map(Some);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("reading {}: {error}", path.display())),
+            Err(error) => return Err((format!("reading {}: {error}", path.display())).into()),
         }
         let packed_path = self.git_dir.join("packed-refs");
         let packed = match fs::read_to_string(&packed_path) {
             Ok(packed) => packed,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("reading {}: {error}", packed_path.display())),
+            Err(error) => {
+                return Err((format!("reading {}: {error}", packed_path.display())).into())
+            }
         };
         for line in packed.lines() {
             if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
                 continue;
             }
             let Some((oid, name)) = line.split_once(' ') else {
-                return Err(format!("malformed packed ref in {}", packed_path.display()));
+                return Err((format!("malformed packed ref in {}", packed_path.display())).into());
             };
             if name == refname {
                 return Oid::parse(oid, "packed local ref oid").map(Some);
@@ -739,7 +743,7 @@ impl GitStore {
         Ok(None)
     }
 
-    fn read_local_ref_with_git(&self, refname: &str) -> Result<Option<Oid>, String> {
+    fn read_local_ref_with_git(&self, refname: &str) -> Result<Option<Oid>, Error> {
         let output = self.output(&["rev-parse", "--verify", "--quiet", refname])?;
         match output.status.code() {
             Some(0) => {
@@ -748,11 +752,11 @@ impl GitStore {
                 Ok(Some(Oid::parse(stdout.trim(), "local ref oid")?))
             }
             Some(1) => Ok(None),
-            _ => Err(self.output_error("git rev-parse", &output)),
+            _ => Err((self.output_error("git rev-parse", &output))),
         }
     }
 
-    fn update_local_refs(&self, updates: &[RefUpdate]) -> Result<(), String> {
+    fn update_local_refs(&self, updates: &[RefUpdate]) -> Result<(), Error> {
         let updates = updates
             .iter()
             .filter(|update| update.refname.starts_with("refs/caos/"))
@@ -785,7 +789,7 @@ impl GitStore {
         if output.status.success() {
             Ok(())
         } else {
-            Err(self.output_error("git update-ref", &output))
+            Err((self.output_error("git update-ref", &output)))
         }
     }
 
@@ -805,14 +809,14 @@ impl GitStore {
             })
     }
 
-    fn loose_ref_path(&self, refname: &str) -> Result<PathBuf, String> {
+    fn loose_ref_path(&self, refname: &str) -> Result<PathBuf, Error> {
         if !refname.starts_with("refs/")
             || refname
                 .split('/')
                 .any(|component| component.is_empty() || matches!(component, "." | ".."))
             || refname.contains(['\\', '\0'])
         {
-            return Err(format!("unsafe Git ref name {refname:?}"));
+            return Err((format!("unsafe Git ref name {refname:?}")).into());
         }
         Ok(self.git_dir.join(refname))
     }
@@ -926,7 +930,7 @@ impl GitStore {
                     return Ok(bytes);
                 }
                 BatchResult::Missing if self.remote.is_some() && !fetched => {
-                    self.fetch_missing(oid).map_err(StoreError::Other)?;
+                    self.fetch_missing(oid).map_err(StoreError::from)?;
                     fetched = true;
                     self.reset_batch();
                 }
@@ -935,9 +939,9 @@ impl GitStore {
                     self.reset_batch();
                     if self.remote.is_some()
                         && !fetched
-                        && !self.has_local(oid).map_err(StoreError::Other)?
+                        && !self.has_local(oid).map_err(StoreError::from)?
                     {
-                        self.fetch_missing(oid).map_err(StoreError::Other)?;
+                        self.fetch_missing(oid).map_err(StoreError::from)?;
                         fetched = true;
                     } else {
                         restarted = true;
@@ -1060,7 +1064,7 @@ impl ObjectStore for GitStore {
 }
 
 impl CodeOps for GitStore {
-    fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<bool, String> {
+    fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<bool, Error> {
         if ancestor == descendant {
             return Ok(true);
         }
@@ -1077,18 +1081,18 @@ impl CodeOps for GitStore {
         match output.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
-            _ => Err(self.output_error("git merge-base", &output)),
+            _ => Err((self.output_error("git merge-base", &output))),
         }
     }
 
-    fn tree_of(&self, commit: &Oid) -> Result<Oid, String> {
+    fn tree_of(&self, commit: &Oid) -> Result<Oid, Error> {
         self.read_commit(commit)
             .map(|commit| commit.tree)
-            .map_err(String::from)
+            .map_err(Error::from)
     }
 
-    fn merge(&mut self, base: &Oid, ours: &Oid, theirs: &Oid) -> Result<MergeOutcome, String> {
-        let base_commit = self.read_commit(base).map_err(String::from)?;
+    fn merge(&mut self, base: &Oid, ours: &Oid, theirs: &Oid) -> Result<MergeOutcome, Error> {
+        let base_commit = self.read_commit(base).map_err(Error::from)?;
         let ours_tree = self.tree_of(ours)?;
         let theirs_tree = self.tree_of(theirs)?;
         // git merges files, and a commit can be read, or minted, without its
@@ -1105,7 +1109,7 @@ impl CodeOps for GitStore {
         parents: &[Oid],
         message: &str,
         signature: &Signature,
-    ) -> Result<Oid, String> {
+    ) -> Result<Oid, Error> {
         self.write_commit(&CommitInfo {
             tree: tree.clone(),
             parents: parents.to_vec(),
@@ -1114,7 +1118,7 @@ impl CodeOps for GitStore {
             extra_headers: Vec::new(),
             message: message.as_bytes().to_vec(),
         })
-        .map_err(String::from)
+        .map_err(Error::from)
     }
 
     fn implementation(&self) -> String {
@@ -1131,7 +1135,7 @@ impl GitStore {
     /// from this store's remote: a session whose root parents its content
     /// commit shares that commit's history with the repository it came from, so
     /// git finds the base on its own, and with nothing to share it refuses.
-    pub fn merge_commits(&self, ours: &Oid, theirs: &Oid) -> Result<MergeOutcome, String> {
+    pub fn merge_commits(&self, ours: &Oid, theirs: &Oid) -> Result<MergeOutcome, Error> {
         self.merge_tree(ours, theirs)
     }
 
@@ -1144,8 +1148,8 @@ impl GitStore {
         base_tree: &Oid,
         ours: &Oid,
         theirs: &Oid,
-    ) -> Result<MergeOutcome, String> {
-        let ours_commit = self.read_commit(ours).map_err(String::from)?;
+    ) -> Result<MergeOutcome, Error> {
+        let ours_commit = self.read_commit(ours).map_err(Error::from)?;
         let theirs_tree = self.tree_of(theirs)?;
         let base_commit = CommitInfo {
             tree: base_tree.clone(),
@@ -1155,7 +1159,7 @@ impl GitStore {
             extra_headers: Vec::new(),
             message: b"caos merge base\n".to_vec(),
         };
-        let base = self.write_commit(&base_commit).map_err(String::from)?;
+        let base = self.write_commit(&base_commit).map_err(Error::from)?;
         self.merge_over(&base, &base_commit, ours_commit.tree, theirs_tree)
     }
 
@@ -1168,7 +1172,7 @@ impl GitStore {
         base_commit: &CommitInfo,
         ours_tree: Oid,
         theirs_tree: Oid,
-    ) -> Result<MergeOutcome, String> {
+    ) -> Result<MergeOutcome, Error> {
         let synthetic_head = |tree: Oid, message: &[u8]| CommitInfo {
             tree,
             parents: vec![base.clone()],
@@ -1179,16 +1183,16 @@ impl GitStore {
         };
         let ours_head = self
             .write_commit(&synthetic_head(ours_tree, b"caos merge ours\n"))
-            .map_err(String::from)?;
+            .map_err(Error::from)?;
         let theirs_head = self
             .write_commit(&synthetic_head(theirs_tree, b"caos merge theirs\n"))
-            .map_err(String::from)?;
+            .map_err(Error::from)?;
         self.merge_tree(&ours_head, &theirs_head)
     }
 
     /// `git merge-tree --write-tree` of two commits: the merged tree, or the
     /// paths that conflict.
-    fn merge_tree(&self, ours: &Oid, theirs: &Oid) -> Result<MergeOutcome, String> {
+    fn merge_tree(&self, ours: &Oid, theirs: &Oid) -> Result<MergeOutcome, Error> {
         let output = self.output(&[
             "merge-tree",
             "--write-tree",
@@ -1198,7 +1202,7 @@ impl GitStore {
             theirs.as_str(),
         ])?;
         if !matches!(output.status.code(), Some(0 | 1)) {
-            return Err(self.output_error("git merge-tree", &output));
+            return Err((self.output_error("git merge-tree", &output)));
         }
         let stdout = String::from_utf8(output.stdout)
             .map_err(|_| "git merge-tree returned non-UTF-8 output".to_string())?;

@@ -1,5 +1,6 @@
 //! Background computations and sessions share one lifecycle.
 use super::{AsyncRecord, ChildRecord, Oid};
+use crate::v3::Error;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,7 +13,7 @@ pub enum TaskStatus {
 }
 
 impl TaskStatus {
-    pub fn finish(self, next: Self) -> Result<Self, String> {
+    pub fn finish(self, next: Self) -> Result<Self, Error> {
         if self != Self::Pending {
             return Err("task is already terminal".into());
         }

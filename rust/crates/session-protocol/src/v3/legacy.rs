@@ -14,6 +14,7 @@
 //! (the pointer move already happened, and is in the content), a message's
 //! proposal, and async, subagent and publication records.
 
+use crate::v3::Error;
 use std::collections::BTreeMap;
 
 use serde_json::Value;
@@ -30,31 +31,31 @@ use super::tree::{Mode, ObjectStore, Signature, Snapshot, TreeBuilder};
 const V5_FORMAT: &[u8] = b"caos-conversation-v5\n";
 
 /// Whether `commit` is a v5 session commit.
-pub fn is_v5(store: &dyn ObjectStore, commit: &Oid) -> Result<bool, String> {
-    let tree = store.read_commit(commit).map_err(String::from)?.tree;
+pub fn is_v5(store: &dyn ObjectStore, commit: &Oid) -> Result<bool, Error> {
+    let tree = store.read_commit(commit).map_err(Error::from)?.tree;
     Ok(Snapshot::new(store, tree).read(paths::FORMAT)?.as_deref() == Some(V5_FORMAT))
 }
 
 /// The session id a v5 commit records.
-pub fn v5_id(store: &dyn ObjectStore, commit: &Oid) -> Result<String, String> {
-    let tree = store.read_commit(commit).map_err(String::from)?.tree;
+pub fn v5_id(store: &dyn ObjectStore, commit: &Oid) -> Result<String, Error> {
+    let tree = store.read_commit(commit).map_err(Error::from)?.tree;
     let bytes = Snapshot::new(store, tree)
         .read(paths::IDENTITY)?
         .ok_or("v5 session has no identity")?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    value["id"]
+    Ok(value["id"]
         .as_str()
         .map(str::to_string)
-        .ok_or_else(|| "v5 session identity has no id".to_string())
+        .ok_or_else(|| "v5 session identity has no id".to_string())?)
 }
 
 /// The root commit of the session at `head`, in this format or v5: found by
 /// commit kind name alone, which every format shares, so a v5 history with kinds
 /// this build no longer has can still be walked.
-pub fn session_root(store: &dyn ObjectStore, head: &Oid) -> Result<Oid, String> {
+pub fn session_root(store: &dyn ObjectStore, head: &Oid) -> Result<Oid, Error> {
     let mut current = head.clone();
     loop {
-        let info = store.read_commit(&current).map_err(String::from)?;
+        let info = store.read_commit(&current).map_err(Error::from)?;
         // `session.root` since the rename; `conversation.root` in v6 and v5.
         if matches!(
             kind_name(&info.message),
@@ -82,11 +83,11 @@ pub fn migrate_v5(
     content: Option<Oid>,
     parent: &Oid,
     signature: &Signature,
-) -> Result<Oid, String> {
+) -> Result<Oid, Error> {
     if !is_v5(store, source)? {
-        return Err(format!("{source} is not a v5 session"));
+        return Err((format!("{source} is not a v5 session")).into());
     }
-    let source_tree = store.read_commit(source).map_err(String::from)?.tree;
+    let source_tree = store.read_commit(source).map_err(Error::from)?.tree;
     let content = match content {
         Some(content) => content,
         None => {
@@ -168,7 +169,7 @@ fn append(
     head: &mut Oid,
     transition: Transition,
     signature: &Signature,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let applied = apply(store, Some(&*head), &transition)?;
     *head = mint(store, &*head, &applied, transition.kind(), signature)?;
     Ok(())
@@ -191,12 +192,12 @@ type Entry = (TranscriptEntry, Vec<(String, Vec<u8>)>);
 fn v5_calls(
     store: &dyn ObjectStore,
     source: &Oid,
-) -> Result<(BTreeMap<String, Value>, Payloads), String> {
+) -> Result<(BTreeMap<String, Value>, Payloads), Error> {
     let mut tools = BTreeMap::new();
     let mut payloads = BTreeMap::new();
     let mut current = Some(source.clone());
     while let Some(commit) = current {
-        let info = store.read_commit(&commit).map_err(String::from)?;
+        let info = store.read_commit(&commit).map_err(Error::from)?;
         let kind = kind_name(&info.message).to_string();
         if let Some(split) = info.message.windows(2).position(|pair| pair == b"\n\n") {
             let body: Value = serde_json::from_slice(&info.message[split + 2..])
@@ -233,7 +234,7 @@ fn v5_calls(
 
 /// The v5 transcript, in order: each entry without the fields this format
 /// dropped or a new root could not validate, with its payloads.
-fn v5_transcript(store: &dyn ObjectStore, tree: &Oid) -> Result<Vec<Entry>, String> {
+fn v5_transcript(store: &dyn ObjectStore, tree: &Oid) -> Result<Vec<Entry>, Error> {
     let snapshot = Snapshot::new(store, tree.clone());
     if snapshot.entry(paths::TRANSCRIPT_DIR)?.is_none() {
         return Ok(Vec::new());
@@ -309,7 +310,7 @@ fn carried_call(
     payloads: &Payloads,
     id: &str,
     message: &str,
-) -> Result<Option<Transition>, String> {
+) -> Result<Option<Transition>, Error> {
     let Some(record) = tools.get(id) else {
         return Ok(None);
     };
@@ -522,7 +523,7 @@ mod tests {
         assert_eq!(v5_id(&store, &source).unwrap(), "old");
         // This build cannot read it as it stands, and says why.
         let refused = Session::open(&store, &source).err().unwrap();
-        assert!(refused.contains("v5"), "{refused}");
+        assert!(refused.to_string().contains("v5"), "{refused}");
 
         let genesis = ensure_genesis(&mut store).unwrap();
         let signature = client_signature("New", "new@example.com", 1_700_000_100);

@@ -1,4 +1,5 @@
 use super::oid::{hex_lower, hex_nibble, is_lower_hex};
+use crate::v3::Error;
 
 pub const SESSIONS_PREFIX: &str = "refs/caos/v4/sessions/";
 pub const USERS_PREFIX: &str = "refs/caos/v4/users/";
@@ -20,11 +21,11 @@ pub enum Membership {
     Archived,
 }
 
-pub fn validate_session_id(id: &str) -> Result<(), String> {
+pub fn validate_session_id(id: &str) -> Result<(), Error> {
     validate_id(id, MAX_SESSION_ID_BYTES, "session")
 }
 
-pub fn validate_user_id(id: &str) -> Result<(), String> {
+pub fn validate_user_id(id: &str) -> Result<(), Error> {
     validate_id(id, MAX_USER_ID_BYTES, "user")
 }
 
@@ -32,9 +33,9 @@ pub fn key_of(id: &str) -> String {
     hex_lower(id.as_bytes())
 }
 
-pub fn id_of_key(key: &str) -> Result<String, String> {
+pub fn id_of_key(key: &str) -> Result<String, Error> {
     if !key.len().is_multiple_of(2) || !is_lower_hex(key) {
-        return Err(format!("invalid lowercase hexadecimal id key {key:?}"));
+        return Err((format!("invalid lowercase hexadecimal id key {key:?}")).into());
     }
     let mut bytes = Vec::with_capacity(key.len() / 2);
     for pair in key.as_bytes().as_chunks::<2>().0 {
@@ -42,39 +43,39 @@ pub fn id_of_key(key: &str) -> Result<String, String> {
     }
     let id = String::from_utf8(bytes).map_err(|_| format!("id key is not UTF-8: {key:?}"))?;
     if key_of(&id) != key {
-        return Err(format!("non-canonical id key {key:?}"));
+        return Err((format!("non-canonical id key {key:?}")).into());
     }
     Ok(id)
 }
 
-pub fn head_ref(id: &str) -> Result<String, String> {
+pub fn head_ref(id: &str) -> Result<String, Error> {
     validate_session_id(id)?;
     Ok(format!("{SESSIONS_PREFIX}{}{HEAD_SUFFIX}", key_of(id)))
 }
 
-pub fn active_membership_ref(user: &str, id: &str) -> Result<String, String> {
+pub fn active_membership_ref(user: &str, id: &str) -> Result<String, Error> {
     membership_ref(user, Membership::Active, id)
 }
 
-pub fn archived_membership_ref(user: &str, id: &str) -> Result<String, String> {
+pub fn archived_membership_ref(user: &str, id: &str) -> Result<String, Error> {
     membership_ref(user, Membership::Archived, id)
 }
 
-pub fn parse_head_ref(refname: &str) -> Result<String, String> {
+pub fn parse_head_ref(refname: &str) -> Result<String, Error> {
     let key = refname
         .strip_prefix(SESSIONS_PREFIX)
         .or_else(|| refname.strip_prefix(LEGACY_SESSIONS_PREFIX))
         .and_then(|rest| rest.strip_suffix(HEAD_SUFFIX))
         .ok_or_else(|| format!("invalid session head ref {refname:?}"))?;
     if key.contains('/') {
-        return Err(format!("invalid session head ref {refname:?}"));
+        return Err((format!("invalid session head ref {refname:?}")).into());
     }
     let id = id_of_key(key).map_err(|_| format!("invalid session head ref {refname:?}"))?;
     validate_session_id(&id).map_err(|_| format!("invalid session head ref {refname:?}"))?;
     Ok(id)
 }
 
-pub fn parse_membership_ref(refname: &str) -> Result<(String, Membership, String), String> {
+pub fn parse_membership_ref(refname: &str) -> Result<(String, Membership, String), Error> {
     let (user_key, rest) = refname
         .strip_prefix(USERS_PREFIX)
         .and_then(|rest| rest.split_once(USER_SESSIONS))
@@ -89,10 +90,10 @@ pub fn parse_membership_ref(refname: &str) -> Result<(String, Membership, String
     } else if let Some(key) = rest.strip_prefix("archived/") {
         (Membership::Archived, key)
     } else {
-        return Err(format!("invalid session membership ref {refname:?}"));
+        return Err((format!("invalid session membership ref {refname:?}")).into());
     };
     if user_key.contains('/') || session_key.contains('/') {
-        return Err(format!("invalid session membership ref {refname:?}"));
+        return Err((format!("invalid session membership ref {refname:?}")).into());
     }
     let user =
         id_of_key(user_key).map_err(|_| format!("invalid session membership ref {refname:?}"))?;
@@ -104,14 +105,14 @@ pub fn parse_membership_ref(refname: &str) -> Result<(String, Membership, String
     Ok((user, membership, session))
 }
 
-fn validate_id(id: &str, maximum: usize, kind: &str) -> Result<(), String> {
+fn validate_id(id: &str, maximum: usize, kind: &str) -> Result<(), Error> {
     if id.is_empty() || id.len() > maximum || id.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
-        return Err(format!("invalid {kind} id {id:?}"));
+        return Err((format!("invalid {kind} id {id:?}")).into());
     }
     Ok(())
 }
 
-fn membership_ref(user: &str, membership: Membership, id: &str) -> Result<String, String> {
+fn membership_ref(user: &str, membership: Membership, id: &str) -> Result<String, Error> {
     validate_user_id(user)?;
     validate_session_id(id)?;
     let kind = match membership {
@@ -144,7 +145,7 @@ pub fn legacy_ref(refname: &str) -> Option<String> {
 
 /// The refs a session's head may be under, newest naming first: where to look
 /// when reading it directly rather than through a store that falls back.
-pub fn head_refs(id: &str) -> Result<[String; 2], String> {
+pub fn head_refs(id: &str) -> Result<[String; 2], Error> {
     let current = head_ref(id)?;
     let legacy = legacy_ref(&current).expect("a head ref has a legacy name");
     Ok([current, legacy])

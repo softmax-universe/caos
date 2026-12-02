@@ -256,6 +256,7 @@ fn a_root_parents_its_content_commit_and_a_fork_merges_a_newer_one_in() {
         .contains("differs from its parent"));
     assert!(mint(&mut store, &head, &applied, root.kind(), &sig)
         .unwrap_err()
+        .to_string()
         .contains("not a session commit"));
 
     // The fork merges the newer commit in: content replaced, .caos/ kept, the
@@ -328,6 +329,7 @@ fn a_root_parents_its_content_commit_and_a_fork_merges_a_newer_one_in() {
         &sig
     )
     .unwrap_err()
+    .to_string()
     .contains("not a session commit"));
     let title = Transition::TitleSet {
         title: "Renamed".into(),
@@ -342,6 +344,7 @@ fn a_root_parents_its_content_commit_and_a_fork_merges_a_newer_one_in() {
         &sig
     )
     .unwrap_err()
+    .to_string()
     .contains("only a session fork"));
 }
 

@@ -1,6 +1,8 @@
 pub mod apply;
 pub mod canonical;
+pub mod error;
 pub mod events;
+pub use error::Error;
 #[cfg(any(test, feature = "memory-store"))]
 pub mod fixtures;
 #[cfg(feature = "git-cli")]

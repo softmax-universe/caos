@@ -42,7 +42,7 @@ pub trait RefStore: ObjectStore {
 
 impl RefStore for GitStore {
     fn fetch_ref_value(&mut self, refname: &str) -> Result<Option<Oid>, String> {
-        self.fetch_ref(refname)
+        Ok(self.fetch_ref(refname)?)
     }
 
     fn push_ref_value(
@@ -51,11 +51,11 @@ impl RefStore for GitStore {
         expected: Option<&Oid>,
         new: Option<&Oid>,
     ) -> Result<(), String> {
-        self.push(&[RefUpdate {
+        Ok(self.push(&[RefUpdate {
             refname: refname.to_string(),
             expected: expected.cloned(),
             new: new.cloned(),
-        }])
+        }])?)
     }
 }
 
@@ -94,7 +94,7 @@ impl State<GitStore> {
         // A read of one object is a read of one object: without this, a
         // missing commit is fetched with its whole history and a missing
         // tree with every file under it.
-        store.set_object_fetcher(Box::new(fetch_single_object));
+        store.set_object_fetcher(Box::new(|oid| fetch_single_object(oid).map_err(Into::into)));
         Ok(store)
     }
 
@@ -158,7 +158,7 @@ impl State<GitStore> {
                     crate::timing::phase("push code");
                     return Ok(());
                 }
-                Err(error) => last = error,
+                Err(error) => last = error.to_string(),
             }
             std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
         }
@@ -217,7 +217,7 @@ impl State<GitStore> {
     }
 
     pub fn fetch_object(&mut self, oid: &Oid) -> Result<(), String> {
-        self.store.ensure_local(oid)
+        Ok(self.store.ensure_local(oid)?)
     }
 
     /// Atomically close a spawn call and create its child ref. A failed push
@@ -426,11 +426,11 @@ impl<S: RefStore> State<S> {
     }
 
     pub fn session(&self) -> Result<Session<'_>, String> {
-        Session::open(&self.store, &self.head)
+        Ok(Session::open(&self.store, &self.head)?)
     }
 
     pub fn session_at(&self, head: &Oid) -> Result<Session<'_>, String> {
-        Session::open(&self.store, head)
+        Ok(Session::open(&self.store, head)?)
     }
 
     pub fn reload(&mut self) -> Result<Oid, String> {
@@ -745,7 +745,7 @@ mod tests {
     ) -> Result<Oid, String> {
         let applied = apply(store, Some(parent), &transition)?;
         let signature = inherited_signature(store, parent)?;
-        mint(store, parent, &applied, transition.kind(), &signature)
+        Ok(mint(store, parent, &applied, transition.kind(), &signature)?)
     }
 
     fn root(store: &mut MemoryStore) -> Result<Oid, String> {
@@ -760,13 +760,13 @@ mod tests {
             content: None,
         };
         let applied = apply(store, None, &transition)?;
-        mint(
+        Ok(mint(
             store,
             &genesis,
             &applied,
             transition.kind(),
             &client_signature("test", "test@example.invalid", 1),
-        )
+        )?)
     }
 
     #[test]

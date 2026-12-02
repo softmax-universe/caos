@@ -1,3 +1,4 @@
+use crate::v3::Error;
 use std::collections::HashSet;
 use std::fmt;
 
@@ -30,6 +31,8 @@ impl fmt::Display for Malformed {
     }
 }
 
+impl std::error::Error for Malformed {}
+
 impl From<Malformed> for String {
     fn from(malformed: Malformed) -> String {
         malformed.to_string()
@@ -45,7 +48,7 @@ pub struct Validated {
 pub fn validate_commit(store: &dyn ObjectStore, commit: &Oid) -> Result<Validated, Malformed> {
     validate_commit_inner(store, commit).map_err(|reason| Malformed {
         commit: commit.clone(),
-        reason,
+        reason: reason.to_string(),
     })
 }
 
@@ -76,17 +79,17 @@ pub fn validate_spine(
     Ok(validated)
 }
 
-fn validate_commit_inner(store: &dyn ObjectStore, commit: &Oid) -> Result<Validated, String> {
-    let info = store.read_commit(commit).map_err(String::from)?;
+fn validate_commit_inner(store: &dyn ObjectStore, commit: &Oid) -> Result<Validated, Error> {
+    let info = store.read_commit(commit).map_err(Error::from)?;
     if !info.extra_headers.is_empty() {
-        return Err("session commits must not have extra headers".to_string());
+        return Err("session commits must not have extra headers".into());
     }
     // The first parent is the spine. A root may instead parent the commit its
     // content came from, and a fork may carry the commit it merged in as a
     // second parent (`apply::mint_with_parents`); both exist so that git can find
     // the base when that repository's newer commit is merged in later.
     let Some(parent) = info.parents.first().cloned() else {
-        return Err("a parent is required".to_string());
+        return Err("a parent is required".into());
     };
     let merged = &info.parents[1..];
     let kind = Kind::parse_message(&info.message).map_err(|_| {
@@ -98,28 +101,29 @@ fn validate_commit_inner(store: &dyn ObjectStore, commit: &Oid) -> Result<Valida
     if kind == Kind::SessionRoot {
         if parent != g3() && is_session_commit(store, &parent)? {
             return Err(
-                "a root parents G3 or the commit its content came from, not a session commit"
-                    .to_string(),
+                ("a root parents G3 or the commit its content came from, not a session commit"
+                    .to_string())
+                .into(),
             );
         }
     } else if parent == g3() {
-        return Err("only a root may parent G3".to_string());
+        return Err("only a root may parent G3".into());
     }
     if !merged.is_empty() {
         if kind != Kind::SessionFork {
-            return Err("only a fork has more than one parent".to_string());
+            return Err("only a fork has more than one parent".into());
         }
         if merged.len() != 1 {
-            return Err("a fork merges one commit in".to_string());
+            return Err("a fork merges one commit in".into());
         }
         if is_session_commit(store, &merged[0])? {
-            return Err("a fork merges a content commit in, not a session commit".to_string());
+            return Err("a fork merges a content commit in, not a session commit".into());
         }
     }
     let parent_tree = if kind == Kind::SessionRoot {
         empty_tree()
     } else {
-        let parent_info = store.read_commit(&parent).map_err(String::from)?;
+        let parent_info = store.read_commit(&parent).map_err(Error::from)?;
         Kind::parse_message(&parent_info.message)
             .map_err(|_| "parent is not a session commit".to_string())?;
         parent_info.tree
@@ -142,7 +146,7 @@ fn validate_commit_inner(store: &dyn ObjectStore, commit: &Oid) -> Result<Valida
         &info.tree,
     )?;
     if changes.is_empty() && child.current_events()?.is_empty() {
-        return Err("no-op commit".to_string());
+        return Err("no-op commit".into());
     }
     validate_delta(store, &changes)?;
 
@@ -152,7 +156,7 @@ fn validate_commit_inner(store: &dyn ObjectStore, commit: &Oid) -> Result<Valida
                 source: parent.clone(),
             })
     {
-        return Err("session fork identity does not name its source".to_string());
+        return Err("session fork identity does not name its source".into());
     }
 
     if kind == Kind::SessionRoot {
@@ -165,7 +169,7 @@ fn validate_commit_inner(store: &dyn ObjectStore, commit: &Oid) -> Result<Valida
             // A root's content IS its parent commit's tree: the parent is only
             // worth having if git finding it as a merge base says something
             // true about the content.
-            let seed = store.read_commit(&parent).map_err(String::from)?.tree;
+            let seed = store.read_commit(&parent).map_err(Error::from)?.tree;
             if diff(store, Some(&seed), &info.tree)?.iter().any(|change| {
                 change.path != paths::CAOS_DIR && !under(&change.path, paths::CAOS_DIR)
             }) {
@@ -210,29 +214,24 @@ fn validate_commit_inner(store: &dyn ObjectStore, commit: &Oid) -> Result<Valida
         }
     }
     if applied.tree != info.tree {
-        return Err(first_differing_path(
-            &dry_run,
-            kind,
-            &applied.tree,
-            &info.tree,
-        )?);
+        return Err((first_differing_path(&dry_run, kind, &applied.tree, &info.tree)?).into());
     }
 
     Ok(Validated { parent, kind })
 }
 
-fn validate_root_shape(store: &dyn ObjectStore, tree: &Oid) -> Result<(), String> {
+fn validate_root_shape(store: &dyn ObjectStore, tree: &Oid) -> Result<(), Error> {
     let snapshot = super::tree::Snapshot::new(store, tree.clone());
     match snapshot.read(paths::FORMAT)? {
         Some(bytes) => paths::validate_format(&bytes)?,
-        None => return Err("session format is missing".to_string()),
+        None => return Err("session format is missing".into()),
     }
     for entry in snapshot.list(".caos")? {
         if !matches!(
             entry.name.as_str(),
             "format" | "identity.json" | "title" | "transcript"
         ) {
-            return Err(format!("unknown session metadata .caos/{}", entry.name));
+            return Err((format!("unknown session metadata .caos/{}", entry.name)).into());
         }
     }
     Session::open_tree(store, tree)?.identity()?;
@@ -243,18 +242,18 @@ fn validate_root_shape(store: &dyn ObjectStore, tree: &Oid) -> Result<(), String
     Ok(())
 }
 
-fn validate_delta(store: &dyn ObjectStore, changes: &[Change]) -> Result<(), String> {
+fn validate_delta(store: &dyn ObjectStore, changes: &[Change]) -> Result<(), Error> {
     for change in changes {
         paths::validate_tree_path(&change.path)?;
         let under_caos = under(&change.path, paths::CAOS_DIR);
 
         if let Some((mode, oid)) = &change.after {
             if under_caos && *mode != Mode::Blob {
-                return Err(format!("non-blob mode under .caos at {}", change.path));
+                return Err((format!("non-blob mode under .caos at {}", change.path)).into());
             }
 
             if canonical_record_path(&change.path) {
-                let bytes = store.read_blob(oid).map_err(String::from)?;
+                let bytes = store.read_blob(oid).map_err(Error::from)?;
                 parse_canonical(&bytes)
                     .map_err(|error| format!("unparseable record at {}: {error}", change.path))?;
             }
@@ -273,9 +272,9 @@ fn reconstruct(
     child_snapshot: &Session<'_>,
     changes: &[Change],
     fork_content: Option<Oid>,
-) -> Result<Transition, String> {
+) -> Result<Transition, Error> {
     if kind != Kind::SessionRoot && parent_snapshot.is_none() {
-        return Err(format!("{}: parent snapshot is missing", kind.as_str()));
+        return Err((format!("{}: parent snapshot is missing", kind.as_str())).into());
     }
     match kind {
         Kind::SessionRoot => Err("root is validated independently".into()),
@@ -369,7 +368,7 @@ fn transcript_change(
     kind: Kind,
     child: &Session<'_>,
     changes: &[Change],
-) -> Result<(TranscriptEntry, Payloads), String> {
+) -> Result<(TranscriptEntry, Payloads), Error> {
     let path = single_change(changes, kind, "transcript record", transcript_record_path)?;
     let bytes = child
         .snapshot()
@@ -388,7 +387,7 @@ fn tool_change(
     kind: Kind,
     child: &Session<'_>,
     _changes: &[Change],
-) -> Result<(String, CallRecord), String> {
+) -> Result<(String, CallRecord), Error> {
     let records: Vec<_> = child
         .current_events()?
         .into_iter()
@@ -398,7 +397,7 @@ fn tool_change(
         })
         .collect();
     if records.len() != 1 {
-        return Err(format!("{} requires one tool event", kind.as_str()));
+        return Err((format!("{} requires one tool event", kind.as_str())).into());
     }
     Ok(records.into_iter().next().unwrap())
 }
@@ -407,7 +406,7 @@ fn async_change(
     kind: Kind,
     child: &Session<'_>,
     _changes: &[Change],
-) -> Result<(Oid, AsyncRecord), String> {
+) -> Result<(Oid, AsyncRecord), Error> {
     let records: Vec<_> = child
         .current_events()?
         .into_iter()
@@ -417,7 +416,7 @@ fn async_change(
         })
         .collect();
     if records.len() != 1 {
-        return Err(format!("{} requires one async event", kind.as_str()));
+        return Err((format!("{} requires one async event", kind.as_str())).into());
     }
     Ok(records.into_iter().next().unwrap())
 }
@@ -426,7 +425,7 @@ fn child_change(
     kind: Kind,
     child: &Session<'_>,
     _changes: &[Change],
-) -> Result<(String, ChildRecord), String> {
+) -> Result<(String, ChildRecord), Error> {
     let records: Vec<_> = child
         .current_events()?
         .into_iter()
@@ -436,7 +435,7 @@ fn child_change(
         })
         .collect();
     if records.len() != 1 {
-        return Err(format!("{} requires one child event", kind.as_str()));
+        return Err((format!("{} requires one child event", kind.as_str())).into());
     }
     Ok(records.into_iter().next().unwrap())
 }
@@ -445,7 +444,7 @@ fn publication_change(
     kind: Kind,
     child: &Session<'_>,
     _changes: &[Change],
-) -> Result<(String, PublicationRecord), String> {
+) -> Result<(String, PublicationRecord), Error> {
     let records: Vec<_> = child
         .current_events()?
         .into_iter()
@@ -455,7 +454,7 @@ fn publication_change(
         })
         .collect();
     if records.len() != 1 {
-        return Err(format!("{} requires one publication event", kind.as_str()));
+        return Err((format!("{} requires one publication event", kind.as_str())).into());
     }
     Ok(records.into_iter().next().unwrap())
 }
@@ -465,16 +464,16 @@ fn single_change<'a>(
     kind: Kind,
     what: &str,
     matches: impl Fn(&str) -> bool,
-) -> Result<&'a str, String> {
+) -> Result<&'a str, Error> {
     let mut paths = changes
         .iter()
         .filter(|change| matches(&change.path))
         .map(|change| change.path.as_str());
     let Some(path) = paths.next() else {
-        return Err(format!("{}: no single {what} changed", kind.as_str()));
+        return Err((format!("{}: no single {what} changed", kind.as_str())).into());
     };
     if paths.next().is_some() {
-        return Err(format!("{}: no single {what} changed", kind.as_str()));
+        return Err((format!("{}: no single {what} changed", kind.as_str())).into());
     }
     Ok(path)
 }
@@ -484,7 +483,7 @@ fn payload_changes(
     child: &Session<'_>,
     changes: &[Change],
     directory: &str,
-) -> Result<Payloads, String> {
+) -> Result<Payloads, Error> {
     if directory.starts_with(paths::CALLS_DIR) {
         let prefix = format!("{directory}/");
         return Ok(child
@@ -520,7 +519,7 @@ fn payload_changes(
         .collect()
 }
 
-fn file_changes(child: &Session<'_>, changes: &[Change]) -> Result<FileChanges, String> {
+fn file_changes(child: &Session<'_>, changes: &[Change]) -> Result<FileChanges, Error> {
     changes
         .iter()
         .filter(|change| !change.path.starts_with(".caos/"))
@@ -550,7 +549,7 @@ fn first_differing_path(
     kind: Kind,
     reapplied: &Oid,
     child: &Oid,
-) -> Result<String, String> {
+) -> Result<String, Error> {
     let changes = diff(store, Some(reapplied), child)?;
     let Some(first) = changes.first() else {
         return Ok(format!(

@@ -1,6 +1,7 @@
 //! Execution history belongs to commits, never to the content tree.
 use super::canonical::{canonical_bytes, parse_canonical};
 use super::{records::*, Kind};
+use crate::v3::Error;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,7 +54,7 @@ pub fn encode(kind: Kind, events: &[Event]) -> Vec<u8> {
     bytes
 }
 
-pub fn decode(bytes: &[u8]) -> Result<(Kind, Vec<Event>), String> {
+pub fn decode(bytes: &[u8]) -> Result<(Kind, Vec<Event>), Error> {
     let split = bytes
         .windows(2)
         .position(|s| s == b"\n\n")

@@ -152,7 +152,7 @@ struct Config {
     /// Global args inserted *before* the `run` subcommand — e.g.
     /// `--remote --url unix://…` so an INNER runnerd delegates to an outer
     /// engine's API socket (the sibling/socket-delegation backend,
-    /// design/cargo-workers.md phase 4) instead of running a nested runtime.
+    /// design/archive/cargo-workers.md phase 4) instead of running a nested runtime.
     docker_args: Vec<String>,
     /// The engine socket this runnerd can grant. It is bind-mounted only into
     /// worker containers whose IMAGE asks for it (`SOCKET_GRANT_ENV` in the

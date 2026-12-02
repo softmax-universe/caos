@@ -1,4 +1,4 @@
-# The cargo toolchain + workspace-deps bake (design/cargo-workers.md,
+# The cargo toolchain + workspace-deps bake (design/archive/cargo-workers.md,
 # design/flake-images.md finding B). ONE consumer now: the root flake, which
 # calls std/cargo/flake.nix's lib.imageFor with the cleaned workspace as
 # `src` and its own toolchain, so this bake IS cargoArtifacts rather than a

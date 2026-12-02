@@ -2,7 +2,7 @@
 #
 # Apply it with
 #
-#   sudo nixos-rebuild switch --refresh --flake github:Metta-AI/caos#runner-prod
+#   sudo nixos-rebuild switch --refresh --flake github:softmax-universe/caos#runner-prod
 #
 # A bare rebuild works, as for the watchdog: nothing here is per-machine. The
 # server is named by three tickets in Secrets Manager, not by an address, so

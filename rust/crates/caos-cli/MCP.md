@@ -91,15 +91,17 @@ standard tools are (`caos-std/`: `read`, `ls`, `write`, `edit`, `copy`, `move`,
 `bash-tool`, `caos-build`, `caos-test`, `github`, …) and how to find the index
 (`eval-path("caos-std")`, then `read` its `README.md`). `std/README.md` is the index.
 
-**caos is a separate git workspace, not a replacement for Claude Code's own tools.**
-The session was seeded from a commit, not from the container's checkout, so
-nothing diverges: Claude Code's `Read`, `Edit` and `Bash` act on the container's
-files, and caos's tools act on the session's. Nothing moves between the two
-unless the model copies it (`import-source` brings code in; `publish-source` sends a
-source tree out). `shared/settings.json` therefore denies none of the built-ins. It
-still denies the GitHub MCP server's tools that caos covers, and `add_repo`: a second
-source was seen restarting the session in `/home/user`, which is no repository, and
-the session then ran somewhere caos had not been told about.
+**caos is the workspace; Claude Code's own file and shell tools are denied.**
+The session was seeded from a commit, not from the container's checkout, and
+the model is meant to work in the session, where every change is recorded.
+`integrations/claude-code/shared/settings.json` therefore denies the built-ins
+that act on the container instead — `Bash`, `Read`, `Edit`, `Write`, `Glob`,
+`Grep`, `NotebookEdit`, `Monitor`, `EnterWorktree` and `ExitWorktree` — and
+allows `mcp__caos`. Code moves in and out only through caos's tools
+(`import-source` brings code in; `publish-source` sends a source tree out). It
+also denies the GitHub MCP server's tools that caos covers, and `add_repo`: a
+second source was seen restarting the session in `/home/user`, which is no
+repository, and the session then ran somewhere caos had not been told about.
 
 Each call is ONE request to the server: `run` is `POST /eval/run` of `llm-step` in its
 tools-only mode, `start` is `POST /start/run`, `result` is `GET /result/<ticket>`
@@ -297,12 +299,15 @@ call is keyed by its `tool_use_id`, which is unique for the whole session, and
 the step reads back each call by that id, wherever in the transcript it was
 declared.
 
-**Tool execution is serial**, matching `llm-step`'s single queue. The tool server
-reads and handles one JSON-RPC request at a time, so a batch of parallel calls
-from the model executes one after another, each starting from the head the
-previous one left. The compare-and-swap retries are therefore not a concurrency
-model — they protect against another writer, such as an interjection typed into
-the tui against the same session.
+**Tool calls run concurrently.** `mcp serve` answers each JSON-RPC request on
+a thread of its own (`src/mcp/serve.rs`): a harness issues the calls of one
+assistant message together and starts each call's clock when it issues it, so
+answered one at a time the third call of a batch routinely outlived the
+harness's timeout. Responses go out in the order they finish; JSON-RPC matches
+them by `id`. The step declares and records each call with a compare-and-swap
+on the session head that retries, so concurrent calls — and any other writer,
+such as an interjection against the same session — each land on the head the
+previous one left.
 
 ## Picking a session up in a new Claude Code session
 

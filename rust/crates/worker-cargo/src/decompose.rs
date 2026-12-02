@@ -1,5 +1,5 @@
 //! Per-crate decomposition — the deep-deps model applied to a cargo workspace
-//! (design/cargo-workers.md, phase 2). One compile job per workspace member,
+//! (design/archive/cargo-workers.md, phase 2). One compile job per workspace member,
 //! keyed on exactly what that member's build reads, so an edit recompiles the
 //! edited crate and its dependents and nothing else — and untouched members
 //! are cache hits.

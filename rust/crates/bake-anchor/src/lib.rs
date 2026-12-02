@@ -4,7 +4,9 @@
 //! There is no runtime code; `use … as _` marks each crate used so the
 //! `unused_crate_dependencies` lint stays quiet without importing any names.
 
+use base64 as _;
 use minreq as _;
 use regex as _;
 use serde_json as _;
+use tempfile as _;
 use tiny_http as _;

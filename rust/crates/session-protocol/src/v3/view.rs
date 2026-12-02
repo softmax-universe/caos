@@ -105,7 +105,17 @@ impl<'s> Session<'s> {
     pub fn identity(&self) -> Result<Identity, String> {
         let mut value = super::canonical::parse_canonical(&self.required_blob(paths::IDENTITY)?)?;
         value["kind"] = serde_json::json!("root");
-        if let Some(source) = &self.execution()?.fork_source {
+        // Absence, unlike null, identifies the legacy on-disk identity.
+        let stored = value
+            .as_object_mut()
+            .ok_or("identity must be an object")?
+            .remove("fork_source");
+        let source = match stored {
+            Some(serde_json::Value::Null) => None,
+            Some(source) => Some(serde_json::from_value::<Oid>(source).map_err(|e| e.to_string())?),
+            None => self.execution()?.fork_source.clone(),
+        };
+        if let Some(source) = &source {
             value["kind"] = serde_json::json!("fork");
             value["source"] = serde_json::json!(source);
         }

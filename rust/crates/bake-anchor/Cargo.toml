@@ -21,6 +21,9 @@ edition = "2021"
 path = "src/lib.rs"
 
 [dependencies]
+# session-protocol payload encoding and scratch repositories
+base64 = "0.22"
+tempfile = "3"
 # session-protocol (loose Git object compression)
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # std/llm-step (std/rgrep is no longer a Rust tool)

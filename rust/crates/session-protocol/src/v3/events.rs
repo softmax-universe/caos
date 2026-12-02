@@ -15,7 +15,34 @@ pub enum Event {
     Async(AsyncRecord),
     Child(ChildRecord),
     Publication(PublicationRecord),
-    Payload { path: String, bytes: Vec<u8> },
+    Payload {
+        path: String,
+        #[serde(with = "payload_bytes")]
+        bytes: Vec<u8>,
+    },
+}
+
+// New commits use standard padded base64. Legacy integer arrays remain readable.
+mod payload_bytes {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Encoded {
+            Base64(String),
+            Legacy(Vec<u8>),
+        }
+        match Encoded::deserialize(deserializer)? {
+            Encoded::Base64(text) => STANDARD.decode(text).map_err(serde::de::Error::custom),
+            Encoded::Legacy(bytes) => Ok(bytes),
+        }
+    }
 }
 
 pub fn encode(kind: Kind, events: &[Event]) -> Vec<u8> {
@@ -41,18 +68,10 @@ pub fn decode(bytes: &[u8]) -> Result<(Kind, Vec<Event>), String> {
         serde_json::from_value(parse_canonical(&bytes[split + 2..])?).map_err(|e| e.to_string())?;
     for event in &body.events {
         match event {
-            Event::Tool(r) => {
-                CallRecord::from_value(&r.to_value())?;
-            }
-            Event::Async(r) => {
-                AsyncRecord::from_value(&r.to_value())?;
-            }
-            Event::Child(r) => {
-                ChildRecord::from_value(&r.to_value())?;
-            }
-            Event::Publication(r) => {
-                PublicationRecord::from_value(&r.to_value())?;
-            }
+            Event::Tool(r) => r.validate()?,
+            Event::Async(r) => r.validate()?,
+            Event::Child(r) => r.validate()?,
+            Event::Publication(r) => r.validate()?,
             Event::Payload { path, .. } => super::paths::validate_tree_path(path)?,
         }
     }

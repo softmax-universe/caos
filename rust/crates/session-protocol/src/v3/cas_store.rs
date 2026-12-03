@@ -554,7 +554,10 @@ mod tests {
         let b = Oid::parse(&"b".repeat(40), "oid").unwrap();
         let head = super::super::refs::head_ref("s").unwrap();
         let legacy = legacy_ref(&head).unwrap();
-        server.borrow_mut().refs.insert(legacy.clone(), a.to_string());
+        server
+            .borrow_mut()
+            .refs
+            .insert(legacy.clone(), a.to_string());
 
         // Read through the legacy name; the move that follows expects the v4
         // ref to be absent and creates it, leaving the legacy ref alone.

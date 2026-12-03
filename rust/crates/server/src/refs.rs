@@ -425,9 +425,9 @@ pub(crate) fn set_endpoint(config: &Config, body: &str) -> Result<Vec<u8>, HttpE
         }
         return Ok(answer.into_bytes());
     }
-    let update = parse_update(&json)?;
-    set_many(&config.git_dir, &[update.clone()])?;
-    Ok(format!("{}\n", update.new.text()).into_bytes())
+    let updates = [parse_update(&json)?];
+    set_many(&config.git_dir, &updates)?;
+    Ok(format!("{}\n", updates[0].new.text()).into_bytes())
 }
 
 /// One `{"name", "value", "expected"?}`.

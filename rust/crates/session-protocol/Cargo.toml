@@ -17,6 +17,9 @@ sha2 = "0.10"
 default = ["git-cli"]
 git-cli = []
 memory-store = []
+# An ObjectStore over `caos cat-object` / `caos put-object`: no repository, not
+# even a temporary one. Off by default; llm-step and run-and-update-ref ask for it.
+cas = []
 
 [dependencies.git-locator]
 path = "../git-locator"

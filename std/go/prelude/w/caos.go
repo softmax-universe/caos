@@ -46,6 +46,9 @@ func Read(path string) string {
 // its recorded hash, without being read.
 func Put(src, dst string) { Caos("put", src, dst) }
 
+// Kind is the git object kind recorded on a CAS path.
+func Kind(path string) string { return Caos("kind", path) }
+
 // Hash is the git object id recorded on a CAS path.
 func Hash(path string) string { return Caos("hash", path) }
 

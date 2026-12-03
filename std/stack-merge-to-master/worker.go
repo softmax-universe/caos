@@ -26,65 +26,24 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"caos/stack"
 	"caos/w"
 )
 
-type refusal struct{ msg string }
-
-func refuse(format string, a ...any) { panic(refusal{fmt.Sprintf(format, a...)}) }
-
-func arg(name string) string {
-	path := "/cas/args/" + name
-	if !w.Exists(path) {
-		return ""
-	}
-	return strings.TrimSpace(w.Read(path))
-}
-
-func flag(name string) bool {
-	switch strings.ToLower(arg(name)) {
-	case "", "false", "0", "no":
-		return false
-	case "true", "1", "yes":
-		return true
-	}
-	refuse("%s is true or false, not %q", name, arg(name))
-	return false
-}
-
-// answer is the result under the root contract: `{stdout, failed?}`.
-func answer(text string, failed bool) {
-	const dir = "/tmp/merge-out"
-	w.Must(os.MkdirAll(dir, 0o755))
-	w.Must(os.WriteFile(filepath.Join(dir, "stdout"), []byte(text), 0o644))
-	if failed {
-		w.Must(os.WriteFile(filepath.Join(dir, "failed"), []byte("stack-merge-to-master failed\n"), 0o644))
-	}
-	w.Put(dir, "/cas/out")
-}
-
 var (
-	layerName = regexp.MustCompile(`^([0-9]{2})-(.+)$`)
-	hash      = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
-	githubURL = regexp.MustCompile(`(?i)^https://github\.com(:443)?/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(\.git)?/?$`)
+	hash = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+
 	remoteURL = regexp.MustCompile(`^https://[^/@\s]+/\S+$`)
 )
 
 // Check is one check run or commit status, as ci-status prints it.
-type Check struct {
-	Name     string `json:"name"`
-	State    string `json:"state"`
-	Standing string `json:"standing"` // passing, failing or pending
-	URL      string `json:"url"`
-}
+type Check = stack.Check
 
 // Target is one layer to merge.
 type Target struct {
@@ -124,7 +83,7 @@ func next(stage string, ops []map[string]any, s *State) {
 	w.Put("/tmp/state.json", "/cas/state")
 	w.Must(os.WriteFile("/tmp/batch.json", w.Check(json.Marshal(ops)), 0o644))
 	w.Put("/tmp/batch.json", "/cas/batch")
-	id := arg("request-id")
+	id := w.Arg("request-id")
 	request := w.Caos("prepare-request", "--base:@=/cas/args/github", "--batch:@=/cas/batch",
 		fmt.Sprintf("--request-id=%s-%s-%d", id, stage, s.Step))
 	then := w.Caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
@@ -138,180 +97,95 @@ func load() *State {
 	return &s
 }
 
-// results is std/github's answer, one result per operation (any number when
-// n is negative).
-func results(n int) []map[string]any {
-	var rs []map[string]any
-	text := w.Read("/cas/args/result")
-	if json.Unmarshal([]byte(text), &rs) != nil || (n >= 0 && len(rs) != n) {
-		refuse("GitHub's answer was not %d results: %s", n, text)
-	}
-	return rs
-}
-
-func str(v any) string {
-	s, _ := v.(string)
-	return s
-}
-
-func num(v any) int64 {
-	f, _ := v.(float64)
-	return int64(f)
-}
-
-func obj(v any) map[string]any {
-	m, _ := v.(map[string]any)
-	return m
-}
-
-func why(r map[string]any) string {
-	if e := str(r["error"]); e != "" {
-		return e
-	}
-	if r["skipped"] == true {
-		return "not attempted: an operation before it failed"
-	}
-	message := str(r["body"])
-	if body := obj(r["body"]); body != nil {
-		message = str(body["message"])
-	}
-	return strings.TrimSpace(fmt.Sprintf("%s %s: HTTP %v %s", str(r["method"]), str(r["path"]), r["status"], message))
-}
-
 // ok refuses (or, once merging has begun, fails) on an operation that is not
 // ok.
 func ok(s *State, r map[string]any) {
-	if r["ok"] == true {
+	if stack.OK(r) {
 		return
 	}
 	if s != nil {
-		fail(s, why(r))
+		fail(s, stack.Why(r))
 	}
-	refuse("%s", why(r))
-}
-
-func short(commit string) string {
-	if len(commit) > 12 {
-		return commit[:12]
-	}
-	return commit
+	w.Refuse("%s", stack.Why(r))
 }
 
 func kind(path string) string { return w.Caos("kind", path) }
 
-func checkBranch(what, branch string) {
-	if strings.HasPrefix(branch, "refs/") || exec.Command("git", "check-ref-format", "--branch", branch).Run() != nil {
-		refuse("%s %q is not a valid branch name", what, branch)
-	}
-}
-
-func inferTrunk(requested, defaultBranch string) string {
-	switch {
-	case requested == "":
-		return defaultBranch
-	case hash.MatchString(requested):
-		return ""
-	case strings.HasPrefix(requested, "refs/heads/"):
-		return strings.TrimPrefix(requested, "refs/heads/")
-	case strings.HasPrefix(requested, "refs/"):
-		return ""
-	}
-	return requested
-}
-
-func description(name, text string) (string, string) {
-	lines := strings.Split(text, "\n")
-	for i, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		title := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "#"))
-		if title == "" {
-			refuse("%s.pr.md: the first line is a bare heading marker; the PR title goes there", name)
-		}
-		return title, strings.TrimSpace(strings.Join(lines[i+1:], "\n"))
-	}
-	refuse("%s.pr.md is empty; its first line is the PR title", name)
-	return "", ""
-}
-
 // start reads the stack at root and chooses the layers to merge: the
 // described ones, up to and including up-to.
 func start() {
-	const root = "/cas/args/root"
+	const root = w.Root
 	if !w.Exists(root) {
-		refuse("nothing is at the root path: root is the stack directory, such as sources/repo")
+		w.Refuse("nothing is at the root path: root is the stack directory, such as sources/repo")
 	}
 	if k := kind(root); k != "tree" {
-		refuse("the root is a %s: stack-merge-to-master takes a stack directory, such as sources/repo", k)
+		w.Refuse("the root is a %s: stack-merge-to-master takes a stack directory, such as sources/repo", k)
 	}
 	w.Get(root)
-	s := &State{Force: flag("force"), DryRun: flag("dry-run")}
-	if text := arg("wait-for-ci-min"); text != "" {
+	s := &State{Force: w.ArgBool("force"), DryRun: w.ArgBool("dry-run")}
+	if text := w.Arg("wait-for-ci-min"); text != "" {
 		m, err := strconv.Atoi(text)
 		if err != nil || m < 0 {
-			refuse("wait-for-ci-min is a whole number of minutes, such as 20, not %q", text)
+			w.Refuse("wait-for-ci-min is a whole number of minutes, such as 20, not %q", text)
 		}
 		s.Minutes = m
 	}
 	type layer struct{ name, short, commit, title, body string }
 	var layers []*layer
 	descriptions := map[string]string{}
-	for _, e := range w.Check(os.ReadDir(root)) {
-		name := e.Name()
-		path := filepath.Join(root, name)
-		if stem, ok := strings.CutSuffix(name, ".pr.md"); ok {
+	for _, e := range stack.Layout(root) {
+		name, path := e.Name, e.Path
+		if stem := e.Description; e.IsDescription {
 			descriptions[stem] = w.Read(path)
 			continue
 		}
-		m := layerName.FindStringSubmatch(name)
-		if m == nil || m[1] == "00" {
+		if e.Number == "" || e.Number == "00" {
 			continue
 		}
 		if kind(path) != "commit" {
-			refuse("%[1]s is named like a layer but is not a gitlink. A layer is a source tree; its description is %[1]s.pr.md beside it.", name)
+			w.Refuse("%[1]s is named like a layer but is not a gitlink. A layer is a source tree; its description is %[1]s.pr.md beside it.", name)
 		}
-		layers = append(layers, &layer{name: name, short: m[2], commit: w.Caos("hash", path)})
+		layers = append(layers, &layer{name: name, short: e.Branch, commit: w.Caos("hash", path)})
 	}
 	for stem, text := range descriptions {
 		found := false
 		for _, l := range layers {
 			if l.name == stem {
-				l.title, l.body = description(stem, text)
+				l.title, l.body = stack.Description(stem, text)
 				found = true
 			}
 		}
 		if !found {
-			refuse("%[1]s.pr.md describes no layer: there is no gitlink %[1]s", stem)
+			w.Refuse("%[1]s.pr.md describes no layer: there is no gitlink %[1]s", stem)
 		}
 	}
 	top := len(layers)
-	if upTo := strings.Trim(arg("up-to"), "/"); upTo != "" {
+	if upTo := strings.Trim(w.Arg("up-to"), "/"); upTo != "" {
 		top = -1
 		for i, l := range layers {
 			if l.name == upTo || l.short == upTo || l.name[:2] == upTo {
 				top = i + 1
 				if l.title == "" {
-					refuse("up-to %s: it has no .pr.md, so it has no pull request to merge", l.name)
+					w.Refuse("up-to %s: it has no .pr.md, so it has no pull request to merge", l.name)
 				}
 				break
 			}
 		}
 		if top < 0 {
-			refuse("up-to %q names no layer of the stack", upTo)
+			w.Refuse("up-to %q names no layer of the stack", upTo)
 		}
 	}
-	prefix := arg("branch-prefix")
+	prefix := w.Arg("branch-prefix")
 	for _, l := range layers[:top] {
 		if l.title == "" {
 			continue
 		}
 		branch := prefix + l.short
-		checkBranch("layer "+l.name+"'s branch", branch)
+		stack.CheckBranch("layer "+l.name+"'s branch", branch)
 		s.Targets = append(s.Targets, Target{Name: l.name, Branch: branch, Title: l.title, Body: l.body, Commit: l.commit})
 	}
 	if len(s.Targets) == 0 {
-		refuse("no layer has a .pr.md description, so none has a pull request to merge")
+		w.Refuse("no layer has a .pr.md description, so none has a pull request to merge")
 	}
 
 	var requested, defaultBranch string
@@ -322,30 +196,30 @@ func start() {
 			Default    string `json:"default_branch"`
 		}
 		if json.Unmarshal([]byte(w.Read(root+"/00-base.source.json")), &p) != nil {
-			refuse("00-base.source.json is not JSON")
+			w.Refuse("00-base.source.json is not JSON")
 		}
 		s.Repository, requested, defaultBranch = p.Repository, p.Requested, p.Default
 	}
-	if r := arg("repository"); r != "" {
+	if r := w.Arg("repository"); r != "" {
 		s.Repository = r
 	}
 	if s.Repository == "" {
-		refuse("no repository: 00-base.source.json names none, so pass repository")
+		w.Refuse("no repository: 00-base.source.json names none, so pass repository")
 	}
 	if !remoteURL.MatchString(s.Repository) {
-		refuse("repository must be an HTTPS URL without credentials, not %q", s.Repository)
+		w.Refuse("repository must be an HTTPS URL without credentials, not %q", s.Repository)
 	}
-	s.Trunk = arg("trunk")
+	s.Trunk = w.Arg("trunk")
 	if s.Trunk == "" {
-		s.Trunk = inferTrunk(requested, defaultBranch)
+		s.Trunk = stack.InferTrunk(requested, defaultBranch)
 	}
 	if s.Trunk == "" {
-		refuse("no trunk: 00-base.source.json names no branch, so pass trunk")
+		w.Refuse("no trunk: 00-base.source.json names no branch, so pass trunk")
 	}
-	checkBranch("trunk", s.Trunk)
-	m := githubURL.FindStringSubmatch(s.Repository)
+	stack.CheckBranch("trunk", s.Trunk)
+	m := stack.GitHubURL(s.Repository)
 	if m == nil {
-		refuse("%s is not on github.com, and merging pull requests needs GitHub", s.Repository)
+		w.Refuse("%s is not on github.com, and merging pull requests needs GitHub", s.Repository)
 	}
 	s.Owner, s.Repo = m[2], m[3]
 	next("list", []map[string]any{{"op": "api", "method": "GET", "path": "/repos/" + s.Owner + "/" + s.Repo}}, s)
@@ -359,10 +233,10 @@ func repoPath(s *State, rest string) string {
 // its old name, but a `head=<owner>:` filter matches literally) and reads
 // each layer's pull requests.
 func list(s *State) {
-	r := results(1)[0]
+	r := stack.Results(1)[0]
 	ok(nil, r)
-	body := obj(r["body"])
-	if login, name := str(obj(body["owner"])["login"]), str(body["name"]); login != "" && name != "" {
+	body := stack.Object(r["body"])
+	if login, name := stack.String(stack.Object(body["owner"])["login"]), stack.String(body["name"]); login != "" && name != "" {
 		s.Owner, s.Repo = login, name
 	}
 	var ops []map[string]any
@@ -381,7 +255,7 @@ func readCI(s *State) {
 	s.Reading = nil
 	var ops []map[string]any
 	for i, t := range s.Targets {
-		if t.Number == 0 || (t.Read && verdict(t.Checks) != "pending") {
+		if t.Number == 0 || (t.Read && stack.Verdict(t.Checks) != "pending") {
 			continue
 		}
 		s.Reading = append(s.Reading, i)
@@ -400,7 +274,7 @@ func readCI(s *State) {
 // ciStage checks each layer's pull request: open, not a draft, and holding
 // the layer's commit; or already merged.
 func ciStage(s *State) {
-	rs := results(2 * len(s.Targets))
+	rs := stack.Results(2 * len(s.Targets))
 	for _, r := range rs {
 		ok(nil, r)
 	}
@@ -410,120 +284,44 @@ func ciStage(s *State) {
 		closed, _ := rs[2*i+1]["body"].([]any)
 		if len(open) == 0 {
 			for _, raw := range closed {
-				if pr := obj(raw); pr["merged_at"] != nil {
-					t.Already = num(pr["number"])
+				if pr := stack.Object(raw); pr["merged_at"] != nil {
+					t.Already = stack.Number(pr["number"])
 					break
 				}
 			}
 			if t.Already == 0 {
-				refuse("%s has no open pull request on %s: run caos-std/stack-publish first", t.Name, t.Branch)
+				w.Refuse("%s has no open pull request on %s: run caos-std/stack-publish first", t.Name, t.Branch)
 			}
 			continue
 		}
-		pr := obj(open[0])
-		t.Number = num(pr["number"])
+		pr := stack.Object(open[0])
+		t.Number = stack.Number(pr["number"])
 		if pr["draft"] == true {
-			refuse("PR #%d (%s) is a draft: mark it ready for review first", t.Number, t.Name)
+			w.Refuse("PR #%d (%s) is a draft: mark it ready for review first", t.Number, t.Name)
 		}
-		if head := str(obj(pr["head"])["sha"]); head != t.Commit {
-			refuse("PR #%d holds %s but %s is %s: run caos-std/stack-sync (to adopt what GitHub holds) and caos-std/stack-publish (to push the layer) so the pull request merges what the stack holds",
-				t.Number, short(head), t.Name, short(t.Commit))
+		if head := stack.String(stack.Object(pr["head"])["sha"]); head != t.Commit {
+			w.Refuse("PR #%d holds %s but %s is %s: run caos-std/stack-sync (to adopt what GitHub holds) and caos-std/stack-publish (to push the layer) so the pull request merges what the stack holds",
+				t.Number, stack.Short(head), t.Name, stack.Short(t.Commit))
 		}
 	}
 	s.Deadline = time.Now().Add(time.Duration(s.Minutes) * time.Minute).Unix()
 	readCI(s)
 }
 
-func runStanding(status, conclusion string) string {
-	if status != "completed" {
-		return "pending"
-	}
-	switch conclusion {
-	case "success", "neutral", "skipped":
-		return "passing"
-	}
-	return "failing"
-}
-
-func statusStanding(state string) string {
-	switch state {
-	case "success":
-		return "passing"
-	case "pending":
-		return "pending"
-	}
-	return "failing"
-}
-
-// verdict is a layer's CI as one word: failing, pending, passing, or "" when
-// it has no checks.
-func verdict(checks []Check) string {
-	v := ""
-	for _, c := range checks {
-		switch {
-		case c.Standing == "failing":
-			return "failing"
-		case c.Standing == "pending":
-			v = "pending"
-		case v == "":
-			v = "passing"
-		}
-	}
-	return v
-}
-
-func summary(checks []Check) string {
-	named := map[string][]string{}
-	for _, c := range checks {
-		named[c.Standing] = append(named[c.Standing], c.Name)
-	}
-	switch {
-	case len(checks) == 0:
-		return "no checks"
-	case len(named["failing"]) > 0:
-		text := "FAILING: " + strings.Join(named["failing"], ", ")
-		if len(named["pending"]) > 0 {
-			text += "; pending: " + strings.Join(named["pending"], ", ")
-		}
-		return text
-	case len(named["pending"]) > 0:
-		return fmt.Sprintf("pending: %s (%d passing)", strings.Join(named["pending"], ", "), len(named["passing"]))
-	}
-	return fmt.Sprintf("%d passing", len(named["passing"]))
-}
-
 // verdictStage reads CI, then waits and reads again, or decides.
 func verdictStage(s *State) {
-	rs := results(2 * len(s.Reading))
+	rs := stack.Results(2 * len(s.Reading))
 	for _, r := range rs {
 		ok(nil, r)
 	}
 	for k, i := range s.Reading {
-		var checks []Check
-		runs, _ := obj(rs[2*k]["body"])["check_runs"].([]any)
-		for _, raw := range runs {
-			run := obj(raw)
-			state := str(run["conclusion"])
-			if state == "" {
-				state = str(run["status"])
-			}
-			url := str(run["html_url"])
-			if url == "" {
-				url = str(run["details_url"])
-			}
-			checks = append(checks, Check{str(run["name"]), state, runStanding(str(run["status"]), str(run["conclusion"])), url})
-		}
-		statuses, _ := obj(rs[2*k+1]["body"])["statuses"].([]any)
-		for _, raw := range statuses {
-			st := obj(raw)
-			checks = append(checks, Check{str(st["context"]), str(st["state"]), statusStanding(str(st["state"])), str(st["target_url"])})
-		}
+		checks := stack.Checks(stack.Object(rs[2*k]["body"]), stack.Object(rs[2*k+1]["body"]))
 		s.Targets[i].Checks, s.Targets[i].Read = checks, true
 	}
 	// Settled, as ci-status's wait-min: a check failed, or none is pending.
 	failing, pending := false, false
 	for _, t := range s.Targets {
-		switch verdict(t.Checks) {
+		switch stack.Verdict(t.Checks) {
 		case "failing":
 			failing = true
 		case "pending":
@@ -547,7 +345,7 @@ func line(t Target) string {
 	text := t.Name + "  " + t.Branch
 	switch {
 	case t.Number != 0:
-		text += fmt.Sprintf("  PR #%d  checks: %s", t.Number, summary(t.Checks))
+		text += fmt.Sprintf("  PR #%d  checks: %s", t.Number, stack.Summary(t.Checks))
 	case t.Already != 0:
 		text += fmt.Sprintf("  PR #%d  already merged", t.Already)
 	}
@@ -562,10 +360,10 @@ func line(t Target) string {
 func detail(s *State) string {
 	var out strings.Builder
 	for _, t := range s.Targets {
-		if v := verdict(t.Checks); t.Number == 0 || (v != "failing" && v != "pending") {
+		if v := stack.Verdict(t.Checks); t.Number == 0 || (v != "failing" && v != "pending") {
 			continue
 		}
-		fmt.Fprintf(&out, "\n%s  PR #%d\nchecks: %s\nrepository %s  branch %s  head %s\n", t.Name, t.Number, summary(t.Checks), s.Repository, t.Branch, short(t.Commit))
+		fmt.Fprintf(&out, "\n%s  PR #%d\nchecks: %s\nrepository %s  branch %s  head %s\n", t.Name, t.Number, stack.Summary(t.Checks), s.Repository, t.Branch, stack.Short(t.Commit))
 		checks := append([]Check(nil), t.Checks...)
 		order := map[string]int{"failing": 0, "pending": 1, "passing": 2}
 		sort.SliceStable(checks, func(i, j int) bool { return order[checks[i].Standing] < order[checks[j].Standing] })
@@ -587,8 +385,8 @@ func title(t Target) string { return fmt.Sprintf("%s (#%d)", t.Title, t.Number) 
 func decide(s *State) {
 	var blockers []string
 	for _, t := range s.Targets {
-		if v := verdict(t.Checks); t.Number != 0 && (v == "failing" || v == "pending") {
-			blockers = append(blockers, fmt.Sprintf("%s (PR #%d): %s", t.Name, t.Number, summary(t.Checks)))
+		if v := stack.Verdict(t.Checks); t.Number != 0 && (v == "failing" || v == "pending") {
+			blockers = append(blockers, fmt.Sprintf("%s (PR #%d): %s", t.Name, t.Number, stack.Summary(t.Checks)))
 		}
 	}
 	if len(blockers) > 0 && !s.Force {
@@ -604,7 +402,7 @@ func decide(s *State) {
 		fmt.Fprintf(&out, "FAILED: stack-merge-to-master refused; nothing was merged: CI is not passing on %s%s. Fix it, or wait for it (wait-for-ci-min=<minutes>), or pass force=true to merge anyway.\n",
 			strings.Join(blockers, "; "), waited)
 		out.WriteString(detail(s))
-		answer(out.String(), true)
+		w.Answer(out.String(), true)
 		return
 	}
 	if s.DryRun {
@@ -620,7 +418,7 @@ func decide(s *State) {
 		if len(blockers) > 0 {
 			fmt.Fprintf(&out, "force=true: CI is not passing on %s.\n", strings.Join(blockers, "; "))
 		}
-		answer(out.String(), false)
+		w.Answer(out.String(), false)
 		return
 	}
 	s.K = -1
@@ -647,20 +445,20 @@ func readPR(s *State) map[string]any {
 // for a PR in a GitHub stack once the PR below merges, and does it for one
 // that is not; then starts the merge of the head it read.
 func based(s *State) {
-	rs := results(-1)
+	rs := stack.Results(-1)
 	r := rs[len(rs)-1]
 	ok(s, rs[0])
 	ok(s, r)
 	t := &s.Targets[s.K]
-	pr := obj(r["body"])
+	pr := stack.Object(r["body"])
 	if pr["merged_at"] != nil || pr["merged"] == true {
 		t.Outcome = "already merged"
 		advance(s)
 		return
 	}
-	base := str(obj(pr["base"])["ref"])
+	base := stack.String(stack.Object(pr["base"])["ref"])
 	if base == s.Trunk {
-		body := map[string]any{"sha": str(obj(pr["head"])["sha"]), "merge_action": "direct_merge",
+		body := map[string]any{"sha": stack.String(stack.Object(pr["head"])["sha"]), "merge_action": "direct_merge",
 			"merge_method": "squash", "commit_title": title(*t)}
 		if t.Body != "" {
 			body["commit_message"] = t.Body
@@ -687,19 +485,19 @@ func based(s *State) {
 
 // merging follows an asynchronous merge to its end.
 func merging(s *State) {
-	r := results(1)[0]
+	r := stack.Results(1)[0]
 	t := &s.Targets[s.K]
-	if r["ok"] != true {
+	if !stack.OK(r) {
 		t.Outcome = "NOT MERGED"
-		fail(s, why(r))
+		fail(s, stack.Why(r))
 		return
 	}
-	body := obj(r["body"])
-	details := obj(body["details"])
-	switch str(body["status"]) {
+	body := stack.Object(r["body"])
+	details := stack.Object(body["details"])
+	switch stack.String(body["status"]) {
 	case "merged":
-		t.Outcome = fmt.Sprintf("merged %s  %q", short(str(details["sha"])), title(*t))
-		if str(details["sha"]) == "" {
+		t.Outcome = fmt.Sprintf("merged %s  %q", stack.Short(stack.String(details["sha"])), title(*t))
+		if stack.String(details["sha"]) == "" {
 			t.Outcome = fmt.Sprintf("merged  %q", title(*t))
 		}
 		s.Merged++
@@ -707,7 +505,7 @@ func merging(s *State) {
 		return
 	case "failed":
 		t.Outcome = "NOT MERGED"
-		reason := str(details["message"])
+		reason := stack.String(details["message"])
 		if reason == "" {
 			reason = "no reason given"
 		}
@@ -718,7 +516,7 @@ func merging(s *State) {
 		fail(s, fmt.Sprintf("PR #%d was added to the merge queue, which merges it on its own schedule with the repository's default commit message. Run stack-merge-to-master again once it has merged, for the layers above.", t.Number))
 		return
 	}
-	uuid := str(details["uuid"])
+	uuid := stack.String(details["uuid"])
 	if uuid == "" {
 		t.Outcome = "NOT MERGED"
 		fail(s, fmt.Sprintf("GitHub accepted the merge of PR #%d but gave no id to poll; check the PR before trying again", t.Number))
@@ -758,26 +556,21 @@ func finish(s *State, problem string) {
 	case problem == "":
 		out.WriteString("Nothing to merge: every selected layer's pull request is already merged.\n")
 	}
-	answer(out.String(), problem != "")
+	w.Answer(out.String(), problem != "")
 }
 
 func main() {
-	w.Main(func() {
+	w.Tool("stack-merge-to-master refused; nothing was merged: ", func() {
+		// fail has already emitted the partial-merge receipt. Catch only its
+		// control-flow sentinel; refusals and unexpected panics belong to Tool.
 		defer func() {
-			r := recover()
-			if r == nil {
-				return
+			if r := recover(); r != nil {
+				if _, ok := r.(stopped); !ok {
+					panic(r)
+				}
 			}
-			if _, ok := r.(stopped); ok {
-				return
-			}
-			no, ok := r.(refusal)
-			if !ok {
-				panic(r)
-			}
-			answer("stack-merge-to-master refused; nothing was merged: "+no.msg+"\n", true)
 		}()
-		switch stage := arg("stage"); stage {
+		switch stage := w.Arg("stage"); stage {
 		case "":
 			start()
 		case "list":
@@ -791,7 +584,7 @@ func main() {
 		case "merging":
 			merging(load())
 		default:
-			refuse("unknown stage %q", stage)
+			w.Refuse("unknown stage %q", stage)
 		}
 	})
 }

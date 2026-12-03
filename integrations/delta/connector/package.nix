@@ -29,7 +29,7 @@ pkgs.buildGoModule {
     cp "${connectorSource}/"*.go "$out/integrations/delta/connector/"
   '';
   modRoot = "integrations/delta/connector";
-  vendorHash = "sha256-LY5Ks0+sY6OvXKKs6n+X/j/LCWZlSRPSfkyseo2JbrI=";
+  vendorHash = "sha256-b2E3iLHCe3KrPsrmtPvv6T1qj2p4HJJWpwfT2YRwSvo=";
   subPackages = [ "." ];
   env.CGO_ENABLED = 0;
   meta.mainProgram = "connector";

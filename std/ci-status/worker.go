@@ -16,63 +16,36 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"caos/stack"
 	"caos/w"
 )
 
 // How often a wait reads CI again. CI moves in minutes; each read is a run.
 const poll = 15 * time.Second
 
-type refusal struct{ msg string }
-
-func refuse(format string, a ...any) { panic(refusal{fmt.Sprintf(format, a...)}) }
-
-// arg is an optional argument, trimmed; "" when the caller left it out.
-func arg(name string) string {
-	path := "/cas/args/" + name
-	if !w.Exists(path) {
-		return ""
-	}
-	return strings.TrimSpace(w.Read(path))
-}
-
-// answer is the result under the root contract: `{stdout, failed?}`.
-func answer(text string, failed bool) {
-	const dir = "/tmp/ci-status-out"
-	w.Must(os.MkdirAll(dir, 0o755))
-	w.Must(os.WriteFile(filepath.Join(dir, "stdout"), []byte(text), 0o644))
-	if failed {
-		w.Must(os.WriteFile(filepath.Join(dir, "failed"), []byte("ci-status failed\n"), 0o644))
-	}
-	w.Put(dir, "/cas/out")
-}
-
 var (
-	layerName = regexp.MustCompile(`^[0-9]+-(.+)$`)
-	plain     = regexp.MustCompile(`^[A-Za-z0-9_./-]+$`)
-	githubURL = regexp.MustCompile(`^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(\.git)?/?$`)
+	plain = regexp.MustCompile(`^[A-Za-z0-9_./-]+$`)
 )
 
 // resolve is the repository and the reference to read: a layer's name (or its
 // name without the number) in the stack at root means that layer's branch.
 func resolve() (repository, reference string) {
-	branch := arg("branch")
+	branch := w.Arg("branch")
 	if branch == "" || !plain.MatchString(branch) || strings.Contains(branch, "..") {
-		refuse("branch must be a branch name, a layer name or a commit hash, not %q", branch)
+		w.Refuse("branch must be a branch name, a layer name or a commit hash, not %q", branch)
 	}
-	repository = arg("repository")
+	repository = w.Arg("repository")
 	reference = branch
-	const root = "/cas/args/root"
+	const root = w.Root
 	if w.Exists(root) {
 		if k := w.Caos("kind", root); k != "tree" {
-			refuse("the root is a %s: ci-status takes a stack directory, such as sources/repo", k)
+			w.Refuse("the root is a %s: ci-status takes a stack directory, such as sources/repo", k)
 		}
 		w.Get(root)
 		if repository == "" && w.Exists(root+"/00-base.source.json") {
@@ -83,30 +56,29 @@ func resolve() (repository, reference string) {
 				repository = provenance.Repository
 			}
 		}
-		for _, entry := range w.Check(os.ReadDir(root)) {
-			name := entry.Name()
-			m := layerName.FindStringSubmatch(name)
-			if m == nil || strings.HasPrefix(name, "00-") || (name != branch && m[1] != branch) {
+		for _, entry := range stack.Layout(root) {
+			name := entry.Name
+			if entry.Number == "" || entry.Number == "00" || (name != branch && entry.Branch != branch) {
 				continue
 			}
-			if w.Caos("kind", filepath.Join(root, name)) == "commit" {
-				reference = arg("branch-prefix") + m[1]
+			if w.Caos("kind", entry.Path) == "commit" {
+				reference = w.Arg("branch-prefix") + entry.Branch
 				break
 			}
 		}
 	}
 	if repository == "" {
-		refuse("no repository: pass repository, or a stack directory as root whose 00-base.source.json names one")
+		w.Refuse("no repository: pass repository, or a stack directory as root whose 00-base.source.json names one")
 	}
 	return repository, reference
 }
 
 func ownerRepo(repository string) (string, string) {
-	m := githubURL.FindStringSubmatch(repository)
+	m := stack.GitHubURL(repository)
 	if m == nil {
-		refuse("%s is not on github.com, which is where check runs are read", repository)
+		w.Refuse("%s is not on github.com, which is where check runs are read", repository)
 	}
-	return m[1], m[2]
+	return m[2], m[3]
 }
 
 // read asks GitHub, through std/github, for the reference's check runs and
@@ -115,53 +87,18 @@ func read(repository, reference string, deadline int64, n int) {
 	owner, repo := ownerRepo(repository)
 	base := fmt.Sprintf("/repos/%s/%s/commits/%s", owner, repo, reference)
 	batch := w.Check(json.Marshal([]map[string]any{
-		{"op": "api", "method": "GET", "path": base + "/check-runs?per_page=100"},
-		{"op": "api", "method": "GET", "path": base + "/status"},
+		stack.API("GET", base+"/check-runs?per_page=100", nil),
+		stack.API("GET", base+"/status", nil),
 	}))
-	id := arg("request-id")
+	id := w.Arg("request-id")
 	request := w.Caos("prepare-request", "--base:@=/cas/args/github", "--batch="+string(batch),
 		fmt.Sprintf("--request-id=%s-read-%d", id, n))
 	then := w.Caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
 		"--github:@=/cas/args/github", "--stage=check", "--request-id="+id,
 		"--repository="+repository, "--reference="+reference,
 		"--deadline="+strconv.FormatInt(deadline, 10), "--read="+strconv.Itoa(n),
-		"--wait-min="+arg("wait-min"))
+		"--wait-min="+w.Arg("wait-min"))
 	w.Caos("run-request-then", request, "--then:hash="+then)
-}
-
-type check struct{ name, state, standing, url string }
-
-func str(v any) string {
-	s, _ := v.(string)
-	return s
-}
-
-func asList(v any) []any {
-	list, _ := v.([]any)
-	return list
-}
-
-// runStanding: neutral and skipped pass, any other completed conclusion
-// fails, and a run that has not completed is pending.
-func runStanding(status, conclusion string) string {
-	if status != "completed" {
-		return "pending"
-	}
-	switch conclusion {
-	case "success", "neutral", "skipped":
-		return "passing"
-	}
-	return "failing"
-}
-
-func statusStanding(state string) string {
-	switch state {
-	case "success":
-		return "passing"
-	case "pending":
-		return "pending"
-	}
-	return "failing"
 }
 
 // checkStage reads GitHub's answer: an error, or the checks, and then either
@@ -170,46 +107,29 @@ func checkStage() {
 	var results []map[string]any
 	text := w.Read("/cas/args/result")
 	if json.Unmarshal([]byte(text), &results) != nil || len(results) != 2 {
-		refuse("GitHub's answer was not two results: %s", text)
+		w.Refuse("GitHub's answer was not two results: %s", text)
 	}
 	for _, r := range results {
-		if r["ok"] != true {
-			if message := str(r["error"]); message != "" {
-				refuse("%s", message)
+		if !stack.OK(r) {
+			if message := stack.String(r["error"]); message != "" {
+				w.Refuse("%s", message)
 			}
-			refuse("GitHub answered %v to %s: %v", r["status"], str(r["path"]), r["body"])
+			w.Refuse("GitHub answered %v to %s: %v", r["status"], stack.String(r["path"]), r["body"])
 		}
 	}
 	runs, _ := results[0]["body"].(map[string]any)
 	status, _ := results[1]["body"].(map[string]any)
-	var checks []check
-	for _, raw := range asList(runs["check_runs"]) {
-		run, _ := raw.(map[string]any)
-		conclusion := str(run["conclusion"])
-		state := conclusion
-		if state == "" {
-			state = str(run["status"])
-		}
-		url := str(run["html_url"])
-		if url == "" {
-			url = str(run["details_url"])
-		}
-		checks = append(checks, check{str(run["name"]), state, runStanding(str(run["status"]), conclusion), url})
-	}
-	for _, raw := range asList(status["statuses"]) {
-		s, _ := raw.(map[string]any)
-		checks = append(checks, check{str(s["context"]), str(s["state"]), statusStanding(str(s["state"])), str(s["target_url"])})
-	}
+	checks := stack.Checks(runs, status)
 	named := map[string][]string{}
 	for _, c := range checks {
-		named[c.standing] = append(named[c.standing], c.name)
+		named[c.Standing] = append(named[c.Standing], c.Name)
 	}
 	settled := len(named["failing"]) > 0 || len(named["pending"]) == 0
-	deadline := w.Check(strconv.ParseInt(arg("deadline"), 10, 64))
+	deadline := w.Check(strconv.ParseInt(w.Arg("deadline"), 10, 64))
 	if !settled && time.Now().Unix() < deadline {
 		time.Sleep(min(poll, time.Until(time.Unix(deadline, 0))))
-		n := w.Check(strconv.Atoi(arg("read")))
-		read(arg("repository"), arg("reference"), deadline, n+1)
+		n := w.Check(strconv.Atoi(w.Arg("read")))
+		read(w.Arg("repository"), w.Arg("reference"), deadline, n+1)
 		return
 	}
 
@@ -227,49 +147,35 @@ func checkStage() {
 	default:
 		summary = fmt.Sprintf("%d passing", len(named["passing"]))
 	}
-	head := str(status["sha"])
-	if len(head) > 12 {
-		head = head[:12]
-	}
+	head := stack.Short(stack.String(status["sha"]))
 	var out strings.Builder
-	fmt.Fprintf(&out, "checks: %s\nrepository %s  branch %s  head %s\n", summary, arg("repository"), arg("reference"), head)
+	fmt.Fprintf(&out, "checks: %s\nrepository %s  branch %s  head %s\n", summary, w.Arg("repository"), w.Arg("reference"), head)
 	order := map[string]int{"failing": 0, "pending": 1, "passing": 2}
-	sort.SliceStable(checks, func(i, j int) bool { return order[checks[i].standing] < order[checks[j].standing] })
+	sort.SliceStable(checks, func(i, j int) bool { return order[checks[i].Standing] < order[checks[j].Standing] })
 	for _, c := range checks {
-		fmt.Fprintf(&out, "%-16s %s", c.state, c.name)
-		if c.url != "" {
-			out.WriteString("  " + c.url)
+		fmt.Fprintf(&out, "%-16s %s", c.State, c.Name)
+		if c.URL != "" {
+			out.WriteString("  " + c.URL)
 		}
 		out.WriteString("\n")
 	}
 	if !settled {
-		fmt.Fprintf(&out, "still pending after waiting %s min; run ci-status again to wait longer\n", arg("wait-min"))
+		fmt.Fprintf(&out, "still pending after waiting %s min; run ci-status again to wait longer\n", w.Arg("wait-min"))
 	}
-	answer(out.String(), false)
+	w.Answer(out.String(), false)
 }
 
 func main() {
-	w.Main(func() {
-		defer func() {
-			r := recover()
-			if r == nil {
-				return
-			}
-			no, ok := r.(refusal)
-			if !ok {
-				panic(r)
-			}
-			answer("ci-status: "+no.msg+"\n", true)
-		}()
-		if arg("stage") == "check" {
+	w.Tool("ci-status: ", func() {
+		if w.Arg("stage") == "check" {
 			checkStage()
 			return
 		}
 		minutes := 0
-		if text := arg("wait-min"); text != "" {
+		if text := w.Arg("wait-min"); text != "" {
 			var err error
 			if minutes, err = strconv.Atoi(text); err != nil || minutes < 0 {
-				refuse("wait-min is a whole number of minutes, such as 20, not %q", text)
+				w.Refuse("wait-min is a whole number of minutes, such as 20, not %q", text)
 			}
 		}
 		repository, reference := resolve()

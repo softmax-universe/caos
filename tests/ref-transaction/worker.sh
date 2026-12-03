@@ -62,8 +62,8 @@ expect "$ref_b" absent
 if caos ref-set refs/keys/ref-transaction --new="$c1" --force 2>keys.err; then
   fail "a ref under refs/keys was set"
 fi
-if caos ref-get refs/keys/ref-transaction "/cas/keys" 2>/dev/null; then
-  [ "$(caos hash /cas/keys)" = "" ] && fail "refs/keys read"
+if caos ref-get refs/keys/ref-transaction /cas/keys 2>/dev/null; then
+  fail "a ref under refs/keys was read"
 fi
 
 # One ref is still the plain request.

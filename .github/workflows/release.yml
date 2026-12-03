@@ -69,6 +69,12 @@ jobs:
     runs-on: ubuntu-latest
     # A cold nix cache builds ~176 crates; warm runs take under 5 minutes.
     timeout-minutes: 60
+    env:
+      CACHE: s3://caos-nix-cache-109251245574?region=us-east-1
+      # Read by every nix command in the job, the second `nix build` included.
+      NIX_CONFIG: |
+        extra-substituters = s3://caos-nix-cache-109251245574?region=us-east-1
+        extra-trusted-public-keys = caos-cache-1:3BSj35RzBLAtUyTlJlLO3xa9b7uYFtIJIx17Jri8lPs=
     outputs:
       tag: ${{ steps.stage.outputs.tag }}
     steps:

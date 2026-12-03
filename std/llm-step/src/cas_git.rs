@@ -11,7 +11,7 @@ use std::cell::{RefCell, RefMut};
 use session_protocol::v3::reconcile::MergeOutcome;
 use session_protocol::v3::tree::{CommitInfo, TreeEntry};
 use session_protocol::v3::{
-    CasStore, CodeOps, GitStore, Mode, ObjectStore, Oid, RefUpdate, Signature,
+    CasStore, CodeOps, GitStore, Mode, ObjectStore, Oid, RefUpdate, Signature, StoreError,
 };
 
 use crate::progress::{scratch_git_store, RefStore};

@@ -11,6 +11,7 @@
 //! the session.
 
 mod async_work;
+mod cas_git;
 mod githist;
 mod progress;
 mod record;

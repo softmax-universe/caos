@@ -281,19 +281,6 @@ fn server_url() -> Result<String, String> {
     Ok(base.trim_end_matches('/').to_string())
 }
 
-fn server_has_object(object: &Oid) -> Result<bool, String> {
-    let url = format!("{}/object/{object}", server_url()?);
-    let response = minreq::head(&url)
-        .with_timeout(30)
-        .send()
-        .map_err(|error| format!("HEAD {url}: {error}"))?;
-    match response.status_code {
-        200..=299 => Ok(true),
-        404 => Ok(false),
-        status => Err(format!("HEAD {url}: {status} {}", response.reason_phrase)),
-    }
-}
-
 /// One object from the server's object API: what the store reads a missing
 /// object with, in place of a git fetch of that object's whole closure.
 fn fetch_single_object(oid: &Oid) -> Result<(String, Vec<u8>), String> {

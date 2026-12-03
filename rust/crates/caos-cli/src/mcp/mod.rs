@@ -785,6 +785,19 @@ fn on_stop(config: &Config, payload: &Value) -> Result<(), String> {
     announce(&format!("caos head {}", recorded.head))
 }
 
+/// Record how long the turn's calls took ([`timings`]): one system entry, if
+/// any call noted a timing. Best effort: a turn is not lost for want of its
+/// timings, so a failure is reported and the lines are kept for the next `Stop`.
+fn record_timings(config: &Config, id: &str, claude_session: &str) {
+    let Some(text) = timings::take(claude_session) else {
+        return;
+    };
+    if let Err(error) = record_event(config, id, "timing", &[("text", &text)]) {
+        eprintln!("caos mcp hook: this turn's call timings were not recorded: {error}");
+        timings::give_back(claude_session, &text);
+    }
+}
+
 /// Show the person running the session where it is recorded: the session's
 /// ref once, when the first prompt creates it, and its head after every turn.
 ///

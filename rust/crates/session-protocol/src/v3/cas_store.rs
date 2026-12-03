@@ -20,7 +20,11 @@ use super::tree::{
 
 static SCRATCH_FILES: AtomicU64 = AtomicU64::new(0);
 
+/// Runs `caos` with these arguments. The store's only contact with the outside.
+type Runner = Box<dyn Fn(&[String]) -> std::io::Result<Output>>;
+
 pub struct CasStore {
+    run: Runner,
     program: String,
     /// Objects already read or written through this store: kind and content.
     cache: RefCell<HashMap<Oid, (ObjectKind, Vec<u8>)>>,

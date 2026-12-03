@@ -104,15 +104,19 @@ pub(crate) enum Expected {
     Is(Value),
 }
 
-/// Refuse a name outside [`REF_PREFIX`], or one git would not accept.
+/// Refuse the secret store, a name outside `refs/`, or one git would not
+/// accept.
 pub(crate) fn validate_name(name: &str) -> Result<(), HttpError> {
-    if !name.starts_with(REF_PREFIX) || name.len() == REF_PREFIX.len() {
+    if name == PROTECTED || name.starts_with(&format!("{PROTECTED}/")) {
         return Err(HttpError::new(
             400,
-            format!(
-                "ref {name:?} must be under {REF_PREFIX}: the rest of the namespace is the \
-                 server's own (refs/keys holds the secret store)"
-            ),
+            format!("ref {name:?} is the secret store, which refs do not reach"),
+        ));
+    }
+    if !name.starts_with("refs/") {
+        return Err(HttpError::new(
+            400,
+            format!("ref {name:?} must be under refs/"),
         ));
     }
     let ok = Command::new("git")

@@ -8,12 +8,16 @@
 //! server's repository, so `git ls-remote` and a receive-pack push see the
 //! same values.
 //!
-//! ONLY `refs/heads/` IS OFFERED. The rest of the namespace is the server's:
-//! `refs/keys/` is the secret store, `refs/caos/res/` pins results and
-//! `refs/caos/seed` once named the seed tree. A worker moving one of those
-//! would be corrupting the server, not using a feature, so the endpoints
-//! refuse them by name. Git requires a ref under `refs/heads/` to name a
-//! commit, so the values are commits (`caos put-commit` mints one).
+//! ANY REF IS OFFERED EXCEPT THE SECRET STORE. There is no per-namespace
+//! policy: a session's head, a code commit pinned for a request and a worker's
+//! own ref are all moved the same way. `refs/keys` is the one refusal, by name,
+//! because a worker able to read or rewrite it would hold every credential.
+//! Values are commits (`caos put-commit` mints one).
+//!
+//! SEVERAL REFS MOVE AS ONE TRANSACTION. A request may name any number of refs,
+//! each with its own expectation: all of them hold and all of them move, or
+//! none does. A session that forks, or spawns a subagent, moves two refs this
+//! way. The one-ref request is the same thing with one entry.
 //!
 //! A WRITE IS A COMPARE-AND-SWAP unless the caller says otherwise: it names
 //! the value it expects to replace (`absent` for create-only), and git checks

@@ -553,6 +553,7 @@ func sync(s *State) {
 		below = s.TrunkHead
 	}
 	stopped := ""
+	var kept []string // merged layers that hold changes the trunk lacks
 	for _, l := range s.Layers {
 		tip := l.Commit
 		var notes []string

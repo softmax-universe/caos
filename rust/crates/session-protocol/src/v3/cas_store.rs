@@ -232,8 +232,7 @@ impl CasStore {
             };
             args.push(format!("--expected={expected}"));
         }
-        let output =
-            (self.run)(&args).map_err(|e| format!("running {}: {e}", self.program))?;
+        let output = (self.run)(&args).map_err(|e| format!("running {}: {e}", self.program))?;
         if !output.status.success() {
             return Err(format!(
                 "caos ref-set: {}",

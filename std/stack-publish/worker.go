@@ -13,7 +13,8 @@
 // stage of this worker, which carries what it has learnt as `state`:
 //
 //	start  check the stack and plan every layer; read the repository's
-//	       current name and every branch's head
+//	       current name, every branch's head and its pull requests, and
+//	       refuse a layer whose PR has merged with none open
 //	push   push every layer, bottom to top, leased on the head just read (or,
 //	       with force, on the caller's `expected`); the batch stops at the
 //	       first push that does not land

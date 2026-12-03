@@ -446,6 +446,14 @@ func heads(s *State) []map[string]any {
 	for _, l := range s.Layers {
 		ops = append(ops, map[string]any{"op": "head", "repository": s.Repository, "branch": l.Branch})
 	}
+	if s.Owner != "" {
+		// Each branch's pull requests, open and closed: a layer whose PR has
+		// merged and none is open is refused before anything is pushed.
+		for _, l := range s.Layers {
+			ops = append(ops, map[string]any{"op": "api", "method": "GET",
+				"path": fmt.Sprintf("/repos/%s/%s/pulls?head=%s:%s&state=all&per_page=30", s.Owner, s.Repo, s.Owner, l.Branch)})
+		}
+	}
 	return ops
 }
 

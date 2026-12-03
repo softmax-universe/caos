@@ -69,11 +69,12 @@ var (
 // Layer is one gitlink of the stack. Branch is "" for an undescribed layer,
 // which is never published and so has no remote to sync with.
 type Layer struct {
-	Name   string `json:"name"`
-	Branch string `json:"branch"`
-	Commit string `json:"commit"`
-	Remote string `json:"remote"` // the branch's head, "" when it does not exist
-	Merged int64  `json:"merged"` // the number of its merged PR, 0 for none
+	Name        string `json:"name"`
+	Branch      string `json:"branch"`
+	Commit      string `json:"commit"`
+	Remote      string `json:"remote"`       // the branch's head, "" when it does not exist
+	Merged      int64  `json:"merged"`       // the number of its merged PR, 0 for none
+	MergeCommit string `json:"merge_commit"` // the trunk commit that PR made, "" for none
 }
 
 // State is what one stage hands the next.

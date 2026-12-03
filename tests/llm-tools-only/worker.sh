@@ -101,8 +101,10 @@ done
 found=0
 seen=""
 for oid in $out_traces; do
+  # `get-hash` fetches by oid to a CAS path; a plain `get` takes only a path.
   rm -f /tmp/step-timing.txt
-  if ! caos get "$oid" /tmp/step-timing.txt 2>/tmp/step-timing.err; then
+  if ! caos get-hash "$oid" "/cas/timing-$oid" 2>/tmp/step-timing.err \
+    || ! cp "/cas/timing-$oid" /tmp/step-timing.txt 2>>/tmp/step-timing.err; then
     seen="$seen [$oid: get failed: $(cat /tmp/step-timing.err)]"
     continue
   fi

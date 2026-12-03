@@ -402,7 +402,7 @@ run_tool(path="caos-std/stack-sync", arguments={"root": "sources/<repo>"})
 run_tool(path="caos-std/stack-publish", arguments={"root": "sources/<repo>"})
 run_tool(path="caos-std/stack-merge-to-master", arguments={"root": "sources/<repo>", "dry-run": "true"})
 run_tool(path="caos-std/stack-merge-to-master", arguments={"root": "sources/<repo>"})
-run_tool(path="caos-std/stack-sync", arguments={"root": "sources/<repo>", "remove-merged": "true"})
+run_tool(path="caos-std/stack-sync", arguments={"root": "sources/<repo>"})
 ```
 
 - It merges the described layers' PRs into the trunk (the branch `00-base`

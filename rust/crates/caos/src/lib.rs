@@ -3987,7 +3987,9 @@ const REF_PROTECTED: &str = "refs/keys";
 
 fn check_ref_name(verb: &str, name: &str) -> Result<(), String> {
     if name == REF_PROTECTED || name.starts_with("refs/keys/") {
-        return Err(format!("`{verb}` does not reach the secret store, got {name:?}"));
+        return Err(format!(
+            "`{verb}` does not reach the secret store, got {name:?}"
+        ));
     }
     if name.starts_with(REF_PREFIX) && name.len() > REF_PREFIX.len() {
         Ok(())

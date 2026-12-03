@@ -142,6 +142,22 @@ record failure "$(new_id)" "overloaded_error: try later"
 [ "$(newest_text)" = "overloaded_error: try later" ] \
   || fail "the failure message is '$(newest_text)'"
 
+stage "a turn's call timings are one system entry, written once"
+timings=$'caos-timings v1\ntoolu_one\trun caos-std/read\t2026-12-03T01:30:44Z\t32.2s\tserver 32.2s (step 32.2s, decode 0.0s); step trace: 0000'
+t1=$(new_id)
+record timing "$t1" "$timings"
+[ "$status" = recorded ] || fail "the timings were '$status'"
+[ "$(roles)" = user,assistant,assistant,user,system,system ] \
+  || fail "the timings recorded $(roles)"
+[ "$(newest_text)" = "$timings" ] || fail "the timings entry is '$(newest_text)'"
+before=$recorded_head
+record timing "$t1" "$timings"
+[ "$status" = recorded ] || fail "repeated timings were '$status'"
+[ "$recorded_head" = "$before" ] || fail "repeated timings moved the head"
+record timing "$(new_id)" ""
+[ "$status" = nothing ] || fail "empty timings were '$status'"
+[ "$recorded_head" = "$before" ] || fail "empty timings moved the head"
+
 stage "a stop for a session nobody created is refused"
 code=$(curl -sS -X POST -o /tmp/none.body -w '%{http_code}' \
   --data-urlencode "base:hash=$LLM_TEST_LLM_STEP" --data-urlencode "session=no-such-$conv" \

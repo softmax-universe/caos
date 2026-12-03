@@ -4127,7 +4127,9 @@ pub fn caos_ref_set(t: &dyn Transport, args: &[String]) -> Result<(), String> {
             continue;
         }
         let Some(group) = groups.last_mut() else {
-            return Err(format!("`ref-set` wants a ref first, got {arg:?}\n{REF_SET_USAGE}"));
+            return Err(format!(
+                "`ref-set` wants a ref first, got {arg:?}\n{REF_SET_USAGE}"
+            ));
         };
         let value = if arg == "--delete" {
             Some(REF_ABSENT.to_string())

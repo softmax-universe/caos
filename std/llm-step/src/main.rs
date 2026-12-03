@@ -1204,8 +1204,10 @@ fn drive_call(
             Target::SourceTree { name, commit } => (Some(name), commit),
             Target::Files => (None, state.head().clone()),
         };
+        // Git answers these, so a repository is made for them.
+        let git = progress::State::scratch_store()?;
         let block = githist::execute(
-            state.store(),
+            &git,
             cfg.merge_refs.as_deref(),
             &head,
             &call_without_source_tree(call),

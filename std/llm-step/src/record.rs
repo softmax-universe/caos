@@ -1,10 +1,11 @@
-//! `--record=<prompt|stop|failure|timing>`: write a harness's events on a session.
+//! `--record=<prompt|stop|failure>`: write a harness's events on a session.
 //!
-//! A harness that drives the model itself (Claude Code, Hermes) reports these
+//! A harness that drives the model itself (Claude Code, Hermes) reports three
 //! things to a session: the prompt a person typed, the message that ended
-//! a turn, a turn that ended badly, and how long the turn's calls took (a
-//! system entry, so a call's own record stays byte for byte what the tool
-//! said). Each is one fact appended to the
+//! a turn, and a turn that ended badly. A stop can also carry how long the
+//! turn's calls took (`--timings`), which is written as a system entry of its
+//! own, so a call's record stays byte for byte what the tool said. Each is one
+//! fact appended to the
 //! transcript, and nothing else: the session keeps no turn, round or
 //! request state, so there is nothing to open, hold or close. A harness that
 //! backgrounds a slow call and carries on is recorded the same way as one that

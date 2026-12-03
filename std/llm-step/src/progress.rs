@@ -159,10 +159,10 @@ impl State<CasGit> {
         self.publish_code(commit)
     }
 
-    /// Objects are read from the server when they are wanted: this only
-    /// checks that `oid` is there.
-    pub fn fetch_object(&mut self, oid: &Oid) -> Result<(), String> {
-        self.store.has_object(oid)
+    /// Objects are read from the server when they are wanted, and one it
+    /// lacks fails that read, so there is nothing to fetch ahead of it.
+    pub fn fetch_object(&mut self, _oid: &Oid) -> Result<(), String> {
+        Ok(())
     }
 
     /// Atomically close a spawn call and create its child ref. A failed push

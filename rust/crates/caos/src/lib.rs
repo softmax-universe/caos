@@ -4145,7 +4145,10 @@ pub fn caos_ref_set(t: &dyn Transport, args: &[String]) -> Result<(), String> {
             }
         } else if let Some(value) = ref_flag("ref-set", "expected", true, arg) {
             if group.expected.replace(value?).is_some() {
-                return Err(format!("`ref-set` --expected given twice for {}", group.name));
+                return Err(format!(
+                    "`ref-set` --expected given twice for {}",
+                    group.name
+                ));
             }
         } else if arg == "--force" {
             group.force = true;

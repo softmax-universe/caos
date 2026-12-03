@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::oid::{object_id, ObjectKind, Oid};
@@ -20,7 +20,11 @@ use super::tree::{
 
 static SCRATCH_FILES: AtomicU64 = AtomicU64::new(0);
 
+/// Runs `caos` with these arguments. The store's only contact with the outside.
+type Runner = Box<dyn Fn(&[String]) -> std::io::Result<Output>>;
+
 pub struct CasStore {
+    run: Runner,
     program: String,
     /// Objects already read or written through this store: kind and content.
     cache: RefCell<HashMap<Oid, (ObjectKind, Vec<u8>)>>,
@@ -39,7 +43,16 @@ impl CasStore {
 
     /// A store that runs `program` instead of `caos` from the PATH.
     pub fn with_program(program: &str) -> CasStore {
+        let command = program.to_string();
+        CasStore::with_runner(
+            program,
+            Box::new(move |args| Command::new(&command).args(args).output()),
+        )
+    }
+
+    fn with_runner(program: &str, run: Runner) -> CasStore {
         CasStore {
+            run,
             program: program.to_string(),
             cache: RefCell::new(HashMap::new()),
         }
@@ -49,9 +62,7 @@ impl CasStore {
         if let Some((kind, bytes)) = self.cache.borrow().get(oid) {
             return Ok((*kind, bytes.clone()));
         }
-        let output = Command::new(&self.program)
-            .args(["cat-object", oid.as_str()])
-            .output()
+        let output = (self.run)(&["cat-object".to_string(), oid.to_string()])
             .map_err(|e| StoreError::Other(format!("running {}: {e}", self.program)))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -91,10 +102,11 @@ impl CasStore {
         ));
         std::fs::write(&file, bytes)
             .map_err(|e| StoreError::Other(format!("writing {}: {e}", file.display())))?;
-        let output = Command::new(&self.program)
-            .args(["put-object", kind.as_str()])
-            .arg(&file)
-            .output();
+        let output = (self.run)(&[
+            "put-object".to_string(),
+            kind.as_str().to_string(),
+            file.display().to_string(),
+        ]);
         let _ = std::fs::remove_file(&file);
         let output =
             output.map_err(|e| StoreError::Other(format!("running {}: {e}", self.program)))?;
@@ -224,6 +236,7 @@ impl ObjectStore for CasStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::rc::Rc;
 
     fn blob_output(content: &[u8]) -> (Oid, Vec<u8>) {
         let mut out = format!("blob {}\n", content.len()).into_bytes();
@@ -266,5 +279,87 @@ mod tests {
         let store = CasStore::with_program("/nonexistent/caos");
         let (oid, _) = blob_output(b"x");
         assert!(matches!(store.read_blob(&oid), Err(StoreError::Other(_))));
+    }
+
+    type Objects = Rc<RefCell<HashMap<String, Vec<u8>>>>;
+
+    /// A stand-in for `caos` that keeps what `put-object` is given and prints
+    /// what `cat-object` is asked for, in the real command's output format, so
+    /// the real `CasStore` -- parsing, hash check, cache -- runs without a server.
+    fn fake_caos(objects: &Objects) -> Runner {
+        use std::os::unix::process::ExitStatusExt;
+        let objects = Rc::clone(objects);
+        Box::new(move |args| {
+            let (code, stdout, stderr) = match args[0].as_str() {
+                "put-object" => {
+                    let bytes = std::fs::read(&args[2])?;
+                    let kind = match args[1].as_str() {
+                        "blob" => ObjectKind::Blob,
+                        "tree" => ObjectKind::Tree,
+                        _ => ObjectKind::Commit,
+                    };
+                    let oid = object_id(kind, &bytes);
+                    let mut stored = format!("{} {}\n", args[1], bytes.len()).into_bytes();
+                    stored.extend_from_slice(&bytes);
+                    objects.borrow_mut().insert(oid.to_string(), stored);
+                    (0, format!("{oid}\n").into_bytes(), Vec::new())
+                }
+                "cat-object" => match objects.borrow().get(&args[1]) {
+                    Some(stored) => (0, stored.clone(), Vec::new()),
+                    None => (1, Vec::new(), b"404 not found".to_vec()),
+                },
+                other => panic!("unexpected caos subcommand {other}"),
+            };
+            Ok(Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout,
+                stderr,
+            })
+        })
+    }
+
+    #[test]
+    fn a_session_written_through_the_store_opens_through_another() {
+        use super::super::fixtures::golden;
+        use super::super::tree::MemoryStore;
+        use super::super::view::Session;
+
+        let objects: Objects = Rc::default();
+        let mut writer = CasStore::with_runner("caos", fake_caos(&objects));
+        let head = golden(&mut writer);
+        // The same session built in memory has the same head: the store wrote
+        // exactly the objects git would have.
+        let mut memory = MemoryStore::new();
+        let expected = golden(&mut memory);
+        assert_eq!(head, expected);
+        assert!(objects.borrow().len() > 1);
+
+        // A store with an empty cache reads it all back through `cat-object`.
+        let reader = CasStore::with_runner("caos", fake_caos(&objects));
+        let session = Session::open(&reader, &head).unwrap();
+        let reference = Session::open(&memory, &expected).unwrap();
+        assert_eq!(session.tree(), reference.tree());
+        assert_eq!(session.kind(), reference.kind());
+        assert_eq!(session.parent(), reference.parent());
+
+        // The parent walk needs no git: the parent is an ancestor, the head is
+        // not an ancestor of its parent.
+        let parent = session.parent().unwrap().clone();
+        assert_eq!(
+            reader.is_ancestor_within(&parent, &head, 100),
+            Ok(Some(true))
+        );
+        assert_eq!(
+            reader.is_ancestor_within(&head, &parent, 100),
+            Ok(Some(false))
+        );
+        assert_eq!(reader.is_ancestor_within(&parent, &head, 0), Ok(None));
+
+        // An object nobody stored is Missing, not an error of the program.
+        let nothing = Oid::parse(&"0".repeat(40), "oid").unwrap();
+        assert_eq!(
+            reader.read_blob(&nothing),
+            Err(StoreError::Missing(nothing))
+        );
     }
 }

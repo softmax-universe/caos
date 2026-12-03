@@ -501,7 +501,7 @@ mod tests {
             Ok(Some(true))
         );
         assert_eq!(
-            reader.is_ancestor_within(&head, &parent, 100),
+            reader.on_spine_within(&head, &parent, 100),
             Ok(Some(false))
         );
         assert_eq!(reader.is_ancestor_within(&parent, &head, 0), Ok(None));

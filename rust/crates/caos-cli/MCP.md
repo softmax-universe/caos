@@ -227,7 +227,7 @@ nowhere else.
 ## What gets recorded
 
 **The step writes all of it.** A hook sends one request to the server --
-`llm-step --record=prompt|stop|failure`, with the event's text, an actor and a
+`llm-step --record=prompt|stop|failure|timing`, with the event's text, an actor and a
 message id the hook mints -- and the step makes these transitions on the
 session. This process writes no part of a session, for a hook or a
 tool call. A repeated event names the message id it already recorded and writes

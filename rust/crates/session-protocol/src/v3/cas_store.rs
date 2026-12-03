@@ -331,10 +331,10 @@ mod tests {
         let mut memory = MemoryStore::new();
         let expected = golden(&mut memory);
         assert_eq!(head, expected);
-        assert!(std::fs::read_dir(&objects).unwrap().count() > 1);
+        assert!(objects.borrow().len() > 1);
 
         // A store with an empty cache reads it all back through `cat-object`.
-        let reader = CasStore::with_program(&program);
+        let reader = CasStore::with_runner("caos", fake_caos(&objects));
         let session = Session::open(&reader, &head).unwrap();
         let reference = Session::open(&memory, &expected).unwrap();
         assert_eq!(session.tree(), reference.tree());

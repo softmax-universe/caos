@@ -111,22 +111,80 @@ relay=$(caos prepare-request --base:@=/cas/args/base \
   --worker1:@=/cas/args/relay --call="$call") || fail "forming the relay request"
 caos sub-run "$relay" >/dev/null || fail "dispatching the relay"
 
+# `GET <path>` on the server, body only. The worker image has no curl, so this is
+# bash's /dev/tcp; HTTP/1.0 so the reply is neither chunked nor kept alive.
+# CAOS_SERVER_URL is plain `http://host[:port]` (what `caos` itself dials).
+server_get() {
+  local hostport="${CAOS_SERVER_URL#http://}"
+  hostport="${hostport%%/*}"
+  local host="${hostport%%:*}" port=80
+  if [ "$hostport" != "$host" ]; then port="${hostport##*:}"; fi
+  exec 4<>"/dev/tcp/$host/$port" || return 1
+  printf 'GET %s HTTP/1.0\r\nHost: %s\r\n\r\n' "$1" "$hostport" >&4
+  local line
+  while IFS= read -r line <&4; do
+    if [ "$line" = $'\r' ] || [ -z "$line" ]; then break; fi
+  done
+  cat <&4
+  exec 4<&-
+}
+
+# One line per node of the relay's trace, with `-` for what has not happened.
+# This tells a job that never got a runner (no `started`) from one that ran and
+# ended without producing the reply (`ended` set, blob absent), which the bare
+# timeout could not.
+trace_summary() {
+  local json
+  json=$(server_get "/status/$relay?all=1") || { echo "(status unreachable)"; return 0; }
+  printf '%s' "$json" | jq -r '
+    if . == null then "(the server has no trace for the relay)" else
+      [.. | objects | select(has("arg_tree"))]
+      | .[] | "\(.arg_tree) requested=\(.requested // "-") started=\(.started // "-") ended=\(.ended // "-")"
+    end' 2>&1 || echo "(unparseable status: $json)"
+}
+
+# True once EVERY node of the relay's trace (the relay and the llm-call job it
+# tail-called) has ended. A root's `ended` covers continuation resolution, so
+# that is the whole dispatch being over; if the reply blob is still absent then,
+# nothing more is coming and waiting out the clock only hides the failure.
+dispatch_finished() {
+  local json
+  json=$(server_get "/status/$relay?all=1") || return 1
+  printf '%s' "$json" | jq -e '
+    [.. | objects | select(has("arg_tree"))] as $n
+    | ($n | length) >= 2 and ($n | all(has("ended")))' >/dev/null 2>&1
+}
+
 echo "== the call returns the reply's text blocks as a plain blob ==" >&2
 found=0
+finished=0
 # A queue, not a latency (AGENTS.md, "A salted suite queues"): the relay is a
-# sub-run that waits for a runner slot on a busy host.
-for _ in $(seq 1 1200); do
+# sub-run that waits for a runner slot on a busy host. The bound stays generous,
+# but a dispatch that has FINISHED without the reply ends the wait at once.
+for i in $(seq 1 1200); do
   if caos get-hash "$oid" /cas/response 2>/dev/null; then found=1; break; fi
+  if [ $((i % 20)) -eq 0 ] && dispatch_finished; then
+    # The reply is stored before `ended` is recorded; look once more so a
+    # success that raced the check is not reported as a failure.
+    if caos get-hash "$oid" /cas/response 2>/dev/null; then found=1; fi
+    finished=1
+    break
+  fi
   sleep 0.25
 done
 if [ "$found" -ne 1 ]; then
-  echo "--- stub log"; cat /tmp/stub.log >&2 || true
+  echo "--- stub log" >&2; cat /tmp/stub.log >&2 || true
   if [ -f /tmp/stub/request-1.json ]; then
     echo "--- the stub DID receive a request:" >&2; cat /tmp/stub/request-1.json >&2
   else
     echo "--- the stub received no request at all" >&2
   fi
-  fail "llm-call (via relay $relay) never returned the expected text ($oid)"
+  echo "--- relay trace (a node with no started= never got a runner):" >&2
+  trace_summary >&2
+  if [ "$finished" -eq 1 ]; then
+    fail "llm-call (via relay $relay) FINISHED without producing the expected text ($oid): the job ran and failed (a missing secret grant fails here, before any request)"
+  fi
+  fail "llm-call (via relay $relay) never returned the expected text ($oid) within the queue bound"
 fi
 echo "  ok: thinking block dropped, text block returned verbatim" >&2
 

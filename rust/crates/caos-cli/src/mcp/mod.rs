@@ -770,6 +770,8 @@ fn string_field<'a>(payload: &'a Value, key: &str) -> Result<&'a str, String> {
 /// unaffected: its result is recorded whenever it arrives.
 fn on_stop(config: &Config, payload: &Value) -> Result<(), String> {
     let id = recorded_session(payload)?;
+    // Before the closing message, so that stays the last entry of the turn.
+    record_timings(config, &id, string_field(payload, "session_id")?);
     let message = payload
         .get("last_assistant_message")
         .and_then(Value::as_str)

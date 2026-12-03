@@ -229,7 +229,10 @@ Bottom to top:
      conflict stops the sync here (below).
    - A layer whose PR is merged is removed with its `.pr.md` once everything
      it holds is on the trunk: merging it into the trunk's head changes
-     nothing, or it has no commit of its own beyond what it published. Left in
+     nothing, it has no commit of its own beyond what it published, or what
+     it changes over the layer below is what its PR's merge commit changed
+     (compared by patch id, which sees through a squash merge whose lines the
+     trunk has since changed again). Left in
      place it is not harmless: `stack-publish` finds no open PR on its branch
      and would open a new one for work that already merged. A merged layer
      that still holds changes the trunk lacks is kept and flagged, and

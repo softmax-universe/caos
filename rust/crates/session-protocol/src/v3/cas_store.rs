@@ -344,7 +344,10 @@ mod tests {
         // The parent walk needs no git: the parent is an ancestor, the head is
         // not an ancestor of its parent.
         let parent = session.parent().unwrap().clone();
-        assert_eq!(reader.is_ancestor_within(&parent, &head, 100), Ok(Some(true)));
+        assert_eq!(
+            reader.is_ancestor_within(&parent, &head, 100),
+            Ok(Some(true))
+        );
         assert_eq!(
             reader.is_ancestor_within(&head, &parent, 100),
             Ok(Some(false))

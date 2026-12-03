@@ -111,12 +111,22 @@ trap diagnose_failure EXIT
 start_turn
 wait_turn || fail "the parent turn never reached a terminal event"
 
-stage "each scripted reply was used exactly once"
+head1=$head
+
+# A rule may answer MORE than one request, because a model reply that loses the race to
+# append is thrown away by design (llm_round appends with try_append_at against the head the
+# model was shown). When the independent task's completion note lands while the parent's model
+# call is in flight, the parent asks the stub twice for the same step and only one reply is
+# recorded. Under load that is common, so counting stub answers (it asserted exactly one per
+# rule) made this test flaky. What must hold is that every scripted reply was used, and that
+# the parent RECORDED exactly one reply per step: the first batch, wait, harvest, the answer.
+stage "each scripted reply was used, and each step was recorded once"
 for name in 01-child-reports 02-child-writes 03-parent-reports 04-parent-harvests 05-parent-waits; do
   used=$(grep -cF "rule $name" /tmp/stub/log || true)
-  [ "$used" = 1 ] || fail "rule $name answered $used requests, not 1"
+  [ "$used" -ge 1 ] || fail "rule $name answered no request"
 done
-head1=$head
+recorded=$($TOOL transcript --repo /tmp/repo --head "$head1" | awk '$2 == "assistant"' | wc -l)
+[ "$recorded" -eq 4 ] || fail "the parent recorded $recorded assistant messages, not 4 (batch, wait, harvest, answer)"
 $TOOL tools --repo /tmp/repo --head "$head1" > /tmp/parent-tools.jsonl
 
 stage "each operation is recorded as the run_tool call the model made, and completed"

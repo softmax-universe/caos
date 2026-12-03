@@ -246,7 +246,7 @@ fn admit(state: &mut progress::State, head: &Oid) -> Result<u64, String> {
             identity.id
         ));
     }
-    if !state.store().is_ancestor(head, state.head())? {
+    if !state.on_spine(head)? {
         return Err(format!("request head {head} is not on the session spine"));
     }
     state

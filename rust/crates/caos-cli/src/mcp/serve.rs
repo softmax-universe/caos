@@ -189,6 +189,19 @@ fn with_client_timing(
         "mcp-call",
         &format!("{} in {round_trip:.1}s", what.trim_end()),
     );
+    // The server's line, for the record (`timings`): it says how much of the
+    // time was the step, and names the step's trace.
+    let server = message
+        .pointer("/result/content")
+        .and_then(Value::as_array)
+        .and_then(|content| {
+            content
+                .iter()
+                .rev()
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .find_map(|text| text.strip_prefix("timing: server "))
+        })
+        .map(|rest| format!("server {rest}"));
     if let Some(content) = message
         .pointer_mut("/result/content")
         .and_then(Value::as_array_mut)
@@ -197,6 +210,25 @@ fn with_client_timing(
             "type": "text",
             "text": format!("timing: received {}; round trip {round_trip:.1}s", utc(received)),
         }));
+    }
+    // Both ids are the ones the PreToolUse hook injected; a call without them
+    // (a harness with no hooks) cannot be attributed, so it is not noted.
+    let argument = |name: &str| {
+        params
+            .pointer(&format!("/arguments/{name}"))
+            .and_then(Value::as_str)
+    };
+    if let (Some(session), Some(id)) = (argument("caos_session"), argument("caos_tool_use_id")) {
+        super::timings::note(
+            session,
+            &super::timings::Call {
+                id,
+                tool: what.trim_end(),
+                received: &utc(received),
+                round_trip,
+                server: server.as_deref(),
+            },
+        );
     }
     message
 }

@@ -200,7 +200,6 @@ the stack's gitlinks in one append. It pushes nothing.
 run_tool(path="caos-std/stack-sync", arguments={
   "stack": "sources/repo",
   "branch-prefix": "malcolm/",       # the same value stack-publish is given
-  "remove-merged": "true",          # optional: drop layers whose PR merged
   "dry-run": "true"})               # optional: report, change nothing
 ```
 

@@ -18,6 +18,16 @@ then the response body, cut if long. A response of any status is a result; the
 run fails only when none came back, and then a write may still have arrived:
 read the affected state with a GET before sending it again.
 
+Redirects are not followed, so the token never leaves api.github.com. Some
+endpoints answer with one on purpose: a job's log, GET
+/repos/o/r/actions/jobs/<id>/logs, is `302 Found` and its `location:` header is
+a signed URL that expires in about ten minutes and needs no token. Fetch that
+URL with a web fetch tool (not this one), at once, and ask for the failing
+lines; request a new one if it has expired. A run's logs, .../actions/runs/<id>/logs,
+do the same with a zip. A check run's annotations (GET
+/repos/o/r/check-runs/<id>/annotations) need no redirect but usually say only
+"Process completed with exit code 1".
+
 A batch instead: batch is a JSON array of operations, run in order, stopping at
 the first that is not ok. Each is one of:
   {"op":"api","method":"GET","path":"/repos/o/r/pulls","body":{},"ok_status":[404]}

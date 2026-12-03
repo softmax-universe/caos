@@ -1,7 +1,7 @@
 pub mod apply;
+pub mod canonical;
 #[cfg(feature = "cas")]
 pub mod cas_store;
-pub mod canonical;
 pub mod events;
 #[cfg(any(test, feature = "memory-store"))]
 pub mod fixtures;

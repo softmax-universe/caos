@@ -80,7 +80,10 @@ impl State<GitStore> {
     pub fn open_if_present(session: &str) -> Result<Option<Self>, String> {
         let refname = session_protocol::v3::refs::head_ref(session)?;
         let store = Self::scratch_store()?;
-        match store.fetch_ref(&refname)? {
+        crate::timing::phase("scratch store");
+        let fetched = store.fetch_ref(&refname)?;
+        crate::timing::phase("fetch session ref");
+        match fetched {
             Some(head) => Self::from_store(store, refname, head).map(Some),
             None => Ok(None),
         }

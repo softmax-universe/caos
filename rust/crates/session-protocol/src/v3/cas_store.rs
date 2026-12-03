@@ -280,39 +280,41 @@ mod tests {
         assert!(matches!(store.read_blob(&oid), Err(StoreError::Other(_))));
     }
 
-    /// A stand-in for `caos` that keeps objects as files in `dir`, so the real
-    /// `CasStore` -- process, parsing, hash check -- runs without a server.
-    fn fake_caos(name: &str) -> (String, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!(
-            "cas-store-test-{}-{name}",
-            std::process::id()
-        ));
-        let objects = root.join("objects");
-        std::fs::create_dir_all(&objects).unwrap();
-        let program = root.join("caos");
-        let script = format!(
-            r#"#!/bin/bash
-set -e
-dir='{}'
-case "$1" in
-put-object)
-  kind=$2 file=$3
-  len=$(wc -c <"$file")
-  oid=$({{ printf '%s %s\0' "$kind" "$len"; cat "$file"; }} | sha1sum | cut -d' ' -f1)
-  {{ printf '%s %s\n' "$kind" "$len"; cat "$file"; }} >"$dir/$oid"
-  echo "$oid" ;;
-cat-object)
-  [ -f "$dir/$2" ] || {{ echo '404 not found' >&2; exit 1; }}
-  cat "$dir/$2" ;;
-*) exit 2 ;;
-esac
-"#,
-            objects.display()
-        );
-        std::fs::write(&program, script).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        (program.display().to_string(), objects)
+    type Objects = Rc<RefCell<HashMap<String, Vec<u8>>>>;
+
+    /// A stand-in for `caos` that keeps what `put-object` is given and prints
+    /// what `cat-object` is asked for, in the real command's output format, so
+    /// the real `CasStore` -- parsing, hash check, cache -- runs without a server.
+    fn fake_caos(objects: &Objects) -> Runner {
+        use std::os::unix::process::ExitStatusExt;
+        let objects = Rc::clone(objects);
+        Box::new(move |args| {
+            let (code, stdout, stderr) = match args[0].as_str() {
+                "put-object" => {
+                    let bytes = std::fs::read(&args[2])?;
+                    let kind = match args[1].as_str() {
+                        "blob" => ObjectKind::Blob,
+                        "tree" => ObjectKind::Tree,
+                        _ => ObjectKind::Commit,
+                    };
+                    let oid = object_id(kind, &bytes);
+                    let mut stored = format!("{} {}\n", args[1], bytes.len()).into_bytes();
+                    stored.extend_from_slice(&bytes);
+                    objects.borrow_mut().insert(oid.to_string(), stored);
+                    (0, format!("{oid}\n").into_bytes(), Vec::new())
+                }
+                "cat-object" => match objects.borrow().get(&args[1]) {
+                    Some(stored) => (0, stored.clone(), Vec::new()),
+                    None => (1, Vec::new(), b"404 not found".to_vec()),
+                },
+                other => panic!("unexpected caos subcommand {other}"),
+            };
+            Ok(Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout,
+                stderr,
+            })
+        })
     }
 
     #[test]

@@ -53,7 +53,12 @@ boot switches to this flake's `nix-prod` the same way.
 ### Rolling out a revision
 
 A push to `main` is live in four places. Do them in this order, with one
-revision (`REV=$(git rev-parse origin/main)`) used in every step.
+revision (`REV=$(git rev-parse origin/main)`) used in every step. **All four are
+part of the rollout, and whoever runs it does all four, in the same sitting,
+including step 5.** A rollout that stops after the server leaves every new
+session on the previous client: when an arg or a protocol changed (2026-12-02,
+`required-caosd` to `required-nix`) those sessions build jobs no runner takes
+and fail. It is not finished until step 5's fresh-session check passes.
 
 **caosd is stopped while the runners switch.** A claimed job has no execution
 deadline and the server keeps no record of which runner holds it. If a runner is
@@ -150,13 +155,21 @@ new caosd starts with no claims.
 
    The reply prints `mcp=<nil>` even though the setting is kept; run
    `env-show` again and confirm `mcp=true`, the new first line, and an
-   unchanged server and reader key.
+   unchanged server and reader key. The stored script gains one trailing blank
+   line; compare everything after the first line ignoring trailing blank lines.
 
-   `caos-session` has no branch protections, so the pin commit can go straight
-   to `main` instead of through a PR: it is `nix flake update caos` plus both
+   To inspect a session you were given as a `claude.ai/code/cshk_…` link, take
+   its id from `drive --verb=list` (`cse_` plus the first 24 characters): `drive`
+   rejects the longer share form.
+
+   `caos-session` has no branch protections, so push the pin commit straight to
+   `main` instead of opening a PR: it is `nix flake update caos` plus both
    `rev=` edits, and earlier pin commits there were pushed that way. A direct
    push skips review, so pin only a commit whose release build succeeded
-   (step 1).
+   (step 1). Land it BEFORE the `env-update`: an environment reruns its setup
+   only when the script text changes, so a bump made first installs the old
+   client again, and the pin that lands afterwards leaves sessions on
+   `STALE INSTALL` until a second bump.
 
 Check it with a fresh session: `drive start --env=Caos
 --repo=softmax-universe/caos-session` asking for the `caos_status` tool.

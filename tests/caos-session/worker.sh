@@ -108,4 +108,21 @@ grep -qF 'is not one of user, assistant, failed' <<<"$bad" || fail "bad only: $b
 nocall=$(read_conv --call-id=toolu_nope)
 grep -qF 'no call toolu_nope in this session' <<<"$nocall" || fail "bad call-id: $nocall"
 
+echo "== the Stop hook records a turn's call timings; the listing keeps them out of the entries ==" >&2
+# What the tool server notes for each call (`mcp/timings.rs`); the hook takes it.
+spool=$(mktemp -d)
+mkdir -p "$spool/caos-call-timings"
+printf 'toolu_timed\trun caos-std/edit\t2026-12-03T01:30:44Z\t32.2s\tserver 32.2s (step 32.2s, decode 0.0s); step trace: abc\n' \
+  >"$spool/caos-call-timings/$session.tsv"
+TMPDIR=$spool stop "$session" "fourth answer"
+[ ! -e "$spool/caos-call-timings/$session.tsv" ] || fail "the Stop hook left the timings in the spool"
+git fetch -q caos "+$(ref_of "cc/$session"):$(ref_of "cc/$session")" || fail "fetching the session"
+head=$(git rev-parse --verify -q "$(ref_of "cc/$session")") || fail "no head"
+timed=$(read_conv)
+[ "$(count '^\[[0-9]*\] ASSISTANT' "$timed")" -eq 4 ] || fail "expected the fourth answer and no timing entry:
+$timed"
+! grep -qF 'caos-timings' <<<"$timed" || fail "the timing entry is printed as an entry: $timed"
+! grep -qF 'SYSTEM' <<<"$timed" || fail "the timing entry is printed as an entry: $timed"
+grep -qF 'Timings: 1 of the calls' <<<"$timed" || fail "the header does not count the timings: $timed"
+
 echo "  ok" >&2

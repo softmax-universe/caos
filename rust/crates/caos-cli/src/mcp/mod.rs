@@ -35,6 +35,7 @@ mod diag;
 mod fork;
 mod serve;
 mod session_base;
+mod timings;
 
 use std::io::Read;
 

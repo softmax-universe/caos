@@ -353,7 +353,9 @@ mod tests {
 
         // An object nobody stored is Missing, not an error of the program.
         let nothing = Oid::parse(&"0".repeat(40), "oid").unwrap();
-        assert_eq!(reader.read_blob(&nothing), Err(StoreError::Missing(nothing)));
-        let _ = std::fs::remove_dir_all(objects.parent().unwrap());
+        assert_eq!(
+            reader.read_blob(&nothing),
+            Err(StoreError::Missing(nothing))
+        );
     }
 }

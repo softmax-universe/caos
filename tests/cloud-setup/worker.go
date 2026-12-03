@@ -295,8 +295,10 @@ func main() {
 			"--enable-bash did not move Bash from deny to allow (deny=%s allow=%s)", deny, allow)
 		w.True(strings.Contains(deny, "Write"),
 			"--enable-bash let Write out of the deny list (deny=%s)", deny)
-		w.True(strings.Contains(deny, "mcp__claude-code-remote__create_environment"),
-			"the deny list lets a session create a cloud environment (deny=%s)", deny)
+		for _, tool := range []string{"create_environment", "update_environment", "switch_environment"} {
+			w.True(strings.Contains(deny, "mcp__claude-code-remote__"+tool),
+				"the deny list lets a session use %s on a cloud environment (deny=%s)", tool, deny)
+		}
 
 		args := mcpArgs(readJSON("/tmp/home/.claude.json"))
 		w.True(len(args) > 0, "the caos server takes no arguments")

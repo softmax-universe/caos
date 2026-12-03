@@ -1,16 +1,13 @@
 //! V3 session storage and exact-head append/retry.
 
-use std::fs;
-use std::process::{Command, Stdio};
-
 use session_protocol::v3::apply::{apply, inherited_signature, mint, Transition};
 use session_protocol::v3::paths;
-use session_protocol::v3::tree::encode_commit_bytes;
 use session_protocol::v3::view::Session;
 use session_protocol::v3::{
     Block, ChildRecord, GitStore, ObjectStore, Oid, RefUpdate, TranscriptEntry,
 };
-use worker_common::{path, scratch};
+
+use crate::cas_git::CasGit;
 
 pub(crate) const MAX_APPEND_ATTEMPTS: usize = 32;
 const MAX_RECOVERY_WALK: usize = 4096;

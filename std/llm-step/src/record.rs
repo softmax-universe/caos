@@ -39,6 +39,7 @@ use session_protocol::v3::{
 };
 use worker_common::{read_arg, read_arg_opt};
 
+use crate::cas_git::CasGit;
 use crate::progress::{self, State, TryAppend};
 use crate::{forward_files, message_ordinal};
 

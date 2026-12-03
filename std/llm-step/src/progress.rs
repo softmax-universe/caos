@@ -310,23 +310,6 @@ fn fetch_single_object(oid: &Oid) -> Result<(String, Vec<u8>), String> {
     ))
 }
 
-fn require_server_object(commit: &Oid, object: &Oid) -> Result<(), String> {
-    let base =
-        std::env::var("CAOS_SERVER_URL").map_err(|_| "CAOS_SERVER_URL not set".to_string())?;
-    let url = format!("{}/object/{object}", base.trim_end_matches('/'));
-    let response = minreq::head(&url)
-        .with_timeout(30)
-        .send()
-        .map_err(|error| format!("HEAD {url}: {error}"))?;
-    match response.status_code {
-        200..=299 => Ok(()),
-        404 => Err(format!(
-            "cannot publish commit {commit}: server is missing object {object}"
-        )),
-        status => Err(format!("HEAD {url}: {status} {}", response.reason_phrase)),
-    }
-}
-
 impl<S: RefStore> State<S> {
     pub fn from_store(store: S, refname: String, head: Oid) -> Result<Self, String> {
         Ok(State {

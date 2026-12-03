@@ -142,7 +142,7 @@ record failure "$(new_id)" "overloaded_error: try later"
 [ "$(newest_text)" = "overloaded_error: try later" ] \
   || fail "the failure message is '$(newest_text)'"
 
-stage "a turn's call timings are one system entry, written once"
+stage "a turn's call timings are one system entry, written once, with the stop"
 timings=$'caos-timings v1\ntoolu_one\trun caos-std/read\t2026-12-03T01:30:44Z\t32.2s\tserver 32.2s (step 32.2s, decode 0.0s); step trace: 0000'
 # They ride on the stop, in the same request, ahead of the closing message.
 t1=$(new_id)

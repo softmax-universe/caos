@@ -13,6 +13,7 @@ same thing as one command each.
 caos ref-get <ref> <cas-path>
 caos ref-set <ref> (--new=<hash> | --new:@=<cas-path> | --delete)
                    (--expected=<hash|absent> | --expected:@=<cas-path> | --force)
+                   [<ref> ...]
 ```
 
 - `ref-get` records the commit the ref names at `<cas-path>`, kind-tagged

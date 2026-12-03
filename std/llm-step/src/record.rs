@@ -131,6 +131,7 @@ pub(crate) fn run(session: &str, request: &Request) -> Result<(), String> {
         Kind::Prompt => prompt(session, &mut state, request)?,
         Kind::Stop => stop(session, &mut state, request)?,
         Kind::Failure => failure(session, &mut state, request)?,
+        Kind::Timing => timing(session, &mut state, request)?,
     };
     forward(&state, status)
 }

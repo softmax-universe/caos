@@ -602,12 +602,96 @@ mod tests {
     }
 
     #[test]
-    fn only_refs_heads_is_offered() {
-        for name in ["refs/keys/abc", "refs/caos/res/abc", "HEAD", "refs/heads/"] {
+    fn every_ref_is_offered_but_the_secret_store() {
+        for name in ["refs/keys", "refs/keys/abc", "HEAD", "main", "refs/heads/"] {
             assert_eq!(validate_name(name).unwrap_err().status, 400, "{name}");
         }
         assert_eq!(validate_name("refs/heads/a..b").unwrap_err().status, 400);
-        validate_name("refs/heads/actors/counter").unwrap();
+        for name in [
+            "refs/heads/actors/counter",
+            "refs/caos/v4/sessions/abc/head",
+            "refs/caos/req/0123",
+            "refs/keysmith",
+        ] {
+            validate_name(name).unwrap_or_else(|e| panic!("{name}: {}", e.message()));
+        }
+    }
+
+    #[test]
+    fn several_refs_move_together_or_not_at_all() {
+        let repo = Repo::new("many");
+        let (a, b) = (repo.commit("a"), repo.commit("b"));
+        let x = "refs/caos/v4/sessions/s/head";
+        let y = "refs/caos/v4/sessions/t/head";
+        let update = |name: &str, new: &Value, expected: Expected| Update {
+            name: name.to_string(),
+            new: new.clone(),
+            expected,
+        };
+        let absent = Expected::Is(Value::Absent);
+
+        // Both created in one go.
+        set_many(
+            repo.path(),
+            &[
+                update(x, &a, absent.clone()),
+                update(y, &b, absent.clone()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(read(repo.path(), x).unwrap(), a);
+        assert_eq!(read(repo.path(), y).unwrap(), b);
+
+        // One expectation is stale: the 409 names that ref, and the other
+        // does not move although its own expectation held.
+        let lost = set_many(
+            repo.path(),
+            &[
+                update(x, &b, Expected::Is(a.clone())),
+                update(y, &a, Expected::Is(a.clone())),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(lost.status, 409);
+        assert!(lost.message().contains(y), "{}", lost.message());
+        assert_eq!(read(repo.path(), x).unwrap(), a);
+        assert_eq!(read(repo.path(), y).unwrap(), b);
+
+        // A create-only that finds the ref there also refuses the whole.
+        let exists = set_many(
+            repo.path(),
+            &[
+                update("refs/caos/req/z", &a, absent.clone()),
+                update(x, &b, absent),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(exists.status, 409);
+        assert_eq!(read(repo.path(), "refs/caos/req/z").unwrap(), Value::Absent);
+
+        // A move and a delete together.
+        set_many(
+            repo.path(),
+            &[
+                update(x, &b, Expected::Is(a.clone())),
+                update(y, &Value::Absent, Expected::Is(b.clone())),
+            ],
+        )
+        .unwrap();
+        assert_eq!(read(repo.path(), x).unwrap(), b);
+        assert_eq!(read(repo.path(), y).unwrap(), Value::Absent);
+
+        // The same ref twice is refused, and so is nothing at all.
+        assert_eq!(
+            set_many(
+                repo.path(),
+                &[update(x, &a, Expected::Any), update(x, &b, Expected::Any)]
+            )
+            .unwrap_err()
+            .status,
+            400
+        );
+        assert_eq!(set_many(repo.path(), &[]).unwrap_err().status, 400);
     }
 
     #[test]

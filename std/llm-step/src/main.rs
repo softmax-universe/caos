@@ -3779,8 +3779,16 @@ mod tests {
         client_store.fetch_object(&current).unwrap();
         assert!(!client_store.has_local(&proposal_tree).unwrap());
         let mut state = progress::State::from_store(client_store, session_ref, root).unwrap();
-        let proposal = mint_source_tree_commit(&mut state, &proposal_tree, &base, "bash").unwrap();
-        assert!(state.store().has_local(&proposal_tree).unwrap());
+        // Minted without its tree being local, as a step does.
+        let proposal = state
+            .store_mut()
+            .commit(
+                &proposal_tree,
+                std::slice::from_ref(&base),
+                "bash\n",
+                &signature,
+            )
+            .unwrap();
         let resolution = reconcile(
             state.store_mut(),
             &base,

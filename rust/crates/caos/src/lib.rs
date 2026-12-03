@@ -4086,7 +4086,8 @@ pub fn caos_ref_get(t: &dyn Transport, args: &[String]) -> Result<bool, String> 
 }
 
 const REF_SET_USAGE: &str = "usage: ref-set <ref> (--new=<hash> | --new:@=<cas-path> | --delete)
-         (--expected=<hash|absent> | --expected:@=<cas-path> | --force)";
+         (--expected=<hash|absent> | --expected:@=<cas-path> | --force)
+         [<ref> ...]: any number of refs, moved together or not at all";
 
 /// `ref-set <ref> (--new=<hash> | --new:@=<cas-path> | --delete)
 /// (--expected=<hash|absent> | --expected:@=<cas-path> | --force)` — move a

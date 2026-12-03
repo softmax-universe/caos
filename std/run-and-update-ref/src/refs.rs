@@ -224,21 +224,33 @@ trait RefStore: ObjectStore {
     fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<bool, String>;
 }
 
-impl RefStore for GitStore {
+impl RefStore for CasStore {
     fn fetch_head(&mut self, refname: &str) -> Result<Option<Oid>, String> {
-        self.fetch_ref(refname)
+        self.ref_get(refname)
     }
 
     fn push_head(&mut self, update: RefUpdate) -> Result<(), String> {
-        self.push(&[update])
+        self.ref_set(&[update])
     }
 
+    /// Is `ancestor` on the session's spine below `descendant`? A short walk
+    /// answers it (the commit just appended is a few commits behind the tip).
+    /// If the walk runs out of budget, a `GitStore` built here, and only here,
+    /// answers it the way git does.
     fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<bool, String> {
-        CodeOps::is_ancestor(self, ancestor, descendant)
+        match self
+            .on_spine_within(ancestor, descendant, SPINE_BUDGET)
+            .map_err(String::from)?
+        {
+            Some(answer) => Ok(answer),
+            None => CodeOps::is_ancestor(&git_store()?, ancestor, descendant),
+        }
     }
 }
 
-fn scratch_store() -> Result<GitStore, String> {
+/// An empty local repository whose remote is the caos server: only for the
+/// ancestry question a bounded walk could not settle.
+fn git_store() -> Result<GitStore, String> {
     let server =
         std::env::var("CAOS_SERVER_URL").map_err(|_| "CAOS_SERVER_URL not set".to_string())?;
     GitStore::scratch("run-and-update-ref-git", server.trim_end_matches('/'))

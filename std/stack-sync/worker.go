@@ -88,7 +88,6 @@ type State struct {
 	Notes        []string `json:"notes"` // per layer, what reading the remote found
 	Checked      []int    `json:"checked"` // the layers whose closed PRs the import batch lists, in op order
 	Imports      int      `json:"imports"`
-	RemoveMerged bool     `json:"remove_merged"`
 	DryRun       bool     `json:"dry_run"`
 }
 

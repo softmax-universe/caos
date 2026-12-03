@@ -138,13 +138,9 @@ jobs:
           aws-region: us-east-1
 
       - name: Build
-        env:
-          CACHE: s3://caos-nix-cache-109251245574?region=us-east-1
         run: |
           set -euo pipefail
           nix build --no-link --print-out-paths \
-            --option extra-substituters "$CACHE" \
-            --option extra-trusted-public-keys caos-cache-1:3BSj35RzBLAtUyTlJlLO3xa9b7uYFtIJIx17Jri8lPs= \
             .#caos-cli .#caos-tools .#deploy-caosd-prod \
             .#nixosConfigurations.watchdog-prod.config.system.build.toplevel \
             .#nixosConfigurations.runner-prod.config.system.build.toplevel \

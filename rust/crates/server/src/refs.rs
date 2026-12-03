@@ -304,7 +304,10 @@ pub(crate) fn set_many(git_dir: &str, updates: &[Update]) -> Result<(), HttpErro
             }
         }
     }
-    Err(HttpError::new(500, format!("moving refs: git update-ref failed: {stderr}")))
+    Err(HttpError::new(
+        500,
+        format!("moving refs: git update-ref failed: {stderr}"),
+    ))
 }
 
 /// `git update-ref --stdin` over `commands`.

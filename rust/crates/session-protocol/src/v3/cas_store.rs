@@ -314,7 +314,9 @@ esac
         let head = golden(&mut writer);
         // The same session built in memory has the same head: the store wrote
         // exactly the objects git would have.
-        assert_eq!(head, golden(&mut MemoryStore::new()));
+        let mut memory = MemoryStore::new();
+        let expected = golden(&mut memory);
+        assert_eq!(head, expected);
         assert!(std::fs::read_dir(&objects).unwrap().count() > 1);
 
         // A store with an empty cache reads it all back through `cat-object`.

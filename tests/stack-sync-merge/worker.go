@@ -245,6 +245,32 @@ func main() {
 			says := "01-feature  PR #9 is merged, everything it holds is on main, removed with its .pr.md"
 			w.True(strings.Contains(out, says), "case 4 does not say %q:\n%s", says, out)
 			w.True(!w.Exists(r+"/root/01-feature"), "the merged layer was not removed")
+
+			// A stack of two layers, both squash-merged one after the other, and
+			// then the trunk changed the lines both touched. The squashes are
+			// commits of their own, so neither layer is in the trunk's history,
+			// and merging a layer into the trunk conflicts. Layer 2's published
+			// head is GitHub's rebase of it onto the first squash, so its local
+			// commits, and layer 1's, are on no remote branch either. What each
+			// layer changes over the one below is what its squash commit changed.
+			base := commit(map[string]string{"a.txt": "one\ntwo\nthree\n"}, "base 6")
+			one := commit(map[string]string{"a.txt": "one\nL1\nthree\n"}, "layer 1", base)
+			two := commit(map[string]string{"a.txt": "one\nL1\nL2\n"}, "layer 2", one)
+			squash1 := commit(map[string]string{"a.txt": "one\nL1\nthree\n"}, "squash 1", base)
+			squash2 := commit(map[string]string{"a.txt": "one\nL1\nL2\n"}, "squash 2", squash1)
+			rebased := commit(map[string]string{"a.txt": "one\nL1\nL2\n"}, "layer 2 rebased", squash1)
+			trunk := commit(map[string]string{"a.txt": "one\nL1 later\nL2 later\n"}, "trunk 6", squash2)
+			launch(5, base, trunk, []layer{
+				{Name: "01-feature", Branch: "feature", Commit: one, Remote: one, Merged: 11, MergeCommit: squash1},
+				{Name: "02-tests", Branch: "tests", Commit: two, Remote: rebased, Merged: 12, MergeCommit: squash2},
+			}, map[string]string{"trunk": trunk, "gone": "01-feature"})
+		case "5":
+			for _, says := range []string{
+				"01-feature  PR #11 is merged, everything it holds is on main, removed with its .pr.md",
+				"02-tests  PR #12 is merged, everything it holds is on main, removed with its .pr.md"} {
+				w.True(strings.Contains(out, says), "case 5 does not say %q:\n%s", says, out)
+			}
+			w.True(!w.Exists(r+"/root/01-feature") && !w.Exists(r+"/root/02-tests"), "a squash-merged layer was not removed")
 			w.Report("stack-sync-merge: ALL PASS\n")
 		default:
 			w.True(false, "unknown stage %q", stage)

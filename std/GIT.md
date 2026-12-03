@@ -340,6 +340,11 @@ stack 367: unchanged
 - Before anything is pushed it checks that each layer contains the one below
   it (`00-base` for the first). One that does not is refused with the `merge`
   call to run. A refusal pushes nothing and says so.
+- It also refuses a layer whose branch has a merged PR and no open one, before
+  pushing: publishing it would open a new PR for work that is already on the
+  trunk. `stack-sync` removes such layers; a merged layer it keeps still holds
+  changes the trunk lacks, so rename it (`move-sed`) to publish those under a
+  branch of its own.
 - Repository and trunk come from `00-base.source.json`; pass `repository` and
   `trunk` when the base was imported by commit hash, or to publish elsewhere.
   A repository that was renamed or moved to another owner since the import

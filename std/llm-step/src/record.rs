@@ -78,12 +78,7 @@ impl Request {
             "prompt" => Kind::Prompt,
             "stop" => Kind::Stop,
             "failure" => Kind::Failure,
-            "timing" => Kind::Timing,
-            other => {
-                return Err(format!(
-                    "--record is prompt, stop, failure or timing, not {other:?}"
-                ))
-            }
+            other => return Err(format!("--record is prompt, stop or failure, not {other:?}")),
         };
         let message_id = read_arg("message-id")?.trim().to_string();
         session_protocol::v3::ids::validate_client_key(&message_id)

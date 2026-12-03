@@ -136,31 +136,115 @@ impl CasStore {
         Ok(oid)
     }
 
-    /// Whether `ancestor` is `descendant` or one of its ancestors, walking
-    /// parents for at most `limit` commits. `None` when the walk ran out of
-    /// budget before settling it; the caller decides what that means. This reads
-    /// each commit once and needs no git.
-    pub fn is_ancestor_within(
+    /// Whether `ancestor` is `descendant` or on its spine, the chain of FIRST
+    /// parents: the session's own history, without the content commit a fork
+    /// carries as a second parent. Walks at most `limit` commits and reads each
+    /// once; `None` when the budget ran out before the walk settled it, which
+    /// the caller answers some other way (a `GitStore`). Needs no git.
+    pub fn on_spine_within(
         &self,
         ancestor: &Oid,
         descendant: &Oid,
         limit: usize,
     ) -> Result<Option<bool>, StoreError> {
-        let mut seen = HashSet::new();
-        let mut stack = vec![descendant.clone()];
-        while let Some(oid) = stack.pop() {
-            if &oid == ancestor {
+        let mut current = descendant.clone();
+        for _ in 0..=limit {
+            if &current == ancestor {
                 return Ok(Some(true));
             }
-            if !seen.insert(oid.clone()) {
-                continue;
+            match self.read_commit(&current)?.parents.first() {
+                Some(parent) => current = parent.clone(),
+                None => return Ok(Some(false)),
             }
-            if seen.len() > limit {
-                return Ok(None);
-            }
-            stack.extend(self.read_commit(&oid)?.parents);
         }
-        Ok(Some(false))
+        Ok(None)
+    }
+
+    /// What the ref holds, or `None` if it does not exist. A session ref that
+    /// is absent under its v4 name is read under its pre-rename name, as
+    /// `GitStore::fetch_ref` does; that read is remembered so the first move
+    /// creates the v4 ref. Through `caos ref-get`, then `caos hash` on what it
+    /// recorded.
+    pub fn ref_get(&self, refname: &str) -> Result<Option<Oid>, String> {
+        if let Some(oid) = self.read_ref(refname)? {
+            return Ok(Some(oid));
+        }
+        let Some(legacy) = legacy_ref(refname) else {
+            return Ok(None);
+        };
+        let found = self.read_ref(&legacy)?;
+        if let Some(oid) = &found {
+            self.legacy_reads
+                .borrow_mut()
+                .insert(refname.to_string(), oid.clone());
+        }
+        Ok(found)
+    }
+
+    fn read_ref(&self, refname: &str) -> Result<Option<Oid>, String> {
+        let at = format!(
+            "/cas/ref-{}-{}",
+            std::process::id(),
+            SCRATCH_FILES.fetch_add(1, Ordering::Relaxed)
+        );
+        let output = (self.run)(&["ref-get".to_string(), refname.to_string(), at.clone()])
+            .map_err(|e| format!("running {}: {e}", self.program))?;
+        match output.status.code() {
+            Some(0) => {}
+            // `ref-get`'s "no such ref": nothing was written.
+            Some(2) => return Ok(None),
+            _ => {
+                return Err(format!(
+                    "caos ref-get {refname}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ))
+            }
+        }
+        let output = (self.run)(&["hash".to_string(), at])
+            .map_err(|e| format!("running {}: {e}", self.program))?;
+        if !output.status.success() {
+            return Err(format!(
+                "caos hash for {refname}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Oid::parse(String::from_utf8_lossy(&output.stdout).trim(), "ref value").map(Some)
+    }
+
+    /// Move refs: every expectation holds and every ref moves, or none does
+    /// (`caos ref-set` with several refs is one transaction on the server). A
+    /// stale expectation fails with the server's answer, which names the ref and
+    /// the value it holds.
+    pub fn ref_set(&self, updates: &[RefUpdate]) -> Result<(), String> {
+        let legacy = self.legacy_reads.borrow().clone();
+        let mut args = vec!["ref-set".to_string()];
+        for update in updates {
+            args.push(update.refname.clone());
+            match &update.new {
+                Some(new) => args.push(format!("--new={new}")),
+                None => args.push("--delete".to_string()),
+            }
+            let expected = match (&update.expected, legacy.get(&update.refname)) {
+                // Read under the pre-rename name: this move creates the v4 ref.
+                (Some(expected), Some(read)) if expected == read => "absent".to_string(),
+                (Some(expected), _) => expected.to_string(),
+                (None, _) => "absent".to_string(),
+            };
+            args.push(format!("--expected={expected}"));
+        }
+        let output =
+            (self.run)(&args).map_err(|e| format!("running {}: {e}", self.program))?;
+        if !output.status.success() {
+            return Err(format!(
+                "caos ref-set: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let mut legacy_reads = self.legacy_reads.borrow_mut();
+        for update in updates {
+            legacy_reads.remove(&update.refname);
+        }
+        Ok(())
     }
 }
 

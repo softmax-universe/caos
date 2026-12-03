@@ -524,6 +524,7 @@ func sync(s *State) {
 					if pr["merged_at"] != nil {
 						n, _ := pr["number"].(float64)
 						s.Layers[s.Checked[k]].Merged = int64(n)
+						s.Layers[s.Checked[k]].MergeCommit = str(pr["merge_commit_sha"])
 						break
 					}
 				}

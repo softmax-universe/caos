@@ -402,9 +402,36 @@ pub(crate) fn get_endpoint(config: &Config, query: &str) -> Result<Vec<u8>, Http
 /// `POST /ref` with `{"name": <ref>, "value": <oid|absent>, "expected":
 /// <oid|absent>}` — a compare-and-swap. Leaving `expected` out makes the write
 /// unconditional; the CLI asks for `--force` to say so.
+///
+/// Or, for several refs at once, `{"updates": [{"name", "value", "expected"},
+/// ...]}`: one transaction, every expectation holding or nothing moving. The
+/// answer is then a line `<ref> <value>` per ref. The single form is the
+/// shorthand for an `updates` of one.
 pub(crate) fn set_endpoint(config: &Config, body: &str) -> Result<Vec<u8>, HttpError> {
     let json: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| HttpError::new(400, format!("POST /ref wants a JSON object: {e}")))?;
+    if let Some(list) = json.get("updates") {
+        let list = list
+            .as_array()
+            .ok_or_else(|| HttpError::new(400, "\"updates\" must be an array"))?;
+        let updates = list
+            .iter()
+            .map(parse_update)
+            .collect::<Result<Vec<_>, _>>()?;
+        set_many(&config.git_dir, &updates)?;
+        let mut answer = String::new();
+        for update in &updates {
+            answer.push_str(&format!("{} {}\n", update.name, update.new.text()));
+        }
+        return Ok(answer.into_bytes());
+    }
+    let update = parse_update(&json)?;
+    set_many(&config.git_dir, &[update.clone()])?;
+    Ok(format!("{}\n", update.new.text()).into_bytes())
+}
+
+/// One `{"name", "value", "expected"?}`.
+fn parse_update(json: &serde_json::Value) -> Result<Update, HttpError> {
     let field = |key: &str| json.get(key).and_then(|v| v.as_str());
     let name = field("name").ok_or_else(|| HttpError::new(400, "POST /ref needs \"name\""))?;
     validate_name(name)?;
@@ -422,8 +449,11 @@ pub(crate) fn set_endpoint(config: &Config, body: &str) -> Result<Vec<u8>, HttpE
             ))
         }
     };
-    set(&config.git_dir, name, &new, &expected)?;
-    Ok(format!("{}\n", new.text()).into_bytes())
+    Ok(Update {
+        name: name.to_string(),
+        new,
+        expected,
+    })
 }
 
 #[cfg(test)]

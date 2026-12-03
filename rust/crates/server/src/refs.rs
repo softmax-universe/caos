@@ -58,7 +58,7 @@ pub(crate) const MAX_WAIT_SECS: u64 = 24 * 60 * 60;
 /// immediately.
 const RECHECK: Duration = Duration::from_secs(1);
 
-/// Bumped on every write through [`set`], so a waiter can sleep until
+/// Bumped on every write through `set`, so a waiter can sleep until
 /// something has changed rather than rereading on a timer.
 static GENERATION: Mutex<u64> = Mutex::new(0);
 static CHANGED: Condvar = Condvar::new();

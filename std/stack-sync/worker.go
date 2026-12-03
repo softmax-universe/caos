@@ -416,6 +416,29 @@ func rewriteOf(tip, tree string) string {
 	return ""
 }
 
+// landed reports whether a layer whose PR merged holds nothing the trunk
+// lacks, so that dropping it loses no work. It does when everything the layer
+// holds is already on the trunk (merging it into the trunk's head changes
+// nothing), or when it has no commit of its own beyond what it published (the
+// layer's remote head): what it gained since is stack-sync's own merges of
+// the trunk. The second case is what a trunk that has since changed the
+// merged lines again looks like, where the first would see a conflict.
+func landed(trunkHead, published, tip string) bool {
+	if isAncestor(tip, trunkHead) {
+		return true
+	}
+	if base := mergeBase(trunkHead, tip); base != "" {
+		out, code := git("merge-tree", "--write-tree", "--merge-base="+base, trunkHead, tip)
+		if code == 0 && strings.SplitN(out, "\n", 2)[0] == mustGit("rev-parse", trunkHead+"^{tree}") {
+			return true
+		}
+	}
+	if published == "" {
+		return false
+	}
+	return mustGit("rev-list", "--no-merges", tip, "^"+published, "^"+trunkHead) == ""
+}
+
 var minted int
 
 // merge three-way merges theirs into ours from base, and mints the merge

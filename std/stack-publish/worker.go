@@ -537,7 +537,7 @@ func header(s *State) string {
 }
 
 func dry(s *State) {
-	observed, problem := observe(s)
+	observed, merged, problem := observe(s)
 	var out strings.Builder
 	out.WriteString("dry run: nothing pushed or changed.\n" + header(s))
 	for _, l := range s.Layers {

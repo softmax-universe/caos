@@ -504,7 +504,7 @@ mod tests {
             reader.on_spine_within(&head, &parent, 100),
             Ok(Some(false))
         );
-        assert_eq!(reader.is_ancestor_within(&parent, &head, 0), Ok(None));
+        assert_eq!(reader.on_spine_within(&parent, &head, 0), Ok(None));
 
         // An object nobody stored is Missing, not an error of the program.
         let nothing = Oid::parse(&"0".repeat(40), "oid").unwrap();

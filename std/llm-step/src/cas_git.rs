@@ -72,7 +72,31 @@ impl CasGit {
     }
 }
 
-session_protocol::delegate_object_store!(CasGit, cas);
+impl ObjectStore for CasGit {
+    fn read_blob(&self, oid: &Oid) -> Result<Vec<u8>, StoreError> {
+        self.cas.read_blob(oid)
+    }
+
+    fn read_tree(&self, oid: &Oid) -> Result<Vec<TreeEntry>, StoreError> {
+        self.cas.read_tree(oid)
+    }
+
+    fn read_commit(&self, oid: &Oid) -> Result<CommitInfo, StoreError> {
+        self.cas.read_commit(oid)
+    }
+
+    fn write_blob(&mut self, bytes: &[u8]) -> Result<Oid, StoreError> {
+        self.cas.write_blob(bytes)
+    }
+
+    fn write_tree(&mut self, entries: &[TreeEntry]) -> Result<Oid, StoreError> {
+        self.cas.write_tree(entries)
+    }
+
+    fn write_commit(&mut self, commit: &CommitInfo) -> Result<Oid, StoreError> {
+        self.cas.write_commit(commit)
+    }
+}
 
 impl RefStore for CasGit {
     fn fetch_ref_value(&mut self, refname: &str) -> Result<Option<Oid>, String> {

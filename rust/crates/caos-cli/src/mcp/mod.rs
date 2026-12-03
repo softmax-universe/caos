@@ -782,8 +782,8 @@ fn on_stop(config: &Config, payload: &Value) -> Result<(), String> {
     let timings_id = caos::fresh_entropy()?;
     let timings = timings::take(claude_session);
     if let Some(text) = &timings {
-        extra.push(("timings", text));
-        extra.push(("timings-message-id", &timings_id));
+        extra.push(("timings", text.as_str()));
+        extra.push(("timings-message-id", timings_id.as_str()));
     }
     let recorded = record_event(config, &id, "stop", &extra);
     if let (Err(_), Some(text)) = (&recorded, &timings) {

@@ -391,7 +391,8 @@ fn create_fork(session: &str, request: &Request, from: &Oid) -> Result<Option<St
     })
     .map_err(|error| format!("forking into {refname}: {error}"))?;
     if created {
-        State::from_store(state.into_store(), refname, claimed).map(Some)
+        // The session exists on the server now; from here it is read there.
+        State::from_store(CasGit::new(), refname, claimed).map(Some)
     } else {
         Ok(None)
     }

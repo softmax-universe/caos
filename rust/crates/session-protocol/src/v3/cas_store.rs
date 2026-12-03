@@ -8,7 +8,7 @@
 //! git, and a caller that needs them builds its own `GitStore`.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 

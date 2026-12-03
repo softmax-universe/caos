@@ -28,7 +28,7 @@ declare_call() {
 # it is done: nothing about a turn is recorded, so there is nothing terminal to
 # wait on.
 run_tools_only() {
-  local call=$1 arg_tree attempt status
+  local call=$1 attempt status
   arg_tree=$(caos prepare-request --base:hash="$llm" --head:commit="$human" \
     --run="$request" --tools-only="$call") \
     || fail "preparing the tools-only run for $call"

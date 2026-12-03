@@ -165,7 +165,9 @@ func main() {
 		got := func(name string) string { return w.Caos("hash", r+"/root/"+name) }
 		w.True(got("00-base") == want["trunk"], "00-base is %s, not the trunk's head:\n%s", got("00-base"), out)
 		w.True(strings.Contains(w.Read(r+"/root/00-base.source.json"), want["trunk"]), "00-base.source.json does not name the new base")
-		w.True(w.Exists(r+"/root/01-feature.pr.md"), "the description was dropped")
+		if want["gone"] == "" {
+			w.True(w.Exists(r+"/root/01-feature.pr.md"), "the description was dropped")
+		}
 		switch stage := strings.TrimSpace(w.Read("/cas/args/stage")); stage {
 		case "0":
 			for _, phrase := range []string{"the trunk moved", "01-feature  feature: in sync, restacked onto 00-base",

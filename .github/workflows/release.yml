@@ -58,7 +58,8 @@ permissions:
 # and one pending run and cancels an older pending run when a newer one arrives, so a
 # lane shared by all branches would cancel all but two of a stack of thirteen pushes
 # (2026-12-02), and a cancelled required check fails the PR. Concurrent suites queue on
-# the nix runner's slots instead (CAOS_PENDING_TIMEOUT_SECS, prod/README.md).
+# the nix runner's slots instead; prod lets a job wait two hours for one
+# (CAOS_PENDING_TIMEOUT_SECS, prod/caosd/configuration.nix).
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type == 'branch' && github.ref != 'refs/heads/main' && github.event_name != 'merge_group' }}

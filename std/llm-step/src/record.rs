@@ -96,6 +96,18 @@ impl Request {
             Some(hash) => Some(Oid::parse(hash.trim(), "--from")?),
             None => None,
         };
+        let timings = match read_arg_opt("timings")? {
+            Some(text) if !text.trim().is_empty() => {
+                if kind != Kind::Stop {
+                    return Err("--timings goes with --record=stop".to_string());
+                }
+                let id = read_arg("timings-message-id")?.trim().to_string();
+                session_protocol::v3::ids::validate_client_key(&id)
+                    .map_err(|error| format!("--timings-message-id: {error}"))?;
+                Some((id, text))
+            }
+            _ => None,
+        };
         Ok(Some(Self {
             kind,
             message_id,
@@ -104,6 +116,7 @@ impl Request {
             model: read_arg_opt("model")?.unwrap_or_default().trim().to_string(),
             content,
             from,
+            timings,
         }))
     }
 }

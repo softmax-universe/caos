@@ -300,37 +300,12 @@
           }
         );
 
-        # The same workspace, stamped for the TEST world (crates/caos-world).
-        # A dev stack is built from this; the host's is built from the above, so
-        # a client of one is refused by the other's server.
-        #
-        # IT HAS TO BE A SECOND COMPILE, and that is not a design choice here:
-        # the tag is `option_env!`, read by rustc, because caos-world explains
-        # why it cannot be read at runtime — the interpreter exports its
-        # environment into `worker1`, so an env-carried tag would travel with it
-        # and declare the wrong binary correct. The tag is a property of the
-        # ARTIFACT, so two worlds are two artifacts.
-        #
-        # WHAT IT DOES NOT DUPLICATE IS THE EXPENSIVE HALF. `cargoArtifacts` is
-        # `buildDepsOnly commonArgs`, and this adds nothing to `commonArgs` — so
-        # the ~176 dependencies are one derivation shared by both worlds, and
-        # only the thin workspace compile happens twice. caos-tools/build's own
-        # guard measured that split: the deps are 12.6s of a 15.0s cold build,
-        # the workspace alone 2.4s.
-        #
-        # Do NOT move the stamp into `commonArgs` to "share more". It would land
-        # in the dependency key and rebuild all of them per world, which is the
-        # exact opposite of the intent.
-        testWorkspaceBins = craneLib.buildPackage (
-          commonArgs
-          // noVendorRefsToRemove
-          // {
-            inherit cargoArtifacts;
-            cargoExtraArgs = "--workspace";
-            doCheck = false;
-            CAOS_WORLD = "test";
-          }
-        );
+        # There used to be a second compile here, stamped for a TEST world that a
+        # dev stack's server and clients had to agree on (a host client was
+        # refused by a test server). The stacks are kept apart reliably now, so
+        # the world and its checks are gone and a dev stack is built from the
+        # same workspace. The name stays for the attrs and scripts that use it.
+        testWorkspaceBins = workspaceBins;
 
         # Every crate's binary is selected (by name, at copy time) from the one
         # build above, so these are all the same derivation. The generic `caos`
@@ -423,6 +398,61 @@
             Env = [ "PATH=/bin" ];
           };
         };
+
+        # The `nix=v1` PRIMITIVE's image (design/nix-bootstrap.md): nix and
+        # the one script that builds a flake attribute and adds nothing to it.
+        # HOST-BUILT and streamed like the runner, and deliberately NOT a std
+        # entry: the server finds it through the file CAOS_NIX_IMAGE_FILE names
+        # (build-builtins writes it), never through a key, so nothing evaluates
+        # it and it has no seed record. The same userland std/flake-builder
+        # carries, for the same reasons (its flake.nix says why each is there).
+        workerNixImage =
+          let
+            script = linuxPkgs.writeTextFile {
+              name = "caos-worker-nix-script";
+              executable = true;
+              destination = "/worker";
+              text = builtins.readFile ./stack/nix-worker;
+            };
+          in
+          pkgs.dockerTools.buildLayeredImage {
+            name = "caos-worker-nix";
+            tag = "latest";
+            contents = [
+              (linuxPkgs.buildEnv {
+                name = "caos-worker-nix-root";
+                paths = [
+                  script
+                  linuxPkgs.nix
+                  linuxPkgs.cacert
+                  linuxPkgs.bashInteractive
+                  linuxPkgs.coreutils
+                  linuxPkgs.gnugrep
+                  linuxPkgs.gzip
+                  linuxPkgs.gnutar
+                  linuxPkgs.skopeo
+                  linuxPkgs.jq
+                ];
+              })
+            ];
+            config = {
+              Entrypoint = [
+                "/bin/caos"
+                "runner"
+              ];
+              Env = [
+                "PATH=/bin"
+                "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
+                "NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
+                # Root: the nix store is root-owned.
+                "CAOS_WORKER_UID=0"
+                "CAOS_WORKER_GID=0"
+              ];
+            };
+            # An in-image `nix build` needs the closure REGISTERED, not merely
+            # present.
+            includeNixDB = true;
+          };
 
         # The cargo toolchain + workspace-deps bake (design/cargo-workers.md,
         # phases 0–1): ONE definition in std/cargo/bake.nix, called with THIS
@@ -939,6 +969,8 @@ sandbox = false''
           workerFlakeBuilderImage
           workerRunnerImage
           workerCargoImage
+          # Not a std entry: the nix primitive's image (see workerNixImage).
+          workerNixImage
         ];
 
         # The worker binaries build-builtins.sh needs at publish, to curry onto
@@ -1822,8 +1854,8 @@ sandbox = false''
           # binaries stay available as `.#caos`.
           default = caos-tools;
           inherit caos server runnerd caos-cli caosd caos-tools;
-          # The workspace stamped for the TEST world — what dev/stack-up builds
-          # a dev stack from, so a host client cannot drive it (and vice versa).
+          # What dev/stack-up builds a dev stack from (the same workspace as the
+          # host's: there is no separate test world any more).
           caos-test-world = testWorkspaceBins;
 
           # The two stack-bring-up aggregates (see `stackInputs`): one nix
@@ -1844,6 +1876,8 @@ sandbox = false''
           # and the runner: std/cargo is no longer a published flake tree, so
           # its image comes from here (see the cargoDef call above).
           caos-worker-cargo-docker = workerCargoImage;
+          # The nix primitive's image (design/nix-bootstrap.md).
+          caos-worker-nix-docker = workerNixImage;
 
           # The flake-builder contract (design/flake-images.md): handed a tree,
           # the builder builds `#caosImage`. What this flake defines under that

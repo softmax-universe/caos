@@ -69,11 +69,12 @@ var (
 // Layer is one gitlink of the stack. Branch is "" for an undescribed layer,
 // which is never published and so has no remote to sync with.
 type Layer struct {
-	Name   string `json:"name"`
-	Branch string `json:"branch"`
-	Commit string `json:"commit"`
-	Remote string `json:"remote"` // the branch's head, "" when it does not exist
-	Merged int64  `json:"merged"` // the number of its merged PR, 0 for none
+	Name        string `json:"name"`
+	Branch      string `json:"branch"`
+	Commit      string `json:"commit"`
+	Remote      string `json:"remote"`       // the branch's head, "" when it does not exist
+	Merged      int64  `json:"merged"`       // the number of its merged PR, 0 for none
+	MergeCommit string `json:"merge_commit"` // the trunk commit that PR made, "" for none
 }
 
 // State is what one stage hands the next.
@@ -88,7 +89,6 @@ type State struct {
 	Notes        []string `json:"notes"` // per layer, what reading the remote found
 	Checked      []int    `json:"checked"` // the layers whose closed PRs the import batch lists, in op order
 	Imports      int      `json:"imports"`
-	RemoveMerged bool     `json:"remove_merged"`
 	DryRun       bool     `json:"dry_run"`
 }
 
@@ -209,7 +209,7 @@ func start() {
 		refuse("the root is a %s: stack-sync takes a stack directory, such as sources/repo", k)
 	}
 	w.Get(root)
-	s := &State{RemoveMerged: flag("remove-merged"), DryRun: flag("dry-run")}
+	s := &State{DryRun: flag("dry-run")}
 	described := map[string]bool{}
 	for _, e := range w.Check(os.ReadDir(root)) {
 		name := e.Name()
@@ -417,6 +417,64 @@ func rewriteOf(tip, tree string) string {
 	return ""
 }
 
+// patchID names the change from one commit to another, ignoring context, line
+// numbers and whitespace: two changes that edit the same lines the same way
+// have the same one. "" when there is no change.
+func patchID(from, to string) string {
+	diff, code := git("diff", "-U0", from, to)
+	if code != 0 || diff == "" {
+		return ""
+	}
+	cmd := exec.Command("git", "-C", graph, "patch-id", "--stable")
+	cmd.Stdin = strings.NewReader(diff + "\n")
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	id, _, _ := strings.Cut(strings.TrimSpace(string(out)), " ")
+	return id
+}
+
+// landed reports whether layer i, whose PR merged, holds nothing the trunk
+// lacks, so that dropping it loses no work. Any of these says it does:
+//
+//   - everything it holds is on the trunk: it is in the trunk's history (the PR
+//     was merged or rebased in), or merging it into the trunk's head changes
+//     nothing (it was squashed, and the trunk has not changed those lines);
+//   - it has no commit of its own beyond what it published, its remote head,
+//     and what the trunk has: what it gained since is stack-sync's own merges;
+//   - what it changes over the layer below is what its PR's merge commit
+//     changed on the trunk, compared by patch id. A squash merge is a commit
+//     of its own that the layer is not an ancestor of, and once the trunk has
+//     changed the same lines again merging the layer in conflicts. Nor is a
+//     layer above the first on its published branch: GitHub rebased that
+//     branch when the PR below merged, so its commits are on no remote.
+func landed(s *State, i int, tip string) bool {
+	l := s.Layers[i]
+	if isAncestor(tip, s.TrunkHead) {
+		return true
+	}
+	if base := mergeBase(s.TrunkHead, tip); base != "" {
+		out, code := git("merge-tree", "--write-tree", "--merge-base="+base, s.TrunkHead, tip)
+		if code == 0 && strings.SplitN(out, "\n", 2)[0] == mustGit("rev-parse", s.TrunkHead+"^{tree}") {
+			return true
+		}
+	}
+	if l.Remote != "" && mustGit("rev-list", "--no-merges", tip, "^"+l.Remote, "^"+s.TrunkHead) == "" {
+		return true
+	}
+	if l.MergeCommit != "" {
+		below := s.Base
+		if i > 0 {
+			below = s.Layers[i-1].Commit
+		}
+		if mine := patchID(below, tip); mine != "" && mine == patchID(l.MergeCommit+"^", l.MergeCommit) {
+			return true
+		}
+	}
+	return false
+}
+
 var minted int
 
 // merge three-way merges theirs into ours from base, and mints the merge
@@ -501,6 +559,7 @@ func sync(s *State) {
 					if pr["merged_at"] != nil {
 						n, _ := pr["number"].(float64)
 						s.Layers[s.Checked[k]].Merged = int64(n)
+						s.Layers[s.Checked[k]].MergeCommit = str(pr["merge_commit_sha"])
 						break
 					}
 				}
@@ -531,17 +590,21 @@ func sync(s *State) {
 		below = s.TrunkHead
 	}
 	stopped := ""
-	for _, l := range s.Layers {
+	var kept []string // merged layers that hold changes the trunk lacks
+	for i, l := range s.Layers {
 		tip := l.Commit
 		var notes []string
 		removed := false
 		if l.Branch != "" {
 			if l.Merged != 0 {
 				notes = append(notes, fmt.Sprintf("PR #%d is merged", l.Merged))
-				if s.RemoveMerged {
+				if landed(s, i, tip) {
 					changed[l.Name], changed[l.Name+".pr.md"] = "", ""
-					notes = append(notes, "removed with its .pr.md")
+					notes = append(notes, "everything it holds is on "+s.Trunk+", removed with its .pr.md")
 					removed = true
+				} else {
+					kept = append(kept, l.Name)
+					notes = append(notes, "but it holds changes that are not on "+s.Trunk+", so it is kept")
 				}
 			}
 			switch {
@@ -610,6 +673,8 @@ func sync(s *State) {
 	switch {
 	case stopped != "":
 		out.WriteString("FAILED: " + stopped + "\nThe layers below it are synced; the ones above were not touched.\n")
+	case len(kept) > 0:
+		fmt.Fprintf(&out, "ATTENTION: the pull request of %s is merged, but the layer holds changes the trunk does not have. stack-publish refuses it, because it would open a new pull request for work that has already merged. If those changes are not needed, remove the layer and its .pr.md; if they are, rename the layer (caos-std/move-sed) so that it gets a branch of its own. Then run stack-sync again.\n", strings.Join(kept, ", "))
 	case len(changed) == 0:
 		out.WriteString("Nothing to do: the stack is in sync.\n")
 	case !s.DryRun:

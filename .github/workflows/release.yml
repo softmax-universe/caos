@@ -69,6 +69,12 @@ jobs:
     runs-on: ubuntu-latest
     # A cold nix cache builds ~176 crates; warm runs take under 5 minutes.
     timeout-minutes: 60
+    env:
+      CACHE: s3://caos-nix-cache-109251245574?region=us-east-1
+      # Read by every nix command in the job, the second `nix build` included.
+      NIX_CONFIG: |
+        extra-substituters = s3://caos-nix-cache-109251245574?region=us-east-1
+        extra-trusted-public-keys = caos-cache-1:3BSj35RzBLAtUyTlJlLO3xa9b7uYFtIJIx17Jri8lPs=
     outputs:
       tag: ${{ steps.stage.outputs.tag }}
     steps:
@@ -77,41 +83,35 @@ jobs:
       # `nix build .#caos-cli` is the same build a developer runs; nothing about
       # the artifact is release-specific.
       #
-      # THE NIX STORE IS CACHED, because cache.nixos.org does not have what
-      # takes the time. The toolchain and the C libraries are stock nixpkgs and
-      # come from there, but the workspace's ~176 crates are compiled by crane
-      # into a derivation of our own, and with an empty store that compile is
-      # nearly six of the job's minutes.
+      # THE NIX STORE IS CACHED IN S3, because cache.nixos.org does not have
+      # what takes the time. The toolchain and the C libraries are stock nixpkgs
+      # and come from there, but the workspace's ~176 crates are compiled by
+      # crane into a derivation of our own, and with an empty store that compile
+      # is most of the job.
       #
-      # magic-nix-cache is not the answer: it now requires a FlakeHub account
-      # and failed with "Unable to authenticate to FlakeHub", caching nothing.
-      # cache-nix-action saves the store through actions/cache instead. It names
-      # nixbuild/nix-quick-install-action as the installer it is used with, with
-      # the two nix.conf settings below: without `keep-outputs` and
-      # `keep-env-derivations` its pre-save garbage collection drops the build
-      # inputs, which are the whole point.
+      # ONE CACHE FOR EVERY BRANCH, THE MERGE QUEUE AND main. It is the private
+      # S3 binary cache below, read by every nix command in the job (NIX_CONFIG)
+      # and written once the build has succeeded. A binary cache is addressed
+      # by store path, so there is no per-branch key and nothing to fall back
+      # from: a push, a merge-queue run and the run on main all substitute what
+      # any of the others pushed. What the merge-queue commit changes is
+      # rebuilt; the toolchain, the vendored crates and crane's dependency
+      # derivation are substituted.
       #
-      # THE KEY HOLDS THE INPUTS OF THE DEPENDENCY BUILD, NOT THE SOURCE. Edits
-      # to the workspace crates do not change it, so an ordinary push is an exact
-      # hit that restores the store and saves nothing. A change to a lockfile or
-      # a .nix file makes a new key: the newest older entry restores through the
-      # prefix, only what changed is rebuilt, and the result is saved under the
-      # new key. GitHub keeps a branch's own caches and its default branch's, so
-      # a branch's first run reads main's.
+      # This replaced cache-nix-action (actions/cache of the whole store, keyed
+      # on the lockfiles). That cache is per branch, holds 10GB for the whole
+      # repository, and a lockfile change made every branch save its own copy;
+      # the merge queue could not see a branch's entry. It also took ~80s to
+      # restore and ~2 minutes to save.
       #
-      # `gc-max-store-size-linux` trims the store before it is saved. A repository
-      # holds 10GB of caches in all and evicts the least recently used.
+      # `keep-outputs` and `keep-env-derivations` keep the build inputs in the
+      # store after the build, so the push below can find them.
       - uses: nixbuild/nix-quick-install-action@v30
         with:
           nix_conf: |
             keep-env-derivations = true
             keep-outputs = true
-
-      - uses: nix-community/cache-nix-action@v7
-        with:
-          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock', '**/Cargo.lock', '**/*.nix') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-
-          gc-max-store-size-linux: 5G
+            download-buffer-size = 268435456
 
       # ONE build feeds two consumers: the release assets below, and the
       # hosts' binary cache. The hosts in prod/ (caosd-prod, watchdog-prod,
@@ -137,34 +137,63 @@ jobs:
           role-to-assume: arn:aws:iam::109251245574:role/caos-github-nix-cache
           aws-region: us-east-1
 
+      # nix's progress ("building", "copying path") is on stderr, and stdout
+      # is the list of output paths that `tee` writes to `paths`. So only
+      # stderr goes through `stamp`, which prefixes each line with the clock
+      # time and the seconds since the step started. With them a long
+      # derivation, or a run of downloads, can be read off the log without
+      # "Show timestamps".
       - name: Build
-        env:
-          CACHE: s3://caos-nix-cache-109251245574?region=us-east-1
         run: |
           set -euo pipefail
+          stamp() {
+            while IFS= read -r line || [ -n "$line" ]; do
+              printf '%(%H:%M:%S)T +%ss %s\n' -1 "$SECONDS" "$line"
+            done
+          }
           nix build --no-link --print-out-paths \
-            --option extra-substituters "$CACHE" \
-            --option extra-trusted-public-keys caos-cache-1:3BSj35RzBLAtUyTlJlLO3xa9b7uYFtIJIx17Jri8lPs= \
             .#caos-cli .#caos-tools .#deploy-caosd-prod \
             .#nixosConfigurations.watchdog-prod.config.system.build.toplevel \
             .#nixosConfigurations.runner-prod.config.system.build.toplevel \
-            | tee paths
+            2> >(stamp >&2) | tee paths
           # `result` is what the staging step below reads.
-          nix build .#caos-cli
+          nix build .#caos-cli 2> >(stamp >&2)
+          # Let `stamp` print its last lines before the step ends.
+          wait
 
       # The signing key touches disk for the length of one command and is
       # removed whether or not the push succeeds. Nothing prints it.
       - name: Push to the nix cache
-        env:
-          CACHE: s3://caos-nix-cache-109251245574?region=us-east-1
         run: |
           set -euo pipefail
           key="$(mktemp)"
           trap 'rm -f "$key"' EXIT
           aws secretsmanager get-secret-value --secret-id caos/nix-cache-signing-key \
             --query SecretString --output text > "$key"
-          # shellcheck disable=SC2046
-          nix copy --to "$CACHE&secret-key=$key" $(cat paths)
+          # The outputs AND everything that was needed to build them (the
+          # toolchain, the vendored crates, crane's dependency derivation), so
+          # that the next build of a different commit -- another branch, the
+          # merge queue -- substitutes them instead of compiling them. Only
+          # derivations that exist locally are walked: an output that was
+          # substituted never had its .drv fetched, and it is in S3 already.
+          # `nix copy` skips what the bucket has, so only the first run after a
+          # change pays for the upload.
+          {
+            cat paths
+            for out in $(cat paths); do
+              drv="$(nix-store --query --deriver "$out")"
+              if [ -e "$drv" ]; then
+                nix-store --query --requisites --include-outputs "$drv"
+              fi
+            done
+          } | grep -v '\.drv$' | sort -u > closure
+          echo "$(wc -l < closure) paths to push"
+          # Stamped like the build above (nix copy reports on stderr).
+          xargs -a closure nix copy --to "$CACHE&secret-key=$key" \
+            2> >(while IFS= read -r line || [ -n "$line" ]; do
+                   printf '%(%H:%M:%S)T +%ss %s\n' -1 "$SECONDS" "$line"
+                 done >&2)
+          wait
           echo "pushed:"; cat paths
 
       # `result/bin/caos-cli` is a WRAPPER script that sets CAOS_REV and execs

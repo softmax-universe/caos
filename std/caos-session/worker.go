@@ -267,7 +267,77 @@ func indent(s string) {
 	}
 }
 
+// timingHeader opens the text of the system entry `caos mcp hook` writes at
+// the end of a turn (std/llm-step `--record=timing`): one line per call that
+// turn, `call-id TAB tool TAB received TAB round-trip TAB server`, the server's
+// own timing line, which says how much of the time was the step. The calls'
+// own records stay what the tools said; their timings are only here.
+const timingHeader = "caos-timings v1\n"
+
+type timing struct{ tool, received, roundTrip, server string }
+
+var (
+	// timings by call id; timingEntries are the entries that held them, which
+	// are not printed as entries: each timing is shown under its call.
+	timings       = map[string]timing{}
+	timingEntries = map[int]bool{}
+)
+
+// entryText is the text of an entry's text and payload blocks.
+func entryText(e entry) string {
+	var parts []string
+	for _, b := range e.Blocks {
+		switch b.Type {
+		case "text":
+			parts = append(parts, b.Text)
+		case "payload":
+			if text, err := os.ReadFile(filepath.Join("/cas/tree", b.Path)); err == nil {
+				parts = append(parts, string(text))
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// loadTimings finds the timing entries among the transcript's files.
+func loadTimings(files []string) {
+	for _, f := range files {
+		var e entry
+		if json.Unmarshal(w.Check(os.ReadFile(f)), &e) != nil || e.Role != "system" {
+			continue
+		}
+		rest, ok := strings.CutPrefix(entryText(e), timingHeader)
+		if !ok {
+			continue
+		}
+		ord, _, _ := strings.Cut(filepath.Base(f), "-")
+		n, _ := strconv.Atoi(ord)
+		timingEntries[n] = true
+		for _, line := range strings.Split(rest, "\n") {
+			fields := strings.SplitN(line, "\t", 5)
+			if len(fields) == 5 {
+				timings[fields[0]] = timing{fields[1], fields[2], fields[3], fields[4]}
+			}
+		}
+	}
+}
+
+// renderTiming prints a call's timing, if the session has one: when the client
+// got the call and how long it waited, then the server's line.
+func renderTiming(id string) {
+	t, ok := timings[id]
+	if !ok {
+		return
+	}
+	line := fmt.Sprintf("round trip %s (received %s)", t.roundTrip, t.received)
+	if t.server != "" {
+		line += "; " + t.server
+	}
+	say("    timing: %s", line)
+}
+
 func renderCall(b block, width int) {
+	defer renderTiming(b.ID)
 	status := "no result recorded"
 	c, ok := calls[b.ID]
 	if ok {

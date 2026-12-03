@@ -439,9 +439,9 @@ mod tests {
                 },
                 "ref-set" => {
                     let groups = ref_set_groups(args);
-                    let stale = groups.iter().find(|(name, _, expected)| {
-                        server.refs.get(name) != expected.as_ref()
-                    });
+                    let stale = groups
+                        .iter()
+                        .find(|(name, _, expected)| server.refs.get(name) != expected.as_ref());
                     match stale {
                         Some((name, _, expected)) => {
                             let message = format!("409 ref {name} is not {expected:?}");

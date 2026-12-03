@@ -478,7 +478,7 @@ fn create(session: &str, request: &Request) -> Result<Option<State>, String> {
     })
     .map_err(|error| format!("creating {refname}: {error}"))?;
     if created {
-        State::from_store(state.into_store(), refname, claimed).map(Some)
+        State::from_store(CasGit::new(), refname, claimed).map(Some)
     } else {
         Ok(None)
     }

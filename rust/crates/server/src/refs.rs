@@ -633,10 +633,7 @@ mod tests {
         // Both created in one go.
         set_many(
             repo.path(),
-            &[
-                update(x, &a, absent.clone()),
-                update(y, &b, absent.clone()),
-            ],
+            &[update(x, &a, absent.clone()), update(y, &b, absent.clone())],
         )
         .unwrap();
         assert_eq!(read(repo.path(), x).unwrap(), a);

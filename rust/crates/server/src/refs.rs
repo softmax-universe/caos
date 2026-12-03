@@ -167,65 +167,109 @@ pub(crate) fn read(git_dir: &str, name: &str) -> Result<Value, HttpError> {
     Ok(Value::Absent)
 }
 
-/// Move `name` to `new` (deleting it for [`Value::Absent`]) if it holds what
-/// `expected` says. A stale expectation is a 409 that names the current value.
+/// One ref's move: to `new` (a delete for [`Value::Absent`]) if it holds what
+/// `expected` says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Update {
+    pub(crate) name: String,
+    pub(crate) new: Value,
+    pub(crate) expected: Expected,
+}
+
+/// Move one ref. A stale expectation is a 409 that names the current value.
 pub(crate) fn set(
     git_dir: &str,
     name: &str,
     new: &Value,
     expected: &Expected,
 ) -> Result<(), HttpError> {
-    if let Value::Oid(oid) = new {
-        let kind = object_kind(git_dir, oid)?;
-        if kind != "commit" {
+    set_many(
+        git_dir,
+        &[Update {
+            name: name.to_string(),
+            new: new.clone(),
+            expected: expected.clone(),
+        }],
+    )
+}
+
+/// Move several refs as ONE transaction: every expectation holds and every ref
+/// moves, or none does and nothing moved. A stale expectation is a 409 that
+/// names the ref and the value it actually has. The one-ref case is [`set`].
+pub(crate) fn set_many(git_dir: &str, updates: &[Update]) -> Result<(), HttpError> {
+    if updates.is_empty() {
+        return Err(HttpError::new(400, "a ref update needs at least one ref"));
+    }
+    let mut names = std::collections::HashSet::new();
+    for update in updates {
+        if !names.insert(update.name.as_str()) {
             return Err(HttpError::new(
                 400,
-                format!(
-                    "{oid} is a {kind}: a ref under {REF_PREFIX} names a commit \
-                     (`caos put-commit` mints one)"
-                ),
+                format!("ref {} appears twice in one update", update.name),
             ));
+        }
+        if let Value::Oid(oid) = &update.new {
+            let kind = object_kind(git_dir, oid)?;
+            if kind != "commit" {
+                return Err(HttpError::new(
+                    400,
+                    format!(
+                        "{oid} is a {kind}: a ref names a commit \
+                         (`caos put-commit` mints one)"
+                    ),
+                ));
+            }
         }
     }
 
     // Deleting a ref that is already gone needs no git at all, and `update-ref
-    // -d` has no way to say "expect it to be absent".
-    if *new == Value::Absent {
-        let current = read(git_dir, name)?;
-        if current == Value::Absent {
-            return match expected {
-                Expected::Is(Value::Oid(want)) => Err(conflict(name, &current, want)),
-                _ => Ok(()),
-            };
+    // delete` has no way to say "expect it to be absent".
+    let mut commands = String::from("start\n");
+    let mut moves = 0;
+    for update in updates {
+        let old = match &update.expected {
+            Expected::Any => None,
+            Expected::Is(Value::Absent) => Some(ZEROS.to_string()),
+            Expected::Is(Value::Oid(oid)) => Some(oid.clone()),
+        };
+        match &update.new {
+            Value::Absent => {
+                let current = read(git_dir, &update.name)?;
+                if current == Value::Absent {
+                    match &update.expected {
+                        Expected::Is(Value::Oid(want)) => {
+                            return Err(conflict(&update.name, &current, want))
+                        }
+                        _ => continue,
+                    }
+                }
+                if update.expected == Expected::Is(Value::Absent) {
+                    return Err(conflict(&update.name, &current, ABSENT));
+                }
+                commands.push_str(&format!("delete {}", update.name));
+            }
+            Value::Oid(oid) => commands.push_str(&format!("update {} {oid}", update.name)),
         }
-        if *expected == Expected::Is(Value::Absent) {
-            return Err(conflict(name, &current, ABSENT));
+        if let Some(old) = old {
+            commands.push(' ');
+            commands.push_str(&old);
         }
+        commands.push('\n');
+        moves += 1;
     }
-
-    let old = match expected {
-        Expected::Any => None,
-        Expected::Is(Value::Absent) => Some(ZEROS.to_string()),
-        Expected::Is(Value::Oid(oid)) => Some(oid.clone()),
-    };
-    let mut args: Vec<String> = vec!["-C".into(), git_dir.into(), "update-ref".into()];
-    match new {
-        Value::Absent => args.extend(["-d".into(), name.into()]),
-        Value::Oid(oid) => args.extend([name.into(), oid.clone()]),
+    if moves == 0 {
+        return Ok(());
     }
-    args.extend(old);
+    commands.push_str("prepare\ncommit\n");
 
-    // A concurrent writer holding the ref's lock makes update-ref fail at once
+    // A concurrent writer holding a ref's lock makes update-ref fail at once
     // ("Unable to create ... .lock: File exists"). That is not a lost race —
     // nothing has been compared yet — so wait it out briefly, as
     // `pin_result_in` does, and only then decide what the failure means.
     const ATTEMPTS: usize = 8;
     let mut stderr = String::new();
     for attempt in 0..ATTEMPTS {
-        let output = Command::new("git")
-            .args(&args)
-            .output()
-            .map_err(|e| HttpError::new(500, format!("running git update-ref: {e}")))?;
+        let output = run_update_ref(git_dir, &commands)?;
         if output.status.success() {
             notify();
             return Ok(());
@@ -239,21 +283,42 @@ pub(crate) fn set(
         }
     }
 
-    // Refused. If the ref no longer holds what the caller expected, that is
-    // the answer whatever git's wording; otherwise it is a real failure.
-    if let Expected::Is(want) = expected {
-        let current = read(git_dir, name)?;
-        if current != *want {
-            return Err(conflict(name, &current, want.text()));
+    // Refused, and so none moved. If a ref no longer holds what the caller
+    // expected, that is the answer whatever git's wording; otherwise it is a
+    // real failure.
+    for update in updates {
+        if let Expected::Is(want) = &update.expected {
+            let current = read(git_dir, &update.name)?;
+            if current != *want {
+                return Err(conflict(&update.name, &current, want.text()));
+            }
         }
     }
     Err(HttpError::new(
         500,
-        format!(
-            "moving {name} to {}: git update-ref failed: {stderr}",
-            new.text()
-        ),
+        format!("moving refs: git update-ref failed: {stderr}"),
     ))
+}
+
+/// `git update-ref --stdin` over `commands`.
+fn run_update_ref(git_dir: &str, commands: &str) -> Result<std::process::Output, HttpError> {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .args(["-C", git_dir, "update-ref", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| HttpError::new(500, format!("running git update-ref: {e}")))?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| HttpError::new(500, "git update-ref has no stdin"))?
+        .write_all(commands.as_bytes())
+        .map_err(|e| HttpError::new(500, format!("writing to git update-ref: {e}")))?;
+    child
+        .wait_with_output()
+        .map_err(|e| HttpError::new(500, format!("waiting for git update-ref: {e}")))
 }
 
 fn conflict(name: &str, current: &Value, expected: &str) -> HttpError {

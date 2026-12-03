@@ -633,9 +633,14 @@ func read() {
 		say("entries with a failed call: %s", failed)
 	}
 	say("")
-	say("NOT RECORDED: the model's text and reasoning between tool calls, calls to tools")
-	say("that are not caos's (and calls that never reached one), and timings. Gaps in the")
-	say("story below may be unrecorded steps.")
+	say("NOT RECORDED: the model's text and reasoning between tool calls, and calls to tools")
+	say("that are not caos's (and calls that never reached one). Gaps in the story below may")
+	say("be unrecorded steps.")
+	if len(timings) > 0 {
+		say("Timings: %d of the calls below carry a `timing:` line.", len(timings))
+	} else {
+		say("Timings: none recorded (a session from before the Stop hook wrote them).")
+	}
 	say("")
 	if len(notes) > 0 {
 		say("Commits skipped while reading the history:")

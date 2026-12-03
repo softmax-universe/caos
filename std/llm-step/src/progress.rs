@@ -94,9 +94,11 @@ impl State<CasGit> {
     /// case a caller may create it, which is a first prompt's.
     pub fn open_if_present(session: &str) -> Result<Option<Self>, String> {
         let refname = session_protocol::v3::refs::head_ref(session)?;
-        let store = Self::scratch_store()?;
-        crate::timing::phase("scratch store");
-        let fetched = store.fetch_ref(&refname)?;
+        // Nothing to build: objects are read from the server when they are
+        // wanted, and the ref is one request.
+        let mut store = CasGit::new();
+        crate::timing::phase("open store");
+        let fetched = store.fetch_ref_value(&refname)?;
         crate::timing::phase("fetch session ref");
         match fetched {
             Some(head) => Self::from_store(store, refname, head).map(Some),
@@ -104,49 +106,10 @@ impl State<CasGit> {
         }
     }
 
-    /// An empty local store whose remote is the caos server.
-    pub fn scratch_store() -> Result<GitStore, String> {
-        let server =
-            std::env::var("CAOS_SERVER_URL").map_err(|_| "CAOS_SERVER_URL not set".to_string())?;
-        let store = GitStore::scratch("llm-step-git", server.trim_end_matches('/'))?;
-        // A read of one object is a read of one object: without this, a
-        // missing commit is fetched with its whole history and a missing
-        // tree with every file under it.
-        store.set_object_fetcher(Box::new(fetch_single_object));
-        Ok(store)
-    }
-
-    /// Publish a commit object after its referenced tree and parents are known
-    /// to be present on the server. Unlike a content-addressed ref push, this
-    /// uses the in-process object endpoint and creates no advertised ref.
-    pub fn publish_commit(&mut self, commit: &Oid) -> Result<(), String> {
-        let info = self.store.read_commit(commit).map_err(String::from)?;
-        for object in std::iter::once(&info.tree).chain(&info.parents) {
-            require_server_object(commit, object)?;
-        }
-        let directory = scratch(&crate::fresh_name("publish-commit"))?;
-        let source = directory.join("commit");
-        fs::write(&source, encode_commit_bytes(&info))
-            .map_err(|error| format!("writing {}: {error}", source.display()))?;
-        let target = crate::fresh("published-commit");
-        let output = Command::new("caos")
-            .args(["put-commit", path(&source), &target])
-            .stderr(Stdio::inherit())
-            .output()
-            .map_err(|error| format!("running caos put-commit: {error}"))?;
-        if !output.status.success() {
-            return Err(format!("caos put-commit exited with {}", output.status));
-        }
-        let published = String::from_utf8(output.stdout)
-            .map_err(|error| format!("caos put-commit stdout is not UTF-8: {error}"))?;
-        let published = Oid::parse(published.trim(), "published commit oid")?;
-        if published != *commit {
-            return Err(format!(
-                "caos put-commit published {published}, expected {commit}"
-            ));
-        }
-        crate::timing::phase("publish commit");
-        Ok(())
+    /// Whether `commit` (a session head a request names) is on this session's
+    /// spine. Not git's ancestry: see [`CasGit::on_spine`].
+    pub fn on_spine(&self, commit: &Oid) -> Result<bool, String> {
+        self.store.on_spine(commit, &self.head)
     }
 
     /// Publish a code commit before a session record names it. The ref is

@@ -46,9 +46,6 @@ pub(crate) enum Kind {
     Prompt,
     Stop,
     Failure,
-    /// How long a turn's calls took, as the harness measured it. A system entry:
-    /// the calls' own records stay what the tools said, byte for byte.
-    Timing,
 }
 
 #[derive(Clone)]

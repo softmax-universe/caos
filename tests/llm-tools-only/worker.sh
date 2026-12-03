@@ -84,6 +84,37 @@ $TOOL tool-observation --repo /tmp/repo --head "$head" \
   || fail "the read call recorded no observation"
 grep -qF "hello tools" /tmp/read.observation || fail "the read did not return the file"
 
+stage "the step leaves its phase timings beside its result"
+# Perf data, NOT part of the result: it rides at /cas/out-trace, which /status
+# lists on the node that left it, so a result keeps its key and the model never
+# sees it. Some node of the run (the first leg or a later one) left it.
+status_json=/tmp/step-status.json
+out_traces=""
+for ((attempt = 0; attempt < 50; attempt++)); do
+  curl -fsS "$CAOS_SERVER_URL/status/$arg_tree?all=1" > "$status_json" 2>/dev/null || true
+  out_traces=$(jq -r '[.. | objects | .out_trace? // empty | .[]?] | unique | .[]' \
+    "$status_json" 2>/dev/null || true)
+  [ -n "$out_traces" ] && break
+  sleep 0.2
+done
+[ -n "$out_traces" ] || fail "no node of the step left an out-trace: $(cat "$status_json")"
+found=0
+for oid in $out_traces; do
+  caos get "$oid" /tmp/step-timing.txt 2>/dev/null || continue
+  if [ "$(head -n1 /tmp/step-timing.txt)" = "llm-step timing v1" ]; then
+    found=1
+    break
+  fi
+done
+[ "$found" = 1 ] || fail "no out-trace is the step's timing: $out_traces"
+grep -qP '^[0-9]+\tstate\.open$' /tmp/step-timing.txt \
+  || fail "the timing has no state.open phase: $(cat /tmp/step-timing.txt)"
+grep -qP '^[0-9]+\texit$' /tmp/step-timing.txt \
+  || fail "the timing has no exit phase: $(cat /tmp/step-timing.txt)"
+# The same facts, kept out of the observation the model reads.
+! grep -qF "llm-step timing" /tmp/read.observation \
+  || fail "the timing leaked into the observation"
+
 stage "a second call, in its own run, mutating the source tree"
 declare_call toolu_write run_tool \
   '{"arguments":{"root":"main","cmd":"echo written > out.txt"},"path":"main/tools/sh"}'

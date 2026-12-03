@@ -770,32 +770,26 @@ fn string_field<'a>(payload: &'a Value, key: &str) -> Result<&'a str, String> {
 /// unaffected: its result is recorded whenever it arrives.
 fn on_stop(config: &Config, payload: &Value) -> Result<(), String> {
     let id = recorded_session(payload)?;
-    // Before the closing message, so that stays the last entry of the turn.
-    record_timings(config, &id, string_field(payload, "session_id")?);
+    let claude_session = string_field(payload, "session_id")?;
     let message = payload
         .get("last_assistant_message")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let recorded = record_event(
-        config,
-        &id,
-        "stop",
-        &[("text", message), ("model", CLAUDE_CODE_MODEL)],
-    )?;
-    announce(&format!("caos head {}", recorded.head))
-}
-
-/// Record how long the turn's calls took ([`timings`]): one system entry, if
-/// any call noted a timing. Best effort: a turn is not lost for want of its
-/// timings, so a failure is reported and the lines are kept for the next `Stop`.
-fn record_timings(config: &Config, id: &str, claude_session: &str) {
-    let Some(text) = timings::take(claude_session) else {
-        return;
-    };
-    if let Err(error) = record_event(config, id, "timing", &[("text", &text)]) {
-        eprintln!("caos mcp hook: this turn's call timings were not recorded: {error}");
-        timings::give_back(claude_session, &text);
+    let mut extra = vec![("text", message), ("model", CLAUDE_CODE_MODEL)];
+    // How long the turn's calls took ([`timings`]) rides on the stop: the step
+    // writes it as a system entry of its own, ahead of the closing message, in
+    // the same request. A stop that fails puts it back for the next one.
+    let timings_id = caos::fresh_entropy()?;
+    let timings = timings::take(claude_session);
+    if let Some(text) = &timings {
+        extra.push(("timings", text));
+        extra.push(("timings-message-id", &timings_id));
     }
+    let recorded = record_event(config, &id, "stop", &extra);
+    if let (Err(_), Some(text)) = (&recorded, &timings) {
+        timings::give_back(claude_session, text);
+    }
+    announce(&format!("caos head {}", recorded?.head))
 }
 
 /// Show the person running the session where it is recorded: the session's

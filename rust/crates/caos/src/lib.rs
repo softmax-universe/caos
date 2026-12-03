@@ -3979,12 +3979,16 @@ pub fn caos_sub_run(t: &dyn Transport, arg_tree: &str) -> Result<(), String> {
 /// `push-git --expected`): the server's `refs::ABSENT`.
 pub const REF_ABSENT: &str = "absent";
 
-/// The one ref namespace a worker may read and write; the server refuses the
-/// rest (`refs/keys/` is its secret store). Checked here too, so a typo fails
-/// in the worker that made it rather than as a 400 from far away.
-pub const REF_PREFIX: &str = "refs/heads/";
+/// Where every ref lives, and the one place a ref does not reach: the secret
+/// store. The server refuses it too; checking here makes a typo fail in the
+/// worker that made it rather than as a 400 from far away.
+pub const REF_PREFIX: &str = "refs/";
+const REF_PROTECTED: &str = "refs/keys";
 
 fn check_ref_name(verb: &str, name: &str) -> Result<(), String> {
+    if name == REF_PROTECTED || name.starts_with("refs/keys/") {
+        return Err(format!("`{verb}` does not reach the secret store, got {name:?}"));
+    }
     if name.starts_with(REF_PREFIX) && name.len() > REF_PREFIX.len() {
         Ok(())
     } else {

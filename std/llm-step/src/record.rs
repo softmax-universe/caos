@@ -490,8 +490,24 @@ fn prompt(session: &str, state: &mut State, request: &Request) -> Result<&'stati
 /// ends its turn with that call still running; its result is a fact recorded
 /// whenever it arrives, so nothing here waits for it or keeps anything open.
 fn stop(session: &str, state: &mut State, request: &Request) -> Result<&'static str, String> {
+    // The turn's call timings first, as an entry of their own, so the closing
+    // message stays the last entry of the turn. They are written even when
+    // there is no closing message: they are about the calls, not about it.
+    let timed = match &request.timings {
+        Some((message_id, text)) => {
+            let timings = Request {
+                message_id: message_id.clone(),
+                text: text.clone(),
+                timings: None,
+                ..request.clone()
+            };
+            append(session, state, &timings, Role::System, "timings")?;
+            true
+        }
+        None => false,
+    };
     if request.text.trim().is_empty() {
-        return Ok("nothing");
+        return Ok(if timed { "recorded" } else { "nothing" });
     }
     append(session, state, request, Role::Assistant, "stop")
 }

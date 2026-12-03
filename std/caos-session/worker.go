@@ -599,6 +599,7 @@ func read() {
 	}
 	files, _ := filepath.Glob("/cas/tree/.caos/transcript/*.json")
 	sort.Strings(files)
+	loadTimings(files)
 
 	if want != "" {
 		if _, ok := calls[want]; ok {

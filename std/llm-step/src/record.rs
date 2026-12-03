@@ -504,16 +504,6 @@ fn failure(
     append(session, state, request, Role::System, "failure")
 }
 
-/// The timings of a turn's calls, one system entry. `text` is the harness's own
-/// format (`caos-session` reads it); nothing here interprets it, and an empty
-/// one writes nothing.
-fn timing(session: &str, state: &mut State, request: &Request) -> Result<&'static str, String> {
-    if request.text.trim().is_empty() {
-        return Ok("nothing");
-    }
-    append(session, state, request, Role::System, "timing")
-}
-
 /// Append the event's entry, once: a repeat finds its message id already there.
 fn append(
     session: &str,

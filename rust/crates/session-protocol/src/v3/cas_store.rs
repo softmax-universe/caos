@@ -475,8 +475,8 @@ mod tests {
         use super::super::tree::MemoryStore;
         use super::super::view::Session;
 
-        let objects: Objects = Rc::default();
-        let mut writer = CasStore::with_runner("caos", fake_caos(&objects));
+        let server: Server = Rc::default();
+        let mut writer = CasStore::with_runner("caos", fake_caos(&server));
         let head = golden(&mut writer);
         // The same session built in memory has the same head: the store wrote
         // exactly the objects git would have.

@@ -216,7 +216,7 @@ impl State<CasGit> {
         }
 
         let push_error = pushed.unwrap_err();
-        let observed_parent = self.store.fetch_ref(&self.refname).map_err(|read_error| {
+        let observed_parent = self.store.fetch_ref_value(&self.refname).map_err(|read_error| {
             format!(
                 "atomic spawn push failed ({push_error}); rereading {} also failed: {read_error}",
                 self.refname

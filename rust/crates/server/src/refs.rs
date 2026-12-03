@@ -205,7 +205,7 @@ pub(crate) fn set(
 
 /// Move several refs as ONE transaction: every expectation holds and every ref
 /// moves, or none does and nothing moved. A stale expectation is a 409 that
-/// names the ref and the value it actually has. The one-ref case is [`set`].
+/// names the ref and the value it actually has. The one-ref case is `set`.
 pub(crate) fn set_many(git_dir: &str, updates: &[Update]) -> Result<(), HttpError> {
     if updates.is_empty() {
         return Err(HttpError::new(400, "a ref update needs at least one ref"));

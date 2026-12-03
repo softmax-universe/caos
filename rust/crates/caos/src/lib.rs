@@ -4157,7 +4157,10 @@ pub fn caos_ref_set(t: &dyn Transport, args: &[String]) -> Result<(), String> {
     let mut updates = Vec::new();
     for group in groups {
         let Some(new) = group.new else {
-            return Err(format!("{}: no --new or --delete\n{REF_SET_USAGE}", group.name));
+            return Err(format!(
+                "{}: no --new or --delete\n{REF_SET_USAGE}",
+                group.name
+            ));
         };
         check_ref_name("ref-set", group.name)?;
         let mut update = serde_json::json!({"name": group.name, "value": new});

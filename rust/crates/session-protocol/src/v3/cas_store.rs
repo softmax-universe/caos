@@ -111,7 +111,9 @@ impl CasStore {
                 "caos put-object stored {printed}, expected {oid}"
             )));
         }
-        self.cache.borrow_mut().insert(oid.clone(), (kind, bytes.to_vec()));
+        self.cache
+            .borrow_mut()
+            .insert(oid.clone(), (kind, bytes.to_vec()));
         Ok(oid)
     }
 

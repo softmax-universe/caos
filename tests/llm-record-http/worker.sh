@@ -4,8 +4,9 @@
 # tests/llm-record-http — what `caos mcp hook` used to write from the harness's
 # checkout, written by the step over HTTP:
 #
-#   POST /eval/run   base:hash=<llm-step>  session=<id>  record=<prompt|stop|failure|timing>
-#                    message-id=<32 hex>  actor=<who>  text=<...>  [model=...]  [content:hash=<tree>]
+#   POST /eval/run   base:hash=<llm-step>  session=<id>  record=<prompt|stop|failure>
+#                    message-id=<32 hex>  actor=<who>  text=<...>  [model=...]
+#                    [timings=<...> timings-message-id=<32 hex>, with a stop]  [content:hash=<tree>]
 #
 # The first prompt CREATES the session, so nothing exists beforehand: no
 # repo, no ref, no turn. Each event names its own message id, so repeating one
@@ -142,21 +143,36 @@ record failure "$(new_id)" "overloaded_error: try later"
 [ "$(newest_text)" = "overloaded_error: try later" ] \
   || fail "the failure message is '$(newest_text)'"
 
-stage "a turn's call timings are one system entry, written once"
+stage "a turn's call timings are one system entry, written once, with the stop"
 timings=$'caos-timings v1\ntoolu_one\trun caos-std/read\t2026-12-03T01:30:44Z\t32.2s\tserver 32.2s (step 32.2s, decode 0.0s); step trace: 0000'
+# They ride on the stop, in the same request, ahead of the closing message.
 t1=$(new_id)
-record timing "$t1" "$timings"
-[ "$status" = recorded ] || fail "the timings were '$status'"
-[ "$(roles)" = user,assistant,assistant,user,system,system ] \
-  || fail "the timings recorded $(roles)"
-[ "$(newest_text)" = "$timings" ] || fail "the timings entry is '$(newest_text)'"
+c1=$(new_id)
+record stop "$c1" "Closing, with timings." "timings=$timings" "timings-message-id=$t1"
+[ "$status" = recorded ] || fail "the stop with timings was '$status'"
+[ "$(roles)" = user,assistant,assistant,user,system,system,assistant ] \
+  || fail "the stop with timings recorded $(roles)"
+[ "$(newest_text)" = "Closing, with timings." ] \
+  || fail "the closing message is not the turn's last entry: '$(newest_text)'"
 before=$recorded_head
-record timing "$t1" "$timings"
-[ "$status" = recorded ] || fail "repeated timings were '$status'"
-[ "$recorded_head" = "$before" ] || fail "repeated timings moved the head"
-record timing "$(new_id)" ""
-[ "$status" = nothing ] || fail "empty timings were '$status'"
-[ "$recorded_head" = "$before" ] || fail "empty timings moved the head"
+record stop "$c1" "Closing, with timings." "timings=$timings" "timings-message-id=$t1"
+[ "$status" = recorded ] || fail "a repeated stop with timings was '$status'"
+[ "$recorded_head" = "$before" ] || fail "a repeated stop with timings moved the head"
+# They are about the calls, not the closing message: with none, they still land,
+# and as the entry's text exactly.
+record stop "$(new_id)" "" "timings=$timings" "timings-message-id=$(new_id)"
+[ "$status" = recorded ] || fail "timings alone were '$status'"
+[ "$(roles)" = user,assistant,assistant,user,system,system,assistant,system ] \
+  || fail "timings alone recorded $(roles)"
+[ "$(newest_text)" = "$timings" ] || fail "the timings entry is '$(newest_text)'"
+# Only a stop carries them.
+code=$(curl -sS -X POST -o /tmp/badtimings.body -w '%{http_code}' \
+  --data-urlencode "base:hash=$LLM_TEST_LLM_STEP" --data-urlencode "session=$conv" \
+  --data-urlencode "record=failure" --data-urlencode "message-id=$(new_id)" \
+  --data-urlencode "actor=tester" --data-urlencode "text=x" \
+  --data-urlencode "timings=$timings" --data-urlencode "timings-message-id=$(new_id)" \
+  "$server/eval/run") || fail "the failure with timings did not complete"
+[ "$code" -ge 400 ] || fail "timings on a failure were accepted: $(cat /tmp/badtimings.body)"
 
 stage "a stop for a session nobody created is refused"
 code=$(curl -sS -X POST -o /tmp/none.body -w '%{http_code}' \

@@ -13,6 +13,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::oid::{object_id, ObjectKind, Oid};
+use super::refs::{legacy_ref, RefUpdate};
 use super::tree::{
     encode_commit_bytes, encode_tree_bytes, is_canonical_tree_order, parse_commit_bytes,
     parse_tree_bytes, CommitInfo, ObjectStore, StoreError, TreeEntry,

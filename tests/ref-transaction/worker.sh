@@ -22,14 +22,13 @@ mint() {
 c1=$(mint one) || fail "minting a commit"
 c2=$(mint two) || fail "minting a second commit"
 
-n=0
-# What the ref holds: its commit, or `absent`.
+# What the ref holds: its commit, or `absent`. Each read records at a path of its
+# own (a CAS path is written once), and this runs in a subshell, so no counter.
 value_of() {
-  local code=0
-  n=$((n + 1))
-  caos ref-get "$1" "/cas/read-$n" || code=$?
+  local code=0 at="/cas/read-$$-$RANDOM-$(date +%s%N)"
+  caos ref-get "$1" "$at" || code=$?
   case $code in
-    0) caos hash "/cas/read-$n" ;;
+    0) caos hash "$at" ;;
     2) echo absent ;;
     *) fail "ref-get $1 exited $code" ;;
   esac

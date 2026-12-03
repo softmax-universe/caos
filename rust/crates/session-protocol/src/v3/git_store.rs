@@ -17,6 +17,13 @@ use super::tree::{
     parse_tree_bytes, CommitInfo, ObjectStore, Signature, StoreError, TreeEntry,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefUpdate {
+    pub refname: String,
+    pub expected: Option<Oid>,
+    pub new: Option<Oid>,
+}
+
 pub enum HistoryQuery {
     Log { count: usize },
     Show,

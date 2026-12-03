@@ -4,7 +4,7 @@
 # tests/llm-record-http — what `caos mcp hook` used to write from the harness's
 # checkout, written by the step over HTTP:
 #
-#   POST /eval/run   base:hash=<llm-step>  session=<id>  record=<prompt|stop|failure>
+#   POST /eval/run   base:hash=<llm-step>  session=<id>  record=<prompt|stop|failure|timing>
 #                    message-id=<32 hex>  actor=<who>  text=<...>  [model=...]  [content:hash=<tree>]
 #
 # The first prompt CREATES the session, so nothing exists beforehand: no

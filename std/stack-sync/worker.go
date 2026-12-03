@@ -208,7 +208,7 @@ func start() {
 		refuse("the root is a %s: stack-sync takes a stack directory, such as sources/repo", k)
 	}
 	w.Get(root)
-	s := &State{RemoveMerged: flag("remove-merged"), DryRun: flag("dry-run")}
+	s := &State{DryRun: flag("dry-run")}
 	described := map[string]bool{}
 	for _, e := range w.Check(os.ReadDir(root)) {
 		name := e.Name()

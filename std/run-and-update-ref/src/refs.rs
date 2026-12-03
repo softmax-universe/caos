@@ -42,10 +42,10 @@ pub fn append_child_terminal(
     validate_child(child)?;
     let subrequest = Oid::parse(subrequest, "subrequest")?;
     let relay = Oid::parse(relay, "relay")?;
-    let mut store = scratch_store()?;
+    let mut store = CasStore::new();
     let child_ref = session_refs::head_ref(child)?;
     let terminal_head = store
-        .fetch_ref(&child_ref)?
+        .ref_get(&child_ref)?
         .ok_or_else(|| format!("child session ref {child_ref} does not exist"))?;
     let status = terminal_facts(&store, &terminal_head, status)?;
     append_child_terminal_with(

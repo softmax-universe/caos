@@ -7,7 +7,6 @@ Bring the stack directory `root` (such as sources/repo; std/GIT.md, "Stacks") up
 @param [branch-prefix] Text put before every branch name, the same value given to stack-publish.
 @param [repository] HTTPS repository URL, without credentials. Default: the repository 00-base was imported from.
 @param [trunk] The trunk branch. Default: the branch 00-base was imported from, or the remote's default branch.
-@param [remove-merged] true to remove a layer, and its .pr.md, whose pull request has been merged.
 @param [dry-run] true to report what would change without changing anything.
 @writer
 @root

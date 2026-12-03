@@ -23,6 +23,8 @@ pub mod source_trees;
 pub mod validate;
 pub mod view;
 
+#[cfg(feature = "cas")]
+pub use cas_store::CasStore;
 #[cfg(feature = "git-cli")]
 pub use git_store::{GitStore, RefUpdate};
 pub use kinds::Kind;

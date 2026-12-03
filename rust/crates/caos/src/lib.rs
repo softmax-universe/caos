@@ -4100,6 +4100,10 @@ const REF_SET_USAGE: &str = "usage: ref-set <ref> (--new=<hash> | --new:@=<cas-p
 ///
 /// A COMPARE-AND-SWAP BY DEFAULT: `--expected` names the value being replaced
 /// (`absent` for create-only) and the server checks it under the ref's lock.
+/// SEVERAL REFS, ONE TRANSACTION: each `<ref>` starts a group and the flags after
+/// it belong to it, so `ref-set A --new=x --expected=y B --new=z --expected=absent`
+/// moves both or neither. A session that forks or spawns a subagent moves two.
+///
 /// An unconditional write has to say `--force`, so leaving the expectation out
 /// is an error rather than a silent overwrite. A lost race fails with the
 /// value the ref actually holds. The new commit must already be in the store.

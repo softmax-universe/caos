@@ -1,13 +1,4 @@
-use super::oid::{hex_lower, hex_nibble, is_lower_hex, Oid};
-
-/// One ref's move: to `new` (a delete when `None`) if it holds `expected`
-/// (`None`: it does not exist). A store applies several together or not at all.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RefUpdate {
-    pub refname: String,
-    pub expected: Option<Oid>,
-    pub new: Option<Oid>,
-}
+use super::oid::{hex_lower, hex_nibble, is_lower_hex};
 
 pub const SESSIONS_PREFIX: &str = "refs/caos/v4/sessions/";
 pub const USERS_PREFIX: &str = "refs/caos/v4/users/";

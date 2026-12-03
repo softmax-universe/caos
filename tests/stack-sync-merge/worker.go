@@ -57,6 +57,7 @@ type layer struct {
 	Branch string `json:"branch"`
 	Commit string `json:"commit"`
 	Remote string `json:"remote"`
+	Merged int64  `json:"merged"`
 }
 
 // stack puts a stack directory: 00-base, the layers, and the files beside.

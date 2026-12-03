@@ -496,14 +496,8 @@ mod tests {
         // The parent walk needs no git: the parent is an ancestor, the head is
         // not an ancestor of its parent.
         let parent = session.parent().unwrap().clone();
-        assert_eq!(
-            reader.on_spine_within(&parent, &head, 100),
-            Ok(Some(true))
-        );
-        assert_eq!(
-            reader.on_spine_within(&head, &parent, 100),
-            Ok(Some(false))
-        );
+        assert_eq!(reader.on_spine_within(&parent, &head, 100), Ok(Some(true)));
+        assert_eq!(reader.on_spine_within(&head, &parent, 100), Ok(Some(false)));
         assert_eq!(reader.on_spine_within(&parent, &head, 0), Ok(None));
 
         // An object nobody stored is Missing, not an error of the program.

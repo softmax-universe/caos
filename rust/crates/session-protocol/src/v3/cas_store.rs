@@ -267,4 +267,80 @@ mod tests {
         let (oid, _) = blob_output(b"x");
         assert!(matches!(store.read_blob(&oid), Err(StoreError::Other(_))));
     }
+
+    /// A stand-in for `caos` that keeps objects as files in `dir`, so the real
+    /// `CasStore` -- process, parsing, hash check -- runs without a server.
+    fn fake_caos(name: &str) -> (String, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "cas-store-test-{}-{name}",
+            std::process::id()
+        ));
+        let objects = root.join("objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        let program = root.join("caos");
+        let script = format!(
+            r#"#!/bin/bash
+set -e
+dir='{}'
+case "$1" in
+put-object)
+  kind=$2 file=$3
+  len=$(wc -c <"$file")
+  oid=$({{ printf '%s %s\0' "$kind" "$len"; cat "$file"; }} | sha1sum | cut -d' ' -f1)
+  {{ printf '%s %s\n' "$kind" "$len"; cat "$file"; }} >"$dir/$oid"
+  echo "$oid" ;;
+cat-object)
+  [ -f "$dir/$2" ] || {{ echo '404 not found' >&2; exit 1; }}
+  cat "$dir/$2" ;;
+*) exit 2 ;;
+esac
+"#,
+            objects.display()
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (program.display().to_string(), objects)
+    }
+
+    #[test]
+    fn a_session_written_through_the_store_opens_through_another() {
+        use super::super::fixtures::golden;
+        use super::super::tree::MemoryStore;
+        use super::super::view::Session;
+
+        let (program, objects) = fake_caos("session");
+        let mut writer = CasStore::with_program(&program);
+        let head = golden(&mut writer);
+        // The same session built in memory has the same head: the store wrote
+        // exactly the objects git would have.
+        assert_eq!(head, golden(&mut MemoryStore::new()));
+        assert!(std::fs::read_dir(&objects).unwrap().count() > 1);
+
+        // A store with an empty cache reads it all back through `cat-object`.
+        let reader = CasStore::with_program(&program);
+        let session = Session::open(&reader, &head).unwrap();
+        let memory = MemoryStore::new();
+        let mut memory = memory;
+        let expected = golden(&mut memory);
+        let reference = Session::open(&memory, &expected).unwrap();
+        assert_eq!(session.tree(), reference.tree());
+        assert_eq!(session.kind(), reference.kind());
+        assert_eq!(session.parent(), reference.parent());
+
+        // The parent walk needs no git: the parent is an ancestor, the head is
+        // not an ancestor of its parent.
+        let parent = session.parent().unwrap().clone();
+        assert_eq!(reader.is_ancestor_within(&parent, &head, 100), Ok(Some(true)));
+        assert_eq!(
+            reader.is_ancestor_within(&head, &parent, 100),
+            Ok(Some(false))
+        );
+        assert_eq!(reader.is_ancestor_within(&parent, &head, 0), Ok(None));
+
+        // An object nobody stored is Missing, not an error of the program.
+        let nothing = Oid::parse(&"0".repeat(40), "oid").unwrap();
+        assert_eq!(reader.read_blob(&nothing), Err(StoreError::Missing(nothing)));
+        let _ = std::fs::remove_dir_all(objects.parent().unwrap());
+    }
 }

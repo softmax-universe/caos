@@ -386,6 +386,9 @@ func renderEntries(files []string, width int, only string, o opts) (shown int) {
 		}
 		ord, _, _ := strings.Cut(filepath.Base(f), "-")
 		idx := int(w.Check(strconv.ParseUint(ord, 10, 64)))
+		if timingEntries[idx] {
+			continue
+		}
 		if only == "" && !o.wants(idx, e) {
 			continue
 		}

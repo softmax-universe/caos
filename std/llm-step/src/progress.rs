@@ -124,12 +124,11 @@ impl State<CasGit> {
     /// with a widening pause, because the winner's update may not have landed
     /// yet (`push_closure` in crates/caos measured the same race).
     pub fn push_code(&mut self, commit: &Oid) -> Result<(), String> {
-        self.store.ensure_local(commit)?;
         self.store.read_commit(commit).map_err(String::from)?;
         let refname = format!("refs/caos/req/{commit}");
         let mut last = String::new();
         for attempt in 0..4 {
-            let pushed = self.store.push(&[RefUpdate {
+            let pushed = self.store.ref_set(&[RefUpdate {
                 refname: refname.clone(),
                 expected: None,
                 new: Some(commit.clone()),

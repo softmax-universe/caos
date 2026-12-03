@@ -108,7 +108,10 @@ pub(super) fn give_back(claude_session: &str, text: &str) {
     let Some(path) = spool(claude_session) else {
         return;
     };
-    let lines = text.strip_prefix(HEADER).unwrap_or(text).trim_start_matches('\n');
+    let lines = text
+        .strip_prefix(HEADER)
+        .unwrap_or(text)
+        .trim_start_matches('\n');
     let newer = std::fs::read_to_string(&path).unwrap_or_default();
     let _ = std::fs::write(&path, format!("{lines}\n{newer}").replace("\n\n", "\n"));
 }

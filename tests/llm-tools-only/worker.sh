@@ -119,6 +119,8 @@ grep -qP '^[0-9]+\tstate\.open$' /tmp/step-timing.txt \
   || fail "the timing has no state.open phase: $(cat /tmp/step-timing.txt)"
 grep -qP '^[0-9]+\texit$' /tmp/step-timing.txt \
   || fail "the timing has no exit phase: $(cat /tmp/step-timing.txt)"
+echo "--- phase timings (ms since start, phase) ---"
+cat /tmp/step-timing.txt
 # The same facts, kept out of the observation the model reads.
 ! grep -qF "llm-step timing" /tmp/read.observation \
   || fail "the timing leaked into the observation"

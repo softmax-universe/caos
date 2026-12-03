@@ -91,6 +91,19 @@ fn run(args: &[String]) -> Result<(), String> {
             (Some(src), Some(dst), None) => caos::put_commit(&http()?, src, dst),
             _ => Err(usage(args)),
         },
+        // `cat-object <hash>` — print one object's `<kind> <length>` line and its
+        // raw content, without materializing it in the CAS.
+        Some("cat-object") => match &args[2..] {
+            [hash] => caos::cat_object(&http()?, hash, &mut std::io::stdout().lock()),
+            _ => Err(usage(args)),
+        },
+        // `put-object <blob|tree|commit> <src-file>` — store the file's bytes as
+        // one object of that kind and print its hash; nothing is recorded in the
+        // CAS.
+        Some("put-object") => match &args[2..] {
+            [kind, src] => caos::put_object_file(&http()?, kind, src),
+            _ => Err(usage(args)),
+        },
         // `hash <cas-path>` — print the git hash recorded on a CAS path (e.g. a
         // commit-valued arg whose hash becomes the next commit's parent).
         Some("hash") => match (args.get(2), args.get(3)) {

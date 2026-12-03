@@ -185,6 +185,8 @@ pub(crate) struct Update {
 }
 
 /// Move one ref. A stale expectation is a 409 that names the current value.
+/// The endpoint goes through [`set_many`]; this is the one-ref case for tests.
+#[cfg(test)]
 pub(crate) fn set(
     git_dir: &str,
     name: &str,

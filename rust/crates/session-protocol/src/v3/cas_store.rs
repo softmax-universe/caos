@@ -29,6 +29,11 @@ pub struct CasStore {
     program: String,
     /// Objects already read or written through this store: kind and content.
     cache: RefCell<HashMap<Oid, (ObjectKind, Vec<u8>)>>,
+    /// Session refs read under their pre-rename name because the v4 ref did
+    /// not exist yet (`refs::legacy_ref`), with the value read. A move whose
+    /// expectation is that value expects the v4 ref to be ABSENT instead: it
+    /// is the write that creates it.
+    legacy_reads: RefCell<HashMap<String, Oid>>,
 }
 
 impl Default for CasStore {

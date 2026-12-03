@@ -100,11 +100,12 @@ source tree out). `shared/settings.json` therefore denies none of the built-ins.
 still denies the GitHub MCP server's tools that caos covers, and `add_repo`: a second
 source was seen restarting the session in `/home/user`, which is no repository, and
 the session then ran somewhere caos had not been told about. It denies the Claude
-Code MCP server's `create_environment` too: a session that needs a cloud environment
-asks a person, or uses the `integrations/claude-code/drive` tool (`env-create`, which
-copies an existing environment, network access included). `create_environment` takes
-only a host list, so what it makes is not what was copied, and its approval prompt is
-the only other thing in the way.
+Code MCP server's environment tools too (`create_environment`, `update_environment`,
+`switch_environment`): a session that needs a cloud environment asks a person, or uses
+the `integrations/claude-code/drive` tool (`env-create`, which copies an existing
+environment, network access included). `create_environment` takes only a host list, so
+what it makes is not what was copied, and the approval prompt of each is the only other
+thing in the way. The read-only `get_environment` and `list_environments` stay.
 
 Each call is ONE request to the server: `run` is `POST /eval/run` of `llm-step` in its
 tools-only mode, `start` is `POST /start/run`, `result` is `GET /result/<ticket>`

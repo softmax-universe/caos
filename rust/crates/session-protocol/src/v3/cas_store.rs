@@ -322,9 +322,6 @@ esac
         // A store with an empty cache reads it all back through `cat-object`.
         let reader = CasStore::with_program(&program);
         let session = Session::open(&reader, &head).unwrap();
-        let memory = MemoryStore::new();
-        let mut memory = memory;
-        let expected = golden(&mut memory);
         let reference = Session::open(&memory, &expected).unwrap();
         assert_eq!(session.tree(), reference.tree());
         assert_eq!(session.kind(), reference.kind());

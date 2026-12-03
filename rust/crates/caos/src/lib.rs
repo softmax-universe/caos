@@ -2439,6 +2439,44 @@ pub fn put_commit(t: &dyn Transport, src: &str, dst: &str) -> Result<(), String>
     Ok(())
 }
 
+/// `cat-object <hash>` — write one object from the server to `out`, without
+/// materializing it in the CAS: the line `<kind> <length>`, then the object's
+/// raw content. For a worker that wants to read an object (a commit, a tree, a
+/// blob) and not check it out: `get-hash` turns a tree into a directory of
+/// placeholders, which loses the entries' modes and costs a process per child.
+pub fn cat_object(t: &dyn Transport, hash: &str, out: &mut dyn Write) -> Result<(), String> {
+    let (kind, content) = t.get_object(hash)?;
+    out.write_all(format!("{kind} {}\n", content.len()).as_bytes())
+        .and_then(|()| out.write_all(&content))
+        .and_then(|()| out.flush())
+        .map_err(|e| format!("writing object {hash}: {e}"))
+}
+
+/// `put-object <blob|tree|commit> <src-file>` — store `<src-file>`'s bytes as
+/// one git object of that kind and print its hash. It records nothing in the
+/// CAS: it is the write half of `cat-object`, for a worker that builds an
+/// object itself (a tree with gitlink entries, a commit) and needs the server
+/// to hold it. The checks are `put`'s and `put-commit`'s: a commit must parse,
+/// and a new object that carries a secret this worker can see is refused.
+pub fn put_object_file(t: &dyn Transport, kind: &str, src: &str) -> Result<(), String> {
+    if !matches!(kind, "blob" | "tree" | "commit") {
+        return Err(format!(
+            "put-object stores a blob, a tree or a commit, not {kind:?}"
+        ));
+    }
+    let bytes = std::fs::read(src).map_err(|e| format!("{src}: {e}"))?;
+    if kind == "commit" {
+        gix::objs::CommitRef::from_bytes(&bytes, gix::hash::Kind::Sha1)
+            .map_err(|e| format!("{src} is not a valid commit: {e}"))?;
+    }
+    if !t.has_object(&hash_bytes(kind, &bytes)?.to_string())? {
+        refuse_if_leaks(&bytes, &format!("a {kind}"))?;
+    }
+    let oid = post_object(t, kind, &bytes)?;
+    println!("{oid}");
+    Ok(())
+}
+
 /// `hash <path>` — print the git hash recorded on a CAS path. The setuid route
 /// to a path's identity: a worker minting a commit needs its parent's *hash*
 /// (for the `parent` line), and an unfetched placeholder's xattr is unreadable

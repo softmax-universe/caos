@@ -203,7 +203,7 @@ impl State<CasGit> {
                 new: Some(child.initial_head.clone()),
             },
         ];
-        let pushed = self.store.push(&updates);
+        let pushed = self.store.ref_set(&updates);
         crate::timing::phase(&format!("push {}", kind.as_str()));
         if pushed.is_ok() {
             self.head = candidate.clone();

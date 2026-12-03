@@ -54,7 +54,7 @@ const ZEROS: &str = "0000000000000000000000000000000000000000";
 pub(crate) const MAX_WAIT_SECS: u64 = 24 * 60 * 60;
 
 /// How often a waiter rereads the ref when nothing has woken it. Only a write
-/// that bypassed [`set`] needs this; one that came through it wakes waiters
+/// that bypassed `set` needs this; one that came through it wakes waiters
 /// immediately.
 const RECHECK: Duration = Duration::from_secs(1);
 

@@ -33,8 +33,8 @@ use std::time::{Duration, Instant};
 
 use crate::{Config, HttpError};
 
-/// The one namespace a worker may read and write.
-pub(crate) const REF_PREFIX: &str = "refs/heads/";
+/// The one place refs do not reach: the secret store.
+pub(crate) const PROTECTED: &str = "refs/keys";
 
 /// How a missing ref is spelled, in both directions: what `GET /ref` answers
 /// for one, and what a caller passes to mean "I expect there to be none" or

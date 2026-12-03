@@ -417,27 +417,62 @@ func rewriteOf(tip, tree string) string {
 	return ""
 }
 
-// landed reports whether a layer whose PR merged holds nothing the trunk
-// lacks, so that dropping it loses no work. It does when everything the layer
-// holds is already on the trunk (merging it into the trunk's head changes
-// nothing), or when it has no commit of its own beyond what it published (the
-// layer's remote head): what it gained since is stack-sync's own merges of
-// the trunk. The second case is what a trunk that has since changed the
-// merged lines again looks like, where the first would see a conflict.
-func landed(trunkHead, published, tip string) bool {
-	if isAncestor(tip, trunkHead) {
+// patchID names the change from one commit to another, ignoring context, line
+// numbers and whitespace: two changes that edit the same lines the same way
+// have the same one. "" when there is no change.
+func patchID(from, to string) string {
+	diff, code := git("diff", "-U0", from, to)
+	if code != 0 || diff == "" {
+		return ""
+	}
+	cmd := exec.Command("git", "-C", graph, "patch-id", "--stable")
+	cmd.Stdin = strings.NewReader(diff + "\n")
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	id, _, _ := strings.Cut(strings.TrimSpace(string(out)), " ")
+	return id
+}
+
+// landed reports whether layer i, whose PR merged, holds nothing the trunk
+// lacks, so that dropping it loses no work. Any of these says it does:
+//
+//   - everything it holds is on the trunk: it is in the trunk's history (the PR
+//     was merged or rebased in), or merging it into the trunk's head changes
+//     nothing (it was squashed, and the trunk has not changed those lines);
+//   - it has no commit of its own beyond what it published, its remote head,
+//     and what the trunk has: what it gained since is stack-sync's own merges;
+//   - what it changes over the layer below is what its PR's merge commit
+//     changed on the trunk, compared by patch id. A squash merge is a commit
+//     of its own that the layer is not an ancestor of, and once the trunk has
+//     changed the same lines again merging the layer in conflicts. Nor is a
+//     layer above the first on its published branch: GitHub rebased that
+//     branch when the PR below merged, so its commits are on no remote.
+func landed(s *State, i int, tip string) bool {
+	l := s.Layers[i]
+	if isAncestor(tip, s.TrunkHead) {
 		return true
 	}
-	if base := mergeBase(trunkHead, tip); base != "" {
-		out, code := git("merge-tree", "--write-tree", "--merge-base="+base, trunkHead, tip)
-		if code == 0 && strings.SplitN(out, "\n", 2)[0] == mustGit("rev-parse", trunkHead+"^{tree}") {
+	if base := mergeBase(s.TrunkHead, tip); base != "" {
+		out, code := git("merge-tree", "--write-tree", "--merge-base="+base, s.TrunkHead, tip)
+		if code == 0 && strings.SplitN(out, "\n", 2)[0] == mustGit("rev-parse", s.TrunkHead+"^{tree}") {
 			return true
 		}
 	}
-	if published == "" {
-		return false
+	if l.Remote != "" && mustGit("rev-list", "--no-merges", tip, "^"+l.Remote, "^"+s.TrunkHead) == "" {
+		return true
 	}
-	return mustGit("rev-list", "--no-merges", tip, "^"+published, "^"+trunkHead) == ""
+	if l.MergeCommit != "" {
+		below := s.Base
+		if i > 0 {
+			below = s.Layers[i-1].Commit
+		}
+		if mine := patchID(below, tip); mine != "" && mine == patchID(l.MergeCommit+"^", l.MergeCommit) {
+			return true
+		}
+	}
+	return false
 }
 
 var minted int

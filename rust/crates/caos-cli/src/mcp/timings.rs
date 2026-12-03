@@ -9,9 +9,10 @@
 //! The tool server (`serve`) and the hooks are different processes with no
 //! channel between them, so a call's timing travels through a spool file per
 //! Claude Code session, one line per call. The `Stop` hook takes the file and
-//! records its lines as ONE system entry (`llm-step --record=timing`): a call
-//! costs no extra request, and a turn costs one. A call that finishes after its
-//! turn ended (a background task) is in the next turn's entry.
+//! sends its lines with the stop (`llm-step --record=stop --timings=...`), which
+//! writes them as ONE system entry ahead of the closing message: a call costs no
+//! extra request, and neither does a turn. A call that finishes after its turn
+//! ended (a background task) is in the next turn's entry.
 //!
 //! Everything here is best effort: a timing that cannot be written or recorded
 //! is lost, and never fails a call or a hook.

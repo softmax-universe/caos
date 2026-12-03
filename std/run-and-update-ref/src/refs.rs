@@ -3,7 +3,9 @@
 use session_protocol::v3::apply::{apply, inherited_signature, mint, Transition};
 use session_protocol::v3::refs as session_refs;
 use session_protocol::v3::view::Session;
-use session_protocol::v3::{CasStore, CodeOps, GitStore, ObjectStore, Oid, RefUpdate, Role, TaskStatus};
+use session_protocol::v3::{
+    CasStore, CodeOps, GitStore, ObjectStore, Oid, RefUpdate, Role, TaskStatus,
+};
 
 const MAX_CAS_ATTEMPTS: usize = 32;
 /// How many commits of a session's spine to walk before asking git instead.

@@ -479,9 +479,9 @@ func observe(s *State) ([]string, []string, string) {
 		}
 	}
 	var out []string
-	for i, r := range rs[skip:] {
+	for i, r := range rs[skip : skip+n] {
 		if r["ok"] != true {
-			return nil, why(r) + " for branch " + s.Layers[i].Branch
+			return nil, nil, why(r) + " for branch " + s.Layers[i].Branch
 		}
 		head := str(r["head"])
 		if head == "" {
@@ -489,7 +489,33 @@ func observe(s *State) ([]string, []string, string) {
 		}
 		out = append(out, head)
 	}
-	return out, ""
+	var merged []string
+	for i, r := range rs[skip+n:] {
+		if r["ok"] != true {
+			return nil, nil, why(r) + " for branch " + s.Layers[i].Branch
+		}
+		open, number := false, int64(0)
+		found, _ := r["body"].([]any)
+		for _, raw := range found {
+			pr, _ := raw.(map[string]any)
+			switch {
+			case str(pr["state"]) == "open":
+				open = true
+			case pr["merged_at"] != nil && number == 0:
+				number = num(pr["number"])
+			}
+		}
+		if !open && number != 0 {
+			merged = append(merged, fmt.Sprintf("%s (branch %s): PR #%d is merged and none is open", s.Layers[i].Name, s.Layers[i].Branch, number))
+		}
+	}
+	return out, merged, ""
+}
+
+// mergedRefusal says why a layer whose PR has merged, with none open, is not
+// published: a push and a new PR would redo work that is already on the trunk.
+func mergedRefusal(merged []string) string {
+	return strings.Join(merged, "; ") + ". Publishing would open a new pull request for work that is already on the trunk. Run caos-std/stack-sync, which removes a layer whose PR merged once the trunk holds what it holds; if the layer has changes of its own that the trunk lacks, rename it (caos-std/move-sed) so that it gets a branch of its own."
 }
 
 func start() {

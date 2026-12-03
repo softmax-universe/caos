@@ -513,4 +513,67 @@ mod tests {
             Err(StoreError::Missing(nothing))
         );
     }
+
+    #[test]
+    fn refs_are_read_and_moved_together_through_the_ref_commands() {
+        let server: Server = Rc::default();
+        let store = CasStore::with_runner("caos", fake_caos(&server));
+        let oid = |c: char| Oid::parse(&c.to_string().repeat(40), "oid").unwrap();
+        let (a, b) = (oid('a'), oid('b'));
+        let head = "refs/caos/v4/sessions/6162/head";
+        let child = "refs/caos/v4/sessions/6364/head";
+        let update = |refname: &str, expected: Option<&Oid>, new: Option<&Oid>| RefUpdate {
+            refname: refname.to_string(),
+            expected: expected.cloned(),
+            new: new.cloned(),
+        };
+
+        // Absent is not an error.
+        assert_eq!(store.ref_get(head), Ok(None));
+        // Two refs created in one call.
+        store
+            .ref_set(&[update(head, None, Some(&a)), update(child, None, Some(&b))])
+            .unwrap();
+        assert_eq!(store.ref_get(head), Ok(Some(a.clone())));
+        assert_eq!(store.ref_get(child), Ok(Some(b.clone())));
+
+        // One stale expectation refuses both, and nothing moves.
+        let lost = store
+            .ref_set(&[
+                update(head, Some(&a), Some(&b)),
+                update(child, Some(&a), Some(&a)),
+            ])
+            .unwrap_err();
+        assert!(lost.contains("409"), "{lost}");
+        assert_eq!(store.ref_get(head), Ok(Some(a.clone())));
+
+        // A delete.
+        store.ref_set(&[update(child, Some(&b), None)]).unwrap();
+        assert_eq!(store.ref_get(child), Ok(None));
+    }
+
+    #[test]
+    fn a_session_read_under_its_legacy_name_is_created_under_v4_by_the_first_move() {
+        let server: Server = Rc::default();
+        let store = CasStore::with_runner("caos", fake_caos(&server));
+        let a = Oid::parse(&"a".repeat(40), "oid").unwrap();
+        let b = Oid::parse(&"b".repeat(40), "oid").unwrap();
+        let head = super::super::refs::head_ref("s").unwrap();
+        let legacy = legacy_ref(&head).unwrap();
+        server.borrow_mut().refs.insert(legacy.clone(), a.to_string());
+
+        // Read through the legacy name; the move that follows expects the v4
+        // ref to be absent and creates it, leaving the legacy ref alone.
+        assert_eq!(store.ref_get(&head), Ok(Some(a.clone())));
+        store
+            .ref_set(&[RefUpdate {
+                refname: head.clone(),
+                expected: Some(a.clone()),
+                new: Some(b.clone()),
+            }])
+            .unwrap();
+        assert_eq!(server.borrow().refs.get(&head), Some(&b.to_string()));
+        assert_eq!(server.borrow().refs.get(&legacy), Some(&a.to_string()));
+        assert_eq!(store.ref_get(&head), Ok(Some(b)));
+    }
 }

@@ -62,9 +62,7 @@ impl CasStore {
         if let Some((kind, bytes)) = self.cache.borrow().get(oid) {
             return Ok((*kind, bytes.clone()));
         }
-        let output = Command::new(&self.program)
-            .args(["cat-object", oid.as_str()])
-            .output()
+        let output = (self.run)(&["cat-object".to_string(), oid.to_string()])
             .map_err(|e| StoreError::Other(format!("running {}: {e}", self.program)))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

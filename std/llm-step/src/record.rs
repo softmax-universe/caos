@@ -67,6 +67,12 @@ pub(crate) struct Request {
     /// session is then made as a fork of it, as it stands, rather than as
     /// a root.
     from: Option<Oid>,
+    /// With a stop: how long the turn's calls took, as the harness measured it,
+    /// and the id of the system entry that records it. The harness's own format
+    /// (`caos-session` reads it); nothing here interprets it. A system entry of
+    /// its own, so the calls' records stay what the tools said, byte for byte,
+    /// and written before the closing message, so that stays the turn's last.
+    timings: Option<(String, String)>,
 }
 
 impl Request {

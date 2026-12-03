@@ -3,11 +3,12 @@
 use session_protocol::v3::apply::{apply, inherited_signature, mint, Transition};
 use session_protocol::v3::refs as session_refs;
 use session_protocol::v3::view::Session;
-use session_protocol::v3::{
-    CodeOps, GitStore, ObjectStore, Oid, RefUpdate, Role, TaskStatus,
-};
+use session_protocol::v3::{CasStore, CodeOps, GitStore, ObjectStore, Oid, RefUpdate, Role, TaskStatus};
 
 const MAX_CAS_ATTEMPTS: usize = 32;
+/// How many commits of a session's spine to walk before asking git instead.
+/// The commit just appended is at most a few commits behind the ref's tip.
+const SPINE_BUDGET: usize = 256;
 
 pub fn validate_target_ref(refname: &str) -> Result<(), String> {
     session_refs::parse_head_ref(refname).map(|_| ())

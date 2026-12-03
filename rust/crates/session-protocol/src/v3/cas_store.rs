@@ -61,6 +61,7 @@ impl CasStore {
             run,
             program: program.to_string(),
             cache: RefCell::new(HashMap::new()),
+            legacy_reads: RefCell::new(HashMap::new()),
         }
     }
 

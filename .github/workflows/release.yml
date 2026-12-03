@@ -151,8 +151,6 @@ jobs:
       # The signing key touches disk for the length of one command and is
       # removed whether or not the push succeeds. Nothing prints it.
       - name: Push to the nix cache
-        env:
-          CACHE: s3://caos-nix-cache-109251245574?region=us-east-1
         run: |
           set -euo pipefail
           key="$(mktemp)"

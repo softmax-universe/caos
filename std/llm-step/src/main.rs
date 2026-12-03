@@ -52,6 +52,7 @@ fn main() -> std::process::ExitCode {
     timing::start();
     let exit = run_worker("llm-step", run);
     timing::phase("exit");
+    timing::leave();
     exit
 }
 

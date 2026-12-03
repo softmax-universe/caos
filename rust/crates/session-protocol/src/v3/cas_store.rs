@@ -102,10 +102,11 @@ impl CasStore {
         ));
         std::fs::write(&file, bytes)
             .map_err(|e| StoreError::Other(format!("writing {}: {e}", file.display())))?;
-        let output = Command::new(&self.program)
-            .args(["put-object", kind.as_str()])
-            .arg(&file)
-            .output();
+        let output = (self.run)(&[
+            "put-object".to_string(),
+            kind.as_str().to_string(),
+            file.display().to_string(),
+        ]);
         let _ = std::fs::remove_file(&file);
         let output =
             output.map_err(|e| StoreError::Other(format!("running {}: {e}", self.program)))?;

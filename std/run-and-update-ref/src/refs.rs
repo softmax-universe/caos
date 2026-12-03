@@ -27,7 +27,7 @@ pub fn append_status(refname: &str, task: &str, status: &str, result: &str) -> R
         "failed" => TaskStatus::Failed,
         _ => return Err(format!("invalid async status {status:?}")),
     };
-    let mut store = scratch_store()?;
+    let mut store = CasStore::new();
     append_status_with(&mut store, refname, &task, status, &result)
 }
 

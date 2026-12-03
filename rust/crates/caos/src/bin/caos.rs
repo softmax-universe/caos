@@ -212,6 +212,8 @@ fn usage(args: &[String]) -> String {
          {prog} get [-r | --recursive[=<depth>]] <path>\n  \
          {prog} put <src-path> <cas-path>\n  \
          {prog} put-commit <src-file> <cas-path>\n  \
+         {prog} cat-object <hash>\n  \
+         {prog} put-object <blob|tree|commit> <src-file>\n  \
          {prog} hash <cas-path>\n  \
          {prog} forward <src-cas-path> <dst-cas-path>\n  \
          {prog} map-then <in-cas-path> [--map:<type>=<image>] [--then:<type>=<image>]\n      [--max-parallel=<n>]\n  \

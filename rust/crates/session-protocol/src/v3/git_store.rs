@@ -12,11 +12,17 @@ use flate2::Compression;
 
 use super::oid::{object_id, ObjectKind, Oid};
 use super::reconcile::{CodeOps, MergeOutcome};
-use super::refs::RefUpdate;
 use super::tree::{
     encode_commit_bytes, encode_tree_bytes, is_canonical_tree_order, parse_commit_bytes,
     parse_tree_bytes, CommitInfo, ObjectStore, Signature, StoreError, TreeEntry,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefUpdate {
+    pub refname: String,
+    pub expected: Option<Oid>,
+    pub new: Option<Oid>,
+}
 
 pub enum HistoryQuery {
     Log { count: usize },

@@ -321,6 +321,13 @@ in
         # wait for a runner and fail at the pending deadline.
         CAOS_RUNNER_SLOTS = "0";
         CAOS_STACK_NIX_SLOTS = "0";
+        # How long a job waits for a runner before it fails. This is the queue in
+        # front of nix-prod's slots: a restack that pushes thirteen branches starts
+        # thirteen suites at once, six run and the rest wait here, oldest first. The
+        # default (900 s) failed the ones that waited longer than a quarter of an hour.
+        # The cost: a job no runner will ever take (a retired arg, nix-prod down)
+        # now takes this long to fail, so CI says so after two hours, not fifteen minutes.
+        CAOS_PENDING_TIMEOUT_SECS = "7200";
       };
       serviceConfig = {
         # `notify`, so a start still waits for the stack to be ready (as the

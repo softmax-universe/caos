@@ -43,7 +43,16 @@ impl CasStore {
 
     /// A store that runs `program` instead of `caos` from the PATH.
     pub fn with_program(program: &str) -> CasStore {
+        let command = program.to_string();
+        CasStore::with_runner(
+            program,
+            Box::new(move |args| Command::new(&command).args(args).output()),
+        )
+    }
+
+    fn with_runner(program: &str, run: Runner) -> CasStore {
         CasStore {
+            run,
             program: program.to_string(),
             cache: RefCell::new(HashMap::new()),
         }

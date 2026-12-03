@@ -157,8 +157,25 @@ jobs:
           trap 'rm -f "$key"' EXIT
           aws secretsmanager get-secret-value --secret-id caos/nix-cache-signing-key \
             --query SecretString --output text > "$key"
-          # shellcheck disable=SC2046
-          nix copy --to "$CACHE&secret-key=$key" $(cat paths)
+          # The outputs AND everything that was needed to build them (the
+          # toolchain, the vendored crates, crane's dependency derivation), so
+          # that the next build of a different commit -- another branch, the
+          # merge queue -- substitutes them instead of compiling them. Only
+          # derivations that exist locally are walked: an output that was
+          # substituted never had its .drv fetched, and it is in S3 already.
+          # `nix copy` skips what the bucket has, so only the first run after a
+          # change pays for the upload.
+          {
+            cat paths
+            for out in $(cat paths); do
+              drv="$(nix-store --query --deriver "$out")"
+              if [ -e "$drv" ]; then
+                nix-store --query --requisites --include-outputs "$drv"
+              fi
+            done
+          } | grep -v '\.drv$' | sort -u > closure
+          echo "$(wc -l < closure) paths to push"
+          xargs -a closure nix copy --to "$CACHE&secret-key=$key"
           echo "pushed:"; cat paths
 
       # `result/bin/caos-cli` is a WRAPPER script that sets CAOS_REV and execs

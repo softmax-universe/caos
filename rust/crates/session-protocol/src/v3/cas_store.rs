@@ -497,7 +497,7 @@ mod tests {
         // not an ancestor of its parent.
         let parent = session.parent().unwrap().clone();
         assert_eq!(
-            reader.is_ancestor_within(&parent, &head, 100),
+            reader.on_spine_within(&parent, &head, 100),
             Ok(Some(true))
         );
         assert_eq!(

@@ -118,10 +118,7 @@ pub(crate) fn validate_name(name: &str) -> Result<(), HttpError> {
         ));
     }
     if !name.starts_with("refs/") {
-        return Err(HttpError::new(
-            400,
-            format!("ref {name:?} must be under refs/"),
-        ));
+        return Err(HttpError::new(400, format!("ref {name:?} must be under refs/")));
     }
     let ok = Command::new("git")
         .args(["check-ref-format", name])

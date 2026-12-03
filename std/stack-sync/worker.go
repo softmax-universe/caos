@@ -556,7 +556,7 @@ func sync(s *State) {
 	}
 	stopped := ""
 	var kept []string // merged layers that hold changes the trunk lacks
-	for _, l := range s.Layers {
+	for i, l := range s.Layers {
 		tip := l.Commit
 		var notes []string
 		removed := false

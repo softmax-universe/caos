@@ -336,10 +336,6 @@ impl<S: RefStore> State<S> {
         &mut self.store
     }
 
-    pub fn into_store(self) -> S {
-        self.store
-    }
-
     pub fn session(&self) -> Result<Session<'_>, String> {
         Session::open(&self.store, &self.head)
     }

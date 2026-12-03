@@ -99,14 +99,20 @@ for ((attempt = 0; attempt < 50; attempt++)); do
 done
 [ -n "$out_traces" ] || fail "no node of the step left an out-trace: $(cat "$status_json")"
 found=0
+seen=""
 for oid in $out_traces; do
-  caos get "$oid" /tmp/step-timing.txt 2>/dev/null || continue
+  rm -f /tmp/step-timing.txt
+  if ! caos get "$oid" /tmp/step-timing.txt 2>/tmp/step-timing.err; then
+    seen="$seen [$oid: get failed: $(cat /tmp/step-timing.err)]"
+    continue
+  fi
   if [ "$(head -n1 /tmp/step-timing.txt)" = "llm-step timing v1" ]; then
     found=1
     break
   fi
+  seen="$seen [$oid: $(head -c 200 /tmp/step-timing.txt | tr '\n' '|')]"
 done
-[ "$found" = 1 ] || fail "no out-trace is the step's timing: $out_traces"
+[ "$found" = 1 ] || fail "no out-trace is the step's timing:$seen"
 grep -qP '^[0-9]+\tstate\.open$' /tmp/step-timing.txt \
   || fail "the timing has no state.open phase: $(cat /tmp/step-timing.txt)"
 grep -qP '^[0-9]+\texit$' /tmp/step-timing.txt \

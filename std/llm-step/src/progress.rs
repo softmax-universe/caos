@@ -146,58 +146,23 @@ impl State<CasGit> {
         Err(format!("publishing code ref {refname}: {last}"))
     }
 
-    /// Publish a commit made here, with the trees made for it, over the
-    /// object API. Not a git push: a push packs from the local graph, and a
-    /// commit made from single objects has neither its parent's history nor
-    /// the trees it only names by hash.
+    /// A commit made here is already on the server: every object this store
+    /// writes is stored by `caos put-object`, which refuses one whose tree or
+    /// parents the server lacks. So there is nothing to publish; a ref is
+    /// what makes a commit reachable ([`State::push_code`]).
     pub fn publish_code(&mut self, commit: &Oid) -> Result<(), String> {
-        let tree = self.store.read_commit(commit).map_err(String::from)?.tree;
-        self.publish_tree(&tree)?;
-        self.publish_commit(commit)
+        self.store.read_commit(commit).map(|_| ()).map_err(String::from)
     }
 
-    /// Hand the server `tree` and whatever under it the server lacks. The walk
-    /// stops at the first tree the server holds, so it costs the depth of the
-    /// change, not the size of the tree.
-    fn publish_tree(&mut self, tree: &Oid) -> Result<(), String> {
-        if server_has_object(tree)? {
-            return Ok(());
-        }
-        let entries = self.store.read_tree(tree).map_err(String::from)?;
-        for entry in &entries {
-            if entry.mode == session_protocol::v3::Mode::Tree {
-                self.publish_tree(&entry.oid)?;
-            }
-        }
-        let content = session_protocol::v3::tree::encode_tree_bytes(&entries);
-        let mut body = format!("tree {}\0", content.len()).into_bytes();
-        body.extend_from_slice(&content);
-        let url = format!("{}/object/", server_url()?);
-        let response = minreq::post(&url)
-            .with_timeout(30)
-            .with_body(body)
-            .send()
-            .map_err(|error| format!("POST {url}: {error}"))?;
-        if !(200..=299).contains(&response.status_code) {
-            return Err(format!(
-                "POST {url}: {} {}",
-                response.status_code, response.reason_phrase
-            ));
-        }
-        let published = response
-            .as_str()
-            .map_err(|error| format!("POST {url}: {error}"))?;
-        if published.trim() != tree.as_str() {
-            return Err(format!(
-                "the server stored tree {tree} as {}",
-                published.trim()
-            ));
-        }
-        Ok(())
+    /// Same as [`State::publish_code`], for a commit the caller minted.
+    pub fn publish_commit(&mut self, commit: &Oid) -> Result<(), String> {
+        self.publish_code(commit)
     }
 
+    /// Objects are read from the server when they are wanted: this only
+    /// checks that `oid` is there.
     pub fn fetch_object(&mut self, oid: &Oid) -> Result<(), String> {
-        self.store.ensure_local(oid)
+        self.store.has_object(oid)
     }
 
     /// Atomically close a spawn call and create its child ref. A failed push

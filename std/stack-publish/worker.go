@@ -457,18 +457,19 @@ func heads(s *State) []map[string]any {
 	return ops
 }
 
-// observe reads the answer to `heads`: the repository's name, then the heads.
-// It returns the first problem instead, if any.
-func observe(s *State) ([]string, string) {
+// observe reads the answer to `heads`: the repository's name, the heads, and
+// each branch's pull requests. It returns the heads, a line for each layer
+// whose PR has merged with none open, or the first problem instead, if any.
+func observe(s *State) ([]string, []string, string) {
 	n := len(s.Layers)
 	skip := 0
 	if s.Owner != "" {
 		skip = 1
 	}
-	rs := results(n + skip)
+	rs := results(n + skip + skip*n)
 	if skip == 1 {
 		if rs[0]["ok"] != true {
-			return nil, "reading the repository: " + why(rs[0])
+			return nil, nil, "reading the repository: " + why(rs[0])
 		}
 		if body, ok := rs[0]["body"].(map[string]any); ok {
 			owner, _ := body["owner"].(map[string]any)

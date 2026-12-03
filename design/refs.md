@@ -42,11 +42,23 @@ caos ref-set <ref> (--new=<hash> | --new:@=<cas-path> | --delete)
 
 ## Rules
 
-- **Only `refs/heads/` is offered.** The rest of the namespace is the
-  server's own: `refs/keys/` is the secret store and `refs/caos/res/` pins
-  results. The server refuses any other name, and so does the CLI.
-- **A value is a commit already in the store.** Git requires that of a ref
-  under `refs/heads/`; `caos put-commit` mints one.
+- **Any ref is offered, except the secret store.** There is no per-namespace
+  policy: a session's head, a code commit pinned for a request and a worker's
+  own ref are moved the same way. `refs/keys` is refused by name, by the server
+  and by the CLI, because a worker that could read or rewrite it would hold
+  every credential.
+- **A value is a commit already in the store**; `caos put-commit` mints one.
+- **Several refs are one transaction.** `ref-set` takes any number of refs: each
+  `<ref>` starts a group and the flags after it belong to it. Every expectation
+  holds and every ref moves, or none does:
+
+  ```sh
+  caos ref-set refs/caos/v4/sessions/p/head --new:@=/cas/p --expected:@=/cas/old \
+               refs/caos/v4/sessions/c/head --new:@=/cas/c --expected=absent
+  ```
+
+  A stale expectation fails with the ref it was about and the value it holds.
+  One ref is the same request with a single entry.
 - **They are ordinary git refs** in the server's repository, so `git
   ls-remote` and a receive-pack push see and move the same values.
 - **Names are shared state.** Suite runs can reuse a test stack, so a test that

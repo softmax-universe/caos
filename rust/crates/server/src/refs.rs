@@ -54,11 +54,11 @@ const ZEROS: &str = "0000000000000000000000000000000000000000";
 pub(crate) const MAX_WAIT_SECS: u64 = 24 * 60 * 60;
 
 /// How often a waiter rereads the ref when nothing has woken it. Only a write
-/// that bypassed [`set`] needs this; one that came through it wakes waiters
+/// that bypassed `set` needs this; one that came through it wakes waiters
 /// immediately.
 const RECHECK: Duration = Duration::from_secs(1);
 
-/// Bumped on every write through [`set`], so a waiter can sleep until
+/// Bumped on every write through `set`, so a waiter can sleep until
 /// something has changed rather than rereading on a timer.
 static GENERATION: Mutex<u64> = Mutex::new(0);
 static CHANGED: Condvar = Condvar::new();
@@ -205,7 +205,7 @@ pub(crate) fn set(
 
 /// Move several refs as ONE transaction: every expectation holds and every ref
 /// moves, or none does and nothing moved. A stale expectation is a 409 that
-/// names the ref and the value it actually has. The one-ref case is [`set`].
+/// names the ref and the value it actually has. The one-ref case is `set`.
 pub(crate) fn set_many(git_dir: &str, updates: &[Update]) -> Result<(), HttpError> {
     if updates.is_empty() {
         return Err(HttpError::new(400, "a ref update needs at least one ref"));

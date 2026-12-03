@@ -236,6 +236,7 @@ impl ObjectStore for CasStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::rc::Rc;
 
     fn blob_output(content: &[u8]) -> (Oid, Vec<u8>) {
         let mut out = format!("blob {}\n", content.len()).into_bytes();

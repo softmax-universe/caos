@@ -372,15 +372,43 @@ mod tests {
         assert!(matches!(store.read_blob(&oid), Err(StoreError::Other(_))));
     }
 
-    type Objects = Rc<RefCell<HashMap<String, Vec<u8>>>>;
+    /// What the stand-in server holds: objects as `cat-object` prints them,
+    /// refs, and the values `ref-get` recorded at CAS paths.
+    #[derive(Default)]
+    struct FakeServer {
+        objects: HashMap<String, Vec<u8>>,
+        refs: HashMap<String, String>,
+        paths: HashMap<String, String>,
+    }
 
-    /// A stand-in for `caos` that keeps what `put-object` is given and prints
-    /// what `cat-object` is asked for, in the real command's output format, so
-    /// the real `CasStore` -- parsing, hash check, cache -- runs without a server.
-    fn fake_caos(objects: &Objects) -> Runner {
+    type Server = Rc<RefCell<FakeServer>>;
+
+    /// `ref-set`'s arguments as `(ref, new, expected)` per ref, `None` for
+    /// `--delete` and for `--expected=absent`.
+    fn ref_set_groups(args: &[String]) -> Vec<(String, Option<String>, Option<String>)> {
+        let mut groups: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+        for arg in &args[1..] {
+            if !arg.starts_with("--") {
+                groups.push((arg.clone(), None, None));
+            } else if let Some(new) = arg.strip_prefix("--new=") {
+                groups.last_mut().unwrap().1 = Some(new.to_string());
+            } else if let Some(old) = arg.strip_prefix("--expected=") {
+                groups.last_mut().unwrap().2 = (old != "absent").then(|| old.to_string());
+            } else {
+                assert_eq!(arg, "--delete", "unexpected ref-set flag");
+            }
+        }
+        groups
+    }
+
+    /// A stand-in for `caos`, speaking the real commands' formats, so the real
+    /// `CasStore` -- parsing, hash check, cache, ref moves -- runs without a
+    /// server.
+    fn fake_caos(server: &Server) -> Runner {
         use std::os::unix::process::ExitStatusExt;
-        let objects = Rc::clone(objects);
+        let server = Rc::clone(server);
         Box::new(move |args| {
+            let mut server = server.borrow_mut();
             let (code, stdout, stderr) = match args[0].as_str() {
                 "put-object" => {
                     let bytes = std::fs::read(&args[2])?;
@@ -392,13 +420,45 @@ mod tests {
                     let oid = object_id(kind, &bytes);
                     let mut stored = format!("{} {}\n", args[1], bytes.len()).into_bytes();
                     stored.extend_from_slice(&bytes);
-                    objects.borrow_mut().insert(oid.to_string(), stored);
+                    server.objects.insert(oid.to_string(), stored);
                     (0, format!("{oid}\n").into_bytes(), Vec::new())
                 }
-                "cat-object" => match objects.borrow().get(&args[1]) {
+                "cat-object" => match server.objects.get(&args[1]) {
                     Some(stored) => (0, stored.clone(), Vec::new()),
                     None => (1, Vec::new(), b"404 not found".to_vec()),
                 },
+                "ref-get" => match server.refs.get(&args[1]).cloned() {
+                    Some(value) => {
+                        server.paths.insert(args[2].clone(), value);
+                        (0, Vec::new(), Vec::new())
+                    }
+                    None => (2, Vec::new(), Vec::new()),
+                },
+                "hash" => match server.paths.get(&args[1]) {
+                    Some(value) => (0, format!("{value}\n").into_bytes(), Vec::new()),
+                    None => (1, Vec::new(), b"no such path".to_vec()),
+                },
+                "ref-set" => {
+                    let groups = ref_set_groups(args);
+                    let stale = groups.iter().find(|(name, _, expected)| {
+                        server.refs.get(name) != expected.as_ref()
+                    });
+                    match stale {
+                        Some((name, _, expected)) => {
+                            let message = format!("409 ref {name} is not {expected:?}");
+                            (1, Vec::new(), message.into_bytes())
+                        }
+                        None => {
+                            for (name, new, _) in groups {
+                                match new {
+                                    Some(new) => server.refs.insert(name, new),
+                                    None => server.refs.remove(&name),
+                                };
+                            }
+                            (0, Vec::new(), Vec::new())
+                        }
+                    }
+                }
                 other => panic!("unexpected caos subcommand {other}"),
             };
             Ok(Output {

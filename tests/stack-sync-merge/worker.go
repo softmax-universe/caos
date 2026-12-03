@@ -58,6 +58,9 @@ type layer struct {
 	Commit string `json:"commit"`
 	Remote string `json:"remote"`
 	Merged int64  `json:"merged"`
+
+	// MergeCommit is the trunk commit that PR made, as GitHub reports it.
+	MergeCommit string `json:"merge_commit"`
 }
 
 // stack puts a stack directory: 00-base, the layers, and the files beside.

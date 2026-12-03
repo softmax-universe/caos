@@ -636,6 +636,8 @@ func sync(s *State) {
 	switch {
 	case stopped != "":
 		out.WriteString("FAILED: " + stopped + "\nThe layers below it are synced; the ones above were not touched.\n")
+	case len(kept) > 0:
+		fmt.Fprintf(&out, "ATTENTION: the pull request of %s is merged, but the layer holds changes the trunk does not have. stack-publish refuses it, because it would open a new pull request for work that has already merged. If those changes are not needed, remove the layer and its .pr.md; if they are, rename the layer (caos-std/move-sed) so that it gets a branch of its own. Then run stack-sync again.\n", strings.Join(kept, ", "))
 	case len(changed) == 0:
 		out.WriteString("Nothing to do: the stack is in sync.\n")
 	case !s.DryRun:

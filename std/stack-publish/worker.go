@@ -551,14 +551,20 @@ func dry(s *State) {
 			fmt.Fprintf(&out, "%s %s\n", l.Branch, observed[i])
 		}
 	}
+	if len(merged) > 0 {
+		out.WriteString("stack-publish would refuse: " + mergedRefusal(merged) + "\n")
+	}
 	answer(out.String(), false)
 }
 
 func push(s *State) {
-	observed, problem := observe(s)
+	observed, merged, problem := observe(s)
 	if problem != "" {
 		answer("stack-publish: "+problem+"; nothing was pushed\n", true)
 		return
+	}
+	if len(merged) > 0 {
+		refuse("%s", mergedRefusal(merged))
 	}
 	if !s.Force {
 		s.Expected = observed

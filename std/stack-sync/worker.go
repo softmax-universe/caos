@@ -563,7 +563,7 @@ func sync(s *State) {
 		if l.Branch != "" {
 			if l.Merged != 0 {
 				notes = append(notes, fmt.Sprintf("PR #%d is merged", l.Merged))
-				if landed(s.TrunkHead, l.Remote, tip) {
+				if landed(s, i, tip) {
 					changed[l.Name], changed[l.Name+".pr.md"] = "", ""
 					notes = append(notes, "everything it holds is on "+s.Trunk+", removed with its .pr.md")
 					removed = true

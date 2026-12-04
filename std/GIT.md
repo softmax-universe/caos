@@ -225,8 +225,10 @@ more: it reads the trunk's head and every published layer's branch, puts the
 trunk's head at `00-base`, adopts a branch GitHub rewrote with the same
 content (merging a stacked PR rebases the branches above it) under the layer's
 local edits, merges in a branch someone else pushed to, restacks each layer
-onto the one below, and reports a layer whose PR was merged (removing it with
-`remove-merged=true`). It fetches every remote commit it needs itself, the
+onto the one below, and drops a layer whose PR was merged, with its `.pr.md`, once everything it
+holds is on the trunk (a merged layer that still holds changes the trunk lacks
+is kept and flagged, and `stack-publish` refuses it). It fetches every remote
+commit it needs itself, the
 trunk's new head and commits someone else pushed to a layer's branch, so do
 not run `caos-std/import-source` on the trunk or a branch before running it: start with
 `stack-sync`. It pushes nothing: run `stack-publish` after it, and every push
@@ -400,7 +402,7 @@ run_tool(path="caos-std/stack-sync", arguments={"root": "sources/<repo>"})
 run_tool(path="caos-std/stack-publish", arguments={"root": "sources/<repo>"})
 run_tool(path="caos-std/stack-merge-to-master", arguments={"root": "sources/<repo>", "dry-run": "true"})
 run_tool(path="caos-std/stack-merge-to-master", arguments={"root": "sources/<repo>"})
-run_tool(path="caos-std/stack-sync", arguments={"root": "sources/<repo>", "remove-merged": "true"})
+run_tool(path="caos-std/stack-sync", arguments={"root": "sources/<repo>"})
 ```
 
 - It merges the described layers' PRs into the trunk (the branch `00-base`

@@ -933,7 +933,10 @@ struct ReapOrder {
 /// Non-blocking poll against `POST /runner/reap-poll` so `runnerd_last_seen`
 /// stays fresh even when a background `docker rm -f` stalls in D-state I/O.
 fn fetch_reap_orders(config: &Config) -> Result<Vec<ReapOrder>, String> {
-    let poll_url = format!("{}/runner/reap-poll", config.server_url.trim_end_matches('/'));
+    let poll_url = format!(
+        "{}/runner/reap-poll",
+        config.server_url.trim_end_matches('/')
+    );
     let poll_body = serde_json::json!({ "runnerd_id": config.runnerd_id });
     let mut req = minreq::post(&poll_url)
         .with_header("content-type", "application/json")

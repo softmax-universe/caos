@@ -134,7 +134,10 @@ impl RunnerJob {
                 .collect::<Result<Vec<_>, String>>()?,
             _ => Vec::new(),
         };
-        let epoch = v.get("epoch").and_then(serde_json::Value::as_u64).unwrap_or(1);
+        let epoch = v
+            .get("epoch")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1);
         let tenure_epoch = v
             .get("tenure_epoch")
             .and_then(serde_json::Value::as_u64)

@@ -1089,15 +1089,14 @@ fn claim(
         let job = &st.jobs[&id];
         (job.key.clone(), job.nonce.clone())
     };
-    let container = container_name
-        .or_else(|| runnerd_id.as_ref().map(|_| format!("caos-worker-{nonce}")));
+    let container =
+        container_name.or_else(|| runnerd_id.as_ref().map(|_| format!("caos-worker-{nonce}")));
     if let Some(key) = key.clone() {
         if !st.by_key.contains_key(&key) {
             create_owner(st, id, key, runnerd_id.clone(), container.clone());
         }
     }
-    let tenure_epoch = st
-        .jobs[&id]
+    let tenure_epoch = st.jobs[&id]
         .tenure
         .as_deref()
         .and_then(|t| st.owners.get(t))
@@ -1486,7 +1485,9 @@ fn sweep_once(st: &mut State, now: Instant, host_dead_ttl: Option<Duration>) {
                 reap.nonce.as_deref(),
             );
             let dup = st.deferred_reaps.iter().any(|d| {
-                d.runnerd_id == reap.runnerd_id && d.container == reap.container && d.epoch == reap.epoch
+                d.runnerd_id == reap.runnerd_id
+                    && d.container == reap.container
+                    && d.epoch == reap.epoch
             });
             if !dup {
                 if st.deferred_reaps.len() >= MAX_DEFERRED_REAPS {
@@ -1542,15 +1543,23 @@ pub(crate) fn lease(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, 
                     release_owner(&mut st, tenure);
                     Ok(b"{}".to_vec())
                 }
-                _ => Err(HttpError::new(410, "unknown, quarantined, or lapsed tenure")),
+                _ => Err(HttpError::new(
+                    410,
+                    "unknown, quarantined, or lapsed tenure",
+                )),
             };
         }
         return match st.owners.get_mut(tenure) {
-            Some(owner) if owner.quarantined.is_none() && req_epoch.is_none_or(|e| e == owner.epoch) => {
+            Some(owner)
+                if owner.quarantined.is_none() && req_epoch.is_none_or(|e| e == owner.epoch) =>
+            {
                 owner.lease_until = Instant::now() + lease_ttl();
                 Ok(b"{}".to_vec())
             }
-            _ => Err(HttpError::new(410, "unknown, quarantined, or lapsed tenure")),
+            _ => Err(HttpError::new(
+                410,
+                "unknown, quarantined, or lapsed tenure",
+            )),
         };
     }
     let nonce = v["nonce"].as_str().unwrap_or_default();
@@ -1604,7 +1613,9 @@ pub(crate) fn reap_poll(authorization: Option<&str>, body: &str) -> Result<Vec<u
             item
         })
         .collect();
-    Ok(serde_json::json!({ "kills": kills }).to_string().into_bytes())
+    Ok(serde_json::json!({ "kills": kills })
+        .to_string()
+        .into_bytes())
 }
 
 /// `POST /runner/reaped` — host `caos-runnerd` confirming `docker rm -f` killed
@@ -1814,7 +1825,10 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
         return Err(HttpError::new(410, "unknown or lapsed tenure"));
     };
     if owner.quarantined.is_some() {
-        return Err(HttpError::new(410, "tenure is quarantined pending kill confirmation"));
+        return Err(HttpError::new(
+            410,
+            "tenure is quarantined pending kill confirmation",
+        ));
     }
     if owner.current.is_some() {
         // A runner polls only after it has posted its result, and a result
@@ -1984,6 +1998,35 @@ pub(crate) fn result(authorization: Option<&str>, body: &str) -> Result<Vec<u8>,
 mod tests {
     use super::*;
 
+    static GLOBAL_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_global_state_test() -> std::sync::MutexGuard<'static, ()> {
+        GLOBAL_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[test]
+    fn child_sleeper_entrypoint() {
+        if std::env::var_os("CAOS_TEST_CHILD_SLEEPER").is_some() {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
+
+    fn spawn_sleeper() -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().expect("test binary path"))
+            .env("CAOS_TEST_CHILD_SLEEPER", "1")
+            .args([
+                "--exact",
+                "runner::tests::child_sleeper_entrypoint",
+                "--test-threads=1",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn self sleeper child")
+    }
+
     fn args(pairs: &[(&str, &str)]) -> ArgTree {
         pairs
             .iter()
@@ -1993,6 +2036,7 @@ mod tests {
 
     #[test]
     fn native_identity_owner_admission_precedes_publication_and_renewal() {
+        let _serial = lock_global_state_test();
         let required = args(&[("base", &"9".repeat(40))]);
         let good = format!("native@sha256:{}", "1".repeat(64));
         let wrong = format!("native@sha256:{}", "2".repeat(64));
@@ -2121,6 +2165,7 @@ mod tests {
     /// per phase and the parked-poll gauge, each declared with its TYPE.
     #[test]
     fn metrics_expose_every_phase_and_the_parked_polls() {
+        let _serial = lock_global_state_test();
         let text = metrics();
         for phase in ["pending", "queued", "inflight", "quarantined"] {
             assert!(
@@ -2504,6 +2549,7 @@ mod tests {
 
     #[test]
     fn unkeyed_build_heartbeats_quarantine_and_reap_before_requeue() {
+        let _serial = lock_global_state_test();
         // Exercise the real HTTP handlers (`lease`, `reap_poll`, `reaped`, `result`)
         // against the global state under unique ids so parallel tests do not collide.
         let req_hash = "unkeyed-quarantine-build-req";
@@ -2577,11 +2623,8 @@ mod tests {
 
         // 4. `POST /runner/reap-poll` surfaces the kill order and refreshes
         //    `runnerd_last_seen` so `host_dead_ttl` does not fire while runnerd is alive.
-        let poll_bytes = reap_poll(
-            None,
-            &serde_json::json!({ "runnerd_id": host }).to_string(),
-        )
-        .expect("reap-poll succeeds");
+        let poll_bytes = reap_poll(None, &serde_json::json!({ "runnerd_id": host }).to_string())
+            .expect("reap-poll succeeds");
         let poll_json: serde_json::Value = serde_json::from_slice(&poll_bytes).unwrap();
         let kills = poll_json["kills"].as_array().unwrap();
         let entry = kills
@@ -2714,6 +2757,7 @@ mod tests {
 
     #[test]
     fn requeued_keyed_job_aligns_tenure_epoch_with_new_owner() {
+        let _serial = lock_global_state_test();
         let req_hash = "requeued-keyed-epoch-req";
         let (nonce1, j_id) = {
             let mut st = lock();
@@ -2796,7 +2840,10 @@ mod tests {
         assert_eq!(st.pending_reaps.len(), 0);
         assert_eq!(st.deferred_reaps.len(), 1);
         assert_eq!(st.deferred_reaps[0].runnerd_id, dead_host);
-        assert_eq!(st.deferred_reaps[0].container, format!("caos-worker-{nonce1}"));
+        assert_eq!(
+            st.deferred_reaps[0].container,
+            format!("caos-worker-{nonce1}")
+        );
 
         // When `dead_host` reconnects and confirms reap, `deferred_reaps` clears
         // without disturbing the active epoch-3 attempt on `live-runnerd-host`.
@@ -2814,6 +2861,7 @@ mod tests {
 
     #[test]
     fn sub_run_stale_release_and_key_epoch_compaction_are_fenced() {
+        let _serial = lock_global_state_test();
         let child_hash = "0123456789abcdef0123456789abcdef01234567";
         let parent_hash = "fedcba9876543210fedcba9876543210fedcba98";
         let (nonce1, tenure1, j_id) = {
@@ -2887,8 +2935,9 @@ mod tests {
             lapse_job(&mut st, u_id);
             assert!(matches!(st.jobs[&u_id].phase, Phase::Quarantined));
         }
-        let quar_sub = sub_run(&serde_json::json!({ "req": child_hash, "nonce": u_nonce }).to_string())
-            .expect_err("quarantined sub_run must fail 410");
+        let quar_sub =
+            sub_run(&serde_json::json!({ "req": child_hash, "nonce": u_nonce }).to_string())
+                .expect_err("quarantined sub_run must fail 410");
         assert_eq!(quar_sub.status(), 410);
         {
             let mut st = lock();
@@ -2906,7 +2955,9 @@ mod tests {
         // Verify `key_epoch_floor` preserves monotonicity across `MAX_KEY_EPOCHS` compaction.
         let mut local = State::default();
         for i in 0..=(MAX_KEY_EPOCHS + 5) {
-            local.key_epochs.insert(format!("idle-key-{i}"), (i as u64) + 10);
+            local
+                .key_epochs
+                .insert(format!("idle-key-{i}"), (i as u64) + 10);
         }
         sweep_once(&mut local, Instant::now(), None);
         assert!(local.key_epochs.is_empty());
@@ -2919,6 +2970,7 @@ mod tests {
 
     #[test]
     fn os_process_sigstop_wakeup_and_sigkill_ablation() {
+        let _serial = lock_global_state_test();
         // 5-seed × 40-run (= 200 runs) real OS child-process fault-injection
         // ablation (strictly <= 2 live child processes at any instant, < 1.5s):
         //   Workload mix per run (sampled via per-seed SplitMix64):
@@ -2978,8 +3030,11 @@ mod tests {
                         let (jid, nonce) = {
                             let mut st = lock();
                             let w = park_tracked_generic(&mut st, "os-host");
-                            let (id, _ev) =
-                                submit(&mut st, args(&[("base", "img")]), &format!("slow-{seed}-{r}"));
+                            let (id, _ev) = submit(
+                                &mut st,
+                                args(&[("base", "img")]),
+                                &format!("slow-{seed}-{r}"),
+                            );
                             let p = answered_job(&w);
                             let n = p["nonce"].as_str().unwrap().to_string();
                             st.by_nonce.insert(n.clone(), id);
@@ -3010,8 +3065,11 @@ mod tests {
                         // Arm 1 (current CAOS: no unkeyed lease): hangs in Inflight forever.
                         let mut st_cur = State::default();
                         let w_cur = park_generic(&mut st_cur);
-                        let (j_cur, _ev_cur) =
-                            submit(&mut st_cur, args(&[("base", "img")]), &format!("ucrash-cur-{seed}-{r}"));
+                        let (j_cur, _ev_cur) = submit(
+                            &mut st_cur,
+                            args(&[("base", "img")]),
+                            &format!("ucrash-cur-{seed}-{r}"),
+                        );
                         let _ = answered_job(&w_cur);
                         st_cur.jobs.get_mut(&j_cur).unwrap().lease_until = None;
                         let w_cur2 = park_generic(&mut st_cur);
@@ -3023,8 +3081,11 @@ mod tests {
                         // Arm 2 (plain TTL requeue): recovers on sweep.
                         let mut st_ttl = State::default();
                         let w_ttl = park_generic(&mut st_ttl);
-                        let (j_ttl, _ev_ttl) =
-                            submit(&mut st_ttl, args(&[("base", "img")]), &format!("ucrash-ttl-{seed}-{r}"));
+                        let (j_ttl, _ev_ttl) = submit(
+                            &mut st_ttl,
+                            args(&[("base", "img")]),
+                            &format!("ucrash-ttl-{seed}-{r}"),
+                        );
                         let _ = answered_job(&w_ttl);
                         {
                             let j = st_ttl.jobs.get_mut(&j_ttl).unwrap();
@@ -3040,11 +3101,14 @@ mod tests {
                         // Arm 3 (kill-confirmed quarantine): quarantines, reaps dead proc, recovers.
                         let mut st_q = State::default();
                         let w_q = park_tracked_generic(&mut st_q, "os-host");
-                        let (j_q, _ev_q) =
-                            submit(&mut st_q, args(&[("base", "img")]), &format!("ucrash-q-{seed}-{r}"));
+                        let (j_q, _ev_q) = submit(
+                            &mut st_q,
+                            args(&[("base", "img")]),
+                            &format!("ucrash-q-{seed}-{r}"),
+                        );
                         let pq = answered_job(&w_q);
                         let qnonce = pq["nonce"].as_str().unwrap().to_string();
-                        let mut proc1 = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+                        let mut proc1 = spawn_sleeper();
                         unsafe { kill(proc1.id() as i32, SIGKILL) };
                         let _ = proc1.wait();
                         st_q.jobs.get_mut(&j_q).unwrap().lease_until =
@@ -3070,16 +3134,18 @@ mod tests {
                         // Arms 1 & 2 (unconfirmed `lapse_owner`): immediate key handoff overlaps live proc1!
                         let mut st = State::default();
                         let r1 = park_generic(&mut st);
-                        let (_j1, _ev1) = submit(&mut st, keyed("os-slot"), &format!("stop-{seed}-{r}-1"));
+                        let (_j1, _ev1) =
+                            submit(&mut st, keyed("os-slot"), &format!("stop-{seed}-{r}-1"));
                         let tenure1 = answered_job(&r1)["tenure"].as_str().unwrap().to_string();
-                        let (_j2, _ev2) = submit(&mut st, keyed("os-slot"), &format!("stop-{seed}-{r}-2"));
+                        let (_j2, _ev2) =
+                            submit(&mut st, keyed("os-slot"), &format!("stop-{seed}-{r}-2"));
 
-                        let mut proc1 = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+                        let mut proc1 = spawn_sleeper();
                         unsafe { kill(proc1.id() as i32, SIGSTOP) };
                         let r2 = park_generic(&mut st);
                         lapse_owner(&mut st, &tenure1);
                         let claimed_early = r2.try_recv().is_ok();
-                        let mut proc2 = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+                        let mut proc2 = spawn_sleeper();
                         unsafe { kill(proc1.id() as i32, SIGCONT) };
                         let both_alive = claimed_early
                             && proc1.try_wait().unwrap().is_none()
@@ -3098,13 +3164,15 @@ mod tests {
                         // Arm 3 (kill-confirmed quarantine): holds key until `SIGKILL` + `wait()` + `confirm_reap`.
                         let mut st_q = State::default();
                         let q1 = park_tracked_generic(&mut st_q, "os-host");
-                        let (_qj1, _qev1) = submit(&mut st_q, keyed("os-slot"), &format!("qstop-{seed}-{r}-1"));
+                        let (_qj1, _qev1) =
+                            submit(&mut st_q, keyed("os-slot"), &format!("qstop-{seed}-{r}-1"));
                         let qp1 = answered_job(&q1);
                         let qtenure1 = qp1["tenure"].as_str().unwrap().to_string();
                         let qnonce1 = qp1["nonce"].as_str().unwrap().to_string();
-                        let (_qj2, _qev2) = submit(&mut st_q, keyed("os-slot"), &format!("qstop-{seed}-{r}-2"));
+                        let (_qj2, _qev2) =
+                            submit(&mut st_q, keyed("os-slot"), &format!("qstop-{seed}-{r}-2"));
 
-                        let mut qproc1 = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+                        let mut qproc1 = spawn_sleeper();
                         unsafe { kill(qproc1.id() as i32, SIGSTOP) };
                         let q2 = park_tracked_generic(&mut st_q, "os-host");
                         lapse_owner(&mut st_q, &qtenure1);
@@ -3124,8 +3192,10 @@ mod tests {
                         ));
                         let qp2 = answered_job(&q2);
                         assert_eq!(qp2["req"], format!("qstop-{seed}-{r}-2"));
-                        let mut qproc2 = std::process::Command::new("sleep").arg("5").spawn().unwrap();
-                        if qproc1.try_wait().unwrap().is_none() && qproc2.try_wait().unwrap().is_none() {
+                        let mut qproc2 = spawn_sleeper();
+                        if qproc1.try_wait().unwrap().is_none()
+                            && qproc2.try_wait().unwrap().is_none()
+                        {
                             quar_overlaps += 1;
                         }
                         unsafe { kill(qproc2.id() as i32, SIGKILL) };
@@ -3135,11 +3205,13 @@ mod tests {
                         // Hard-crashed stateful owner (`SIGKILL`) with queued contender.
                         let mut st_q = State::default();
                         let q1 = park_tracked_generic(&mut st_q, "os-host");
-                        let (_qj1, _qev1) = submit(&mut st_q, keyed("os-slot"), &format!("kcrash-{seed}-{r}-1"));
+                        let (_qj1, _qev1) =
+                            submit(&mut st_q, keyed("os-slot"), &format!("kcrash-{seed}-{r}-1"));
                         let qp1 = answered_job(&q1);
                         let qtenure1 = qp1["tenure"].as_str().unwrap().to_string();
                         let qnonce1 = qp1["nonce"].as_str().unwrap().to_string();
-                        let (_qj2, _qev2) = submit(&mut st_q, keyed("os-slot"), &format!("kcrash-{seed}-{r}-2"));
+                        let (_qj2, _qev2) =
+                            submit(&mut st_q, keyed("os-slot"), &format!("kcrash-{seed}-{r}-2"));
                         let q2 = park_tracked_generic(&mut st_q, "os-host");
                         lapse_owner(&mut st_q, &qtenure1);
                         assert!(confirm_reap(

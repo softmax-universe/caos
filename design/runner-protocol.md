@@ -140,16 +140,25 @@ Details:
 
 - **TTL margin**: a poll stops matching in its last ~1s, so a job isn't handed
   to a connection the runner is abandoning.
-- **No job deadline** (2026-07-22): a claimed job runs until its result
-  arrives; `deadline_ms` is always 0 (kept for payload shape). The earlier
-  deadline-plus-requeue presumed a slow worker dead and raced a fresh one
-  against it — nothing killed the old container, so duplicate long jobs
-  (20-core toolchain bakes) compounded until the machine thrashed.
-  "Spurious re-runs are wasteful, never wrong" is only survivable when the
-  waste is small. Dead-worker detection is future work, likely leases
-  (liveness from the worker's own server traffic, never inferred from
-  slowness). The *voluntary* requeue (`requeue: true` — the provisioning
-  handoff) is unaffected.
+- **No wall-clock job deadline; kill-confirmed heartbeat leases**: a claimed job
+  has no wall-clock execution limit (`deadline_ms` is always 0, kept for payload
+  shape). Earlier wall-clock deadline-plus-requeue presumed a slow worker dead
+  and raced a fresh container against it, compounding 20-core builds until the
+  host thrashed. Instead, `caos runner` runs its 5s heartbeat thread
+  (`POST /runner/lease`) on both resident owners (`{tenure, epoch}`) and
+  ordinary one-off builds (`{nonce, epoch}`), so a healthy 40-minute compile
+  keeps renewing while a silent worker lapses after `CAOS_LEASE_SECS` (15s;
+  `CAOS_LEASE_START_SECS` = 600s before the first heartbeat). When a tracked
+  container's lease lapses, `caos-server` increments its monotone `epoch`,
+  moves the job or resident owner into `Quarantined`, and queues a kill order
+  for the owning `caos-runnerd` (propagated across warm and resident polls via
+  `CAOS_RUNNERD_ID` and `CAOS_CONTAINER_NAME`). `caos-runnerd` polls
+  `POST /runner/reap-poll`, runs `docker rm -f <container>`, and posts
+  `POST /runner/reaped` before the server re-queues the build or frees the
+  resident key (with `CAOS_QUARANTINE_HOST_DEAD_SECS` as a dead-host fallback
+  only when `runnerd` itself stops polling). Any late renewal or result from an
+  older `epoch` gets `410`. The *voluntary* requeue (`requeue: true` — the
+  provisioning handoff) is unaffected.
 - **Pending deadline**: a job no poll and no lineage can serve waits for new
   capacity, then fails 503 after a dispatch timeout (~60s; a stack sets 900s).
 - **Seeded verdict** (2026-08-13): a `docker://seeded…` job defers generic

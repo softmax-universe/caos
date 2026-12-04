@@ -120,6 +120,10 @@ const POLL_TTL: Duration = Duration::from_secs(60);
 /// Backoff after a failed poll (server down or restarting).
 const POLL_RETRY: Duration = Duration::from_secs(2);
 
+/// Cadence at which this runnerd polls `/runner/reap-poll` for quarantined
+/// containers whose lease lapsed on `caos-server`.
+const REAP_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
 struct Config {
     server_url: String,
     /// Address (host:port) of a redis a worker may use for its OWN caching,
@@ -353,6 +357,10 @@ fn main() {
         }
     );
     reap_leftovers(&config);
+    {
+        let config = Arc::clone(&config);
+        std::thread::spawn(move || reap_poll_loop(&config));
+    }
     let mut threads = Vec::new();
     for slot in 1..config.slots {
         let config = Arc::clone(&config);
@@ -523,6 +531,7 @@ fn poll(config: &Config) -> Result<Option<Job>, String> {
     let body = serde_json::json!({
         "required": config.required,
         "lineage": [],
+        "runnerd_id": owner_id(),
         "ttl_ms": POLL_TTL.as_millis() as u64,
     });
     let url = format!("{}/runner/poll", config.server_url.trim_end_matches('/'));
@@ -672,8 +681,11 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
     if let Some(addr) = &config.worker_redis_addr {
         command.args(["-e", &format!("CAOS_WORKER_REDIS_ADDR={addr}")]);
     }
+    let runner_id = owner_id();
     let out = command
         .args(["-e", &format!("CAOS_SERVER_URL={}", config.server_url)])
+        .args(["-e", &format!("CAOS_RUNNERD_ID={runner_id}")])
+        .args(["-e", &format!("CAOS_CONTAINER_NAME={name}")])
         .args(["--entrypoint", CAOS_BIN])
         .arg(&job.image_ref)
         .arg("runner")
@@ -805,9 +817,123 @@ fn post_failure(config: &Config, job: &Job, error: &str, log: &str) -> Result<()
     }
 }
 
+/// Whether a `docker rm -f <container>` invocation confirmed the container is
+/// dead or already gone on the engine (as opposed to an engine-unreachable error).
+fn rm_output_confirms_gone(success: bool, stderr: &str) -> bool {
+    if success {
+        return true;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no such container") || lower.contains("not found")
+}
+
+/// Kill and remove a quarantined container (`docker rm -f`), returning `true`
+/// once the engine confirms it is dead or absent.
+fn confirm_container_gone(config: &Config, name: &str) -> bool {
+    let out = Command::new(&config.docker_bin)
+        .args(&config.docker_args)
+        .args(["rm", "-f", name])
+        .output();
+    match out {
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            let confirmed = rm_output_confirms_gone(o.status.success(), &stderr);
+            if !confirmed {
+                eprintln!(
+                    "caos-runnerd: reaping quarantined {name} failed (will retry): {}",
+                    stderr.trim()
+                );
+            }
+            confirmed
+        }
+        Err(e) => {
+            eprintln!("caos-runnerd: reaping quarantined {name} failed (will retry): {e}");
+            false
+        }
+    }
+}
+
+/// One pull-only kill-order poll against `POST /runner/reap-poll`, executing
+/// `docker rm -f` and reporting `POST /runner/reaped` for each confirmed kill.
+fn reap_poll_once(config: &Config) -> Result<usize, String> {
+    let runner_id = owner_id();
+    let poll_url = format!("{}/runner/reap-poll", config.server_url.trim_end_matches('/'));
+    let poll_body = serde_json::json!({ "runnerd_id": runner_id });
+    let mut req = minreq::post(&poll_url)
+        .with_header("content-type", "application/json")
+        .with_timeout(10)
+        .with_body(poll_body.to_string());
+    if let Some(token) = &config.token {
+        req = req.with_header("Authorization", format!("Bearer {token}"));
+    }
+    let resp = req.send().map_err(|e| format!("POST {poll_url}: {e}"))?;
+    if resp.status_code != 200 {
+        return Err(format!(
+            "reap-poll failed ({}): {}",
+            resp.status_code,
+            resp.as_str().unwrap_or("")
+        ));
+    }
+    let v: serde_json::Value = serde_json::from_str(resp.as_str().unwrap_or(""))
+        .map_err(|e| format!("invalid reap-poll reply: {e}"))?;
+    let Some(kills) = v["kills"].as_array() else {
+        return Ok(0);
+    };
+    let reaped_url = format!("{}/runner/reaped", config.server_url.trim_end_matches('/'));
+    let mut confirmed = 0;
+    for item in kills {
+        let Some(container) = item["container"].as_str() else {
+            continue;
+        };
+        let Some(epoch) = item["epoch"].as_u64() else {
+            continue;
+        };
+        if !confirm_container_gone(config, container) {
+            continue;
+        }
+        let mut ack = serde_json::json!({
+            "runnerd_id": runner_id,
+            "container": container,
+            "epoch": epoch,
+        });
+        if let Some(tenure) = item["tenure"].as_str() {
+            ack["tenure"] = serde_json::Value::String(tenure.to_string());
+        }
+        if let Some(nonce) = item["nonce"].as_str() {
+            ack["nonce"] = serde_json::Value::String(nonce.to_string());
+        }
+        let mut ack_req = minreq::post(&reaped_url)
+            .with_header("content-type", "application/json")
+            .with_timeout(10)
+            .with_body(ack.to_string());
+        if let Some(token) = &config.token {
+            ack_req = ack_req.with_header("Authorization", format!("Bearer {token}"));
+        }
+        if let Err(e) = ack_req.send() {
+            eprintln!("caos-runnerd: posting reaped confirmation for {container}: {e}");
+        } else {
+            confirmed += 1;
+        }
+    }
+    Ok(confirmed)
+}
+
+fn reap_poll_loop(config: &Config) {
+    loop {
+        match reap_poll_once(config) {
+            Ok(0) => std::thread::sleep(REAP_POLL_INTERVAL),
+            Ok(_) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => {
+                eprintln!("caos-runnerd: {e}");
+                std::thread::sleep(POLL_RETRY);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{grants_volumes, required_args};
+    use super::{grants_volumes, required_args, rm_output_confirms_gone};
 
     #[test]
     fn only_a_nix_runner_grants_volumes() {
@@ -822,5 +948,23 @@ mod tests {
         assert!(grants_volumes(&required_args(
             "required-pool=x,required-nix=true"
         )));
+    }
+
+    #[test]
+    fn rm_output_distinguishes_absent_containers_from_engine_errors() {
+        assert!(rm_output_confirms_gone(true, ""));
+        assert!(rm_output_confirms_gone(
+            false,
+            "Error response from daemon: No such container: caos-worker-abc"
+        ));
+        assert!(rm_output_confirms_gone(
+            false,
+            "Error: no such container caos-worker-abc"
+        ));
+        assert!(rm_output_confirms_gone(false, "container xyz not found"));
+        assert!(!rm_output_confirms_gone(
+            false,
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock"
+        ));
     }
 }

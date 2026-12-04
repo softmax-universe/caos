@@ -93,6 +93,11 @@ const SECRET_DIR: &str = crate::SECRET_DIR;
 struct RunnerJob {
     arg_tree: String,
     nonce: String,
+    /// Monotone generation counter echoed on lease renewals and results so late
+    /// traffic from a superseded worker is rejected (410).
+    epoch: u64,
+    /// Monotone generation counter for `tenure` when this is a keyed job.
+    tenure_epoch: u64,
     token: Option<String>,
     /// Present on a keyed job (design/daemons.md): the id of the ownership this
     /// runner holds for the job's instance. It names the lease to renew and the
@@ -129,9 +134,16 @@ impl RunnerJob {
                 .collect::<Result<Vec<_>, String>>()?,
             _ => Vec::new(),
         };
+        let epoch = v.get("epoch").and_then(serde_json::Value::as_u64).unwrap_or(1);
+        let tenure_epoch = v
+            .get("tenure_epoch")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(epoch);
         Ok(RunnerJob {
             arg_tree,
             nonce,
+            epoch,
+            tenure_epoch,
             token: field("token").map(str::to_string),
             tenure: field("tenure").map(str::to_string),
             secrets,
@@ -248,6 +260,11 @@ struct Runner {
     /// names that runner must be able to evict us toward it. Empty when a plain
     /// runnerd started us, which is what both used to hard-code.
     requires: std::collections::BTreeMap<String, String>,
+    /// Container lineage injected by `caos-runnerd` (`CAOS_RUNNERD_ID` and
+    /// `CAOS_CONTAINER_NAME`), echoed on warm and owner polls so the server
+    /// knows which host daemon to ask to kill this container if its lease lapses.
+    runnerd_id: Option<String>,
+    container_name: Option<String>,
 }
 
 /// `runner --job=<json>` — run the handed-in job through the staged lifecycle,
@@ -268,6 +285,12 @@ pub fn run(job_json: &str) -> Result<(), String> {
         image_oid: None,
         affinity_oid: None,
         requires: std::collections::BTreeMap::new(),
+        runnerd_id: std::env::var("CAOS_RUNNERD_ID")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        container_name: std::env::var("CAOS_CONTAINER_NAME")
+            .ok()
+            .filter(|s| !s.is_empty()),
     };
     if runner.cfg.resident {
         serve_next_socket(runner.tx.clone())?;
@@ -285,7 +308,14 @@ pub fn run(job_json: &str) -> Result<(), String> {
         if matches!(after, After::Done) {
             return Ok(());
         }
-        match next_job(&runner.t, &oid, &runner.requires, &token)? {
+        match next_job(
+            &runner.t,
+            &oid,
+            &runner.requires,
+            &token,
+            runner.runnerd_id.as_deref(),
+            runner.container_name.as_deref(),
+        )? {
             Some(next) => job = next,
             None => return Ok(()),
         }
@@ -312,10 +342,20 @@ impl Runner {
         if job.tenure.is_some() {
             self.started = Instant::now();
         }
-        let heartbeat = job
-            .tenure
-            .clone()
-            .map(|tenure| Heartbeat::start(&self.t, tenure, job.token.clone(), self.cfg.renew));
+        // Run the 5s lease heartbeat on BOTH resident keyed jobs (`tenure`) and
+        // ordinary one-off builds (`nonce`) so healthy long builds keep renewing
+        // while dead or network-partitioned containers lapse within 15 seconds.
+        let (target, lease_epoch) = match &job.tenure {
+            Some(tenure) => (HeartbeatTarget::Tenure(tenure.clone()), job.tenure_epoch),
+            None => (HeartbeatTarget::Nonce(job.nonce.clone()), job.epoch),
+        };
+        let heartbeat = Some(Heartbeat::start(
+            &self.t,
+            target,
+            lease_epoch,
+            job.token.clone(),
+            self.cfg.renew,
+        ));
         let worker = self.spawn_worker()?;
         let outcome = self.supervise(&mut job, &cas, &worker, heartbeat.as_ref());
         if let Some(heartbeat) = &heartbeat {
@@ -519,7 +559,7 @@ impl Runner {
         let mut required = self.requires.clone();
         required.insert("base".to_string(), image.clone());
         required.insert("affinity".to_string(), affinity.clone());
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "required": required,
             "tenure": tenure,
             // Our parent is the runnerd that started us — it polls with just the
@@ -528,6 +568,12 @@ impl Runner {
             "lineage": [ &self.requires ],
             "ttl_ms": ttl_ms,
         });
+        if let Some(runnerd_id) = &self.runnerd_id {
+            body["runnerd_id"] = serde_json::Value::String(runnerd_id.clone());
+        }
+        if let Some(container_name) = &self.container_name {
+            body["container_name"] = serde_json::Value::String(container_name.clone());
+        }
         let url = runner_url(&self.t, "poll")?;
         let resp = runner_post(
             &url,
@@ -714,10 +760,10 @@ impl Runner {
         // exists next to `/cas/out`.
         let mut body = match ran {
             Ok(result) => serde_json::json!({
-                "req": job.arg_tree, "nonce": job.nonce, "ok": true, "result": result,
+                "req": job.arg_tree, "nonce": job.nonce, "epoch": job.epoch, "ok": true, "result": result,
             }),
             Err(error) => serde_json::json!({
-                "req": job.arg_tree, "nonce": job.nonce, "ok": false, "error": error,
+                "req": job.arg_tree, "nonce": job.nonce, "epoch": job.epoch, "ok": false, "error": error,
             }),
         };
         if let Some(oid) = out_trace {
@@ -788,36 +834,59 @@ fn relay(stream: impl Read + Send + 'static, output: SharedOutput) -> JoinHandle
     })
 }
 
-/// Renews the lease on an instance while this runner holds it. A lease is how
-/// the server tells a dead owner from a slow one, so this runs on a thread of
-/// its own and never waits on the worker.
+#[derive(Clone)]
+enum HeartbeatTarget {
+    Tenure(String),
+    Nonce(String),
+}
+
+/// Renews the lease on an instance (`tenure`) or a one-off build (`nonce`)
+/// while this runner holds it. A lease is how the server tells a dead worker
+/// from a slow one, so this runs on a thread of its own and never waits on the
+/// worker.
 struct Heartbeat {
     stop: Arc<AtomicBool>,
     lost: Arc<AtomicBool>,
     url: Option<String>,
     token: Option<String>,
-    tenure: String,
+    target: HeartbeatTarget,
+    epoch: u64,
 }
 
 impl Heartbeat {
-    fn start(t: &HttpTransport, tenure: String, token: Option<String>, renew: Duration) -> Self {
+    fn start(
+        t: &HttpTransport,
+        target: HeartbeatTarget,
+        epoch: u64,
+        token: Option<String>,
+        renew: Duration,
+    ) -> Self {
         let url = runner_url(t, "lease").ok();
         let heartbeat = Heartbeat {
             stop: Arc::new(AtomicBool::new(false)),
             lost: Arc::new(AtomicBool::new(false)),
             url,
             token,
-            tenure,
+            target,
+            epoch,
         };
         if let Some(url) = heartbeat.url.clone() {
             let (stop, lost) = (heartbeat.stop.clone(), heartbeat.lost.clone());
-            let (token, tenure) = (heartbeat.token.clone(), heartbeat.tenure.clone());
+            let (token, target) = (heartbeat.token.clone(), heartbeat.target.clone());
             std::thread::spawn(move || {
-                let body = serde_json::json!({ "tenure": tenure }).to_string();
+                let body = match &target {
+                    HeartbeatTarget::Tenure(tenure) => {
+                        serde_json::json!({ "tenure": tenure, "epoch": epoch }).to_string()
+                    }
+                    HeartbeatTarget::Nonce(nonce) => {
+                        serde_json::json!({ "nonce": nonce, "epoch": epoch }).to_string()
+                    }
+                };
                 while !stop.load(Ordering::Relaxed) {
                     // A failed renewal is retried at the next tick. Only the
-                    // server saying the tenure is gone ends it: anything else is
-                    // a network blip, and the lease has two renewals of slack.
+                    // server saying the tenure/nonce is gone (410) ends it:
+                    // anything else is a network blip, and the lease has two
+                    // renewals of slack.
                     if let Ok(resp) = runner_post(&url, &body, &token, 10) {
                         if resp.status_code == 410 {
                             lost.store(true, Ordering::Relaxed);
@@ -844,14 +913,18 @@ impl Heartbeat {
 
     /// Give the instance back, so what queued behind it is offered to the pool
     /// now rather than when the lease runs out. Nothing to give back if the
-    /// server already took it.
+    /// server already took it or if this was an unkeyed one-off build.
     fn release(&self, why: Leave) {
         self.stop();
         if matches!(why, Leave::LeaseLost) {
             return;
         }
-        if let Some(url) = &self.url {
-            let body = serde_json::json!({ "tenure": self.tenure, "release": true });
+        if let (Some(url), HeartbeatTarget::Tenure(tenure)) = (&self.url, &self.target) {
+            let body = serde_json::json!({
+                "tenure": tenure,
+                "epoch": self.epoch,
+                "release": true,
+            });
             let _ = runner_post(url, &body.to_string(), &self.token, 10);
         }
     }
@@ -1110,11 +1183,13 @@ fn next_job(
     image_oid: &str,
     requires: &std::collections::BTreeMap<String, String>,
     token: &Option<String>,
+    runnerd_id: Option<&str>,
+    container_name: Option<&str>,
 ) -> Result<Option<RunnerJob>, String> {
     let ttl_ms = crate::env_u32(RUNNER_TTL_ENV).unwrap_or(DEFAULT_RUNNER_TTL_MS);
     let mut required = requires.clone();
     required.insert("base".to_string(), image_oid.to_string());
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "required": required,
         // Our parent is the runnerd that started us (`Runner::requires`; a
         // plain runnerd when that is empty) — it polls with just those args
@@ -1122,6 +1197,12 @@ fn next_job(
         "lineage": [ requires ],
         "ttl_ms": ttl_ms,
     });
+    if let Some(runnerd_id) = runnerd_id {
+        body["runnerd_id"] = serde_json::Value::String(runnerd_id.to_string());
+    }
+    if let Some(container_name) = container_name {
+        body["container_name"] = serde_json::Value::String(container_name.to_string());
+    }
     let url = runner_url(t, "poll")?;
     // The HTTP timeout only backstops a dead server; the poll itself hangs for
     // the TTL server-side, so pad well past it (seconds granularity).
@@ -1380,5 +1461,21 @@ mod tests {
         assert_eq!(answer_status("leave"), Ok(LEAVE_STATUS));
         assert_eq!(answer_status("refused no way"), Err("no way".to_string()));
         assert!(answer_status("").is_err());
+    }
+
+    #[test]
+    fn parses_job_epoch_and_tenure_epoch_with_legacy_default() {
+        let legacy = RunnerJob::parse(r#"{"req":"abc","nonce":"n1"}"#).unwrap();
+        assert_eq!(legacy.epoch, 1);
+        assert_eq!(legacy.tenure_epoch, 1);
+        assert!(legacy.tenure.is_none());
+
+        let fenced = RunnerJob::parse(
+            r#"{"req":"abc","nonce":"n2","epoch":3,"tenure":"t1","tenure_epoch":2}"#,
+        )
+        .unwrap();
+        assert_eq!(fenced.epoch, 3);
+        assert_eq!(fenced.tenure_epoch, 2);
+        assert_eq!(fenced.tenure.as_deref(), Some("t1"));
     }
 }

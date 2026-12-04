@@ -628,7 +628,7 @@ fn walk_inner(
             // position in the continuation, not a description of it — and such
             // a child usually names itself (a `run` step is often another
             // tool's ArgTree, `help` and all).
-            let label = matches!(via.as_str(), "map" | "eval").then_some(name);
+            let label = edge_names_child(&via).then_some(name);
             walk(
                 config,
                 &child,
@@ -701,6 +701,16 @@ fn leaf(
 /// facing `--mode=all` — so a display reading it could not tell a request from
 /// a position. They are now two args, and this reads only the position.
 const STAGE_ARG: &str = "stage";
+
+/// Whether an edge's own name is what the child is called in the live view, rather
+/// than the child's `help` or its image. A `map` branch and an `eval` call (a
+/// session's tool call, a request a stack's server started) are named by their
+/// edge. So is a `stack` edge, which is what `caos trace-child` records: a job
+/// linking another stack's request or trace root, which is often an id with no
+/// ArgTree behind it (a test stack's root) and so would otherwise be its short hash.
+fn edge_names_child(via: &str) -> bool {
+    matches!(via, "map" | "eval" | "stack")
+}
 
 /// What a node calls itself: the first line of its `help`, else the stage it
 /// says it is up to — or None when it says neither.
@@ -839,6 +849,16 @@ fn first_line(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn map_eval_and_stack_edges_name_their_child() {
+        for via in ["map", "eval", "stack"] {
+            assert!(edge_names_child(via), "{via}");
+        }
+        for via in ["run", "request", "child"] {
+            assert!(!edge_names_child(via), "{via}");
+        }
+    }
+
     use super::*;
 
     fn event(kind: &str, ts: u64) -> Event {

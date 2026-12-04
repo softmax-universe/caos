@@ -213,7 +213,7 @@ struct Output {
 type SharedOutput = Arc<Mutex<Output>>;
 
 /// Why a leave happened; only for the message a failed job carries.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Leave {
     Evicted,
     LifetimeCap,
@@ -540,14 +540,7 @@ impl Runner {
     /// takes, and an image that declares a cap for its daemons must not kill the
     /// ordinary jobs it also runs.
     fn must_leave(&self, heartbeat: Option<&Heartbeat>) -> Option<Leave> {
-        let heartbeat = heartbeat?;
-        if heartbeat.lost() {
-            return Some(Leave::LeaseLost);
-        }
-        match self.cfg.max_life {
-            Some(max) if self.started.elapsed() >= max => Some(Leave::LifetimeCap),
-            _ => None,
-        }
+        decide_leave(heartbeat, self.cfg.max_life, self.started, Instant::now())
     }
 
     /// One long-poll for the instance's next job, on the tenure.
@@ -663,6 +656,8 @@ impl Runner {
         let (uid, gid) = (self.cfg.uid, self.cfg.gid);
         let mut command = Command::new(DEFAULT_WORKER);
         command
+            .env_remove("CAOS_RUNNERD_ID")
+            .env_remove("CAOS_CONTAINER_NAME")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -838,6 +833,26 @@ fn relay(stream: impl Read + Send + 'static, output: SharedOutput) -> JoinHandle
 enum HeartbeatTarget {
     Tenure(String),
     Nonce(String),
+}
+
+fn decide_leave(
+    heartbeat: Option<&Heartbeat>,
+    max_life: Option<Duration>,
+    started: Instant,
+    now: Instant,
+) -> Option<Leave> {
+    let heartbeat = heartbeat?;
+    if heartbeat.lost() {
+        return Some(Leave::LeaseLost);
+    }
+    if matches!(heartbeat.target, HeartbeatTarget::Tenure(_)) {
+        if let Some(max) = max_life {
+            if now.saturating_duration_since(started) >= max {
+                return Some(Leave::LifetimeCap);
+            }
+        }
+    }
+    None
 }
 
 /// Renews the lease on an instance (`tenure`) or a one-off build (`nonce`)
@@ -1477,5 +1492,47 @@ mod tests {
         assert_eq!(fenced.epoch, 3);
         assert_eq!(fenced.tenure_epoch, 2);
         assert_eq!(fenced.tenure.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn unkeyed_nonce_heartbeat_ignores_resident_lifetime_cap() {
+        let started = Instant::now();
+        let past_cap = started + Duration::from_secs(3600);
+        let cap = Some(Duration::from_secs(600));
+
+        let nonce_hb = Heartbeat {
+            stop: Arc::new(AtomicBool::new(false)),
+            lost: Arc::new(AtomicBool::new(false)),
+            url: None,
+            token: None,
+            target: HeartbeatTarget::Nonce("n1".to_string()),
+            epoch: 1,
+        };
+        assert_eq!(
+            decide_leave(Some(&nonce_hb), cap, started, past_cap),
+            None,
+            "CAOS_RESIDENT_MAX_SECS must never terminate an unkeyed one-off build"
+        );
+
+        let tenure_hb = Heartbeat {
+            stop: Arc::new(AtomicBool::new(false)),
+            lost: Arc::new(AtomicBool::new(false)),
+            url: None,
+            token: None,
+            target: HeartbeatTarget::Tenure("t1".to_string()),
+            epoch: 1,
+        };
+        assert_eq!(
+            decide_leave(Some(&tenure_hb), cap, started, past_cap),
+            Some(Leave::LifetimeCap),
+            "keyed resident tenure still enforces CAOS_RESIDENT_MAX_SECS"
+        );
+
+        nonce_hb.lost.store(true, Ordering::Relaxed);
+        assert_eq!(
+            decide_leave(Some(&nonce_hb), cap, started, past_cap),
+            Some(Leave::LeaseLost),
+            "lost lease (410) still terminates unkeyed build immediately"
+        );
     }
 }

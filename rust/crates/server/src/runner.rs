@@ -232,6 +232,8 @@ enum DispatchEvent {
     Outcome(Outcome),
     SubRun {
         arg_tree: String,
+        nonce: String,
+        epoch: u64,
         reply: mpsc::Sender<Result<(), (u16, String)>>,
     },
 }
@@ -396,10 +398,16 @@ struct State {
     /// Monotone generation counter per resident key (`(base, affinity)`), so a
     /// successor owner never reuses an epoch from an earlier owner on the same key.
     key_epochs: HashMap<String, u64>,
+    /// Monotone floor raised whenever idle `key_epochs` entries are compacted.
+    key_epoch_floor: u64,
     /// Kill orders awaiting `POST /runner/reaped` confirmation from `runnerd`.
     pending_reaps: Vec<PendingReap>,
-    /// Last `POST /runner/reap-poll` timestamp per `runnerd_id`, used only to
-    /// distinguish a live `runnerd` killing a slow container from a dead host.
+    /// Kill orders whose quarantine slot was released by `CAOS_QUARANTINE_HOST_DEAD_SECS`
+    /// while `runnerd` was unreachable, retained (bounded) so a reconnecting
+    /// `runnerd` still kills its orphaned container on `/runner/reap-poll`.
+    deferred_reaps: Vec<PendingReap>,
+    /// Last host `runnerd` poll (`/runner/reap-poll`, `/runner/reaped`, or host
+    /// `/runner/poll`), used to distinguish a live `runnerd` from a dead host.
     runnerd_last_seen: HashMap<String, Instant>,
 }
 
@@ -743,9 +751,27 @@ pub(crate) fn dispatch(
             Ok(DispatchEvent::Outcome(Outcome::Failed(message))) => {
                 return Err(HttpError::new(500, message))
             }
-            Ok(DispatchEvent::SubRun { arg_tree, reply }) => {
-                let outcome = start_sub_run(&arg_tree)
-                    .map_err(|error| (error.status(), error.message().to_string()));
+            Ok(DispatchEvent::SubRun {
+                arg_tree,
+                nonce,
+                epoch,
+                reply,
+            }) => {
+                let still_active = {
+                    let st = lock();
+                    st.jobs.get(&id).is_some_and(|j| {
+                        matches!(j.phase, Phase::Inflight) && j.nonce == nonce && j.epoch == epoch
+                    })
+                };
+                let outcome = if !still_active {
+                    Err((
+                        410,
+                        "job superseded or quarantined before sub-run admission".to_string(),
+                    ))
+                } else {
+                    start_sub_run(&arg_tree)
+                        .map_err(|error| (error.status(), error.message().to_string()))
+                };
                 let _ = reply.send(outcome);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -859,21 +885,27 @@ pub(crate) fn sub_run(body: &str) -> Result<Vec<u8>, HttpError> {
         return Err(HttpError::new(400, "sub-run needs a lowercase job nonce"));
     }
 
-    let events = {
+    let req_epoch = value["epoch"].as_u64();
+    let (events, job_epoch) = {
         let st = lock();
         let Some(id) = st.by_nonce.get(nonce) else {
             return Err(HttpError::new(410, "unknown or consumed job nonce"));
         };
         let job = &st.jobs[id];
+        if req_epoch.is_some_and(|e| e != job.epoch) || matches!(job.phase, Phase::Quarantined) {
+            return Err(HttpError::new(410, "job is quarantined or epoch is stale"));
+        }
         if !matches!(job.phase, Phase::Inflight) {
             return Err(HttpError::new(409, "job is not in flight"));
         }
-        job.events.clone()
+        (job.events.clone(), job.epoch)
     };
     let (reply_tx, reply_rx) = mpsc::channel();
     events
         .send(DispatchEvent::SubRun {
             arg_tree: arg_tree.to_string(),
+            nonce: nonce.to_string(),
+            epoch: job_epoch,
             reply: reply_tx,
         })
         .map_err(|_| HttpError::new(410, "job finished before sub-run admission"))?;
@@ -927,6 +959,9 @@ pub(crate) fn trace_child(config: &crate::Config, body: &str) -> Result<Vec<u8>,
             return Err(HttpError::new(410, "unknown or consumed job nonce"));
         };
         let job = &st.jobs[id];
+        if matches!(job.phase, Phase::Quarantined) {
+            return Err(HttpError::new(410, "job is quarantined"));
+        }
         if !matches!(job.phase, Phase::Inflight) {
             return Err(HttpError::new(409, "job is not in flight"));
         }
@@ -1094,7 +1129,8 @@ fn create_owner(
     let tenure = new_nonce(st.next_id);
     st.next_id += 1;
     let owner_epoch = {
-        let entry = st.key_epochs.entry(key.clone()).or_insert(0);
+        let floor = st.key_epoch_floor;
+        let entry = st.key_epochs.entry(key.clone()).or_insert(floor);
         *entry += 1;
         *entry
     };
@@ -1337,6 +1373,10 @@ fn lapse_job(st: &mut State, id: u64) {
 }
 
 /// Process a kill confirmation (`POST /runner/reaped`) from `runnerd`.
+const MAX_DEFERRED_REAPS: usize = 1024;
+const MAX_KEY_EPOCHS: usize = 4096;
+const RUNNERD_SEEN_RETENTION: Duration = Duration::from_secs(86_400);
+
 /// Idempotent: if the entry was already reaped, returns `false` without error.
 fn confirm_reap(
     st: &mut State,
@@ -1346,15 +1386,21 @@ fn confirm_reap(
     tenure: Option<&str>,
     nonce: Option<&str>,
 ) -> bool {
-    let pos = st.pending_reaps.iter().position(|r| {
+    let matches_entry = |r: &PendingReap| {
         r.runnerd_id == runnerd_id
             && r.container == container
             && r.epoch == epoch
             && r.tenure.as_deref() == tenure
             && r.nonce.as_deref() == nonce
-    });
-    let Some(pos) = pos else {
-        return false;
+    };
+    let cleared_deferred = if let Some(dpos) = st.deferred_reaps.iter().position(&matches_entry) {
+        st.deferred_reaps.remove(dpos);
+        true
+    } else {
+        false
+    };
+    let Some(pos) = st.pending_reaps.iter().position(&matches_entry) else {
+        return cleared_deferred;
     };
     let reap = st.pending_reaps.remove(pos);
     if let Some(tenure) = reap.tenure {
@@ -1428,7 +1474,7 @@ fn sweep_once(st: &mut State, now: Instant, host_dead_ttl: Option<Duration>) {
             .collect();
         for reap in dead_reaps {
             eprintln!(
-                "caos-server: runnerd {} silent past {:?}; releasing quarantined container {}",
+                "caos-server: runnerd {} silent past {:?}; releasing quarantined container {} (retaining deferred kill order)",
                 reap.runnerd_id, dead_ttl, reap.container
             );
             confirm_reap(
@@ -1439,8 +1485,29 @@ fn sweep_once(st: &mut State, now: Instant, host_dead_ttl: Option<Duration>) {
                 reap.tenure.as_deref(),
                 reap.nonce.as_deref(),
             );
+            let dup = st.deferred_reaps.iter().any(|d| {
+                d.runnerd_id == reap.runnerd_id && d.container == reap.container && d.epoch == reap.epoch
+            });
+            if !dup {
+                if st.deferred_reaps.len() >= MAX_DEFERRED_REAPS {
+                    st.deferred_reaps.remove(0);
+                }
+                st.deferred_reaps.push(reap);
+            }
         }
     }
+
+    if st.key_epochs.len() > MAX_KEY_EPOCHS {
+        if let Some(max_ep) = st.key_epochs.values().copied().max() {
+            st.key_epoch_floor = st.key_epoch_floor.max(max_ep);
+        }
+        st.key_epochs.retain(|k, _| st.by_key.contains_key(k));
+    }
+    st.runnerd_last_seen.retain(|rid, &mut seen| {
+        now.saturating_duration_since(seen) < RUNNERD_SEEN_RETENTION
+            || st.pending_reaps.iter().any(|r| &r.runnerd_id == rid)
+            || st.deferred_reaps.iter().any(|r| &r.runnerd_id == rid)
+    });
 }
 
 /// Sweep lapsed leases. One thread per process, started with the first owner or
@@ -1470,14 +1537,13 @@ pub(crate) fn lease(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, 
     let mut st = lock();
     if !tenure.is_empty() {
         if v["release"].as_bool() == Some(true) {
-            if st
-                .owners
-                .get(tenure)
-                .is_some_and(|o| o.quarantined.is_none() && req_epoch.is_none_or(|e| e == o.epoch))
-            {
-                release_owner(&mut st, tenure);
-            }
-            return Ok(b"{}".to_vec());
+            return match st.owners.get(tenure) {
+                Some(o) if o.quarantined.is_none() && req_epoch.is_none_or(|e| e == o.epoch) => {
+                    release_owner(&mut st, tenure);
+                    Ok(b"{}".to_vec())
+                }
+                _ => Err(HttpError::new(410, "unknown, quarantined, or lapsed tenure")),
+            };
         }
         return match st.owners.get_mut(tenure) {
             Some(owner) if owner.quarantined.is_none() && req_epoch.is_none_or(|e| e == owner.epoch) => {
@@ -1522,6 +1588,7 @@ pub(crate) fn reap_poll(authorization: Option<&str>, body: &str) -> Result<Vec<u
     let kills: Vec<serde_json::Value> = st
         .pending_reaps
         .iter()
+        .chain(st.deferred_reaps.iter())
         .filter(|r| r.runnerd_id == runnerd_id)
         .map(|r| {
             let mut item = serde_json::json!({
@@ -1603,6 +1670,11 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
     let (reply_tx, reply_rx) = mpsc::channel();
     let poll_id = {
         let mut st = lock();
+        if tenure.is_none() && container_name.is_none() {
+            if let Some(rid) = &runnerd_id {
+                st.runnerd_last_seen.insert(rid.clone(), Instant::now());
+            }
+        }
         // Keep the unbound scope for discovery, but publish it only after
         // admission succeeds, under this same lock. Rejected owner polls must
         // neither replace nor renew a selectable executable identity.
@@ -2712,13 +2784,137 @@ mod tests {
         assert!(matches!(st.jobs[&j1].phase, Phase::Quarantined));
 
         // Healthy host parks a runner; once `dead_host` stays silent past 30s,
-        // `sweep_once` releases the quarantined job to the healthy host.
+        // `sweep_once` releases the quarantined job to the healthy host while
+        // retaining a deferred kill order so `dead_host` still kills its zombie
+        // container if it reconnects after a network partition.
         let live_w = park_tracked_generic(&mut st, "live-runnerd-host");
         let future = Instant::now() + Duration::from_secs(31);
         sweep_once(&mut st, future, Some(Duration::from_secs(30)));
         let p2 = answered_job(&live_w);
         assert_eq!(p2["req"], "dead-host-job");
         assert_ne!(p2["nonce"].as_str(), Some(nonce1.as_str()));
+        assert_eq!(st.pending_reaps.len(), 0);
+        assert_eq!(st.deferred_reaps.len(), 1);
+        assert_eq!(st.deferred_reaps[0].runnerd_id, dead_host);
+        assert_eq!(st.deferred_reaps[0].container, format!("caos-worker-{nonce1}"));
+
+        // When `dead_host` reconnects and confirms reap, `deferred_reaps` clears
+        // without disturbing the active epoch-3 attempt on `live-runnerd-host`.
+        assert!(confirm_reap(
+            &mut st,
+            dead_host,
+            &format!("caos-worker-{nonce1}"),
+            2,
+            None,
+            Some(&nonce1),
+        ));
+        assert!(st.deferred_reaps.is_empty());
+        assert!(matches!(st.jobs[&j1].phase, Phase::Inflight));
+    }
+
+    #[test]
+    fn sub_run_stale_release_and_key_epoch_compaction_are_fenced() {
+        let child_hash = "0123456789abcdef0123456789abcdef01234567";
+        let parent_hash = "fedcba9876543210fedcba9876543210fedcba98";
+        let (nonce1, tenure1, j_id) = {
+            let mut st = lock();
+            let r1 = park_tracked_generic(&mut st, "host-fence-1");
+            let (id, _ev) = submit(
+                &mut st,
+                args(&[("base", "fence-img"), ("affinity", "fence-inst")]),
+                parent_hash,
+            );
+            let p1 = answered_job(&r1);
+            let n1 = p1["nonce"].as_str().unwrap().to_string();
+            let t1 = p1["tenure"].as_str().unwrap().to_string();
+            st.by_nonce.insert(n1.clone(), id);
+            // Quarantine the owner and put an unkeyed job in `Quarantined` to
+            // verify 410 fencing on both `lease(release: true)` and `sub_run`.
+            lapse_owner(&mut st, &t1);
+            (n1, t1, id)
+        };
+
+        // Stale or quarantined `release: true` must return 410, not 200.
+        let rel_err = lease(
+            None,
+            &serde_json::json!({ "tenure": tenure1, "epoch": 1, "release": true }).to_string(),
+        )
+        .expect_err("quarantined/stale release must fail 410");
+        assert_eq!(rel_err.status(), 410);
+        let unknown_rel = lease(
+            None,
+            &serde_json::json!({ "tenure": "00000000000000000000000000000000", "release": true })
+                .to_string(),
+        )
+        .expect_err("unknown tenure release must fail 410");
+        assert_eq!(unknown_rel.status(), 410);
+
+        // Clean up the quarantined owner so global `STATE` stays tidy.
+        {
+            let mut st = lock();
+            let _ = st.jobs.remove(&j_id);
+            confirm_reap(
+                &mut st,
+                "host-fence-1",
+                &format!("caos-worker-{nonce1}"),
+                2,
+                Some(&tenure1),
+                None,
+            );
+        }
+
+        // Unkeyed job in `Quarantined` or with stale `epoch` rejects `sub_run` with 410.
+        let (u_id, u_nonce) = {
+            let mut st = lock();
+            let w = park_tracked_generic(&mut st, "host-subrun-1");
+            let (id, _ev) = submit(&mut st, args(&[("base", "subrun-img")]), parent_hash);
+            let _ = answered_job(&w);
+            let hex_nonce = "abcdef0123456789abcdef0123456789".to_string();
+            let job = st.jobs.get_mut(&id).unwrap();
+            job.nonce = hex_nonce.clone();
+            job.container_name = Some(format!("caos-worker-{hex_nonce}"));
+            st.by_nonce.insert(hex_nonce.clone(), id);
+            (id, hex_nonce)
+        };
+        let stale_sub = sub_run(
+            &serde_json::json!({ "req": child_hash, "nonce": u_nonce, "epoch": 99 }).to_string(),
+        )
+        .expect_err("stale epoch sub_run must fail 410");
+        assert_eq!(stale_sub.status(), 410);
+
+        {
+            let mut st = lock();
+            lapse_job(&mut st, u_id);
+            assert!(matches!(st.jobs[&u_id].phase, Phase::Quarantined));
+        }
+        let quar_sub = sub_run(&serde_json::json!({ "req": child_hash, "nonce": u_nonce }).to_string())
+            .expect_err("quarantined sub_run must fail 410");
+        assert_eq!(quar_sub.status(), 410);
+        {
+            let mut st = lock();
+            confirm_reap(
+                &mut st,
+                "host-subrun-1",
+                &format!("caos-worker-{u_nonce}"),
+                2,
+                None,
+                Some(&u_nonce),
+            );
+            remove_job(&mut st, u_id);
+        }
+
+        // Verify `key_epoch_floor` preserves monotonicity across `MAX_KEY_EPOCHS` compaction.
+        let mut local = State::default();
+        for i in 0..=(MAX_KEY_EPOCHS + 5) {
+            local.key_epochs.insert(format!("idle-key-{i}"), (i as u64) + 10);
+        }
+        sweep_once(&mut local, Instant::now(), None);
+        assert!(local.key_epochs.is_empty());
+        assert!(local.key_epoch_floor >= (MAX_KEY_EPOCHS as u64) + 15);
+        let r = park_tracked_generic(&mut local, "host-floor");
+        let (_jid, _ev) = submit(&mut local, keyed("idle-key-0"), "after-prune");
+        let p = answered_job(&r);
+        assert!(p["tenure_epoch"].as_u64().unwrap() > local.key_epoch_floor);
     }
 
     #[test]

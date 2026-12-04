@@ -151,14 +151,18 @@ Details:
   `CAOS_LEASE_START_SECS` = 600s before the first heartbeat). When a tracked
   container's lease lapses, `caos-server` increments its monotone `epoch`,
   moves the job or resident owner into `Quarantined`, and queues a kill order
-  for the owning `caos-runnerd` (propagated across warm and resident polls via
-  `CAOS_RUNNERD_ID` and `CAOS_CONTAINER_NAME`). `caos-runnerd` polls
-  `POST /runner/reap-poll`, runs `docker rm -f <container>`, and posts
-  `POST /runner/reaped` before the server re-queues the build or frees the
-  resident key (with `CAOS_QUARANTINE_HOST_DEAD_SECS` as a dead-host fallback
-  only when `runnerd` itself stops polling). Any late renewal or result from an
-  older `epoch` gets `410`. The *voluntary* requeue (`requeue: true` — the
-  provisioning handoff) is unaffected.
+  for the owning `caos-runnerd` (identified by engine UUID / `CAOS_RUNNERD_ID`
+  and propagated across warm and resident polls alongside `CAOS_CONTAINER_NAME`,
+  scrubbed before spawning `/worker`). `caos-runnerd` polls
+  `POST /runner/reap-poll` on a non-blocking 1s loop, dispatches background
+  `docker rm -f <container>` workers, and posts `POST /runner/reaped` before the
+  server re-queues the build or frees the resident key (with
+  `CAOS_QUARANTINE_HOST_DEAD_SECS` = 120s releasing the slot only when `runnerd`
+  itself stops polling, while retaining a bounded deferred kill order so a
+  reconnecting `runnerd` still reaps its orphan). Any late renewal, release,
+  `/sub-run`, `/trace/child`, or result from a quarantined or older `epoch` gets
+  `410`. The *voluntary* requeue (`requeue: true` — the provisioning handoff) is
+  unaffected.
 - **Pending deadline**: a job no poll and no lineage can serve waits for new
   capacity, then fails 503 after a dispatch timeout (~60s; a stack sets 900s).
 - **Seeded verdict** (2026-08-13): a `docker://seeded…` job defers generic

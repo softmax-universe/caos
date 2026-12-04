@@ -89,6 +89,7 @@ impl Fixture {
             cache_namespace: dir.display().to_string(),
             git_dir: dir.display().to_string(),
             secrets_git: dir.display().to_string(),
+            trace_parents: false,
             repo: repo.into_sync(),
         };
         let base = store_git_blob(&config, SENTINEL.as_bytes()).unwrap();

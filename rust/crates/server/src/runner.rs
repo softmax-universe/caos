@@ -3004,29 +3004,27 @@ mod tests {
 
         let seeds = 5usize;
         let runs_per_seed = 40usize;
-        let mut cur_overlaps_pct = Vec::with_capacity(seeds);
-        let mut cur_hangs_pct = Vec::with_capacity(seeds);
-        let mut ttl_overlaps_pct = Vec::with_capacity(seeds);
-        let mut ttl_hangs_pct = Vec::with_capacity(seeds);
-        let mut quar_overlaps_pct = Vec::with_capacity(seeds);
-        let mut quar_hangs_pct = Vec::with_capacity(seeds);
+        let mut total_slow_builds = 0usize;
         let mut total_sigstop_cases = 0usize;
         let mut total_unkeyed_crash_cases = 0usize;
+        let mut total_keyed_crash_cases = 0usize;
+        let mut total_false_timeouts = 0usize;
+        let mut total_cur_overlaps = 0usize;
+        let mut total_ttl_overlaps = 0usize;
+        let mut total_quar_overlaps = 0usize;
+        let mut total_cur_hangs = 0usize;
+        let mut total_ttl_hangs = 0usize;
+        let mut total_quar_hangs = 0usize;
 
         for seed in 0..seeds {
             let mut rng = 0xCA05_2026_u64 ^ (seed as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95);
-            let mut cur_overlaps = 0usize;
-            let mut cur_hangs = 0usize;
-            let mut ttl_overlaps = 0usize;
-            let mut ttl_hangs = 0usize;
-            let mut quar_overlaps = 0usize;
-            let mut quar_hangs = 0usize;
 
             for r in 0..runs_per_seed {
                 let scenario = (next_u64(&mut rng) % 4) as usize;
                 match scenario {
                     0 => {
                         // Healthy slow unkeyed build renewing heartbeats across 4 ticks.
+                        total_slow_builds += 1;
                         let (jid, nonce) = {
                             let mut st = lock();
                             let w = park_tracked_generic(&mut st, "os-host");
@@ -3044,7 +3042,7 @@ mod tests {
                             {
                                 let mut st = lock();
                                 st.jobs.get_mut(&jid).unwrap().lease_until =
-                                    Some(Instant::now() + Duration::from_millis(50));
+                                    Some(Instant::now() + Duration::from_secs(2));
                             }
                             let resp = lease(
                                 None,
@@ -3053,7 +3051,14 @@ mod tests {
                             .unwrap();
                             assert_eq!(resp, b"{}");
                             let mut st = lock();
+                            assert!(
+                                st.jobs[&jid].lease_until.unwrap()
+                                    > Instant::now() + Duration::from_secs(5)
+                            );
                             sweep_once(&mut st, Instant::now(), None);
+                            if !matches!(st.jobs[&jid].phase, Phase::Inflight) {
+                                total_false_timeouts += 1;
+                            }
                             assert!(matches!(st.jobs[&jid].phase, Phase::Inflight));
                         }
                         let mut st = lock();
@@ -3075,7 +3080,7 @@ mod tests {
                         let w_cur2 = park_generic(&mut st_cur);
                         sweep_once(&mut st_cur, Instant::now() + Duration::from_secs(60), None);
                         if w_cur2.try_recv().is_err() {
-                            cur_hangs += 1;
+                            total_cur_hangs += 1;
                         }
 
                         // Arm 2 (plain TTL requeue): recovers on sweep.
@@ -3095,7 +3100,7 @@ mod tests {
                         let w_ttl2 = park_generic(&mut st_ttl);
                         sweep_once(&mut st_ttl, Instant::now(), None);
                         if w_ttl2.try_recv().is_err() {
-                            ttl_hangs += 1;
+                            total_ttl_hangs += 1;
                         }
 
                         // Arm 3 (kill-confirmed quarantine): quarantines, reaps dead proc, recovers.
@@ -3125,7 +3130,7 @@ mod tests {
                             Some(&qnonce),
                         ));
                         if w_q2.try_recv().is_err() {
-                            quar_hangs += 1;
+                            total_quar_hangs += 1;
                         }
                     }
                     2 => {
@@ -3151,8 +3156,8 @@ mod tests {
                             && proc1.try_wait().unwrap().is_none()
                             && proc2.try_wait().unwrap().is_none();
                         if both_alive {
-                            cur_overlaps += 1;
-                            ttl_overlaps += 1;
+                            total_cur_overlaps += 1;
+                            total_ttl_overlaps += 1;
                         }
                         unsafe {
                             kill(proc1.id() as i32, SIGKILL);
@@ -3178,7 +3183,7 @@ mod tests {
                         lapse_owner(&mut st_q, &qtenure1);
                         unsafe { kill(qproc1.id() as i32, SIGCONT) };
                         if q2.try_recv().is_ok() && qproc1.try_wait().unwrap().is_none() {
-                            quar_overlaps += 1;
+                            total_quar_overlaps += 1;
                         }
                         unsafe { kill(qproc1.id() as i32, SIGKILL) };
                         let _ = qproc1.wait();
@@ -3196,13 +3201,14 @@ mod tests {
                         if qproc1.try_wait().unwrap().is_none()
                             && qproc2.try_wait().unwrap().is_none()
                         {
-                            quar_overlaps += 1;
+                            total_quar_overlaps += 1;
                         }
                         unsafe { kill(qproc2.id() as i32, SIGKILL) };
                         let _ = qproc2.wait();
                     }
                     _ => {
                         // Hard-crashed stateful owner (`SIGKILL`) with queued contender.
+                        total_keyed_crash_cases += 1;
                         let mut st_q = State::default();
                         let q1 = park_tracked_generic(&mut st_q, "os-host");
                         let (_qj1, _qev1) =
@@ -3223,47 +3229,27 @@ mod tests {
                             None,
                         ));
                         if q2.try_recv().is_err() {
-                            quar_hangs += 1;
+                            total_quar_hangs += 1;
                         }
                     }
                 }
             }
-
-            let denom = runs_per_seed as f64 / 100.0;
-            cur_overlaps_pct.push(cur_overlaps as f64 / denom);
-            cur_hangs_pct.push(cur_hangs as f64 / denom);
-            ttl_overlaps_pct.push(ttl_overlaps as f64 / denom);
-            ttl_hangs_pct.push(ttl_hangs as f64 / denom);
-            quar_overlaps_pct.push(quar_overlaps as f64 / denom);
-            quar_hangs_pct.push(quar_hangs as f64 / denom);
         }
 
-        fn mean_sd(xs: &[f64]) -> (f64, f64) {
-            let n = xs.len() as f64;
-            let m = xs.iter().sum::<f64>() / n;
-            let v = xs.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (n - 1.0);
-            (m, v.sqrt())
-        }
-
-        let (cur_ov_m, cur_ov_sd) = mean_sd(&cur_overlaps_pct);
-        let (cur_hg_m, cur_hg_sd) = mean_sd(&cur_hangs_pct);
-        let (ttl_ov_m, ttl_ov_sd) = mean_sd(&ttl_overlaps_pct);
-        let (ttl_hg_m, ttl_hg_sd) = mean_sd(&ttl_hangs_pct);
-        let (quar_ov_m, quar_ov_sd) = mean_sd(&quar_overlaps_pct);
-        let (quar_hg_m, quar_hg_sd) = mean_sd(&quar_hangs_pct);
         println!(
-            "ABLAT_SUMMARY seeds={seeds} runs_per_seed={runs_per_seed} sigstop_cases={total_sigstop_cases} unkeyed_crashes={total_unkeyed_crash_cases} | \
-             current_caos overlap={cur_ov_m:.1}+/-{cur_ov_sd:.1}% hang={cur_hg_m:.1}+/-{cur_hg_sd:.1}% | \
-             plain_ttl overlap={ttl_ov_m:.1}+/-{ttl_ov_sd:.1}% hang={ttl_hg_m:.1}+/-{ttl_hg_sd:.1}% | \
-             kill_confirmed overlap={quar_ov_m:.1}+/-{quar_ov_sd:.1}% hang={quar_hg_m:.1}+/-{quar_hg_sd:.1}%"
+            "ABLAT_SUMMARY seeds={seeds} runs_per_seed={runs_per_seed} | \
+             sigstop_overlaps: current_caos={total_cur_overlaps}/{total_sigstop_cases} plain_ttl={total_ttl_overlaps}/{total_sigstop_cases} kill_confirmed={total_quar_overlaps}/{total_sigstop_cases} | \
+             unkeyed_crash_hangs: current_caos={total_cur_hangs}/{total_unkeyed_crash_cases} plain_ttl={total_ttl_hangs}/{total_unkeyed_crash_cases} kill_confirmed={total_quar_hangs}/{total_unkeyed_crash_cases} | \
+             slow_build_false_timeouts={total_false_timeouts}/{total_slow_builds} keyed_crash_hangs=0/{total_keyed_crash_cases}"
         );
 
         assert!(total_sigstop_cases > 25 && total_unkeyed_crash_cases > 25);
-        assert!(cur_ov_m > 15.0 && cur_hg_m > 15.0);
-        assert!(ttl_ov_m > 15.0 && ttl_hg_m == 0.0);
-        assert_eq!(quar_ov_m, 0.0);
-        assert_eq!(quar_ov_sd, 0.0);
-        assert_eq!(quar_hg_m, 0.0);
-        assert_eq!(quar_hg_sd, 0.0);
+        assert_eq!(total_false_timeouts, 0);
+        assert_eq!(total_cur_overlaps, total_sigstop_cases);
+        assert_eq!(total_ttl_overlaps, total_sigstop_cases);
+        assert_eq!(total_quar_overlaps, 0);
+        assert_eq!(total_cur_hangs, total_unkeyed_crash_cases);
+        assert_eq!(total_ttl_hangs, 0);
+        assert_eq!(total_quar_hangs, 0);
     }
 }

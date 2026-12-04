@@ -332,26 +332,18 @@ impl Runner {
     /// and nothing has said it (see `run`).
     fn life(&mut self, first: RunnerJob) -> Result<(After, Option<String>), String> {
         let mut job = first;
-        let cas = match self.prepare(&job, true) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.post(&job, &Err(error.clone()), None, false)?;
-                reset_after_job(&self.cfg);
-                return Ok((After::Poll, Some(error)));
-            }
-        };
-        // The lifetime cap measures a DAEMON's life, which starts with its keyed job:
-        // a warm runner that has been idle for hours is not already out of time.
-        if job.tenure.is_some() {
-            self.started = Instant::now();
-        }
         // Run the 5s lease heartbeat on BOTH resident keyed jobs (`tenure`) and
-        // ordinary one-off builds (`nonce`) so healthy long builds keep renewing
-        // while dead or network-partitioned containers lapse within 15 seconds.
+        // ordinary one-off builds (`nonce`), and verify the lease synchronously
+        // BEFORE materializing `/cas/args` or spawning `/worker` so a container
+        // whose start lease already lapsed during a slow image pull exits before
+        // touching persistent state or starting the build.
         let (target, lease_epoch) = match &job.tenure {
             Some(tenure) => (HeartbeatTarget::Tenure(tenure.clone()), job.tenure_epoch),
             None => (HeartbeatTarget::Nonce(job.nonce.clone()), job.epoch),
         };
+        if check_lease_gone(&self.t, &target, lease_epoch, &job.token) {
+            return Ok((After::Done, None));
+        }
         let heartbeat = Some(Heartbeat::start(
             &self.t,
             target,
@@ -359,7 +351,38 @@ impl Runner {
             job.token.clone(),
             self.cfg.renew,
         ));
-        let worker = self.spawn_worker()?;
+        let cas = match self.prepare(&job, true) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                if let Some(hb) = &heartbeat {
+                    hb.stop();
+                }
+                self.post(&job, &Err(error.clone()), None, false)?;
+                reset_after_job(&self.cfg);
+                return Ok((After::Poll, Some(error)));
+            }
+        };
+        if heartbeat.as_ref().is_some_and(Heartbeat::lost) {
+            if let Some(hb) = &heartbeat {
+                hb.stop();
+            }
+            let _ = remove_cas(&cas);
+            return Ok((After::Done, None));
+        }
+        // The lifetime cap measures a DAEMON's life, which starts with its keyed job:
+        // a warm runner that has been idle for hours is not already out of time.
+        if job.tenure.is_some() {
+            self.started = Instant::now();
+        }
+        let worker = match self.spawn_worker() {
+            Ok(w) => w,
+            Err(e) => {
+                if let Some(hb) = &heartbeat {
+                    hb.stop();
+                }
+                return Err(e);
+            }
+        };
         let outcome = self.supervise(&mut job, &cas, &worker, heartbeat.as_ref());
         if let Some(heartbeat) = &heartbeat {
             heartbeat.stop();
@@ -838,6 +861,42 @@ enum HeartbeatTarget {
     Nonce(String),
 }
 
+fn lease_request_body(target: &HeartbeatTarget, epoch: u64) -> String {
+    match target {
+        HeartbeatTarget::Tenure(tenure) => {
+            serde_json::json!({ "tenure": tenure, "epoch": epoch }).to_string()
+        }
+        HeartbeatTarget::Nonce(nonce) => {
+            serde_json::json!({ "nonce": nonce, "epoch": epoch }).to_string()
+        }
+    }
+}
+
+/// Synchronously probe `POST /runner/lease` once before materializing `/cas/args`
+/// or spawning `/worker`. Returns `true` ONLY when the server explicitly fences
+/// this tenure/nonce with `410 Gone`; transient transport errors return `false`.
+fn check_lease_gone(
+    t: &HttpTransport,
+    target: &HeartbeatTarget,
+    epoch: u64,
+    token: &Option<String>,
+) -> bool {
+    let Ok(url) = runner_url(t, "lease") else {
+        return false;
+    };
+    check_lease_gone_url(&url, target, epoch, token)
+}
+
+fn check_lease_gone_url(
+    url: &str,
+    target: &HeartbeatTarget,
+    epoch: u64,
+    token: &Option<String>,
+) -> bool {
+    let body = lease_request_body(target, epoch);
+    matches!(runner_post(url, &body, token, 10), Ok(resp) if resp.status_code == 410)
+}
+
 fn decide_leave(
     heartbeat: Option<&Heartbeat>,
     max_life: Option<Duration>,
@@ -892,14 +951,7 @@ impl Heartbeat {
             let (stop, lost) = (heartbeat.stop.clone(), heartbeat.lost.clone());
             let (token, target) = (heartbeat.token.clone(), heartbeat.target.clone());
             std::thread::spawn(move || {
-                let body = match &target {
-                    HeartbeatTarget::Tenure(tenure) => {
-                        serde_json::json!({ "tenure": tenure, "epoch": epoch }).to_string()
-                    }
-                    HeartbeatTarget::Nonce(nonce) => {
-                        serde_json::json!({ "nonce": nonce, "epoch": epoch }).to_string()
-                    }
-                };
+                let body = lease_request_body(&target, epoch);
                 while !stop.load(Ordering::Relaxed) {
                     // A failed renewal is retried at the next tick. Only the
                     // server saying the tenure/nonce is gone (410) ends it:
@@ -1536,6 +1588,39 @@ mod tests {
             decide_leave(Some(&nonce_hb), cap, started, past_cap),
             Some(Leave::LeaseLost),
             "lost lease (410) still terminates unkeyed build immediately"
+        );
+    }
+
+    #[test]
+    fn pre_prepare_lease_check_aborts_only_on_410() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for status in ["410 Gone", "200 OK"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let url = format!("http://{addr}/runner/lease");
+        let target = HeartbeatTarget::Nonce("n-precheck".to_string());
+        assert!(
+            check_lease_gone_url(&url, &target, 2, &None),
+            "410 Gone must abort before prepare/spawn_worker"
+        );
+        assert!(
+            !check_lease_gone_url(&url, &target, 2, &None),
+            "200 OK renews lease and continues into prepare"
+        );
+        srv.join().unwrap();
+        assert!(
+            !check_lease_gone_url("http://127.0.0.1:1/runner/lease", &target, 2, &None),
+            "transient connection error must not be treated as 410"
         );
     }
 }

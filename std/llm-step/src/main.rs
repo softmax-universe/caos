@@ -52,6 +52,7 @@ fn main() -> std::process::ExitCode {
     timing::start();
     let exit = run_worker("llm-step", run);
     timing::phase("exit");
+    timing::leave();
     exit
 }
 
@@ -198,6 +199,9 @@ fn run() -> Result<(), String> {
     }
     let mut state = progress::State::open(&cfg.session)?;
     timing::phase("state.open");
+    // Which commit this run opened: with the phase times, what a slow node
+    // cost for a session of that length.
+    timing::phase(&format!("head {}", state.head()));
     let run_text = read_arg_opt("run")?.unwrap_or(own_args_tree()?);
     let request = Oid::parse(&run_text, "session request")?;
     let prompt = match (&cfg.tools_only, &cfg.tool_call) {

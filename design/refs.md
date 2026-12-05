@@ -13,6 +13,7 @@ same thing as one command each.
 caos ref-get <ref> <cas-path>
 caos ref-set <ref> (--new=<hash> | --new:@=<cas-path> | --delete)
                    (--expected=<hash|absent> | --expected:@=<cas-path> | --force)
+                   [<ref> ...]
 ```
 
 - `ref-get` records the commit the ref names at `<cas-path>`, kind-tagged
@@ -42,11 +43,23 @@ caos ref-set <ref> (--new=<hash> | --new:@=<cas-path> | --delete)
 
 ## Rules
 
-- **Only `refs/heads/` is offered.** The rest of the namespace is the
-  server's own: `refs/keys/` is the secret store and `refs/caos/res/` pins
-  results. The server refuses any other name, and so does the CLI.
-- **A value is a commit already in the store.** Git requires that of a ref
-  under `refs/heads/`; `caos put-commit` mints one.
+- **Any ref is offered, except the secret store.** There is no per-namespace
+  policy: a session's head, a code commit pinned for a request and a worker's
+  own ref are moved the same way. `refs/keys` is refused by name, by the server
+  and by the CLI, because a worker that could read or rewrite it would hold
+  every credential.
+- **A value is a commit already in the store**; `caos put-commit` mints one.
+- **Several refs are one transaction.** `ref-set` takes any number of refs: each
+  `<ref>` starts a group and the flags after it belong to it. Every expectation
+  holds and every ref moves, or none does:
+
+  ```sh
+  caos ref-set refs/caos/v4/sessions/p/head --new:@=/cas/p --expected:@=/cas/old \
+               refs/caos/v4/sessions/c/head --new:@=/cas/c --expected=absent
+  ```
+
+  A stale expectation fails with the ref it was about and the value it holds.
+  One ref is the same request with a single entry.
 - **They are ordinary git refs** in the server's repository, so `git
   ls-remote` and a receive-pack push see and move the same values.
 - **Names are shared state.** Suite runs can reuse a test stack, so a test that
@@ -104,5 +117,8 @@ on a second ref, and the test waits for that with `ref-then` in turn.
 
 `GET /ref?name=<ref>` answers `<oid>` or `absent`. `POST /ref` takes `{"name",
 "value", "expected"}`, where a missing `expected` is an unconditional write,
-and answers 409 on a stale one. Both live in `rust/crates/server/src/refs.rs`,
-over `git for-each-ref` and `git update-ref`.
+and answers 409 on a stale one. For several refs it takes `{"updates": [{"name",
+"value", "expected"}, ...]}`, one transaction (`git update-ref --stdin` with
+`start`, `prepare`, `commit`), and answers a line `<ref> <value>` per ref. The
+single form is the shorthand for an `updates` of one. Both live in
+`rust/crates/server/src/refs.rs`, over `git for-each-ref` and `git update-ref`.

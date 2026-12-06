@@ -33,41 +33,129 @@ Client actions (give these instructions to the user, not to the shell or run_too
 
 "#;
 
-pub(super) fn context(view: &Session<'_>) -> Result<String, String> {
-    let entries = view
-        .source_trees()?
-        .into_iter()
-        .map(|(path, entry)| json!({"path":path,"commit":entry.commit}))
+pub(super) fn context() -> String {
+    format!("\n\n{CONTENT_GUIDE}")
+}
+
+/// Format source-tree commit entries for append-only placement in `messages`
+/// rather than `"system"`, preserving Anthropic's `tools -> system -> messages`
+/// prompt-cache prefix across edits and layer copies.
+pub(super) fn format_commit_entries(
+    trees: &BTreeMap<String, SourceTreeRecord>,
+) -> Result<String, String> {
+    let entries = trees
+        .iter()
+        .map(|(path, entry)| json!({"path": path, "commit": entry.commit}))
         .collect::<Vec<_>>();
     Ok(format!(
-        "\n\n{CONTENT_GUIDE}\nCurrent commit entries: {}",
+        "Current commit entries: {}",
         serde_json::to_string(&entries).map_err(|e| e.to_string())?
     ))
 }
 
-/// Each source tree's own instructions, as its `AGENTS.md`.
+/// Map each assistant transcript ordinal to the `MessageAppend` commit that
+/// recorded it along the session's first-parent spine.
 ///
-/// It does NOT list that tree's tools. Enumerating them here meant the system
-/// prompt grew per source tree and changed whenever a session gained one,
-/// re-keying the prompt mid-run; a repository tool is reached by path instead,
-/// through `tool_help` and `run_tool` (SPEC, "CaosTools"). What a repository
-/// says about its own tools belongs in the `AGENTS.md` this does carry.
-pub(super) fn repository_context(
+/// Because `llm_round` appends an assistant message strictly on top of the
+/// exact commit whose state it rendered, each assistant commit's tree holds
+/// the exact `source_trees()` that existed when that round's prompt was built.
+pub(super) fn assistant_boundary_commits(
+    store: &dyn ObjectStore,
     view: &Session<'_>,
+) -> Result<BTreeMap<u64, Oid>, String> {
+    let mut commits = BTreeMap::new();
+    let mut current = view.commit().cloned();
+    while let Some(head) = current {
+        let info = store.read_commit(&head).map_err(String::from)?;
+        let kind = session_protocol::v3::Kind::parse_message(&info.message)?;
+        if kind == session_protocol::v3::Kind::MessageAppend {
+            let at = Session::open(store, &head)?;
+            let len = at.transcript_len()?;
+            if len > 0 {
+                let ordinal = len - 1;
+                if let Some((_, entry)) = at.transcript_entry(ordinal)? {
+                    if entry.role == Role::Assistant {
+                        commits.entry(ordinal).or_insert_with(|| head.clone());
+                    }
+                }
+            }
+        }
+        if kind == session_protocol::v3::Kind::SessionRoot {
+            break;
+        }
+        current = info.parents.first().cloned();
+    }
+    Ok(commits)
+}
+
+/// Keep one base entry per non-empty parent directory (the lexicographically
+/// first sibling gitlink, e.g. `sources/repo/00-base` or `project/revision`),
+/// while preserving distinct top-level gitlinks (`api`, `web`, `main`).
+pub(super) fn base_entries(
+    trees: &BTreeMap<String, SourceTreeRecord>,
+) -> Vec<(String, SourceTreeRecord)> {
+    let mut seen_dirs = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for (name, record) in trees {
+        if let Some((dir, _leaf)) = name.rsplit_once('/') {
+            if !seen_dirs.insert(dir.to_string()) {
+                continue;
+            }
+        }
+        out.push((name.clone(), record.clone()));
+    }
+    out
+}
+
+/// Base source trees anchored to the first assistant turn (or current head on
+/// turn 1), so copying `00-base -> 99-dirty`, creating `NN-<name>` layers, or
+/// advancing `00-base` mid-session never mutates `"system"`.
+pub(super) fn anchored_base_trees(
+    store: &dyn ObjectStore,
+    view: &Session<'_>,
+) -> Result<Vec<(String, SourceTreeRecord)>, String> {
+    let commits = assistant_boundary_commits(store, view)?;
+    let anchor_trees = if let Some((_, first_assistant)) = commits.first_key_value() {
+        Session::open(store, first_assistant)?.source_trees()?
+    } else {
+        view.source_trees()?
+    };
+    Ok(base_entries(&anchor_trees))
+}
+
+/// Each anchored base source tree's own instructions, as its `AGENTS.md`.
+///
+/// It does NOT list that tree's tools, and it is anchored to the session's
+/// initial base trees (one per parent directory) rather than every layer in
+/// `view.source_trees()`, so copying `00-base` to `99-dirty` or creating
+/// `NN-<name>` layers never duplicates `AGENTS.md` or re-keys `"system"`
+/// mid-run. Repository tools are reached by path through `tool_help` and
+/// `run_tool` (SPEC, "CaosTools").
+pub(super) fn repository_context(
+    base_trees: &[(String, SourceTreeRecord)],
     roots: &[String],
 ) -> Result<String, String> {
+    repository_context_with(base_trees, roots, |rules| {
+        caos(["get", path(rules)]).map(|_| ())
+    })
+}
+
+pub(super) fn repository_context_with(
+    base_trees: &[(String, SourceTreeRecord)],
+    roots: &[String],
+    mut fetch_blob: impl FnMut(&Path) -> Result<(), String>,
+) -> Result<String, String> {
     let mut context = String::new();
-    for ((name, _), root) in view.source_trees()?.iter().zip(roots) {
+    for ((name, _), root) in base_trees.iter().zip(roots) {
         let rules = Path::new(root).join("AGENTS.md");
         if rules.exists() {
-            caos(["get", path(&rules)])?;
+            fetch_blob(&rules)?;
             let text =
                 fs::read_to_string(&rules).map_err(|e| format!("reading {name}/AGENTS.md: {e}"))?;
             let bounded: String = text.chars().take(64_000).collect();
-            context.push_str(&format!("
-
-Repository instructions for source tree {name:?} only (follow applicable nested AGENTS.md when editing):
-{bounded}"));
+            context.push_str(&format!(
+                "\n\nRepository instructions for source tree {name:?} only (follow applicable nested AGENTS.md when editing):\n{bounded}"
+            ));
         }
     }
     Ok(context)

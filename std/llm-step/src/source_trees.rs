@@ -53,54 +53,171 @@ pub(super) fn format_commit_entries(
     ))
 }
 
-/// Map each assistant transcript ordinal to the `MessageAppend` commit that
-/// recorded it along the session's first-parent spine.
+/// Canonical repository group key for a source-tree path: its parent directory
+/// when nested (e.g. `"sources/repo"` for `"sources/repo/00-base"` and
+/// `"sources/repo/99-dirty"`), or the path itself for a top-level gitlink.
+pub(super) fn base_group_key(name: &str) -> &str {
+    match name.rsplit_once('/') {
+        Some((dir, _leaf)) => dir,
+        None => name,
+    }
+}
+
+/// Memoized reader for non-`.caos` source-tree gitlinks across session root
+/// trees, avoiding `.caos` / `.caos/transcript` fetches and re-walks of
+/// unchanged `sources/` subtrees on cold object stores.
+#[derive(Default)]
+pub(super) struct SourceTreeCache {
+    roots: HashMap<Oid, BTreeMap<String, SourceTreeRecord>>,
+    subtrees: HashMap<Oid, Vec<(String, Oid)>>,
+}
+
+impl SourceTreeCache {
+    pub(super) fn read_root(
+        &mut self,
+        store: &dyn ObjectStore,
+        root_tree: &Oid,
+    ) -> Result<BTreeMap<String, SourceTreeRecord>, String> {
+        if let Some(cached) = self.roots.get(root_tree) {
+            return Ok(cached.clone());
+        }
+        let mut out = BTreeMap::new();
+        for entry in read_tree_or_empty(store, root_tree)? {
+            if entry.name == ".caos" {
+                continue;
+            }
+            match entry.mode {
+                Mode::Commit => {
+                    out.insert(entry.name, SourceTreeRecord { commit: entry.oid });
+                }
+                Mode::Tree => {
+                    for (rel, commit) in self.read_subtree(store, &entry.oid)? {
+                        out.insert(
+                            format!("{}/{rel}", entry.name),
+                            SourceTreeRecord { commit },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.roots.insert(root_tree.clone(), out.clone());
+        Ok(out)
+    }
+
+    fn read_subtree(
+        &mut self,
+        store: &dyn ObjectStore,
+        tree_oid: &Oid,
+    ) -> Result<Vec<(String, Oid)>, String> {
+        if let Some(cached) = self.subtrees.get(tree_oid) {
+            return Ok(cached.clone());
+        }
+        let mut out = Vec::new();
+        for entry in read_tree_or_empty(store, tree_oid)? {
+            match entry.mode {
+                Mode::Commit => out.push((entry.name, entry.oid)),
+                Mode::Tree => {
+                    for (rel, commit) in self.read_subtree(store, &entry.oid)? {
+                        out.push((format!("{}/{rel}", entry.name), commit));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.subtrees.insert(tree_oid.clone(), out.clone());
+        Ok(out)
+    }
+}
+
+fn read_tree_or_empty(
+    store: &dyn ObjectStore,
+    oid: &Oid,
+) -> Result<Vec<session_protocol::v3::TreeEntry>, String> {
+    match store.read_tree(oid) {
+        Ok(entries) => Ok(entries),
+        Err(session_protocol::v3::StoreError::Missing(_))
+            if oid.as_str() == "4b825dc642cb6eb9a060e54bf8d69288fbee4904" =>
+        {
+            Ok(Vec::new())
+        }
+        Err(error) => Err(String::from(error)),
+    }
+}
+
+/// Map each assistant transcript ordinal to the root tree OID that holds the
+/// exact non-`.caos` `source_trees()` visible when that round's prompt was
+/// built.
 ///
-/// Because `llm_round` appends an assistant message strictly on top of the
-/// exact commit whose state it rendered, each assistant commit's tree holds
-/// the exact `source_trees()` that existed when that round's prompt was built.
-pub(super) fn assistant_boundary_commits(
+/// Transcript entries are loaded once from `HEAD` (`entries`). Because
+/// `Kind::MessageAppend` is the sole transition that appends to the transcript
+/// (and `SessionFork` preserves transcript length), walking the first-parent
+/// spine backwards while decrementing `remaining` locates every assistant
+/// boundary without opening historical `.caos` or `.caos/transcript` trees.
+/// Moreover, between commits where no content-mutating transition (`ToolComplete`,
+/// `FilesApply`, `SessionFork`) occurred, the non-`.caos` source trees are
+/// provably unchanged and reuse the newer boundary's tree OID.
+pub(super) fn assistant_boundary_trees(
     store: &dyn ObjectStore,
     view: &Session<'_>,
-) -> Result<BTreeMap<u64, Oid>, String> {
-    let mut commits = BTreeMap::new();
+    entries: &[(u64, String, TranscriptEntry)],
+) -> Result<(Option<Oid>, BTreeMap<u64, Oid>), String> {
+    let mut boundary_trees = BTreeMap::new();
+    let mut head_tree: Option<Oid> = None;
+    let mut effective_tree: Option<Oid> = None;
+    let mut tree_changed = false;
+    let mut remaining = entries.len();
     let mut current = view.commit().cloned();
     while let Some(head) = current {
         let info = store.read_commit(&head).map_err(String::from)?;
+        if head_tree.is_none() {
+            head_tree = Some(info.tree.clone());
+            effective_tree = Some(info.tree.clone());
+        }
         let kind = session_protocol::v3::Kind::parse_message(&info.message)?;
-        if kind == session_protocol::v3::Kind::MessageAppend {
-            let at = Session::open(store, &head)?;
-            let len = at.transcript_len()?;
-            if len > 0 {
-                let ordinal = len - 1;
-                if let Some((_, entry)) = at.transcript_entry(ordinal)? {
-                    if entry.role == Role::Assistant {
-                        commits.entry(ordinal).or_insert_with(|| head.clone());
+        match kind {
+            session_protocol::v3::Kind::MessageAppend => {
+                if remaining == 0 {
+                    break;
+                }
+                remaining -= 1;
+                let (ordinal, _, entry) = &entries[remaining];
+                if entry.role == Role::Assistant {
+                    if tree_changed || effective_tree.is_none() {
+                        effective_tree = Some(info.tree.clone());
+                        tree_changed = false;
+                    }
+                    if let Some(tree) = effective_tree.as_ref() {
+                        boundary_trees
+                            .entry(*ordinal)
+                            .or_insert_with(|| tree.clone());
                     }
                 }
             }
-        }
-        if kind == session_protocol::v3::Kind::SessionRoot {
-            break;
+            session_protocol::v3::Kind::ToolComplete
+            | session_protocol::v3::Kind::FilesApply
+            | session_protocol::v3::Kind::SessionFork => {
+                tree_changed = true;
+            }
+            session_protocol::v3::Kind::SessionRoot => break,
+            _ => {}
         }
         current = info.parents.first().cloned();
     }
-    Ok(commits)
+    Ok((head_tree, boundary_trees))
 }
 
-/// Keep one base entry per non-empty parent directory (the lexicographically
-/// first sibling gitlink, e.g. `sources/repo/00-base` or `project/revision`),
-/// while preserving distinct top-level gitlinks (`api`, `web`, `main`).
+/// Keep one base entry per repository group (the lexicographically first
+/// sibling gitlink, e.g. `sources/repo/00-base` or `project/revision`), while
+/// preserving distinct top-level gitlinks (`api`, `web`, `main`).
 pub(super) fn base_entries(
     trees: &BTreeMap<String, SourceTreeRecord>,
 ) -> Vec<(String, SourceTreeRecord)> {
-    let mut seen_dirs = std::collections::BTreeSet::new();
+    let mut seen_groups = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     for (name, record) in trees {
-        if let Some((dir, _leaf)) = name.rsplit_once('/') {
-            if !seen_dirs.insert(dir.to_string()) {
-                continue;
-            }
+        if !seen_groups.insert(base_group_key(name).to_string()) {
+            continue;
         }
         out.push((name.clone(), record.clone()));
     }
@@ -110,17 +227,51 @@ pub(super) fn base_entries(
 /// Base source trees anchored to the first assistant turn (or current head on
 /// turn 1), so copying `00-base -> 99-dirty`, creating `NN-<name>` layers, or
 /// advancing `00-base` mid-session never mutates `"system"`.
-pub(super) fn anchored_base_trees(
+pub(super) fn anchored_base_trees_with_cache(
     store: &dyn ObjectStore,
     view: &Session<'_>,
+    head_tree: Option<&Oid>,
+    boundary_trees: &BTreeMap<u64, Oid>,
+    cache: &mut SourceTreeCache,
 ) -> Result<Vec<(String, SourceTreeRecord)>, String> {
-    let commits = assistant_boundary_commits(store, view)?;
-    let anchor_trees = if let Some((_, first_assistant)) = commits.first_key_value() {
-        Session::open(store, first_assistant)?.source_trees()?
+    let anchor_trees = if let Some((_, first_assistant_tree)) = boundary_trees.first_key_value() {
+        cache.read_root(store, first_assistant_tree)?
+    } else if let Some(tree) = head_tree {
+        cache.read_root(store, tree)?
     } else {
         view.source_trees()?
     };
     Ok(base_entries(&anchor_trees))
+}
+
+#[cfg(test)]
+pub(super) fn anchored_base_trees(
+    store: &dyn ObjectStore,
+    view: &Session<'_>,
+) -> Result<Vec<(String, SourceTreeRecord)>, String> {
+    let entries = view.transcript(0, view.transcript_len()?)?;
+    let (head_tree, boundary_trees) = assistant_boundary_trees(store, view, &entries)?;
+    let mut cache = SourceTreeCache::default();
+    anchored_base_trees_with_cache(store, view, head_tree.as_ref(), &boundary_trees, &mut cache)
+}
+
+/// Read and format a single source tree's `AGENTS.md` (bounded to 64,000 chars),
+/// returning `Ok(None)` if the tree has no `AGENTS.md`.
+pub(super) fn read_agents_md(
+    name: &str,
+    root: &str,
+    mut fetch_blob: impl FnMut(&Path) -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    let rules = Path::new(root).join("AGENTS.md");
+    if !rules.exists() {
+        return Ok(None);
+    }
+    fetch_blob(&rules)?;
+    let text = fs::read_to_string(&rules).map_err(|e| format!("reading {name}/AGENTS.md: {e}"))?;
+    let bounded: String = text.chars().take(64_000).collect();
+    Ok(Some(format!(
+        "Repository instructions for source tree {name:?} only (follow applicable nested AGENTS.md when editing):\n{bounded}"
+    )))
 }
 
 /// Each anchored base source tree's own instructions, as its `AGENTS.md`.
@@ -129,8 +280,10 @@ pub(super) fn anchored_base_trees(
 /// initial base trees (one per parent directory) rather than every layer in
 /// `view.source_trees()`, so copying `00-base` to `99-dirty` or creating
 /// `NN-<name>` layers never duplicates `AGENTS.md` or re-keys `"system"`
-/// mid-run. Repository tools are reached by path through `tool_help` and
-/// `run_tool` (SPEC, "CaosTools").
+/// mid-run. Repositories imported after Turn 1 emit their `AGENTS.md` once
+/// append-only in `messages` to preserve $S = 0$ prefix caching. Repository
+/// tools are reached by path through `tool_help` and `run_tool` (SPEC,
+/// "CaosTools").
 pub(super) fn repository_context(
     base_trees: &[(String, SourceTreeRecord)],
     roots: &[String],
@@ -147,15 +300,9 @@ pub(super) fn repository_context_with(
 ) -> Result<String, String> {
     let mut context = String::new();
     for ((name, _), root) in base_trees.iter().zip(roots) {
-        let rules = Path::new(root).join("AGENTS.md");
-        if rules.exists() {
-            fetch_blob(&rules)?;
-            let text =
-                fs::read_to_string(&rules).map_err(|e| format!("reading {name}/AGENTS.md: {e}"))?;
-            let bounded: String = text.chars().take(64_000).collect();
-            context.push_str(&format!(
-                "\n\nRepository instructions for source tree {name:?} only (follow applicable nested AGENTS.md when editing):\n{bounded}"
-            ));
+        if let Some(instructions) = read_agents_md(name, root, &mut fetch_blob)? {
+            context.push_str("\n\n");
+            context.push_str(&instructions);
         }
     }
     Ok(context)

@@ -386,8 +386,7 @@ fn resume(cfg: &Config, state: &mut progress::State, turn: &Turn) -> Result<(), 
             return forward_result(state.head());
         }
         let view = state.session()?;
-        let messages = context_messages_with_store(state.store(), &view)?;
-        let base_trees = source_trees::anchored_base_trees(state.store(), &view)?;
+        let (messages, base_trees) = context_and_anchor_with_store(state.store(), &view)?;
         let source_tree_roots = materialize_source_tree_list(&base_trees)?;
         let previous = state.head().clone();
         // Appended or not -- the transcript may have moved under the model, a
@@ -658,65 +657,121 @@ fn declaration(view: &Session<'_>, entry: TranscriptEntry) -> Result<Declaration
 
 #[cfg(test)]
 fn context_messages(view: &Session<'_>) -> Result<Vec<Value>, String> {
-    context_messages_impl(None, view)
+    let (messages, _) = context_and_anchor_impl(None, view, &mut |_, _| Ok(None))?;
+    Ok(messages)
 }
 
+#[cfg(test)]
 fn context_messages_with_store(
     store: &dyn ObjectStore,
     view: &Session<'_>,
 ) -> Result<Vec<Value>, String> {
-    context_messages_impl(Some(store), view)
+    let (messages, _) = context_and_anchor_impl(Some(store), view, &mut |_, _| Ok(None))?;
+    Ok(messages)
 }
 
-fn append_commit_entries_to_user_message(
+#[cfg(test)]
+fn context_and_anchor_with(
+    store: &dyn ObjectStore,
+    view: &Session<'_>,
+    load_agents_md: &mut impl FnMut(&str, &SourceTreeRecord) -> Result<Option<String>, String>,
+) -> Result<(Vec<Value>, Vec<(String, SourceTreeRecord)>), String> {
+    context_and_anchor_impl(Some(store), view, load_agents_md)
+}
+
+fn context_and_anchor_with_store(
+    store: &dyn ObjectStore,
+    view: &Session<'_>,
+) -> Result<(Vec<Value>, Vec<(String, SourceTreeRecord)>), String> {
+    context_and_anchor_impl(Some(store), view, &mut |name, record| {
+        let (root, _) = materialize_source_tree(&record.commit)?;
+        source_trees::read_agents_md(name, &root, |rules| {
+            caos(["get", path(rules)]).map(|_| ())
+        })
+    })
+}
+
+fn append_turn_source_context(
     messages: &mut [Value],
     entries: &BTreeMap<String, SourceTreeRecord>,
     last_emitted: &mut BTreeMap<String, Oid>,
+    seen_base_groups: &mut std::collections::BTreeSet<String>,
+    load_agents_md: &mut impl FnMut(&str, &SourceTreeRecord) -> Result<Option<String>, String>,
 ) -> Result<(), String> {
-    let snapshot: BTreeMap<String, Oid> = entries
-        .iter()
-        .map(|(path, rec)| (path.clone(), rec.commit.clone()))
-        .collect();
-    if snapshot == *last_emitted {
-        return Ok(());
-    }
     let Some(last) = messages.last_mut() else {
         return Ok(());
     };
     if last.get("role").and_then(Value::as_str) != Some("user") {
         return Ok(());
     }
-    let line = source_trees::format_commit_entries(entries)?;
+    let mut additions = Vec::new();
+    let snapshot: BTreeMap<String, Oid> = entries
+        .iter()
+        .map(|(path, rec)| (path.clone(), rec.commit.clone()))
+        .collect();
+    if snapshot != *last_emitted {
+        additions.push(source_trees::format_commit_entries(entries)?);
+        *last_emitted = snapshot;
+    }
+    for (name, record) in source_trees::base_entries(entries) {
+        let group = source_trees::base_group_key(&name).to_string();
+        if seen_base_groups.insert(group) {
+            if let Some(instructions) = load_agents_md(&name, &record)? {
+                additions.push(instructions);
+            }
+        }
+    }
+    if additions.is_empty() {
+        return Ok(());
+    }
     match last.get_mut("content") {
         Some(Value::String(text)) => {
-            if !text.is_empty() {
-                text.push_str("\n\n");
+            for addition in additions {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&addition);
             }
-            text.push_str(&line);
         }
         Some(Value::Array(blocks)) => {
-            blocks.push(json!({"type": "text", "text": line}));
+            for addition in additions {
+                blocks.push(json!({"type": "text", "text": addition}));
+            }
         }
         _ => return Ok(()),
     }
-    *last_emitted = snapshot;
     Ok(())
 }
 
-fn context_messages_impl(
+fn context_and_anchor_impl(
     store: Option<&dyn ObjectStore>,
     view: &Session<'_>,
-) -> Result<Vec<Value>, String> {
-    let assistant_commits = match store {
-        Some(store) => source_trees::assistant_boundary_commits(store, view)?,
-        None => BTreeMap::new(),
+    load_agents_md: &mut impl FnMut(&str, &SourceTreeRecord) -> Result<Option<String>, String>,
+) -> Result<(Vec<Value>, Vec<(String, SourceTreeRecord)>), String> {
+    let entries = view.transcript(0, view.transcript_len()?)?;
+    let mut tree_cache = source_trees::SourceTreeCache::default();
+    let (head_tree, boundary_trees) = match store {
+        Some(store) => source_trees::assistant_boundary_trees(store, view, &entries)?,
+        None => (None, BTreeMap::new()),
     };
+    let anchored_base = match store {
+        Some(store) => source_trees::anchored_base_trees_with_cache(
+            store,
+            view,
+            head_tree.as_ref(),
+            &boundary_trees,
+            &mut tree_cache,
+        )?,
+        None => source_trees::base_entries(&view.source_trees()?),
+    };
+    let mut seen_base_groups: std::collections::BTreeSet<String> = anchored_base
+        .iter()
+        .map(|(name, _)| source_trees::base_group_key(name).to_string())
+        .collect();
     let mut last_emitted: BTreeMap<String, Oid> = BTreeMap::new();
     let mut messages = Vec::new();
-    for ordinal in 0..view.transcript_len()? {
-        let (_, entry) = view
-            .transcript_entry(ordinal)?
-            .ok_or_else(|| format!("missing transcript ordinal {ordinal}"))?;
+    for (ordinal, _, entry) in &entries {
+        let ordinal = *ordinal;
         match entry.role {
             Role::User | Role::System => {
                 let text = entry
@@ -731,12 +786,14 @@ fn context_messages_impl(
                 messages.push(user_text(&text));
             }
             Role::Assistant => {
-                if let (Some(store), Some(commit)) = (store, assistant_commits.get(&ordinal)) {
-                    let boundary_trees = Session::open(store, commit)?.source_trees()?;
-                    append_commit_entries_to_user_message(
+                if let (Some(store), Some(tree_oid)) = (store, boundary_trees.get(&ordinal)) {
+                    let trees = tree_cache.read_root(store, tree_oid)?;
+                    append_turn_source_context(
                         &mut messages,
-                        &boundary_trees,
+                        &trees,
                         &mut last_emitted,
+                        &mut seen_base_groups,
+                        load_agents_md,
                     )?;
                 }
                 let response_path = format!(
@@ -774,9 +831,18 @@ fn context_messages_impl(
             }
         }
     }
-    let head_trees = view.source_trees()?;
-    append_commit_entries_to_user_message(&mut messages, &head_trees, &mut last_emitted)?;
-    Ok(messages)
+    let head_trees = match (store, head_tree.as_ref()) {
+        (Some(store), Some(tree_oid)) => tree_cache.read_root(store, tree_oid)?,
+        _ => view.source_trees()?,
+    };
+    append_turn_source_context(
+        &mut messages,
+        &head_trees,
+        &mut last_emitted,
+        &mut seen_base_groups,
+        load_agents_md,
+    )?;
+    Ok((messages, anchored_base))
 }
 
 fn render_tool_observation(
@@ -5075,6 +5141,478 @@ mod tests {
             .as_str()
             .unwrap()
             .contains(&commit_d.to_string()));
+    }
+
+    #[test]
+    fn post_turn1_https_import_source_emits_agents_md_once_append_only() {
+        let mut store = MemoryStore::default();
+        let commit_a = test_oid('a');
+        let commit_b = test_oid('b');
+
+        let dir = TestDirectory::new("llm-step-https-import");
+        let dir_a = dir.child("a");
+        let dir_b = dir.child("b");
+        fs::create_dir(&dir_a).unwrap();
+        fs::create_dir(&dir_b).unwrap();
+        fs::write(dir_a.join("AGENTS.md"), "CRITICAL_REPO1_TOOL_DOCS").unwrap();
+        fs::write(dir_b.join("AGENTS.md"), "EDITED_REPO1_DOCS_IGNORED").unwrap();
+
+        let render_turn = |store: &MemoryStore, head: &Oid| -> (String, Vec<Value>) {
+            let view = Session::open(store, head).unwrap();
+            let (messages, base) = context_and_anchor_with(store, &view, &mut |name, rec| {
+                let root = if rec.commit == commit_b {
+                    dir_b.to_string_lossy().into_owned()
+                } else {
+                    dir_a.to_string_lossy().into_owned()
+                };
+                source_trees::read_agents_md(name, &root, |_| Ok(()))
+            })
+            .unwrap();
+            let roots: Vec<String> = base
+                .iter()
+                .map(|(_, rec)| {
+                    if rec.commit == commit_b {
+                        dir_b.to_string_lossy().into_owned()
+                    } else {
+                        dir_a.to_string_lossy().into_owned()
+                    }
+                })
+                .collect();
+            let repo_ctx =
+                source_trees::repository_context_with(&base, &roots, |_| Ok(())).unwrap();
+            (format!("sys{}{}", source_trees::context(), repo_ctx), messages)
+        };
+
+        // Turn 1: empty session (no repositories attached yet).
+        let mut head = root_with(&mut store, BTreeMap::new()).unwrap();
+        head = append_memory(
+            &mut store,
+            &head,
+            Transition::MessageAppend {
+                entry: test_entry(
+                    USER_ID,
+                    Role::User,
+                    vec![Block::Text {
+                        text: "import https://github.com/org/repo1.git".to_string(),
+                    }],
+                ),
+                payloads: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let (sys_1, msg_1) = render_turn(&store, &head);
+        assert!(!sys_1.contains("CRITICAL_REPO1_TOOL_DOCS"));
+        assert_eq!(msg_1.len(), 1);
+
+        let commit_bytes = |oid: &Oid| format!("{oid}\n").into_bytes();
+        let append_tool_turn = |store: &mut MemoryStore,
+                                head: &mut Oid,
+                                msg_id: &str,
+                                call_id: &str,
+                                tool_name: &str,
+                                obs_text: &str,
+                                files: Vec<(String, Option<(Mode, Vec<u8>)>)>| {
+            let ordinal = Session::open(store, head).unwrap().transcript_len().unwrap();
+            let args_file = format!("args-{call_id}.json");
+            let args_path = format!(
+                "{}/{args_file}",
+                paths::transcript_payload_dir(ordinal, msg_id)
+            );
+            let assistant_entry = test_entry(
+                msg_id,
+                Role::Assistant,
+                vec![Block::ToolUse {
+                    id: call_id.to_string(),
+                    name: tool_name.to_string(),
+                    arguments: args_path,
+                }],
+            );
+            let response = json!([{
+                "type": "tool_use",
+                "id": call_id,
+                "name": tool_name,
+                "input": {}
+            }]);
+            *head = append_memory(
+                store,
+                head,
+                Transition::MessageAppend {
+                    entry: assistant_entry,
+                    payloads: vec![
+                        (
+                            "response.json".to_string(),
+                            canonical_payload_bytes(&response).unwrap(),
+                        ),
+                        (args_file, b"{}".to_vec()),
+                    ],
+                },
+            )
+            .unwrap();
+            let block = json!({
+                "type": "tool_result",
+                "tool_use_id": call_id,
+                "content": obs_text
+            });
+            let record = CallRecord {
+                id: call_id.to_string(),
+                name: tool_name.to_string(),
+                declaration_message: msg_id.to_string(),
+                status: CallStatus::Complete,
+                source_tree_name: None,
+                input_commit: None,
+                source_tree_resolution: None,
+                files: files.iter().map(|(p, _)| p.clone()).collect(),
+                files_outcome: None,
+                task: None,
+                result: Some(ToolResult::Complete {
+                    observation: format!(
+                        "{}/observation.json",
+                        paths::call_payload_dir(call_id)
+                    ),
+                    proposal: None,
+                }),
+            };
+            *head = append_memory(
+                store,
+                head,
+                tool_complete_transition(record, &block, files).unwrap(),
+            )
+            .unwrap();
+        };
+
+        // Turn 1 assistant runs caos-std/import-source attaching sources/repo1/00-base.
+        append_tool_turn(
+            &mut store,
+            &mut head,
+            "22222222222222222222222222222231",
+            "call-import",
+            "run_tool",
+            "imported repo1",
+            vec![(
+                "sources/repo1/00-base".to_string(),
+                Some((Mode::Commit, commit_bytes(&commit_a))),
+            )],
+        );
+
+        let (sys_2, msg_2) = render_turn(&store, &head);
+        assert_eq!(sys_2, sys_1, "import-source must not mutate system (S=0)");
+        assert_eq!(&msg_2[..msg_1.len()], &msg_1[..], "turn 2 must preserve turn 1 prefix");
+        let t2_json = serde_json::to_string(&msg_2[2]).unwrap();
+        assert!(t2_json.contains("Current commit entries:"));
+        assert_eq!(
+            t2_json.matches("CRITICAL_REPO1_TOOL_DOCS").count(),
+            1,
+            "repo1 AGENTS.md must be emitted once in turn 2 tool_result"
+        );
+
+        // Turn 2 assistant copies 00-base -> 99-dirty and edits it.
+        append_tool_turn(
+            &mut store,
+            &mut head,
+            "22222222222222222222222222222232",
+            "call-edit",
+            "write",
+            "edited",
+            vec![(
+                "sources/repo1/99-dirty".to_string(),
+                Some((Mode::Commit, commit_bytes(&commit_b))),
+            )],
+        );
+
+        let (sys_3, msg_3) = render_turn(&store, &head);
+        assert_eq!(sys_3, sys_1, "99-dirty edit must not mutate system");
+        assert_eq!(&msg_3[..msg_2.len()], &msg_2[..], "turn 3 must preserve turn 2 prefix");
+        let all_msgs_3 = serde_json::to_string(&msg_3).unwrap();
+        assert_eq!(all_msgs_3.matches("CRITICAL_REPO1_TOOL_DOCS").count(), 1);
+        assert!(!all_msgs_3.contains("EDITED_REPO1_DOCS_IGNORED"));
+    }
+
+    #[test]
+    fn mid_session_second_repo_import_emits_agents_md_once_without_rekeying_system() {
+        let mut store = MemoryStore::default();
+        let commit_1 = test_oid('a');
+        let commit_2 = test_oid('b');
+        let commit_2_edit = test_oid('c');
+
+        let dir = TestDirectory::new("llm-step-multi-repo-import");
+        let dir_1 = dir.child("r1");
+        let dir_2 = dir.child("r2");
+        fs::create_dir(&dir_1).unwrap();
+        fs::create_dir(&dir_2).unwrap();
+        fs::write(dir_1.join("AGENTS.md"), "REPO1_SYSTEM_RULES").unwrap();
+        fs::write(dir_2.join("AGENTS.md"), "CRITICAL_REPO2_TOOL_DOCS").unwrap();
+
+        let root_for = |oid: &Oid| -> String {
+            if *oid == commit_1 {
+                dir_1.to_string_lossy().into_owned()
+            } else {
+                dir_2.to_string_lossy().into_owned()
+            }
+        };
+        let render_turn = |store: &MemoryStore, head: &Oid| -> (String, Vec<Value>) {
+            let view = Session::open(store, head).unwrap();
+            let (messages, base) = context_and_anchor_with(store, &view, &mut |name, rec| {
+                source_trees::read_agents_md(name, &root_for(&rec.commit), |_| Ok(()))
+            })
+            .unwrap();
+            let roots: Vec<String> = base.iter().map(|(_, rec)| root_for(&rec.commit)).collect();
+            let repo_ctx =
+                source_trees::repository_context_with(&base, &roots, |_| Ok(())).unwrap();
+            (format!("sys{}{}", source_trees::context(), repo_ctx), messages)
+        };
+
+        // Turn 1 starts with repo1 attached.
+        let mut head = root_with(
+            &mut store,
+            BTreeMap::from([("sources/repo1/00-base".into(), commit_1.clone())]),
+        )
+        .unwrap();
+        head = append_memory(
+            &mut store,
+            &head,
+            Transition::MessageAppend {
+                entry: test_entry(
+                    USER_ID,
+                    Role::User,
+                    vec![Block::Text {
+                        text: "hello".to_string(),
+                    }],
+                ),
+                payloads: Vec::new(),
+            },
+        )
+        .unwrap();
+        let (sys_1, msg_1) = render_turn(&store, &head);
+        assert_eq!(sys_1.matches("REPO1_SYSTEM_RULES").count(), 1);
+        assert!(!serde_json::to_string(&msg_1).unwrap().contains("REPO1_SYSTEM_RULES"));
+
+        // Turn 1 assistant answers with plain text.
+        let resp_1 = json!([{"type": "text", "text": "ready"}]);
+        head = append_memory(
+            &mut store,
+            &head,
+            Transition::MessageAppend {
+                entry: test_entry(
+                    "22222222222222222222222222222241",
+                    Role::Assistant,
+                    vec![Block::Text {
+                        text: "ready".to_string(),
+                    }],
+                ),
+                payloads: vec![(
+                    "response.json".to_string(),
+                    canonical_payload_bytes(&resp_1).unwrap(),
+                )],
+            },
+        )
+        .unwrap();
+
+        // User /imports repo2 mid-session (FilesApply) and sends Turn 2 prompt.
+        let commit_bytes = |oid: &Oid| format!("{oid}\n").into_bytes();
+        head = append_memory(
+            &mut store,
+            &head,
+            Transition::FilesApply {
+                files: vec![(
+                    "sources/repo2/00-base".to_string(),
+                    Some((Mode::Commit, commit_bytes(&commit_2))),
+                )],
+            },
+        )
+        .unwrap();
+        head = append_memory(
+            &mut store,
+            &head,
+            Transition::MessageAppend {
+                entry: test_entry(
+                    "33333333333333333333333333333342",
+                    Role::User,
+                    vec![Block::Text {
+                        text: "now inspect repo2".to_string(),
+                    }],
+                ),
+                payloads: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let (sys_2, msg_2) = render_turn(&store, &head);
+        assert_eq!(sys_2, sys_1, "mid-session /import of repo2 must not re-key system");
+        assert_eq!(&msg_2[..msg_1.len()], &msg_1[..], "turn 2 must preserve turn 1 prefix");
+        let t2_text = msg_2[2]["content"].as_str().unwrap();
+        assert_eq!(t2_text.matches("CRITICAL_REPO2_TOOL_DOCS").count(), 1);
+
+        // Turn 2 assistant answers, then repo2/99-dirty is added on Turn 3.
+        let resp_2 = json!([{"type": "text", "text": "ok"}]);
+        head = append_memory(
+            &mut store,
+            &head,
+            Transition::MessageAppend {
+                entry: test_entry(
+                    "22222222222222222222222222222243",
+                    Role::Assistant,
+                    vec![Block::Text {
+                        text: "ok".to_string(),
+                    }],
+                ),
+                payloads: vec![(
+                    "response.json".to_string(),
+                    canonical_payload_bytes(&resp_2).unwrap(),
+                )],
+            },
+        )
+        .unwrap();
+        head = append_memory(
+            &mut store,
+            &head,
+            Transition::FilesApply {
+                files: vec![(
+                    "sources/repo2/99-dirty".to_string(),
+                    Some((Mode::Commit, commit_bytes(&commit_2_edit))),
+                )],
+            },
+        )
+        .unwrap();
+        head = append_memory(
+            &mut store,
+            &head,
+            Transition::MessageAppend {
+                entry: test_entry(
+                    "33333333333333333333333333333344",
+                    Role::User,
+                    vec![Block::Text {
+                        text: "continue".to_string(),
+                    }],
+                ),
+                payloads: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let (sys_3, msg_3) = render_turn(&store, &head);
+        assert_eq!(sys_3, sys_1);
+        assert_eq!(&msg_3[..msg_2.len()], &msg_2[..]);
+        let all_msgs_3 = serde_json::to_string(&msg_3).unwrap();
+        assert_eq!(all_msgs_3.matches("CRITICAL_REPO2_TOOL_DOCS").count(), 1);
+    }
+
+    #[test]
+    fn cold_store_tree_fetches_avoid_historical_transcript_trees() {
+        struct CountingStore<'a> {
+            inner: &'a MemoryStore,
+            trees: Mutex<std::collections::HashSet<Oid>>,
+        }
+        impl<'a> ObjectStore for CountingStore<'a> {
+            fn read_blob(&self, oid: &Oid) -> Result<Vec<u8>, session_protocol::v3::StoreError> {
+                self.inner.read_blob(oid)
+            }
+            fn read_tree(
+                &self,
+                oid: &Oid,
+            ) -> Result<Vec<session_protocol::v3::TreeEntry>, session_protocol::v3::StoreError>
+            {
+                self.trees.lock().unwrap().insert(oid.clone());
+                self.inner.read_tree(oid)
+            }
+            fn read_commit(
+                &self,
+                oid: &Oid,
+            ) -> Result<session_protocol::v3::CommitInfo, session_protocol::v3::StoreError> {
+                self.inner.read_commit(oid)
+            }
+            fn write_blob(&mut self, _: &[u8]) -> Result<Oid, session_protocol::v3::StoreError> {
+                unreachable!()
+            }
+            fn write_tree(
+                &mut self,
+                _: &[session_protocol::v3::TreeEntry],
+            ) -> Result<Oid, session_protocol::v3::StoreError> {
+                unreachable!()
+            }
+            fn write_commit(
+                &mut self,
+                _: &session_protocol::v3::CommitInfo,
+            ) -> Result<Oid, session_protocol::v3::StoreError> {
+                unreachable!()
+            }
+        }
+
+        let mut store = MemoryStore::default();
+        let commit_a = test_oid('a');
+        let mut head = root_with(
+            &mut store,
+            BTreeMap::from([("sources/repo/00-base".into(), commit_a)]),
+        )
+        .unwrap();
+
+        // Build a 26-turn conversation without file mutations.
+        for turn in 0..26u32 {
+            let uid = format!("3333333333333333333333333333{:04}", turn * 2);
+            head = append_memory(
+                &mut store,
+                &head,
+                Transition::MessageAppend {
+                    entry: test_entry(
+                        &uid,
+                        Role::User,
+                        vec![Block::Text {
+                            text: format!("user turn {turn}"),
+                        }],
+                    ),
+                    payloads: Vec::new(),
+                },
+            )
+            .unwrap();
+            if turn < 25 {
+                let aid = format!("2222222222222222222222222222{:04}", turn * 2 + 1);
+                let resp = json!([{"type": "text", "text": format!("reply {turn}")}]);
+                head = append_memory(
+                    &mut store,
+                    &head,
+                    Transition::MessageAppend {
+                        entry: test_entry(
+                            &aid,
+                            Role::Assistant,
+                            vec![Block::Text {
+                                text: format!("reply {turn}"),
+                            }],
+                        ),
+                        payloads: vec![(
+                            "response.json".to_string(),
+                            canonical_payload_bytes(&resp).unwrap(),
+                        )],
+                    },
+                )
+                .unwrap();
+            }
+        }
+
+        // Measure HEAD-only baseline (HEAD context_messages + source_trees without spine walk).
+        let baseline = CountingStore {
+            inner: &store,
+            trees: Mutex::new(std::collections::HashSet::new()),
+        };
+        let b_view = Session::open(&baseline, &head).unwrap();
+        let _ = context_messages(&b_view).unwrap();
+        let _ = b_view.source_trees().unwrap();
+        let baseline_trees = baseline.trees.lock().unwrap().len();
+
+        // Measure patched context_and_anchor_with on a cold store.
+        let counting = CountingStore {
+            inner: &store,
+            trees: Mutex::new(std::collections::HashSet::new()),
+        };
+        let c_view = Session::open(&counting, &head).unwrap();
+        let (msgs, base) =
+            context_and_anchor_with(&counting, &c_view, &mut |_, _| Ok(None)).unwrap();
+        assert_eq!(msgs.len(), 51);
+        assert_eq!(base.len(), 1);
+        let patched_trees = counting.trees.lock().unwrap().len();
+        assert_eq!(
+            patched_trees, baseline_trees,
+            "26-turn read-only session must fetch zero historical trees beyond HEAD (got {patched_trees} vs baseline {baseline_trees})"
+        );
     }
 
     struct ImportStore {

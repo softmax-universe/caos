@@ -421,7 +421,15 @@ op_run_tests() {
   # relayed only when it FAILS. (There is no trace line: the call's trace is the
   # `trace:` hash the tool result already ends with.) The result tree is a
   # checkout, so its files are read-only.
-  chmod u+w /tmp/suite/report
+  #
+  # THE LOGS THEMSELVES RIDE IN THE RESULT TREE, as `stack-logs/<name>.log` beside
+  # `report` and `results/`, and their hash is the report's last line: the host
+  # path below is no use to a reader without a shell on the host, which is every
+  # CI run and every cloud session. A snapshot as of the end of this suite.
+  local logs_hash
+  logs_hash=$(stack_logs) || fail "storing the stack's logs"
+  chmod u+w /tmp/suite /tmp/suite/report
+  cp -R "/tmp/stack-logs.$n" /tmp/suite/stack-logs || fail "adding the stack's logs to the result"
   {
     echo
     if [ -f "$RUN/logs/runnerd.log" ]; then
@@ -429,6 +437,9 @@ op_run_tests() {
         "$(wc -l < "$RUN/logs/runnerd.log") lines"
       echo "this stack's logs, on the host: /caos-dev/runs/$(cat /etc/hostname)/logs"
     fi
+    echo "stack logs: $logs_hash"
+    echo "  (caos-test-result hash=$logs_hash log=<name>; it holds:" \
+      "$(ls /tmp/suite/stack-logs | tr '\n' ' '))"
   } >> /tmp/suite/report
 
   # THE WHOLE RESULT TREE, not just the report. A tree with a `report` file has

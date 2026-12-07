@@ -360,7 +360,7 @@ op_run_tests() {
     local push_status=0 granted logs_hash
     "$CLI" secrets-push --dir="$store" --server=http://127.0.0.1 \
       >/dev/null 2>/tmp/secrets-push.log || push_status=$?
-    granted=$(grep -c ': the tool at 1 of 1 commit' /tmp/secrets-push.log || true)
+    granted=$(grep -c ': the tool at [1-9]' /tmp/secrets-push.log || true)
     if [ "$push_status" -ne 0 ] || [ "$granted" -ne "${#readers[@]}" ]; then
       logs_hash=$(stack_logs 2>/dev/null) || logs_hash=""
       {

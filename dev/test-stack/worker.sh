@@ -74,6 +74,28 @@ opt() { if have "$1"; then arg "$1"; fi; }
 reply() { caos put "$1" /cas/out >/dev/null; }
 reply_text() { printf '%s\n' "$*" > /tmp/reply; reply /tmp/reply; }
 
+# THE STACK'S OWN LOGS, AS A TREE ON THE OUTER SERVER: store a snapshot of every
+# member's log and print the tree's hash. $HOST_LOGS is a path on the host, which
+# only someone with a shell there can read; a hash is readable by whoever got
+# the report (`caos-test-result hash=<hash> log=<name>`, or `read` with
+# root=<hash>/<name>.log). Flat, one `<name>.log` per member, which is the shape
+# `caos-test-result` already reads a `log` from.
+#
+# A SNAPSHOT, copied before it is put: the members are still appending.
+# `secrets-push.log` is this daemon's own, the mock key push's stderr, which is
+# the only account of why a reader was not granted.
+stack_logs() {
+  local snap=/tmp/stack-logs.$n f
+  rm -rf /tmp/stack-logs.*
+  mkdir -p "$snap"
+  cat /etc/hostname > "$snap/container"
+  for f in "$RUN"/logs/*.log /tmp/secrets-push.log; do
+    if [ -f "$f" ]; then cp "$f" "$snap/"; fi
+  done
+  caos put "$snap" "/cas/stack-logs.$n" >/dev/null
+  caos hash "/cas/stack-logs.$n"
+}
+
 # ---- the stack --------------------------------------------------------------
 
 # This message's salt, for the inner client. See the header.

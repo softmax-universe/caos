@@ -10,10 +10,11 @@
 # re-keys this tool's arg tree and nothing else: no build sees these bytes.
 HELP=<<END
 Print one test's COMPLETE record from a `caos-test` run: the test's whole output —
-the report only carries its last few lines — or, with `log`, one of the inner
-stack's logs. Takes the hash the caos-test report prints beside each test's name;
-that hash is stable, so the record of a run stays readable long after the run.
-@param hash The hash the `caos-test` report prints beside a test's name.
-@param [log] Print this inner-stack log instead of the test's output: server, runnerd, redis or serve.
+the report only carries its last few lines. Takes the hash the caos-test report
+prints beside each test's name; that hash is stable, so the record of a run stays
+readable long after the run. Also prints one of the inner stack's logs: pass the
+`stack logs:` hash from the end of the report, and `log`.
+@param hash The hash the `caos-test` report prints beside a test's name, or its `stack logs:` hash.
+@param [log] With the `stack logs:` hash, the log to print: one of the names the report lists after it, such as server, runnerd, serve or secrets-push.
 END
 curry --base:@=DEEP-DEPS/bash --worker1:@=worker.sh --help=$HELP

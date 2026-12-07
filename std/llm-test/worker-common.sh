@@ -231,10 +231,17 @@ dump_session() {
   fi
 }
 
+# Wait for the turn `$request` to end. NO BOUND TO PASS: the wait ends when the
+# transcript shows the turn's end, or, failing that, when the server says the
+# turn's job is over (exit 3: it ran and stopped short, and waiting longer would
+# change nothing). Neither depends on how long the job queued, which every bound
+# a test used to pass here did (AGENTS.md, "A test that waits on a job"). The
+# tool keeps one long backstop for a job that hangs (exit 2), and prints the
+# job's trace for both.
 wait_turn() {
-  local limit=${1:-120} output rc=0 key value terminal="" status=""
+  local output rc=0 key value terminal="" status=""
   output=$($TOOL wait-terminal --repo /tmp/repo --ref "$session_ref" \
-    --request "$request" --timeout-secs "$limit") || rc=$?
+    --request "$request") || rc=$?
   while read -r key value; do
     case "$key" in
       head) terminal=$value ;;

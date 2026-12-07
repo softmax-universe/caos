@@ -336,14 +336,10 @@ op_run_tests() {
     local key
     key=$("$CLI" secrets-init --dir="$store") || fail "creating the test store"
     git config caos.secret-readers "$key"
-<<<<<<< 09b01899115214fef8ba72a18cdffb938c9cf9a6
-    local at="git+http://caos.invalid/caos-test?rev=$(git rev-parse HEAD)&dir"
-    local readers=(std/llm-call std/llm-step dev/worker-test std/go) reader
-=======
     local head
     head=$(git rev-parse HEAD)
     local at="git+http://caos.invalid/caos-test?rev=$head&dir"
->>>>>>> 8b7035f2d72f2d80dae3418abccd6c1ab9050d87
+    local readers=(std/llm-call std/llm-step dev/worker-test std/go) reader
     {
       printf 'name=anthropic-api-key\n'
       printf 'value=mock-key-for-the-llm-call-stub\n'

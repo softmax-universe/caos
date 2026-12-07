@@ -239,7 +239,7 @@ func main() {
 			"--configuration", llm, "--source-tree", "main="+base))
 		caos("sub-run", admitted["request"])
 		done := fields(run(tool, "wait-terminal", "--repo", repo, "--ref", admitted["ref"],
-			"--request", admitted["request"], "--timeout-secs", "240"))
+			"--request", admitted["request"]))
 		w.True(done["status"] == "idle", "the turn ended with status %q", done["status"])
 		head := done["head"]
 

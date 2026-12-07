@@ -371,8 +371,7 @@ op_run_tests() {
         cat /tmp/secrets-push.log
         if [ -n "$logs_hash" ]; then
           echo "--- stack logs: $logs_hash"
-          echo "    (caos-test-result hash=$logs_hash log=<name>; it holds:" \
-            "$(ls /tmp/stack-logs."$n" | tr '\n' ' '))"
+          echo "    (caos-test-result hash=$logs_hash log=<name>, one of: $(stack_log_names))"
         fi
       } >&2
       exit 1

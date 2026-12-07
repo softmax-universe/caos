@@ -33,8 +33,30 @@ Client actions (give these instructions to the user, not to the shell or run_too
 
 "#;
 
-pub(super) fn context() -> String {
-    format!("\n\n{CONTENT_GUIDE}")
+pub(super) fn context(
+    anchor_trees: &BTreeMap<String, SourceTreeRecord>,
+) -> Result<String, String> {
+    if anchor_trees.is_empty() {
+        return Ok(format!("\n\n{CONTENT_GUIDE}"));
+    }
+    Ok(format!(
+        "\n\n{CONTENT_GUIDE}{}",
+        format_commit_entries_with_label("Initial commit entries", anchor_trees)?
+    ))
+}
+
+fn format_commit_entries_with_label(
+    label: &str,
+    trees: &BTreeMap<String, SourceTreeRecord>,
+) -> Result<String, String> {
+    let entries = trees
+        .iter()
+        .map(|(path, entry)| json!({"path": path, "commit": entry.commit}))
+        .collect::<Vec<_>>();
+    Ok(format!(
+        "{label}: {}",
+        serde_json::to_string(&entries).map_err(|e| e.to_string())?
+    ))
 }
 
 /// Format source-tree commit entries for append-only placement in `messages`
@@ -43,14 +65,7 @@ pub(super) fn context() -> String {
 pub(super) fn format_commit_entries(
     trees: &BTreeMap<String, SourceTreeRecord>,
 ) -> Result<String, String> {
-    let entries = trees
-        .iter()
-        .map(|(path, entry)| json!({"path": path, "commit": entry.commit}))
-        .collect::<Vec<_>>();
-    Ok(format!(
-        "Current commit entries: {}",
-        serde_json::to_string(&entries).map_err(|e| e.to_string())?
-    ))
+    format_commit_entries_with_label("Current commit entries", trees)
 }
 
 /// Canonical repository group key for a source-tree path: its parent directory
@@ -224,35 +239,23 @@ pub(super) fn base_entries(
     out
 }
 
-/// Base source trees anchored to the first assistant turn (or current head on
+/// Source trees anchored to the first assistant turn (or current head on
 /// turn 1), so copying `00-base -> 99-dirty`, creating `NN-<name>` layers, or
 /// advancing `00-base` mid-session never mutates `"system"`.
-pub(super) fn anchored_base_trees_with_cache(
+pub(super) fn anchored_trees_with_cache(
     store: &dyn ObjectStore,
     view: &Session<'_>,
     head_tree: Option<&Oid>,
     boundary_trees: &BTreeMap<u64, Oid>,
     cache: &mut SourceTreeCache,
-) -> Result<Vec<(String, SourceTreeRecord)>, String> {
-    let anchor_trees = if let Some((_, first_assistant_tree)) = boundary_trees.first_key_value() {
-        cache.read_root(store, first_assistant_tree)?
+) -> Result<BTreeMap<String, SourceTreeRecord>, String> {
+    if let Some((_, first_assistant_tree)) = boundary_trees.first_key_value() {
+        cache.read_root(store, first_assistant_tree)
     } else if let Some(tree) = head_tree {
-        cache.read_root(store, tree)?
+        cache.read_root(store, tree)
     } else {
-        view.source_trees()?
-    };
-    Ok(base_entries(&anchor_trees))
-}
-
-#[cfg(test)]
-pub(super) fn anchored_base_trees(
-    store: &dyn ObjectStore,
-    view: &Session<'_>,
-) -> Result<Vec<(String, SourceTreeRecord)>, String> {
-    let entries = view.transcript(0, view.transcript_len()?)?;
-    let (head_tree, boundary_trees) = assistant_boundary_trees(store, view, &entries)?;
-    let mut cache = SourceTreeCache::default();
-    anchored_base_trees_with_cache(store, view, head_tree.as_ref(), &boundary_trees, &mut cache)
+        view.source_trees()
+    }
 }
 
 /// Read and format a single source tree's `AGENTS.md` (bounded to 64,000 chars),

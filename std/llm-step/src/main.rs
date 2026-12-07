@@ -386,16 +386,17 @@ fn resume(cfg: &Config, state: &mut progress::State, turn: &Turn) -> Result<(), 
             return forward_result(state.head());
         }
         let view = state.session()?;
-        let (messages, base_trees) = context_and_anchor_with_store(state.store(), &view)?;
-        let source_tree_roots = materialize_source_tree_list(&base_trees)?;
+        let anchored = context_and_anchor_with_store(state.store(), &view)?;
+        let source_tree_roots = materialize_source_tree_list(&anchored.base_trees)?;
         let previous = state.head().clone();
         // Appended or not -- the transcript may have moved under the model, a
         // prompt or an interruption arriving -- the next look decides.
         llm_round(
             cfg,
             state,
-            messages,
-            &base_trees,
+            anchored.messages,
+            &anchored.anchor_trees,
+            &anchored.base_trees,
             &source_tree_roots,
             &previous,
         )?;
@@ -655,10 +656,15 @@ fn declaration(view: &Session<'_>, entry: TranscriptEntry) -> Result<Declaration
     })
 }
 
+struct AnchoredContext {
+    messages: Vec<Value>,
+    anchor_trees: BTreeMap<String, SourceTreeRecord>,
+    base_trees: Vec<(String, SourceTreeRecord)>,
+}
+
 #[cfg(test)]
 fn context_messages(view: &Session<'_>) -> Result<Vec<Value>, String> {
-    let (messages, _) = context_and_anchor_impl(None, view, &mut |_, _| Ok(None))?;
-    Ok(messages)
+    Ok(context_and_anchor_impl(None, view, &mut |_, _| Ok(None))?.messages)
 }
 
 #[cfg(test)]
@@ -666,8 +672,7 @@ fn context_messages_with_store(
     store: &dyn ObjectStore,
     view: &Session<'_>,
 ) -> Result<Vec<Value>, String> {
-    let (messages, _) = context_and_anchor_impl(Some(store), view, &mut |_, _| Ok(None))?;
-    Ok(messages)
+    Ok(context_and_anchor_impl(Some(store), view, &mut |_, _| Ok(None))?.messages)
 }
 
 #[cfg(test)]
@@ -675,14 +680,14 @@ fn context_and_anchor_with(
     store: &dyn ObjectStore,
     view: &Session<'_>,
     load_agents_md: &mut impl FnMut(&str, &SourceTreeRecord) -> Result<Option<String>, String>,
-) -> Result<(Vec<Value>, Vec<(String, SourceTreeRecord)>), String> {
+) -> Result<AnchoredContext, String> {
     context_and_anchor_impl(Some(store), view, load_agents_md)
 }
 
 fn context_and_anchor_with_store(
     store: &dyn ObjectStore,
     view: &Session<'_>,
-) -> Result<(Vec<Value>, Vec<(String, SourceTreeRecord)>), String> {
+) -> Result<AnchoredContext, String> {
     context_and_anchor_impl(Some(store), view, &mut |name, record| {
         let (root, _) = materialize_source_tree(&record.commit)?;
         source_trees::read_agents_md(name, &root, |rules| {
@@ -747,28 +752,32 @@ fn context_and_anchor_impl(
     store: Option<&dyn ObjectStore>,
     view: &Session<'_>,
     load_agents_md: &mut impl FnMut(&str, &SourceTreeRecord) -> Result<Option<String>, String>,
-) -> Result<(Vec<Value>, Vec<(String, SourceTreeRecord)>), String> {
+) -> Result<AnchoredContext, String> {
     let entries = view.transcript(0, view.transcript_len()?)?;
     let mut tree_cache = source_trees::SourceTreeCache::default();
     let (head_tree, boundary_trees) = match store {
         Some(store) => source_trees::assistant_boundary_trees(store, view, &entries)?,
         None => (None, BTreeMap::new()),
     };
-    let anchored_base = match store {
-        Some(store) => source_trees::anchored_base_trees_with_cache(
+    let anchor_trees = match store {
+        Some(store) => source_trees::anchored_trees_with_cache(
             store,
             view,
             head_tree.as_ref(),
             &boundary_trees,
             &mut tree_cache,
         )?,
-        None => source_trees::base_entries(&view.source_trees()?),
+        None => view.source_trees()?,
     };
+    let anchored_base = source_trees::base_entries(&anchor_trees);
     let mut seen_base_groups: std::collections::BTreeSet<String> = anchored_base
         .iter()
         .map(|(name, _)| source_trees::base_group_key(name).to_string())
         .collect();
-    let mut last_emitted: BTreeMap<String, Oid> = BTreeMap::new();
+    let mut last_emitted: BTreeMap<String, Oid> = anchor_trees
+        .iter()
+        .map(|(path, rec)| (path.clone(), rec.commit.clone()))
+        .collect();
     let mut messages = Vec::new();
     for (ordinal, _, entry) in &entries {
         let ordinal = *ordinal;
@@ -842,7 +851,11 @@ fn context_and_anchor_impl(
         &mut seen_base_groups,
         load_agents_md,
     )?;
-    Ok((messages, anchored_base))
+    Ok(AnchoredContext {
+        messages,
+        anchor_trees,
+        base_trees: anchored_base,
+    })
 }
 
 fn render_tool_observation(
@@ -881,6 +894,7 @@ fn llm_round(
     cfg: &Config,
     state: &mut progress::State,
     messages: Vec<Value>,
+    anchor_trees: &BTreeMap<String, SourceTreeRecord>,
     base_trees: &[(String, SourceTreeRecord)],
     source_trees: &[String],
     previous: &Oid,
@@ -893,7 +907,7 @@ fn llm_round(
         "system": format!(
             "{}{}{}",
             cfg.system,
-            source_trees::context(),
+            source_trees::context(anchor_trees)?,
             source_trees::repository_context(base_trees, source_trees)?,
         ),
         "tools": registry(cfg)?,
@@ -4899,8 +4913,9 @@ mod tests {
 
         let render_system = |store: &MemoryStore, head: &Oid| -> String {
             let view = Session::open(store, head).unwrap();
-            let base = source_trees::anchored_base_trees(store, &view).unwrap();
-            let roots: Vec<String> = base
+            let anchored = context_and_anchor_with(store, &view, &mut |_, _| Ok(None)).unwrap();
+            let roots: Vec<String> = anchored
+                .base_trees
                 .iter()
                 .map(|(_, rec)| {
                     if rec.commit == commit_c {
@@ -4910,9 +4925,17 @@ mod tests {
                     }
                 })
                 .collect();
-            let repo_ctx =
-                source_trees::repository_context_with(&base, &roots, |_| Ok(())).unwrap();
-            format!("sys{}{}", source_trees::context(), repo_ctx)
+            let repo_ctx = source_trees::repository_context_with(
+                &anchored.base_trees,
+                &roots,
+                |_| Ok(()),
+            )
+            .unwrap();
+            format!(
+                "sys{}{}",
+                source_trees::context(&anchored.anchor_trees).unwrap(),
+                repo_ctx
+            )
         };
 
         let mut head = root_with(
@@ -4936,18 +4959,16 @@ mod tests {
         )
         .unwrap();
 
-        // Turn 1: initial prompt with 00-base.
+        // Turn 1: initial prompt with 00-base; Initial commit entries live in system,
+        // leaving Round-1 user messages untouched (required by tests/llm-step & tests/max-tokens).
         let sys_1 = render_system(&store, &head);
         let msg_1 = context_messages_with_store(&store, &Session::open(&store, &head).unwrap()).unwrap();
         assert!(!sys_1.contains("Current commit entries"));
+        assert!(sys_1.contains(&format!(
+            "Initial commit entries: [{{\"commit\":\"{commit_a}\",\"path\":\"sources/repo/00-base\"}}]"
+        )));
         assert_eq!(sys_1.matches("base repo rules v1").count(), 1);
-        assert_eq!(msg_1.len(), 1);
-        assert!(msg_1[0]["content"]
-            .as_str()
-            .unwrap()
-            .contains(&format!(
-                "Current commit entries: [{{\"commit\":\"{commit_a}\",\"path\":\"sources/repo/00-base\"}}]"
-            )));
+        assert_eq!(msg_1, vec![user_text("fix bug")]);
 
         // Helper to append an assistant tool_use message + completed tool call with optional files update.
         let append_tool_turn = |store: &mut MemoryStore,
@@ -5159,7 +5180,7 @@ mod tests {
 
         let render_turn = |store: &MemoryStore, head: &Oid| -> (String, Vec<Value>) {
             let view = Session::open(store, head).unwrap();
-            let (messages, base) = context_and_anchor_with(store, &view, &mut |name, rec| {
+            let anchored = context_and_anchor_with(store, &view, &mut |name, rec| {
                 let root = if rec.commit == commit_b {
                     dir_b.to_string_lossy().into_owned()
                 } else {
@@ -5168,7 +5189,8 @@ mod tests {
                 source_trees::read_agents_md(name, &root, |_| Ok(()))
             })
             .unwrap();
-            let roots: Vec<String> = base
+            let roots: Vec<String> = anchored
+                .base_trees
                 .iter()
                 .map(|(_, rec)| {
                     if rec.commit == commit_b {
@@ -5178,9 +5200,20 @@ mod tests {
                     }
                 })
                 .collect();
-            let repo_ctx =
-                source_trees::repository_context_with(&base, &roots, |_| Ok(())).unwrap();
-            (format!("sys{}{}", source_trees::context(), repo_ctx), messages)
+            let repo_ctx = source_trees::repository_context_with(
+                &anchored.base_trees,
+                &roots,
+                |_| Ok(()),
+            )
+            .unwrap();
+            (
+                format!(
+                    "sys{}{}",
+                    source_trees::context(&anchored.anchor_trees).unwrap(),
+                    repo_ctx
+                ),
+                anchored.messages,
+            )
         };
 
         // Turn 1: empty session (no repositories attached yet).
@@ -5352,14 +5385,29 @@ mod tests {
         };
         let render_turn = |store: &MemoryStore, head: &Oid| -> (String, Vec<Value>) {
             let view = Session::open(store, head).unwrap();
-            let (messages, base) = context_and_anchor_with(store, &view, &mut |name, rec| {
+            let anchored = context_and_anchor_with(store, &view, &mut |name, rec| {
                 source_trees::read_agents_md(name, &root_for(&rec.commit), |_| Ok(()))
             })
             .unwrap();
-            let roots: Vec<String> = base.iter().map(|(_, rec)| root_for(&rec.commit)).collect();
-            let repo_ctx =
-                source_trees::repository_context_with(&base, &roots, |_| Ok(())).unwrap();
-            (format!("sys{}{}", source_trees::context(), repo_ctx), messages)
+            let roots: Vec<String> = anchored
+                .base_trees
+                .iter()
+                .map(|(_, rec)| root_for(&rec.commit))
+                .collect();
+            let repo_ctx = source_trees::repository_context_with(
+                &anchored.base_trees,
+                &roots,
+                |_| Ok(()),
+            )
+            .unwrap();
+            (
+                format!(
+                    "sys{}{}",
+                    source_trees::context(&anchored.anchor_trees).unwrap(),
+                    repo_ctx
+                ),
+                anchored.messages,
+            )
         };
 
         // Turn 1 starts with repo1 attached.
@@ -5604,10 +5652,10 @@ mod tests {
             trees: Mutex::new(std::collections::HashSet::new()),
         };
         let c_view = Session::open(&counting, &head).unwrap();
-        let (msgs, base) =
+        let anchored =
             context_and_anchor_with(&counting, &c_view, &mut |_, _| Ok(None)).unwrap();
-        assert_eq!(msgs.len(), 51);
-        assert_eq!(base.len(), 1);
+        assert_eq!(anchored.messages.len(), 51);
+        assert_eq!(anchored.base_trees.len(), 1);
         let patched_trees = counting.trees.lock().unwrap().len();
         assert_eq!(
             patched_trees, baseline_trees,

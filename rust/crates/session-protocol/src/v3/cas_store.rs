@@ -8,11 +8,12 @@
 //! git, and a caller that needs them builds its own `GitStore`.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::oid::{object_id, ObjectKind, Oid};
+use super::refs::{legacy_ref, RefUpdate};
 use super::tree::{
     encode_commit_bytes, encode_tree_bytes, is_canonical_tree_order, parse_commit_bytes,
     parse_tree_bytes, CommitInfo, ObjectStore, StoreError, TreeEntry,
@@ -28,6 +29,11 @@ pub struct CasStore {
     program: String,
     /// Objects already read or written through this store: kind and content.
     cache: RefCell<HashMap<Oid, (ObjectKind, Vec<u8>)>>,
+    /// Session refs read under their pre-rename name because the v4 ref did
+    /// not exist yet (`refs::legacy_ref`), with the value read. A move whose
+    /// expectation is that value expects the v4 ref to be ABSENT instead: it
+    /// is the write that creates it.
+    legacy_reads: RefCell<HashMap<String, Oid>>,
 }
 
 impl Default for CasStore {
@@ -55,6 +61,7 @@ impl CasStore {
             run,
             program: program.to_string(),
             cache: RefCell::new(HashMap::new()),
+            legacy_reads: RefCell::new(HashMap::new()),
         }
     }
 
@@ -129,31 +136,114 @@ impl CasStore {
         Ok(oid)
     }
 
-    /// Whether `ancestor` is `descendant` or one of its ancestors, walking
-    /// parents for at most `limit` commits. `None` when the walk ran out of
-    /// budget before settling it; the caller decides what that means. This reads
-    /// each commit once and needs no git.
-    pub fn is_ancestor_within(
+    /// Whether `ancestor` is `descendant` or on its spine, the chain of FIRST
+    /// parents: the session's own history, without the content commit a fork
+    /// carries as a second parent. Walks at most `limit` commits and reads each
+    /// once; `None` when the budget ran out before the walk settled it, which
+    /// the caller answers some other way (a `GitStore`). Needs no git.
+    pub fn on_spine_within(
         &self,
         ancestor: &Oid,
         descendant: &Oid,
         limit: usize,
     ) -> Result<Option<bool>, StoreError> {
-        let mut seen = HashSet::new();
-        let mut stack = vec![descendant.clone()];
-        while let Some(oid) = stack.pop() {
-            if &oid == ancestor {
+        let mut current = descendant.clone();
+        for _ in 0..=limit {
+            if &current == ancestor {
                 return Ok(Some(true));
             }
-            if !seen.insert(oid.clone()) {
-                continue;
+            match self.read_commit(&current)?.parents.first() {
+                Some(parent) => current = parent.clone(),
+                None => return Ok(Some(false)),
             }
-            if seen.len() > limit {
-                return Ok(None);
-            }
-            stack.extend(self.read_commit(&oid)?.parents);
         }
-        Ok(Some(false))
+        Ok(None)
+    }
+
+    /// What the ref holds, or `None` if it does not exist. A session ref that
+    /// is absent under its v4 name is read under its pre-rename name, as
+    /// `GitStore::fetch_ref` does; that read is remembered so the first move
+    /// creates the v4 ref. Through `caos ref-get`, then `caos hash` on what it
+    /// recorded.
+    pub fn ref_get(&self, refname: &str) -> Result<Option<Oid>, String> {
+        if let Some(oid) = self.read_ref(refname)? {
+            return Ok(Some(oid));
+        }
+        let Some(legacy) = legacy_ref(refname) else {
+            return Ok(None);
+        };
+        let found = self.read_ref(&legacy)?;
+        if let Some(oid) = &found {
+            self.legacy_reads
+                .borrow_mut()
+                .insert(refname.to_string(), oid.clone());
+        }
+        Ok(found)
+    }
+
+    fn read_ref(&self, refname: &str) -> Result<Option<Oid>, String> {
+        let at = format!(
+            "/cas/ref-{}-{}",
+            std::process::id(),
+            SCRATCH_FILES.fetch_add(1, Ordering::Relaxed)
+        );
+        let output = (self.run)(&["ref-get".to_string(), refname.to_string(), at.clone()])
+            .map_err(|e| format!("running {}: {e}", self.program))?;
+        match output.status.code() {
+            Some(0) => {}
+            // `ref-get`'s "no such ref": nothing was written.
+            Some(2) => return Ok(None),
+            _ => {
+                return Err(format!(
+                    "caos ref-get {refname}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ))
+            }
+        }
+        let output = (self.run)(&["hash".to_string(), at])
+            .map_err(|e| format!("running {}: {e}", self.program))?;
+        if !output.status.success() {
+            return Err(format!(
+                "caos hash for {refname}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Oid::parse(String::from_utf8_lossy(&output.stdout).trim(), "ref value").map(Some)
+    }
+
+    /// Move refs: every expectation holds and every ref moves, or none does
+    /// (`caos ref-set` with several refs is one transaction on the server). A
+    /// stale expectation fails with the server's answer, which names the ref and
+    /// the value it holds.
+    pub fn ref_set(&self, updates: &[RefUpdate]) -> Result<(), String> {
+        let legacy = self.legacy_reads.borrow().clone();
+        let mut args = vec!["ref-set".to_string()];
+        for update in updates {
+            args.push(update.refname.clone());
+            match &update.new {
+                Some(new) => args.push(format!("--new={new}")),
+                None => args.push("--delete".to_string()),
+            }
+            let expected = match (&update.expected, legacy.get(&update.refname)) {
+                // Read under the pre-rename name: this move creates the v4 ref.
+                (Some(expected), Some(read)) if expected == read => "absent".to_string(),
+                (Some(expected), _) => expected.to_string(),
+                (None, _) => "absent".to_string(),
+            };
+            args.push(format!("--expected={expected}"));
+        }
+        let output = (self.run)(&args).map_err(|e| format!("running {}: {e}", self.program))?;
+        if !output.status.success() {
+            return Err(format!(
+                "caos ref-set: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let mut legacy_reads = self.legacy_reads.borrow_mut();
+        for update in updates {
+            legacy_reads.remove(&update.refname);
+        }
+        Ok(())
     }
 }
 
@@ -281,15 +371,43 @@ mod tests {
         assert!(matches!(store.read_blob(&oid), Err(StoreError::Other(_))));
     }
 
-    type Objects = Rc<RefCell<HashMap<String, Vec<u8>>>>;
+    /// What the stand-in server holds: objects as `cat-object` prints them,
+    /// refs, and the values `ref-get` recorded at CAS paths.
+    #[derive(Default)]
+    struct FakeServer {
+        objects: HashMap<String, Vec<u8>>,
+        refs: HashMap<String, String>,
+        paths: HashMap<String, String>,
+    }
 
-    /// A stand-in for `caos` that keeps what `put-object` is given and prints
-    /// what `cat-object` is asked for, in the real command's output format, so
-    /// the real `CasStore` -- parsing, hash check, cache -- runs without a server.
-    fn fake_caos(objects: &Objects) -> Runner {
+    type Server = Rc<RefCell<FakeServer>>;
+
+    /// `ref-set`'s arguments as `(ref, new, expected)` per ref, `None` for
+    /// `--delete` and for `--expected=absent`.
+    fn ref_set_groups(args: &[String]) -> Vec<(String, Option<String>, Option<String>)> {
+        let mut groups: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+        for arg in &args[1..] {
+            if !arg.starts_with("--") {
+                groups.push((arg.clone(), None, None));
+            } else if let Some(new) = arg.strip_prefix("--new=") {
+                groups.last_mut().unwrap().1 = Some(new.to_string());
+            } else if let Some(old) = arg.strip_prefix("--expected=") {
+                groups.last_mut().unwrap().2 = (old != "absent").then(|| old.to_string());
+            } else {
+                assert_eq!(arg, "--delete", "unexpected ref-set flag");
+            }
+        }
+        groups
+    }
+
+    /// A stand-in for `caos`, speaking the real commands' formats, so the real
+    /// `CasStore` -- parsing, hash check, cache, ref moves -- runs without a
+    /// server.
+    fn fake_caos(server: &Server) -> Runner {
         use std::os::unix::process::ExitStatusExt;
-        let objects = Rc::clone(objects);
+        let server = Rc::clone(server);
         Box::new(move |args| {
+            let mut server = server.borrow_mut();
             let (code, stdout, stderr) = match args[0].as_str() {
                 "put-object" => {
                     let bytes = std::fs::read(&args[2])?;
@@ -301,13 +419,45 @@ mod tests {
                     let oid = object_id(kind, &bytes);
                     let mut stored = format!("{} {}\n", args[1], bytes.len()).into_bytes();
                     stored.extend_from_slice(&bytes);
-                    objects.borrow_mut().insert(oid.to_string(), stored);
+                    server.objects.insert(oid.to_string(), stored);
                     (0, format!("{oid}\n").into_bytes(), Vec::new())
                 }
-                "cat-object" => match objects.borrow().get(&args[1]) {
+                "cat-object" => match server.objects.get(&args[1]) {
                     Some(stored) => (0, stored.clone(), Vec::new()),
                     None => (1, Vec::new(), b"404 not found".to_vec()),
                 },
+                "ref-get" => match server.refs.get(&args[1]).cloned() {
+                    Some(value) => {
+                        server.paths.insert(args[2].clone(), value);
+                        (0, Vec::new(), Vec::new())
+                    }
+                    None => (2, Vec::new(), Vec::new()),
+                },
+                "hash" => match server.paths.get(&args[1]) {
+                    Some(value) => (0, format!("{value}\n").into_bytes(), Vec::new()),
+                    None => (1, Vec::new(), b"no such path".to_vec()),
+                },
+                "ref-set" => {
+                    let groups = ref_set_groups(args);
+                    let stale = groups
+                        .iter()
+                        .find(|(name, _, expected)| server.refs.get(name) != expected.as_ref());
+                    match stale {
+                        Some((name, _, expected)) => {
+                            let message = format!("409 ref {name} is not {expected:?}");
+                            (1, Vec::new(), message.into_bytes())
+                        }
+                        None => {
+                            for (name, new, _) in groups {
+                                match new {
+                                    Some(new) => server.refs.insert(name, new),
+                                    None => server.refs.remove(&name),
+                                };
+                            }
+                            (0, Vec::new(), Vec::new())
+                        }
+                    }
+                }
                 other => panic!("unexpected caos subcommand {other}"),
             };
             Ok(Output {
@@ -324,18 +474,18 @@ mod tests {
         use super::super::tree::MemoryStore;
         use super::super::view::Session;
 
-        let objects: Objects = Rc::default();
-        let mut writer = CasStore::with_runner("caos", fake_caos(&objects));
+        let server: Server = Rc::default();
+        let mut writer = CasStore::with_runner("caos", fake_caos(&server));
         let head = golden(&mut writer);
         // The same session built in memory has the same head: the store wrote
         // exactly the objects git would have.
         let mut memory = MemoryStore::new();
         let expected = golden(&mut memory);
         assert_eq!(head, expected);
-        assert!(objects.borrow().len() > 1);
+        assert!(server.borrow().objects.len() > 1);
 
         // A store with an empty cache reads it all back through `cat-object`.
-        let reader = CasStore::with_runner("caos", fake_caos(&objects));
+        let reader = CasStore::with_runner("caos", fake_caos(&server));
         let session = Session::open(&reader, &head).unwrap();
         let reference = Session::open(&memory, &expected).unwrap();
         assert_eq!(session.tree(), reference.tree());
@@ -345,15 +495,9 @@ mod tests {
         // The parent walk needs no git: the parent is an ancestor, the head is
         // not an ancestor of its parent.
         let parent = session.parent().unwrap().clone();
-        assert_eq!(
-            reader.is_ancestor_within(&parent, &head, 100),
-            Ok(Some(true))
-        );
-        assert_eq!(
-            reader.is_ancestor_within(&head, &parent, 100),
-            Ok(Some(false))
-        );
-        assert_eq!(reader.is_ancestor_within(&parent, &head, 0), Ok(None));
+        assert_eq!(reader.on_spine_within(&parent, &head, 100), Ok(Some(true)));
+        assert_eq!(reader.on_spine_within(&head, &parent, 100), Ok(Some(false)));
+        assert_eq!(reader.on_spine_within(&parent, &head, 0), Ok(None));
 
         // An object nobody stored is Missing, not an error of the program.
         let nothing = Oid::parse(&"0".repeat(40), "oid").unwrap();
@@ -361,5 +505,71 @@ mod tests {
             reader.read_blob(&nothing),
             Err(StoreError::Missing(nothing))
         );
+    }
+
+    #[test]
+    fn refs_are_read_and_moved_together_through_the_ref_commands() {
+        let server: Server = Rc::default();
+        let store = CasStore::with_runner("caos", fake_caos(&server));
+        let oid = |c: char| Oid::parse(&c.to_string().repeat(40), "oid").unwrap();
+        let (a, b) = (oid('a'), oid('b'));
+        let head = "refs/caos/v4/sessions/6162/head";
+        let child = "refs/caos/v4/sessions/6364/head";
+        let update = |refname: &str, expected: Option<&Oid>, new: Option<&Oid>| RefUpdate {
+            refname: refname.to_string(),
+            expected: expected.cloned(),
+            new: new.cloned(),
+        };
+
+        // Absent is not an error.
+        assert_eq!(store.ref_get(head), Ok(None));
+        // Two refs created in one call.
+        store
+            .ref_set(&[update(head, None, Some(&a)), update(child, None, Some(&b))])
+            .unwrap();
+        assert_eq!(store.ref_get(head), Ok(Some(a.clone())));
+        assert_eq!(store.ref_get(child), Ok(Some(b.clone())));
+
+        // One stale expectation refuses both, and nothing moves.
+        let lost = store
+            .ref_set(&[
+                update(head, Some(&a), Some(&b)),
+                update(child, Some(&a), Some(&a)),
+            ])
+            .unwrap_err();
+        assert!(lost.contains("409"), "{lost}");
+        assert_eq!(store.ref_get(head), Ok(Some(a.clone())));
+
+        // A delete.
+        store.ref_set(&[update(child, Some(&b), None)]).unwrap();
+        assert_eq!(store.ref_get(child), Ok(None));
+    }
+
+    #[test]
+    fn a_session_read_under_its_legacy_name_is_created_under_v4_by_the_first_move() {
+        let server: Server = Rc::default();
+        let store = CasStore::with_runner("caos", fake_caos(&server));
+        let a = Oid::parse(&"a".repeat(40), "oid").unwrap();
+        let b = Oid::parse(&"b".repeat(40), "oid").unwrap();
+        let head = super::super::refs::head_ref("s").unwrap();
+        let legacy = legacy_ref(&head).unwrap();
+        server
+            .borrow_mut()
+            .refs
+            .insert(legacy.clone(), a.to_string());
+
+        // Read through the legacy name; the move that follows expects the v4
+        // ref to be absent and creates it, leaving the legacy ref alone.
+        assert_eq!(store.ref_get(&head), Ok(Some(a.clone())));
+        store
+            .ref_set(&[RefUpdate {
+                refname: head.clone(),
+                expected: Some(a.clone()),
+                new: Some(b.clone()),
+            }])
+            .unwrap();
+        assert_eq!(server.borrow().refs.get(&head), Some(&b.to_string()));
+        assert_eq!(server.borrow().refs.get(&legacy), Some(&a.to_string()));
+        assert_eq!(store.ref_get(&head), Ok(Some(b)));
     }
 }

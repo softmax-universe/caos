@@ -477,7 +477,6 @@ jobs:
   # from fork PRs and this workflow does not run on pull_request, so only
   # pushes to this repository reach the server.
   test:
-    needs: client
     runs-on: ubuntu-latest
     # Runs queued behind other suites on the nix runner took up to 74 minutes
     # (2026-12-02); a hung one would hold a shared runner for GitHub's 6 h default.

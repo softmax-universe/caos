@@ -42,8 +42,14 @@ fetch_code() {
   git -c fetch.negotiationAlgorithm=noop fetch -q caos "$oid" || fail "$failure"
 }
 
+# Wait for a file that a queued job's request to the stub creates. The default
+# is the same backstop `wait-terminal` keeps, not a latency: the loop leaves the
+# moment the file exists, and how soon that is depends on when the job gets a
+# runner. (It was 60s, and one caller passed 30s.) Unlike `wait_turn` this has
+# no early exit on failure: the job that will make the request is not always
+# under `$request`, so the server cannot be asked whether it is over.
 wait_for_file() {
-  local path=$1 tries=${2:-300} attempt
+  local path=$1 tries=${2:-9000} attempt
   for ((attempt = 0; attempt < tries; attempt++)); do
     if [ -e "$path" ]; then return 0; fi
     sleep 0.2

@@ -235,6 +235,18 @@ Every script here runs with it, and two constructs quietly break under it.
   (`request never reached the LLM`), not as a wait. Bound such a loop generously —
   it exits on success, so a large bound is free on a healthy run.
 
+- **A test that waits on a job should end on a CAUSE, not on a bound at all.**
+  The rule above was applied four times to one wait (30s, 120s, 240s, 300s) and
+  the 240s still fired, because any number is a guess about queue depth. Ask
+  instead whether the job is over: `GET /status/<request>?all=1` gives every node
+  of the request's trace, and once all of them have `ended` nothing more is
+  coming, so a result that is still missing is a failure NOW, with the trace to
+  show for it. `llm-test-tool wait-terminal` (and `wait_turn` over it) waits that
+  way, so pass it no timeout; `tests/llm-call` does the same in shell. What is
+  left is one long backstop for a job that hangs, which says so when it fires. A
+  wait whose job the test cannot name (a detached task, a client's own request)
+  cannot ask, and keeps a generous bound.
+
 # Caches and defaults, when a suite fans out
 
 Both of these presented as "the tests are slow", cost a long time to find, and

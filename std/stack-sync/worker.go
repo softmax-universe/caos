@@ -574,6 +574,7 @@ func sync(s *State) {
 		}
 	}
 	fetch(commits)
+	containsBelow(s)
 
 	var out strings.Builder
 	if s.DryRun {

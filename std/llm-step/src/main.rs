@@ -5165,6 +5165,270 @@ mod tests {
     }
 
     #[test]
+    fn update_tree_message_append_resolution_preserves_prefix_and_emits_commit_entries() {
+        let mut store = MemoryStore::default();
+        let commit_a = test_oid('a');
+        let commit_b = test_oid('b');
+        let commit_d = test_oid('d');
+
+        let dir = TestDirectory::new("llm-step-update-tree-resolution");
+        let dir_a = dir.child("a");
+        let dir_d = dir.child("d");
+        fs::create_dir(&dir_a).unwrap();
+        fs::create_dir(&dir_d).unwrap();
+        fs::write(dir_a.join("AGENTS.md"), "AGENTS_V1").unwrap();
+        fs::write(dir_d.join("AGENTS.md"), "AGENTS_V2_HOST_EDIT").unwrap();
+
+        let render_turn = |store: &MemoryStore, head: &Oid| -> (String, Vec<Value>) {
+            let view = Session::open(store, head).unwrap();
+            let anchored = context_and_anchor_with(store, &view, &mut |name, rec| {
+                let root = if rec.commit == commit_d {
+                    dir_d.to_string_lossy().into_owned()
+                } else {
+                    dir_a.to_string_lossy().into_owned()
+                };
+                source_trees::read_agents_md(name, &root, |_| Ok(()))
+            })
+            .unwrap();
+            let roots: Vec<String> = anchored
+                .base_trees
+                .iter()
+                .map(|(_, rec)| {
+                    if rec.commit == commit_d {
+                        dir_d.to_string_lossy().into_owned()
+                    } else {
+                        dir_a.to_string_lossy().into_owned()
+                    }
+                })
+                .collect();
+            let repo_ctx = source_trees::repository_context_with(
+                &anchored.base_trees,
+                &roots,
+                |_| Ok(()),
+            )
+            .unwrap();
+            (
+                format!(
+                    "sys{}{}",
+                    source_trees::context(&anchored.anchor_trees).unwrap(),
+                    repo_ctx
+                ),
+                anchored.messages,
+            )
+        };
+
+        // Turn 1: user prompt + toolless assistant reply.
+        let mut head = root_with(
+            &mut store,
+            BTreeMap::from([("sources/repo/00-base".into(), commit_a.clone())]),
+        )
+        .unwrap();
+        head = append_memory(
+            &mut store,
+            &head,
+            Transition::MessageAppend {
+                entry: test_entry(
+                    USER_ID,
+                    Role::User,
+                    vec![Block::Text {
+                        text: "hello".to_string(),
+                    }],
+                ),
+                payloads: Vec::new(),
+            },
+        )
+        .unwrap();
+        let (sys_1, msg_1) = render_turn(&store, &head);
+        assert!(sys_1.contains("AGENTS_V1"));
+        assert!(!sys_1.contains("AGENTS_V2_HOST_EDIT"));
+
+        let asst_1_id = "22222222222222222222222222222241";
+        head = append_memory(
+            &mut store,
+            &head,
+            Transition::MessageAppend {
+                entry: test_entry(
+                    asst_1_id,
+                    Role::Assistant,
+                    vec![Block::Text {
+                        text: "ready".to_string(),
+                    }],
+                ),
+                payloads: vec![(
+                    "response.json".to_string(),
+                    canonical_payload_bytes(&json!([{"type": "text", "text": "ready"}])).unwrap(),
+                )],
+            },
+        )
+        .unwrap();
+        let (sys_1_after, msg_1_after) = render_turn(&store, &head);
+        assert_eq!(sys_1_after, sys_1);
+        assert_eq!(&msg_1_after[..msg_1.len()], &msg_1[..]);
+
+        // Real /update-tree: single Transition::MessageAppend carrying Proposal + SourceTreeResolution::Direct.
+        let mut update_entry = test_entry(
+            "33333333333333333333333333333341",
+            Role::User,
+            vec![Block::Text {
+                text: "review host edit".to_string(),
+            }],
+        );
+        update_entry.proposal = Some(session_protocol::v3::Proposal {
+            base: commit_a.clone(),
+            commit: commit_d.clone(),
+            source_tree_name: "sources/repo/00-base".to_string(),
+        });
+        update_entry.source_tree_resolution = Some(session_protocol::v3::SourceTreeResolution::Direct {
+            current: commit_a.clone(),
+            output: commit_d.clone(),
+        });
+        head = append_memory(
+            &mut store,
+            &head,
+            Transition::MessageAppend {
+                entry: update_entry,
+                payloads: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let (sys_2, msg_2) = render_turn(&store, &head);
+        assert_eq!(sys_2, sys_1, "real /update-tree MessageAppend must not mutate system (S=0)");
+        assert_eq!(
+            &msg_2[..msg_1_after.len()],
+            &msg_1_after[..],
+            "real /update-tree must preserve prior messages prefix"
+        );
+        let u2_text = msg_2[2]["content"].as_str().unwrap();
+        assert!(u2_text.contains("review host edit"));
+        assert!(
+            u2_text.contains(&format!(
+                "Current commit entries: [{{\"commit\":\"{commit_d}\",\"path\":\"sources/repo/00-base\"}}]"
+            )),
+            "real /update-tree user message must emit Current commit entries"
+        );
+
+        // Next assistant reply must replay byte-identically without re-emitting commit entries.
+        let asst_2_id = "22222222222222222222222222222242";
+        head = append_memory(
+            &mut store,
+            &head,
+            Transition::MessageAppend {
+                entry: test_entry(
+                    asst_2_id,
+                    Role::Assistant,
+                    vec![Block::Text {
+                        text: "reviewed".to_string(),
+                    }],
+                ),
+                payloads: vec![(
+                    "response.json".to_string(),
+                    canonical_payload_bytes(&json!([{"type": "text", "text": "reviewed"}]))
+                        .unwrap(),
+                )],
+            },
+        )
+        .unwrap();
+        let (sys_3, msg_3) = render_turn(&store, &head);
+        assert_eq!(sys_3, sys_1);
+        assert_eq!(&msg_3[..msg_2.len()], &msg_2[..]);
+
+        // Also verify /update-tree after a tool turn.
+        let tool_ord = Session::open(&store, &head).unwrap().transcript_len().unwrap();
+        let tool_msg_id = "22222222222222222222222222222243";
+        let args_file = "args-c1.json".to_string();
+        let tool_args = format!("{}/{args_file}", paths::transcript_payload_dir(tool_ord, tool_msg_id));
+        head = append_memory(
+            &mut store,
+            &head,
+            Transition::MessageAppend {
+                entry: test_entry(
+                    tool_msg_id,
+                    Role::Assistant,
+                    vec![Block::ToolUse {
+                        id: "c1".to_string(),
+                        name: "read".to_string(),
+                        arguments: tool_args,
+                    }],
+                ),
+                payloads: vec![
+                    (
+                        "response.json".to_string(),
+                        canonical_payload_bytes(
+                            &json!([{"type": "tool_use", "id": "c1", "name": "read", "input": {}}]),
+                        )
+                        .unwrap(),
+                    ),
+                    (args_file, b"{}".to_vec()),
+                ],
+            },
+        )
+        .unwrap();
+        let tool_block = json!({
+            "type": "tool_result",
+            "tool_use_id": "c1",
+            "content": "ok"
+        });
+        let tool_record = CallRecord {
+            id: "c1".to_string(),
+            name: "read".to_string(),
+            declaration_message: tool_msg_id.to_string(),
+            status: CallStatus::Complete,
+            source_tree_name: None,
+            input_commit: None,
+            source_tree_resolution: None,
+            files: Vec::new(),
+            files_outcome: None,
+            task: None,
+            result: Some(ToolResult::Complete {
+                observation: format!("{}/observation.json", paths::call_payload_dir("c1")),
+                proposal: None,
+            }),
+        };
+        head = append_memory(
+            &mut store,
+            &head,
+            tool_complete_transition(tool_record, &tool_block, Vec::new()).unwrap(),
+        )
+        .unwrap();
+        let (sys_4, msg_4) = render_turn(&store, &head);
+        assert_eq!(sys_4, sys_1);
+
+        let mut update_entry_2 = test_entry(
+            "33333333333333333333333333333342",
+            Role::User,
+            vec![Block::Text {
+                text: "second host edit".to_string(),
+            }],
+        );
+        update_entry_2.proposal = Some(session_protocol::v3::Proposal {
+            base: commit_d.clone(),
+            commit: commit_b.clone(),
+            source_tree_name: "sources/repo/00-base".to_string(),
+        });
+        update_entry_2.source_tree_resolution = Some(session_protocol::v3::SourceTreeResolution::Direct {
+            current: commit_d.clone(),
+            output: commit_b.clone(),
+        });
+        head = append_memory(
+            &mut store,
+            &head,
+            Transition::MessageAppend {
+                entry: update_entry_2,
+                payloads: Vec::new(),
+            },
+        )
+        .unwrap();
+        let (sys_5, msg_5) = render_turn(&store, &head);
+        assert_eq!(sys_5, sys_1);
+        assert_eq!(&msg_5[..msg_4.len()], &msg_4[..]);
+        let u5_text = msg_5.last().unwrap()["content"].as_str().unwrap();
+        assert!(u5_text.contains(&format!(
+            "Current commit entries: [{{\"commit\":\"{commit_b}\",\"path\":\"sources/repo/00-base\"}}]"
+        )));
+    }
+
+    #[test]
     fn post_turn1_https_import_source_emits_agents_md_once_append_only() {
         let mut store = MemoryStore::default();
         let commit_a = test_oid('a');

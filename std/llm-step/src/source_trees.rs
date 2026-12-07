@@ -170,8 +170,9 @@ fn read_tree_or_empty(
 /// spine backwards while decrementing `remaining` locates every assistant
 /// boundary without opening historical `.caos` or `.caos/transcript` trees.
 /// Moreover, between commits where no content-mutating transition (`ToolComplete`,
-/// `FilesApply`, `SessionFork`) occurred, the non-`.caos` source trees are
-/// provably unchanged and reuse the newer boundary's tree OID.
+/// `FilesApply`, `SessionFork`, or `MessageAppend` with `source_tree_resolution`)
+/// occurred, the non-`.caos` source trees are provably unchanged and reuse the
+/// newer boundary's tree OID.
 pub(super) fn assistant_boundary_trees(
     store: &dyn ObjectStore,
     view: &Session<'_>,
@@ -197,16 +198,31 @@ pub(super) fn assistant_boundary_trees(
                 }
                 remaining -= 1;
                 let (ordinal, _, entry) = &entries[remaining];
+                let entry_mutated_tree = entry
+                    .source_tree_resolution
+                    .as_ref()
+                    .and_then(|r| r.new_pointer())
+                    .is_some();
                 if entry.role == Role::Assistant {
-                    if tree_changed || effective_tree.is_none() {
-                        effective_tree = Some(info.tree.clone());
-                        tree_changed = false;
+                    let assistant_tree = if entry_mutated_tree {
+                        if let Some(parent) = info.parents.first() {
+                            Some(store.read_commit(parent).map_err(String::from)?.tree)
+                        } else {
+                            effective_tree.clone()
+                        }
+                    } else {
+                        if tree_changed || effective_tree.is_none() {
+                            effective_tree = Some(info.tree.clone());
+                            tree_changed = false;
+                        }
+                        effective_tree.clone()
+                    };
+                    if let Some(tree) = assistant_tree {
+                        boundary_trees.entry(*ordinal).or_insert(tree);
                     }
-                    if let Some(tree) = effective_tree.as_ref() {
-                        boundary_trees
-                            .entry(*ordinal)
-                            .or_insert_with(|| tree.clone());
-                    }
+                }
+                if entry_mutated_tree {
+                    tree_changed = true;
                 }
             }
             session_protocol::v3::Kind::ToolComplete

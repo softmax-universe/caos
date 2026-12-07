@@ -3979,12 +3979,18 @@ pub fn caos_sub_run(t: &dyn Transport, arg_tree: &str) -> Result<(), String> {
 /// `push-git --expected`): the server's `refs::ABSENT`.
 pub const REF_ABSENT: &str = "absent";
 
-/// The one ref namespace a worker may read and write; the server refuses the
-/// rest (`refs/keys/` is its secret store). Checked here too, so a typo fails
-/// in the worker that made it rather than as a 400 from far away.
-pub const REF_PREFIX: &str = "refs/heads/";
+/// Where every ref lives, and the one place a ref does not reach: the secret
+/// store. The server refuses it too; checking here makes a typo fail in the
+/// worker that made it rather than as a 400 from far away.
+pub const REF_PREFIX: &str = "refs/";
+const REF_PROTECTED: &str = "refs/keys";
 
 fn check_ref_name(verb: &str, name: &str) -> Result<(), String> {
+    if name == REF_PROTECTED || name.starts_with("refs/keys/") {
+        return Err(format!(
+            "`{verb}` does not reach the secret store, got {name:?}"
+        ));
+    }
     if name.starts_with(REF_PREFIX) && name.len() > REF_PREFIX.len() {
         Ok(())
     } else {
@@ -4082,7 +4088,8 @@ pub fn caos_ref_get(t: &dyn Transport, args: &[String]) -> Result<bool, String> 
 }
 
 const REF_SET_USAGE: &str = "usage: ref-set <ref> (--new=<hash> | --new:@=<cas-path> | --delete)
-         (--expected=<hash|absent> | --expected:@=<cas-path> | --force)";
+         (--expected=<hash|absent> | --expected:@=<cas-path> | --force)
+         [<ref> ...]: any number of refs, moved together or not at all";
 
 /// `ref-set <ref> (--new=<hash> | --new:@=<cas-path> | --delete)
 /// (--expected=<hash|absent> | --expected:@=<cas-path> | --force)` — move a
@@ -4095,52 +4102,100 @@ const REF_SET_USAGE: &str = "usage: ref-set <ref> (--new=<hash> | --new:@=<cas-p
 ///
 /// A COMPARE-AND-SWAP BY DEFAULT: `--expected` names the value being replaced
 /// (`absent` for create-only) and the server checks it under the ref's lock.
+/// SEVERAL REFS, ONE TRANSACTION: each `<ref>` starts a group and the flags after
+/// it belong to it, so `ref-set A --new=x --expected=y B --new=z --expected=absent`
+/// moves both or neither. A session that forks or spawns a subagent moves two.
+///
 /// An unconditional write has to say `--force`, so leaving the expectation out
 /// is an error rather than a silent overwrite. A lost race fails with the
 /// value the ref actually holds. The new commit must already be in the store.
 pub fn caos_ref_set(t: &dyn Transport, args: &[String]) -> Result<(), String> {
-    let mut name: Option<&str> = None;
-    let mut new: Option<String> = None;
-    let mut expected: Option<String> = None;
-    let mut force = false;
+    /// One ref's flags, gathered until the next ref name starts another.
+    struct Group<'a> {
+        name: &'a str,
+        new: Option<String>,
+        expected: Option<String>,
+        force: bool,
+    }
+    let mut groups: Vec<Group> = Vec::new();
     for arg in args {
+        if !arg.starts_with("--") {
+            groups.push(Group {
+                name: arg,
+                new: None,
+                expected: None,
+                force: false,
+            });
+            continue;
+        }
+        let Some(group) = groups.last_mut() else {
+            return Err(format!(
+                "`ref-set` wants a ref first, got {arg:?}\n{REF_SET_USAGE}"
+            ));
+        };
         let value = if arg == "--delete" {
             Some(REF_ABSENT.to_string())
         } else {
             ref_flag("ref-set", "new", false, arg).transpose()?
         };
         if let Some(value) = value {
-            if new.replace(value).is_some() {
-                return Err("`ref-set` takes one --new or --delete".to_string());
+            if group.new.replace(value).is_some() {
+                return Err(format!(
+                    "`ref-set` takes one --new or --delete for {}",
+                    group.name
+                ));
             }
         } else if let Some(value) = ref_flag("ref-set", "expected", true, arg) {
-            if expected.replace(value?).is_some() {
-                return Err("`ref-set` --expected given twice".to_string());
+            if group.expected.replace(value?).is_some() {
+                return Err(format!(
+                    "`ref-set` --expected given twice for {}",
+                    group.name
+                ));
             }
         } else if arg == "--force" {
-            force = true;
-        } else if arg.starts_with("--") || name.replace(arg.as_str()).is_some() {
+            group.force = true;
+        } else {
             return Err(format!("`ref-set` does not take {arg:?}\n{REF_SET_USAGE}"));
         }
     }
-    let (Some(name), Some(new)) = (name, new) else {
+    if groups.is_empty() {
         return Err(REF_SET_USAGE.to_string());
-    };
-    check_ref_name("ref-set", name)?;
-    let mut body = serde_json::json!({"name": name, "value": new});
-    match (expected, force) {
-        (Some(_), true) => {
-            return Err("`ref-set` takes --expected or --force, not both".to_string())
-        }
-        (None, false) => {
-            return Err(format!(
-                "`ref-set` needs --expected (a compare-and-swap) or --force (an unconditional write)\n{REF_SET_USAGE}"
-            ))
-        }
-        (Some(old), false) => body["expected"] = serde_json::Value::String(old),
-        (None, true) => {}
     }
-    let body = body.to_string();
+    let mut updates = Vec::new();
+    for group in groups {
+        let Some(new) = group.new else {
+            return Err(format!(
+                "{}: no --new or --delete\n{REF_SET_USAGE}",
+                group.name
+            ));
+        };
+        check_ref_name("ref-set", group.name)?;
+        let mut update = serde_json::json!({"name": group.name, "value": new});
+        match (group.expected, group.force) {
+            (Some(_), true) => {
+                return Err(format!(
+                    "`ref-set` takes --expected or --force for {}, not both",
+                    group.name
+                ))
+            }
+            (None, false) => {
+                return Err(format!(
+                    "`ref-set` needs --expected (a compare-and-swap) or --force (an unconditional write) for {}\n{REF_SET_USAGE}",
+                    group.name
+                ))
+            }
+            (Some(old), false) => update["expected"] = serde_json::Value::String(old),
+            (None, true) => {}
+        }
+        updates.push(update);
+    }
+    // One ref is the plain request; several are one transaction on the server.
+    let body = if updates.len() == 1 {
+        updates.remove(0)
+    } else {
+        serde_json::json!({ "updates": updates })
+    }
+    .to_string();
     server_call(
         &t.server_url()?,
         &ServerRequest {

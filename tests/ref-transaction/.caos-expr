@@ -1,0 +1,6 @@
+# tests/ref-transaction, as an ENTRY (design/caos-expr.md, Phase 3): evaluating
+# this directory yields the test's ARG TREE, which dev/run-test then runs.
+#
+# `caos ref-set` over several refs is one transaction (design/refs.md); refs
+# outside refs/heads/ are settable; the secret store is not.
+curry --base:@=DEEP-DEPS/worker-test --worker1:@=worker.sh

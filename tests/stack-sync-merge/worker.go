@@ -284,7 +284,18 @@ func main() {
 				w.True(strings.Contains(out, says), "case 5 does not say %q:\n%s", says, out)
 			}
 			w.True(!w.Exists(r+"/root/01-feature") && !w.Exists(r+"/root/02-tests"), "a squash-merged layer was not removed")
-			w.Report("stack-sync-merge: ALL PASS\n")
+
+			// A bottom-heavy stack: 01 gained a commit after 02 was made on it, so
+			// 02 does not contain 01. The sync refuses it rather than merging 01
+			// into 02 on its own.
+			base := commit(map[string]string{"a.txt": "one\ntwo\n"}, "base 7")
+			feature := commit(map[string]string{"a.txt": "one\ntwo\n", "feature.txt": "feature\n"}, "feature 7", base)
+			tests := commit(map[string]string{"a.txt": "one\ntwo\n", "feature.txt": "feature\n", "tests.txt": "tests\n"}, "tests 7", feature)
+			later := commit(map[string]string{"a.txt": "one\ntwo\n", "feature.txt": "feature 2\n"}, "feature again 7", feature)
+			launch(6, base, base, []layer{
+				{Name: "01-feature", Branch: "feature", Commit: later, Remote: later},
+				{Name: "02-tests", Branch: "tests", Commit: tests, Remote: tests},
+			}, map[string]string{"trunk": base})
 		default:
 			w.True(false, "unknown stage %q", stage)
 		}

@@ -96,6 +96,16 @@ stack_logs() {
   caos hash "/cas/stack-logs.$n"
 }
 
+# The names `caos-test-result`'s `log` takes for the last snapshot, on one line.
+stack_log_names() {
+  local f base names=""
+  for f in "/tmp/stack-logs.$n"/*.log; do
+    base=${f##*/}
+    names+="${base%.log} "
+  done
+  printf '%s' "${names% }"
+}
+
 # ---- the stack --------------------------------------------------------------
 
 # This message's salt, for the inner client. See the header.

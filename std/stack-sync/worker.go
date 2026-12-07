@@ -537,6 +537,27 @@ func export(tree string) string {
 	return work
 }
 
+// containsBelow refuses a bottom-heavy stack: a published layer whose commit
+// does not contain the one below it (00-base for the first), as the stack
+// stands before the sync changes anything. The restack below is for what the
+// remote moved (the trunk, a branch GitHub rewrote). A layer that already lacks
+// commits of the layer below was left behind by local edits, and restacking it
+// here would merge them in unasked, which can undo the layer's own changes to
+// those files; the merge is the author's to run and read.
+func containsBelow(s *State) {
+	below, belowName := s.Base, "00-base"
+	for _, l := range s.Layers {
+		if l.Branch == "" {
+			continue
+		}
+		if !isAncestor(below, l.Commit) {
+			refuse("%s does not contain %s (%s is not an ancestor of %s), so the stack is bottom-heavy. Merge it first, read the result, then run stack-sync again: run_tool(path=\"caos-std/merge\", arguments={\"root\": \"<stack>/%s\", \"theirs\": \"<stack>/%s\"})",
+				l.Name, belowName, below, l.Commit, l.Name, belowName)
+		}
+		below, belowName = l.Commit, l.Name
+	}
+}
+
 func hint(layer, theirs string) string {
 	return fmt.Sprintf("Run run_tool(path=\"caos-std/merge\", arguments={\"root\": \"<stack>/%s\", \"theirs\": \"%s\"}) to get a conflict ledger, resolve it, and run stack-sync again.", layer, theirs)
 }

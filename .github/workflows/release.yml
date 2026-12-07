@@ -454,7 +454,16 @@ jobs:
           retry "confirm $TAG is published" published
           echo "release ready at https://github.com/$GH_REPO/releases/tag/$TAG"
 
-  # Run the caos test suite on the prod server, with the client built above.
+  # Run the caos test suite on the prod server, with the newest client published
+  # from main.
+  #
+  # NOT THE CLIENT THIS RUN BUILDS, so this job does not wait for `client` and the
+  # two run side by side. The client is only transport here: it pushes the checkout
+  # to the server and prints the report, and the server does the building and the
+  # testing. Waiting for the build cost under 5 minutes warm and up to an hour on a
+  # cold nix cache, and a branch whose client did not build got no test results.
+  # What this gives up is the incidental check that the branch's client can talk to
+  # a real server; `client` still proves it builds, is static and runs.
   #
   # The runner does no testing itself: `caos-cli run-tool caos-test` ships this
   # checkout's tree to the server over the `caos` git remote and the server

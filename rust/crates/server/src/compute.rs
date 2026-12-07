@@ -251,7 +251,28 @@ fn evaluate(
     if let Ok(Some(result)) = cache_get(&config.redis_addr, &key) {
         return Ok(result);
     }
-    let result = walk(config, root, path, secrets, parent)?;
+    let result = match parent {
+        Some(_) => walk(config, root, path, secrets, parent)?,
+        None if config.trace_root.is_empty() => walk(config, root, path, secrets, None)?,
+        None => {
+            // A top-level walk on a stack that reports to a trace root (`Config::trace_root`).
+            // It has no ticket, so what it dispatches (a tool's image build, which is where
+            // `secrets-push` spends its time) would be recorded under a node nobody reads.
+            // The walk's identity is its node: it joins the root and its dispatches hang off it.
+            let node = id.to_string();
+            crate::status::requested(config, &node);
+            crate::status::started(config, &node);
+            crate::status::session_call(
+                config,
+                &config.trace_root,
+                &trace_label("eval", [path]),
+                &node,
+            );
+            let walked = walk(config, root, path, secrets, Some(&node));
+            crate::status::ended(config, &node, walked.is_ok());
+            walked?
+        }
+    };
     let _ = cache_set(&config.redis_addr, &key, &result);
     Ok(result)
 }

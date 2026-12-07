@@ -346,7 +346,7 @@ op_run_tests() {
     # received no request at all", "a missing secret grant fails here") with the
     # reason already discarded to /dev/null.
     #
-    # THE CHECK IS POSITIVE: every reader must report `the tool at 1 of 1`, the
+    # THE CHECK IS POSITIVE: every reader must report `the tool at <n> of`, the
     # line `approve` (crates/caos-cli/src/secret_store.rs) prints for a reader
     # that approved a tree. Counting successes rather than grepping for
     # `warning:` means a reworded message fails loudly here instead of passing

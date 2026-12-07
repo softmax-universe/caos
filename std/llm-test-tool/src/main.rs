@@ -1687,7 +1687,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dispatch_is_finished_only_when_every_node_has_ended() {
+    fn a_dispatch_is_finished_when_its_root_has_ended() {
         let running = nodes(
             r#"{"arg_tree":"a","requested":0,"started":9,"children":[
                 {"arg_tree":"b","requested":20,"started":25,"ended":40},
@@ -1702,6 +1702,13 @@ mod tests {
                 {"arg_tree":"b","requested":20,"started":25,"ended":40}]}"#,
         );
         assert!(dispatch_finished(&over));
+
+        // A killed child never ends; the root's end still covers it.
+        let caught = nodes(
+            r#"{"arg_tree":"a","requested":0,"started":9,"ended":90,"children":[
+                {"arg_tree":"b","requested":20,"started":25}]}"#,
+        );
+        assert!(dispatch_finished(&caught));
     }
 
     #[test]

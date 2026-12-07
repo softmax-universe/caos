@@ -249,9 +249,12 @@ wait_turn() {
       error) echo "request error: $value" >&2 ;;
     esac
   done <<<"$output"
-  if [ "$rc" -ne 0 ]; then
-    fail "the turn did not finish successfully (status ${status:-unknown}, exit $rc)"
-  fi
+  case "$rc" in
+    0) ;;
+    2) fail "the turn's job hung: no end to the turn within the backstop, and the job is not known to have finished (its trace is above)" ;;
+    3) fail "the turn's job finished without ending the turn (its trace is above)" ;;
+    *) fail "the turn did not finish successfully (status ${status:-unknown}, exit $rc)" ;;
+  esac
   [ "$status" = idle ] || fail "the turn ended with status ${status:-unknown}"
   assert_oid "$terminal" "the terminal session head"
   stage "turn ended"

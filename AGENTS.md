@@ -239,7 +239,7 @@ Every script here runs with it, and two constructs quietly break under it.
   The rule above was applied four times to one wait (30s, 120s, 240s, 300s) and
   the 240s still fired, because any number is a guess about queue depth. Ask
   instead whether the job is over: `GET /status/<request>?all=1` gives every node
-  of the request's trace, and once all of them have `ended` nothing more is
+  of the request's trace, and once the ROOT has `ended` nothing more is
   coming, so a result that is still missing is a failure NOW, with the trace to
   show for it. `llm-test-tool wait-terminal` (and `wait_turn` over it) waits that
   way, so pass it no timeout; `tests/llm-call` does the same in shell. What is

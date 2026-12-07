@@ -1,5 +1,7 @@
 pub mod apply;
 pub mod canonical;
+#[cfg(any(test, feature = "cas"))]
+pub mod cas_store;
 pub mod events;
 #[cfg(any(test, feature = "memory-store"))]
 pub mod fixtures;
@@ -21,13 +23,15 @@ pub mod source_trees;
 pub mod validate;
 pub mod view;
 
+#[cfg(feature = "cas")]
+pub use cas_store::CasStore;
 #[cfg(feature = "git-cli")]
-pub use git_store::{GitStore, RefUpdate};
+pub use git_store::GitStore;
 pub use kinds::Kind;
 pub use oid::Oid;
 pub use reconcile::{reconcile, CodeOps};
 pub use records::*;
-pub use refs::Membership;
+pub use refs::{Membership, RefUpdate};
 #[cfg(any(test, feature = "memory-store"))]
 pub use tree::MemoryStore;
 pub use tree::{

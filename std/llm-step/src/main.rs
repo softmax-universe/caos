@@ -11,6 +11,7 @@
 //! the session.
 
 mod async_work;
+mod cas_git;
 mod githist;
 mod progress;
 mod record;
@@ -52,6 +53,7 @@ fn main() -> std::process::ExitCode {
     timing::start();
     let exit = run_worker("llm-step", run);
     timing::phase("exit");
+    timing::leave();
     exit
 }
 
@@ -198,6 +200,9 @@ fn run() -> Result<(), String> {
     }
     let mut state = progress::State::open(&cfg.session)?;
     timing::phase("state.open");
+    // Which commit this run opened: with the phase times, what a slow node
+    // cost for a session of that length.
+    timing::phase(&format!("head {}", state.head()));
     let run_text = read_arg_opt("run")?.unwrap_or(own_args_tree()?);
     let request = Oid::parse(&run_text, "session request")?;
     let prompt = match (&cfg.tools_only, &cfg.tool_call) {
@@ -242,7 +247,7 @@ fn admit(state: &mut progress::State, head: &Oid) -> Result<u64, String> {
             identity.id
         ));
     }
-    if !state.store().is_ancestor(head, state.head())? {
+    if !state.on_spine(head)? {
         return Err(format!("request head {head} is not on the session spine"));
     }
     state
@@ -1199,8 +1204,10 @@ fn drive_call(
             Target::SourceTree { name, commit } => (Some(name), commit),
             Target::Files => (None, state.head().clone()),
         };
+        // Git answers these, so a repository is made for them.
+        let git = progress::State::scratch_store()?;
         let block = githist::execute(
-            state.store(),
+            &git,
             cfg.merge_refs.as_deref(),
             &head,
             &call_without_source_tree(call),
@@ -3772,8 +3779,16 @@ mod tests {
         client_store.fetch_object(&current).unwrap();
         assert!(!client_store.has_local(&proposal_tree).unwrap());
         let mut state = progress::State::from_store(client_store, session_ref, root).unwrap();
-        let proposal = mint_source_tree_commit(&mut state, &proposal_tree, &base, "bash").unwrap();
-        assert!(state.store().has_local(&proposal_tree).unwrap());
+        // Minted without its tree being local, as a step does.
+        let proposal = state
+            .store_mut()
+            .commit(
+                &proposal_tree,
+                std::slice::from_ref(&base),
+                "bash\n",
+                &signature,
+            )
+            .unwrap();
         let resolution = reconcile(
             state.store_mut(),
             &base,

@@ -328,21 +328,36 @@ op_run_tests() {
   # stub HTTP server a test starts in its own container. Granted by locator to
   # paths in the commit above, so it is pushed ONCE: the store is a function of
   # that commit and a second push of an unchanged one is a no-op the server
-  # sequence check would refuse.
+  # sequence check would refuse. `since=` that same commit, because the suite
+  # runs no other: without it the push also evaluates the commit's ancestors,
+  # and each is a walk of its own from a root nothing else builds.
   local store=/tmp/caos-test-secrets
   if [ ! -e /tmp/secrets.pushed ]; then
     local key
     key=$("$CLI" secrets-init --dir="$store") || fail "creating the test store"
     git config caos.secret-readers "$key"
+<<<<<<< 09b01899115214fef8ba72a18cdffb938c9cf9a6
     local at="git+http://caos.invalid/caos-test?rev=$(git rev-parse HEAD)&dir"
     local readers=(std/llm-call std/llm-step dev/worker-test std/go) reader
+=======
+    local head
+    head=$(git rev-parse HEAD)
+    local at="git+http://caos.invalid/caos-test?rev=$head&dir"
+>>>>>>> 8b7035f2d72f2d80dae3418abccd6c1ab9050d87
     {
       printf 'name=anthropic-api-key\n'
       printf 'value=mock-key-for-the-llm-call-stub\n'
       printf 'entropy=fedcba9876543210fedcba9876543210\n'
+<<<<<<< 09b01899115214fef8ba72a18cdffb938c9cf9a6
       for reader in "${readers[@]}"; do
         printf 'reader:@@=%s=%s\n' "$at" "$reader"
       done
+=======
+      printf 'reader:@@=%s=std/llm-call since=%s\n' "$at" "$head"
+      printf 'reader:@@=%s=std/llm-step since=%s\n' "$at" "$head"
+      printf 'reader:@@=%s=dev/worker-test since=%s\n' "$at" "$head"
+      printf 'reader:@@=%s=std/go since=%s\n' "$at" "$head"
+>>>>>>> 8b7035f2d72f2d80dae3418abccd6c1ab9050d87
     } > "$store/llm-mock"
 
     # A READER THAT IS NOT GRANTED IS AN ERROR HERE, and no test runs.

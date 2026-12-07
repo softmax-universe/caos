@@ -1,0 +1,575 @@
+//! An `ObjectStore` over the `caos` command: objects are read with
+//! `caos cat-object` and written with `caos put-object`, both straight against
+//! the server. There is no repository behind it, not even a temporary one, so
+//! opening a session costs the objects the caller reads, not the session's
+//! whole history.
+//!
+//! This is deliberately not a `CodeOps`: merging, merge bases and the like need
+//! git, and a caller that needs them builds its own `GitStore`.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::oid::{object_id, ObjectKind, Oid};
+use super::refs::{legacy_ref, RefUpdate};
+use super::tree::{
+    encode_commit_bytes, encode_tree_bytes, is_canonical_tree_order, parse_commit_bytes,
+    parse_tree_bytes, CommitInfo, ObjectStore, StoreError, TreeEntry,
+};
+
+static SCRATCH_FILES: AtomicU64 = AtomicU64::new(0);
+
+/// Runs `caos` with these arguments. The store's only contact with the outside.
+type Runner = Box<dyn Fn(&[String]) -> std::io::Result<Output>>;
+
+pub struct CasStore {
+    run: Runner,
+    program: String,
+    /// Objects already read or written through this store: kind and content.
+    cache: RefCell<HashMap<Oid, (ObjectKind, Vec<u8>)>>,
+    /// Session refs read under their pre-rename name because the v4 ref did
+    /// not exist yet (`refs::legacy_ref`), with the value read. A move whose
+    /// expectation is that value expects the v4 ref to be ABSENT instead: it
+    /// is the write that creates it.
+    legacy_reads: RefCell<HashMap<String, Oid>>,
+}
+
+impl Default for CasStore {
+    fn default() -> Self {
+        CasStore::new()
+    }
+}
+
+impl CasStore {
+    pub fn new() -> CasStore {
+        CasStore::with_program("caos")
+    }
+
+    /// A store that runs `program` instead of `caos` from the PATH.
+    pub fn with_program(program: &str) -> CasStore {
+        let command = program.to_string();
+        CasStore::with_runner(
+            program,
+            Box::new(move |args| Command::new(&command).args(args).output()),
+        )
+    }
+
+    fn with_runner(program: &str, run: Runner) -> CasStore {
+        CasStore {
+            run,
+            program: program.to_string(),
+            cache: RefCell::new(HashMap::new()),
+            legacy_reads: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn fetch(&self, oid: &Oid) -> Result<(ObjectKind, Vec<u8>), StoreError> {
+        if let Some((kind, bytes)) = self.cache.borrow().get(oid) {
+            return Ok((*kind, bytes.clone()));
+        }
+        let output = (self.run)(&["cat-object".to_string(), oid.to_string()])
+            .map_err(|e| StoreError::Other(format!("running {}: {e}", self.program)))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(if looks_missing(&stderr) {
+                StoreError::Missing(oid.clone())
+            } else {
+                StoreError::Other(format!("caos cat-object {oid}: {}", stderr.trim()))
+            });
+        }
+        let (kind, content) = parse_cat_object(oid, &output.stdout)?;
+        self.cache
+            .borrow_mut()
+            .insert(oid.clone(), (kind, content.clone()));
+        Ok((kind, content))
+    }
+
+    fn read_as(&self, oid: &Oid, want: ObjectKind) -> Result<Vec<u8>, StoreError> {
+        let (kind, content) = self.fetch(oid)?;
+        if kind != want {
+            return Err(StoreError::WrongType {
+                oid: oid.clone(),
+                expected: want.as_str(),
+            });
+        }
+        Ok(content)
+    }
+
+    fn store(&mut self, kind: ObjectKind, bytes: &[u8]) -> Result<Oid, StoreError> {
+        let oid = object_id(kind, bytes);
+        if self.cache.borrow().contains_key(&oid) {
+            return Ok(oid);
+        }
+        let file = std::env::temp_dir().join(format!(
+            "cas-store-{}-{}",
+            std::process::id(),
+            SCRATCH_FILES.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&file, bytes)
+            .map_err(|e| StoreError::Other(format!("writing {}: {e}", file.display())))?;
+        let output = (self.run)(&[
+            "put-object".to_string(),
+            kind.as_str().to_string(),
+            file.display().to_string(),
+        ]);
+        let _ = std::fs::remove_file(&file);
+        let output =
+            output.map_err(|e| StoreError::Other(format!("running {}: {e}", self.program)))?;
+        if !output.status.success() {
+            return Err(StoreError::Other(format!(
+                "caos put-object {}: {}",
+                kind.as_str(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if printed != oid.as_str() {
+            return Err(StoreError::Other(format!(
+                "caos put-object stored {printed}, expected {oid}"
+            )));
+        }
+        self.cache
+            .borrow_mut()
+            .insert(oid.clone(), (kind, bytes.to_vec()));
+        Ok(oid)
+    }
+
+    /// Whether `ancestor` is `descendant` or on its spine, the chain of FIRST
+    /// parents: the session's own history, without the content commit a fork
+    /// carries as a second parent. Walks at most `limit` commits and reads each
+    /// once; `None` when the budget ran out before the walk settled it, which
+    /// the caller answers some other way (a `GitStore`). Needs no git.
+    pub fn on_spine_within(
+        &self,
+        ancestor: &Oid,
+        descendant: &Oid,
+        limit: usize,
+    ) -> Result<Option<bool>, StoreError> {
+        let mut current = descendant.clone();
+        for _ in 0..=limit {
+            if &current == ancestor {
+                return Ok(Some(true));
+            }
+            match self.read_commit(&current)?.parents.first() {
+                Some(parent) => current = parent.clone(),
+                None => return Ok(Some(false)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// What the ref holds, or `None` if it does not exist. A session ref that
+    /// is absent under its v4 name is read under its pre-rename name, as
+    /// `GitStore::fetch_ref` does; that read is remembered so the first move
+    /// creates the v4 ref. Through `caos ref-get`, then `caos hash` on what it
+    /// recorded.
+    pub fn ref_get(&self, refname: &str) -> Result<Option<Oid>, String> {
+        if let Some(oid) = self.read_ref(refname)? {
+            return Ok(Some(oid));
+        }
+        let Some(legacy) = legacy_ref(refname) else {
+            return Ok(None);
+        };
+        let found = self.read_ref(&legacy)?;
+        if let Some(oid) = &found {
+            self.legacy_reads
+                .borrow_mut()
+                .insert(refname.to_string(), oid.clone());
+        }
+        Ok(found)
+    }
+
+    fn read_ref(&self, refname: &str) -> Result<Option<Oid>, String> {
+        let at = format!(
+            "/cas/ref-{}-{}",
+            std::process::id(),
+            SCRATCH_FILES.fetch_add(1, Ordering::Relaxed)
+        );
+        let output = (self.run)(&["ref-get".to_string(), refname.to_string(), at.clone()])
+            .map_err(|e| format!("running {}: {e}", self.program))?;
+        match output.status.code() {
+            Some(0) => {}
+            // `ref-get`'s "no such ref": nothing was written.
+            Some(2) => return Ok(None),
+            _ => {
+                return Err(format!(
+                    "caos ref-get {refname}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ))
+            }
+        }
+        let output = (self.run)(&["hash".to_string(), at])
+            .map_err(|e| format!("running {}: {e}", self.program))?;
+        if !output.status.success() {
+            return Err(format!(
+                "caos hash for {refname}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Oid::parse(String::from_utf8_lossy(&output.stdout).trim(), "ref value").map(Some)
+    }
+
+    /// Move refs: every expectation holds and every ref moves, or none does
+    /// (`caos ref-set` with several refs is one transaction on the server). A
+    /// stale expectation fails with the server's answer, which names the ref and
+    /// the value it holds.
+    pub fn ref_set(&self, updates: &[RefUpdate]) -> Result<(), String> {
+        let legacy = self.legacy_reads.borrow().clone();
+        let mut args = vec!["ref-set".to_string()];
+        for update in updates {
+            args.push(update.refname.clone());
+            match &update.new {
+                Some(new) => args.push(format!("--new={new}")),
+                None => args.push("--delete".to_string()),
+            }
+            let expected = match (&update.expected, legacy.get(&update.refname)) {
+                // Read under the pre-rename name: this move creates the v4 ref.
+                (Some(expected), Some(read)) if expected == read => "absent".to_string(),
+                (Some(expected), _) => expected.to_string(),
+                (None, _) => "absent".to_string(),
+            };
+            args.push(format!("--expected={expected}"));
+        }
+        let output = (self.run)(&args).map_err(|e| format!("running {}: {e}", self.program))?;
+        if !output.status.success() {
+            return Err(format!(
+                "caos ref-set: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let mut legacy_reads = self.legacy_reads.borrow_mut();
+        for update in updates {
+            legacy_reads.remove(&update.refname);
+        }
+        Ok(())
+    }
+}
+
+fn looks_missing(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("404") || lower.contains("not found") || lower.contains("no such object")
+}
+
+/// Splits `caos cat-object`'s output -- `<kind> <length>` LF, then the content --
+/// and checks that the content is the object `oid` names.
+pub(crate) fn parse_cat_object(
+    oid: &Oid,
+    output: &[u8],
+) -> Result<(ObjectKind, Vec<u8>), StoreError> {
+    let other = |message: String| StoreError::Other(format!("object {oid}: {message}"));
+    let newline = output
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .ok_or_else(|| other("no header line".to_string()))?;
+    let header =
+        std::str::from_utf8(&output[..newline]).map_err(|_| other("header is not UTF-8".into()))?;
+    let (kind, length) = header
+        .split_once(' ')
+        .ok_or_else(|| other(format!("malformed header {header:?}")))?;
+    let kind = match kind {
+        "blob" => ObjectKind::Blob,
+        "tree" => ObjectKind::Tree,
+        "commit" => ObjectKind::Commit,
+        other_kind => return Err(other(format!("unsupported object kind {other_kind:?}"))),
+    };
+    let length: usize = length
+        .parse()
+        .map_err(|_| other(format!("malformed length in {header:?}")))?;
+    let content = &output[newline + 1..];
+    if content.len() != length {
+        return Err(other(format!(
+            "header says {length} bytes, got {}",
+            content.len()
+        )));
+    }
+    if &object_id(kind, content) != oid {
+        return Err(other("content does not hash to its name".to_string()));
+    }
+    Ok((kind, content.to_vec()))
+}
+
+impl ObjectStore for CasStore {
+    fn read_blob(&self, oid: &Oid) -> Result<Vec<u8>, StoreError> {
+        self.read_as(oid, ObjectKind::Blob)
+    }
+
+    fn read_tree(&self, oid: &Oid) -> Result<Vec<TreeEntry>, StoreError> {
+        let bytes = self.read_as(oid, ObjectKind::Tree)?;
+        parse_tree_bytes(oid, &bytes)
+    }
+
+    fn read_commit(&self, oid: &Oid) -> Result<CommitInfo, StoreError> {
+        let bytes = self.read_as(oid, ObjectKind::Commit)?;
+        parse_commit_bytes(oid, &bytes)
+    }
+
+    fn write_blob(&mut self, bytes: &[u8]) -> Result<Oid, StoreError> {
+        self.store(ObjectKind::Blob, bytes)
+    }
+
+    fn write_tree(&mut self, entries: &[TreeEntry]) -> Result<Oid, StoreError> {
+        if !is_canonical_tree_order(entries) {
+            return Err(StoreError::Other(
+                "tree entries are not in canonical order".to_string(),
+            ));
+        }
+        self.store(ObjectKind::Tree, &encode_tree_bytes(entries))
+    }
+
+    fn write_commit(&mut self, commit: &CommitInfo) -> Result<Oid, StoreError> {
+        self.store(ObjectKind::Commit, &encode_commit_bytes(commit))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Rc;
+
+    fn blob_output(content: &[u8]) -> (Oid, Vec<u8>) {
+        let mut out = format!("blob {}\n", content.len()).into_bytes();
+        out.extend_from_slice(content);
+        (object_id(ObjectKind::Blob, content), out)
+    }
+
+    #[test]
+    fn parses_what_cat_object_prints() {
+        let (oid, out) = blob_output(b"hello\nworld");
+        let (kind, content) = parse_cat_object(&oid, &out).unwrap();
+        assert_eq!(kind, ObjectKind::Blob);
+        assert_eq!(content, b"hello\nworld");
+    }
+
+    #[test]
+    fn refuses_content_that_is_not_the_named_object() {
+        let (oid, _) = blob_output(b"one");
+        let (_, other) = blob_output(b"two");
+        assert!(parse_cat_object(&oid, &other).is_err());
+    }
+
+    #[test]
+    fn refuses_a_truncated_object() {
+        let (oid, mut out) = blob_output(b"hello");
+        out.pop();
+        assert!(parse_cat_object(&oid, &out).is_err());
+    }
+
+    #[test]
+    fn refuses_a_malformed_header() {
+        let (oid, _) = blob_output(b"x");
+        assert!(parse_cat_object(&oid, b"blob\nx").is_err());
+        assert!(parse_cat_object(&oid, b"tag 1\nx").is_err());
+        assert!(parse_cat_object(&oid, b"no newline").is_err());
+    }
+
+    #[test]
+    fn an_absent_program_is_an_error_not_a_missing_object() {
+        let store = CasStore::with_program("/nonexistent/caos");
+        let (oid, _) = blob_output(b"x");
+        assert!(matches!(store.read_blob(&oid), Err(StoreError::Other(_))));
+    }
+
+    /// What the stand-in server holds: objects as `cat-object` prints them,
+    /// refs, and the values `ref-get` recorded at CAS paths.
+    #[derive(Default)]
+    struct FakeServer {
+        objects: HashMap<String, Vec<u8>>,
+        refs: HashMap<String, String>,
+        paths: HashMap<String, String>,
+    }
+
+    type Server = Rc<RefCell<FakeServer>>;
+
+    /// `ref-set`'s arguments as `(ref, new, expected)` per ref, `None` for
+    /// `--delete` and for `--expected=absent`.
+    fn ref_set_groups(args: &[String]) -> Vec<(String, Option<String>, Option<String>)> {
+        let mut groups: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+        for arg in &args[1..] {
+            if !arg.starts_with("--") {
+                groups.push((arg.clone(), None, None));
+            } else if let Some(new) = arg.strip_prefix("--new=") {
+                groups.last_mut().unwrap().1 = Some(new.to_string());
+            } else if let Some(old) = arg.strip_prefix("--expected=") {
+                groups.last_mut().unwrap().2 = (old != "absent").then(|| old.to_string());
+            } else {
+                assert_eq!(arg, "--delete", "unexpected ref-set flag");
+            }
+        }
+        groups
+    }
+
+    /// A stand-in for `caos`, speaking the real commands' formats, so the real
+    /// `CasStore` -- parsing, hash check, cache, ref moves -- runs without a
+    /// server.
+    fn fake_caos(server: &Server) -> Runner {
+        use std::os::unix::process::ExitStatusExt;
+        let server = Rc::clone(server);
+        Box::new(move |args| {
+            let mut server = server.borrow_mut();
+            let (code, stdout, stderr) = match args[0].as_str() {
+                "put-object" => {
+                    let bytes = std::fs::read(&args[2])?;
+                    let kind = match args[1].as_str() {
+                        "blob" => ObjectKind::Blob,
+                        "tree" => ObjectKind::Tree,
+                        _ => ObjectKind::Commit,
+                    };
+                    let oid = object_id(kind, &bytes);
+                    let mut stored = format!("{} {}\n", args[1], bytes.len()).into_bytes();
+                    stored.extend_from_slice(&bytes);
+                    server.objects.insert(oid.to_string(), stored);
+                    (0, format!("{oid}\n").into_bytes(), Vec::new())
+                }
+                "cat-object" => match server.objects.get(&args[1]) {
+                    Some(stored) => (0, stored.clone(), Vec::new()),
+                    None => (1, Vec::new(), b"404 not found".to_vec()),
+                },
+                "ref-get" => match server.refs.get(&args[1]).cloned() {
+                    Some(value) => {
+                        server.paths.insert(args[2].clone(), value);
+                        (0, Vec::new(), Vec::new())
+                    }
+                    None => (2, Vec::new(), Vec::new()),
+                },
+                "hash" => match server.paths.get(&args[1]) {
+                    Some(value) => (0, format!("{value}\n").into_bytes(), Vec::new()),
+                    None => (1, Vec::new(), b"no such path".to_vec()),
+                },
+                "ref-set" => {
+                    let groups = ref_set_groups(args);
+                    let stale = groups
+                        .iter()
+                        .find(|(name, _, expected)| server.refs.get(name) != expected.as_ref());
+                    match stale {
+                        Some((name, _, expected)) => {
+                            let message = format!("409 ref {name} is not {expected:?}");
+                            (1, Vec::new(), message.into_bytes())
+                        }
+                        None => {
+                            for (name, new, _) in groups {
+                                match new {
+                                    Some(new) => server.refs.insert(name, new),
+                                    None => server.refs.remove(&name),
+                                };
+                            }
+                            (0, Vec::new(), Vec::new())
+                        }
+                    }
+                }
+                other => panic!("unexpected caos subcommand {other}"),
+            };
+            Ok(Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout,
+                stderr,
+            })
+        })
+    }
+
+    #[test]
+    fn a_session_written_through_the_store_opens_through_another() {
+        use super::super::fixtures::golden;
+        use super::super::tree::MemoryStore;
+        use super::super::view::Session;
+
+        let server: Server = Rc::default();
+        let mut writer = CasStore::with_runner("caos", fake_caos(&server));
+        let head = golden(&mut writer);
+        // The same session built in memory has the same head: the store wrote
+        // exactly the objects git would have.
+        let mut memory = MemoryStore::new();
+        let expected = golden(&mut memory);
+        assert_eq!(head, expected);
+        assert!(server.borrow().objects.len() > 1);
+
+        // A store with an empty cache reads it all back through `cat-object`.
+        let reader = CasStore::with_runner("caos", fake_caos(&server));
+        let session = Session::open(&reader, &head).unwrap();
+        let reference = Session::open(&memory, &expected).unwrap();
+        assert_eq!(session.tree(), reference.tree());
+        assert_eq!(session.kind(), reference.kind());
+        assert_eq!(session.parent(), reference.parent());
+
+        // The parent walk needs no git: the parent is an ancestor, the head is
+        // not an ancestor of its parent.
+        let parent = session.parent().unwrap().clone();
+        assert_eq!(reader.on_spine_within(&parent, &head, 100), Ok(Some(true)));
+        assert_eq!(reader.on_spine_within(&head, &parent, 100), Ok(Some(false)));
+        assert_eq!(reader.on_spine_within(&parent, &head, 0), Ok(None));
+
+        // An object nobody stored is Missing, not an error of the program.
+        let nothing = Oid::parse(&"0".repeat(40), "oid").unwrap();
+        assert_eq!(
+            reader.read_blob(&nothing),
+            Err(StoreError::Missing(nothing))
+        );
+    }
+
+    #[test]
+    fn refs_are_read_and_moved_together_through_the_ref_commands() {
+        let server: Server = Rc::default();
+        let store = CasStore::with_runner("caos", fake_caos(&server));
+        let oid = |c: char| Oid::parse(&c.to_string().repeat(40), "oid").unwrap();
+        let (a, b) = (oid('a'), oid('b'));
+        let head = "refs/caos/v4/sessions/6162/head";
+        let child = "refs/caos/v4/sessions/6364/head";
+        let update = |refname: &str, expected: Option<&Oid>, new: Option<&Oid>| RefUpdate {
+            refname: refname.to_string(),
+            expected: expected.cloned(),
+            new: new.cloned(),
+        };
+
+        // Absent is not an error.
+        assert_eq!(store.ref_get(head), Ok(None));
+        // Two refs created in one call.
+        store
+            .ref_set(&[update(head, None, Some(&a)), update(child, None, Some(&b))])
+            .unwrap();
+        assert_eq!(store.ref_get(head), Ok(Some(a.clone())));
+        assert_eq!(store.ref_get(child), Ok(Some(b.clone())));
+
+        // One stale expectation refuses both, and nothing moves.
+        let lost = store
+            .ref_set(&[
+                update(head, Some(&a), Some(&b)),
+                update(child, Some(&a), Some(&a)),
+            ])
+            .unwrap_err();
+        assert!(lost.contains("409"), "{lost}");
+        assert_eq!(store.ref_get(head), Ok(Some(a.clone())));
+
+        // A delete.
+        store.ref_set(&[update(child, Some(&b), None)]).unwrap();
+        assert_eq!(store.ref_get(child), Ok(None));
+    }
+
+    #[test]
+    fn a_session_read_under_its_legacy_name_is_created_under_v4_by_the_first_move() {
+        let server: Server = Rc::default();
+        let store = CasStore::with_runner("caos", fake_caos(&server));
+        let a = Oid::parse(&"a".repeat(40), "oid").unwrap();
+        let b = Oid::parse(&"b".repeat(40), "oid").unwrap();
+        let head = super::super::refs::head_ref("s").unwrap();
+        let legacy = legacy_ref(&head).unwrap();
+        server
+            .borrow_mut()
+            .refs
+            .insert(legacy.clone(), a.to_string());
+
+        // Read through the legacy name; the move that follows expects the v4
+        // ref to be absent and creates it, leaving the legacy ref alone.
+        assert_eq!(store.ref_get(&head), Ok(Some(a.clone())));
+        store
+            .ref_set(&[RefUpdate {
+                refname: head.clone(),
+                expected: Some(a.clone()),
+                new: Some(b.clone()),
+            }])
+            .unwrap();
+        assert_eq!(server.borrow().refs.get(&head), Some(&b.to_string()));
+        assert_eq!(server.borrow().refs.get(&legacy), Some(&a.to_string()));
+        assert_eq!(store.ref_get(&head), Ok(Some(b)));
+    }
+}

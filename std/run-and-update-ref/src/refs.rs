@@ -4,10 +4,13 @@ use session_protocol::v3::apply::{apply, inherited_signature, mint, Transition};
 use session_protocol::v3::refs as session_refs;
 use session_protocol::v3::view::Session;
 use session_protocol::v3::{
-    CodeOps, GitStore, ObjectStore, Oid, RefUpdate, Role, TaskStatus,
+    CasStore, CodeOps, GitStore, ObjectStore, Oid, RefUpdate, Role, TaskStatus,
 };
 
 const MAX_CAS_ATTEMPTS: usize = 32;
+/// How many commits of a session's spine to walk before asking git instead.
+/// The commit just appended is at most a few commits behind the ref's tip.
+const SPINE_BUDGET: usize = 256;
 
 pub fn validate_target_ref(refname: &str) -> Result<(), String> {
     session_refs::parse_head_ref(refname).map(|_| ())
@@ -26,7 +29,7 @@ pub fn append_status(refname: &str, task: &str, status: &str, result: &str) -> R
         "failed" => TaskStatus::Failed,
         _ => return Err(format!("invalid async status {status:?}")),
     };
-    let mut store = scratch_store()?;
+    let mut store = CasStore::new();
     append_status_with(&mut store, refname, &task, status, &result)
 }
 
@@ -41,10 +44,10 @@ pub fn append_child_terminal(
     validate_child(child)?;
     let subrequest = Oid::parse(subrequest, "subrequest")?;
     let relay = Oid::parse(relay, "relay")?;
-    let mut store = scratch_store()?;
+    let mut store = CasStore::new();
     let child_ref = session_refs::head_ref(child)?;
     let terminal_head = store
-        .fetch_ref(&child_ref)?
+        .ref_get(&child_ref)?
         .ok_or_else(|| format!("child session ref {child_ref} does not exist"))?;
     let status = terminal_facts(&store, &terminal_head, status)?;
     append_child_terminal_with(
@@ -223,21 +226,33 @@ trait RefStore: ObjectStore {
     fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<bool, String>;
 }
 
-impl RefStore for GitStore {
+impl RefStore for CasStore {
     fn fetch_head(&mut self, refname: &str) -> Result<Option<Oid>, String> {
-        self.fetch_ref(refname)
+        self.ref_get(refname)
     }
 
     fn push_head(&mut self, update: RefUpdate) -> Result<(), String> {
-        self.push(&[update])
+        self.ref_set(&[update])
     }
 
+    /// Is `ancestor` on the session's spine below `descendant`? A short walk
+    /// answers it (the commit just appended is a few commits behind the tip).
+    /// If the walk runs out of budget, a `GitStore` built here, and only here,
+    /// answers it the way git does.
     fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<bool, String> {
-        CodeOps::is_ancestor(self, ancestor, descendant)
+        match self
+            .on_spine_within(ancestor, descendant, SPINE_BUDGET)
+            .map_err(String::from)?
+        {
+            Some(answer) => Ok(answer),
+            None => CodeOps::is_ancestor(&git_store()?, ancestor, descendant),
+        }
     }
 }
 
-fn scratch_store() -> Result<GitStore, String> {
+/// An empty local repository whose remote is the caos server: only for the
+/// ancestry question a bounded walk could not settle.
+fn git_store() -> Result<GitStore, String> {
     let server =
         std::env::var("CAOS_SERVER_URL").map_err(|_| "CAOS_SERVER_URL not set".to_string())?;
     GitStore::scratch("run-and-update-ref-git", server.trim_end_matches('/'))

@@ -8,12 +8,16 @@
 //! server's repository, so `git ls-remote` and a receive-pack push see the
 //! same values.
 //!
-//! ONLY `refs/heads/` IS OFFERED. The rest of the namespace is the server's:
-//! `refs/keys/` is the secret store, `refs/caos/res/` pins results and
-//! `refs/caos/seed` once named the seed tree. A worker moving one of those
-//! would be corrupting the server, not using a feature, so the endpoints
-//! refuse them by name. Git requires a ref under `refs/heads/` to name a
-//! commit, so the values are commits (`caos put-commit` mints one).
+//! ANY REF IS OFFERED EXCEPT THE SECRET STORE. There is no per-namespace
+//! policy: a session's head, a code commit pinned for a request and a worker's
+//! own ref are all moved the same way. `refs/keys` is the one refusal, by name,
+//! because a worker able to read or rewrite it would hold every credential.
+//! Values are commits (`caos put-commit` mints one).
+//!
+//! SEVERAL REFS MOVE AS ONE TRANSACTION. A request may name any number of refs,
+//! each with its own expectation: all of them hold and all of them move, or
+//! none does. A session that forks, or spawns a subagent, moves two refs this
+//! way. The one-ref request is the same thing with one entry.
 //!
 //! A WRITE IS A COMPARE-AND-SWAP unless the caller says otherwise: it names
 //! the value it expects to replace (`absent` for create-only), and git checks
@@ -33,8 +37,8 @@ use std::time::{Duration, Instant};
 
 use crate::{Config, HttpError};
 
-/// The one namespace a worker may read and write.
-pub(crate) const REF_PREFIX: &str = "refs/heads/";
+/// The one place refs do not reach: the secret store.
+pub(crate) const PROTECTED: &str = "refs/keys";
 
 /// How a missing ref is spelled, in both directions: what `GET /ref` answers
 /// for one, and what a caller passes to mean "I expect there to be none" or
@@ -50,11 +54,11 @@ const ZEROS: &str = "0000000000000000000000000000000000000000";
 pub(crate) const MAX_WAIT_SECS: u64 = 24 * 60 * 60;
 
 /// How often a waiter rereads the ref when nothing has woken it. Only a write
-/// that bypassed [`set`] needs this; one that came through it wakes waiters
+/// that bypassed `set` needs this; one that came through it wakes waiters
 /// immediately.
 const RECHECK: Duration = Duration::from_secs(1);
 
-/// Bumped on every write through [`set`], so a waiter can sleep until
+/// Bumped on every write through `set`, so a waiter can sleep until
 /// something has changed rather than rereading on a timer.
 static GENERATION: Mutex<u64> = Mutex::new(0);
 static CHANGED: Condvar = Condvar::new();
@@ -104,15 +108,19 @@ pub(crate) enum Expected {
     Is(Value),
 }
 
-/// Refuse a name outside [`REF_PREFIX`], or one git would not accept.
+/// Refuse the secret store, a name outside `refs/`, or one git would not
+/// accept.
 pub(crate) fn validate_name(name: &str) -> Result<(), HttpError> {
-    if !name.starts_with(REF_PREFIX) || name.len() == REF_PREFIX.len() {
+    if name == PROTECTED || name.starts_with(&format!("{PROTECTED}/")) {
         return Err(HttpError::new(
             400,
-            format!(
-                "ref {name:?} must be under {REF_PREFIX}: the rest of the namespace is the \
-                 server's own (refs/keys holds the secret store)"
-            ),
+            format!("ref {name:?} is the secret store, which refs do not reach"),
+        ));
+    }
+    if !name.starts_with("refs/") {
+        return Err(HttpError::new(
+            400,
+            format!("ref {name:?} must be under refs/"),
         ));
     }
     let ok = Command::new("git")
@@ -167,65 +175,111 @@ pub(crate) fn read(git_dir: &str, name: &str) -> Result<Value, HttpError> {
     Ok(Value::Absent)
 }
 
-/// Move `name` to `new` (deleting it for [`Value::Absent`]) if it holds what
-/// `expected` says. A stale expectation is a 409 that names the current value.
+/// One ref's move: to `new` (a delete for [`Value::Absent`]) if it holds what
+/// `expected` says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Update {
+    pub(crate) name: String,
+    pub(crate) new: Value,
+    pub(crate) expected: Expected,
+}
+
+/// Move one ref. A stale expectation is a 409 that names the current value.
+/// The endpoint goes through [`set_many`]; this is the one-ref case for tests.
+#[cfg(test)]
 pub(crate) fn set(
     git_dir: &str,
     name: &str,
     new: &Value,
     expected: &Expected,
 ) -> Result<(), HttpError> {
-    if let Value::Oid(oid) = new {
-        let kind = object_kind(git_dir, oid)?;
-        if kind != "commit" {
+    set_many(
+        git_dir,
+        &[Update {
+            name: name.to_string(),
+            new: new.clone(),
+            expected: expected.clone(),
+        }],
+    )
+}
+
+/// Move several refs as ONE transaction: every expectation holds and every ref
+/// moves, or none does and nothing moved. A stale expectation is a 409 that
+/// names the ref and the value it actually has. The one-ref case is `set`.
+pub(crate) fn set_many(git_dir: &str, updates: &[Update]) -> Result<(), HttpError> {
+    if updates.is_empty() {
+        return Err(HttpError::new(400, "a ref update needs at least one ref"));
+    }
+    let mut names = std::collections::HashSet::new();
+    for update in updates {
+        if !names.insert(update.name.as_str()) {
             return Err(HttpError::new(
                 400,
-                format!(
-                    "{oid} is a {kind}: a ref under {REF_PREFIX} names a commit \
-                     (`caos put-commit` mints one)"
-                ),
+                format!("ref {} appears twice in one update", update.name),
             ));
+        }
+        if let Value::Oid(oid) = &update.new {
+            let kind = object_kind(git_dir, oid)?;
+            if kind != "commit" {
+                return Err(HttpError::new(
+                    400,
+                    format!(
+                        "{oid} is a {kind}: a ref names a commit \
+                         (`caos put-commit` mints one)"
+                    ),
+                ));
+            }
         }
     }
 
     // Deleting a ref that is already gone needs no git at all, and `update-ref
-    // -d` has no way to say "expect it to be absent".
-    if *new == Value::Absent {
-        let current = read(git_dir, name)?;
-        if current == Value::Absent {
-            return match expected {
-                Expected::Is(Value::Oid(want)) => Err(conflict(name, &current, want)),
-                _ => Ok(()),
-            };
+    // delete` has no way to say "expect it to be absent".
+    let mut commands = String::from("start\n");
+    let mut moves = 0;
+    for update in updates {
+        let old = match &update.expected {
+            Expected::Any => None,
+            Expected::Is(Value::Absent) => Some(ZEROS.to_string()),
+            Expected::Is(Value::Oid(oid)) => Some(oid.clone()),
+        };
+        match &update.new {
+            Value::Absent => {
+                let current = read(git_dir, &update.name)?;
+                if current == Value::Absent {
+                    match &update.expected {
+                        Expected::Is(Value::Oid(want)) => {
+                            return Err(conflict(&update.name, &current, want))
+                        }
+                        _ => continue,
+                    }
+                }
+                if update.expected == Expected::Is(Value::Absent) {
+                    return Err(conflict(&update.name, &current, ABSENT));
+                }
+                commands.push_str(&format!("delete {}", update.name));
+            }
+            Value::Oid(oid) => commands.push_str(&format!("update {} {oid}", update.name)),
         }
-        if *expected == Expected::Is(Value::Absent) {
-            return Err(conflict(name, &current, ABSENT));
+        if let Some(old) = old {
+            commands.push(' ');
+            commands.push_str(&old);
         }
+        commands.push('\n');
+        moves += 1;
     }
-
-    let old = match expected {
-        Expected::Any => None,
-        Expected::Is(Value::Absent) => Some(ZEROS.to_string()),
-        Expected::Is(Value::Oid(oid)) => Some(oid.clone()),
-    };
-    let mut args: Vec<String> = vec!["-C".into(), git_dir.into(), "update-ref".into()];
-    match new {
-        Value::Absent => args.extend(["-d".into(), name.into()]),
-        Value::Oid(oid) => args.extend([name.into(), oid.clone()]),
+    if moves == 0 {
+        return Ok(());
     }
-    args.extend(old);
+    commands.push_str("prepare\ncommit\n");
 
-    // A concurrent writer holding the ref's lock makes update-ref fail at once
+    // A concurrent writer holding a ref's lock makes update-ref fail at once
     // ("Unable to create ... .lock: File exists"). That is not a lost race —
     // nothing has been compared yet — so wait it out briefly, as
     // `pin_result_in` does, and only then decide what the failure means.
     const ATTEMPTS: usize = 8;
     let mut stderr = String::new();
     for attempt in 0..ATTEMPTS {
-        let output = Command::new("git")
-            .args(&args)
-            .output()
-            .map_err(|e| HttpError::new(500, format!("running git update-ref: {e}")))?;
+        let output = run_update_ref(git_dir, &commands)?;
         if output.status.success() {
             notify();
             return Ok(());
@@ -239,21 +293,42 @@ pub(crate) fn set(
         }
     }
 
-    // Refused. If the ref no longer holds what the caller expected, that is
-    // the answer whatever git's wording; otherwise it is a real failure.
-    if let Expected::Is(want) = expected {
-        let current = read(git_dir, name)?;
-        if current != *want {
-            return Err(conflict(name, &current, want.text()));
+    // Refused, and so none moved. If a ref no longer holds what the caller
+    // expected, that is the answer whatever git's wording; otherwise it is a
+    // real failure.
+    for update in updates {
+        if let Expected::Is(want) = &update.expected {
+            let current = read(git_dir, &update.name)?;
+            if current != *want {
+                return Err(conflict(&update.name, &current, want.text()));
+            }
         }
     }
     Err(HttpError::new(
         500,
-        format!(
-            "moving {name} to {}: git update-ref failed: {stderr}",
-            new.text()
-        ),
+        format!("moving refs: git update-ref failed: {stderr}"),
     ))
+}
+
+/// `git update-ref --stdin` over `commands`.
+fn run_update_ref(git_dir: &str, commands: &str) -> Result<std::process::Output, HttpError> {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .args(["-C", git_dir, "update-ref", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| HttpError::new(500, format!("running git update-ref: {e}")))?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| HttpError::new(500, "git update-ref has no stdin"))?
+        .write_all(commands.as_bytes())
+        .map_err(|e| HttpError::new(500, format!("writing to git update-ref: {e}")))?;
+    child
+        .wait_with_output()
+        .map_err(|e| HttpError::new(500, format!("waiting for git update-ref: {e}")))
 }
 
 fn conflict(name: &str, current: &Value, expected: &str) -> HttpError {
@@ -329,9 +404,36 @@ pub(crate) fn get_endpoint(config: &Config, query: &str) -> Result<Vec<u8>, Http
 /// `POST /ref` with `{"name": <ref>, "value": <oid|absent>, "expected":
 /// <oid|absent>}` — a compare-and-swap. Leaving `expected` out makes the write
 /// unconditional; the CLI asks for `--force` to say so.
+///
+/// Or, for several refs at once, `{"updates": [{"name", "value", "expected"},
+/// ...]}`: one transaction, every expectation holding or nothing moving. The
+/// answer is then a line `<ref> <value>` per ref. The single form is the
+/// shorthand for an `updates` of one.
 pub(crate) fn set_endpoint(config: &Config, body: &str) -> Result<Vec<u8>, HttpError> {
     let json: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| HttpError::new(400, format!("POST /ref wants a JSON object: {e}")))?;
+    if let Some(list) = json.get("updates") {
+        let list = list
+            .as_array()
+            .ok_or_else(|| HttpError::new(400, "\"updates\" must be an array"))?;
+        let updates = list
+            .iter()
+            .map(parse_update)
+            .collect::<Result<Vec<_>, _>>()?;
+        set_many(&config.git_dir, &updates)?;
+        let mut answer = String::new();
+        for update in &updates {
+            answer.push_str(&format!("{} {}\n", update.name, update.new.text()));
+        }
+        return Ok(answer.into_bytes());
+    }
+    let updates = [parse_update(&json)?];
+    set_many(&config.git_dir, &updates)?;
+    Ok(format!("{}\n", updates[0].new.text()).into_bytes())
+}
+
+/// One `{"name", "value", "expected"?}`.
+fn parse_update(json: &serde_json::Value) -> Result<Update, HttpError> {
     let field = |key: &str| json.get(key).and_then(|v| v.as_str());
     let name = field("name").ok_or_else(|| HttpError::new(400, "POST /ref needs \"name\""))?;
     validate_name(name)?;
@@ -349,8 +451,11 @@ pub(crate) fn set_endpoint(config: &Config, body: &str) -> Result<Vec<u8>, HttpE
             ))
         }
     };
-    set(&config.git_dir, name, &new, &expected)?;
-    Ok(format!("{}\n", new.text()).into_bytes())
+    Ok(Update {
+        name: name.to_string(),
+        new,
+        expected,
+    })
 }
 
 #[cfg(test)]
@@ -499,12 +604,93 @@ mod tests {
     }
 
     #[test]
-    fn only_refs_heads_is_offered() {
-        for name in ["refs/keys/abc", "refs/caos/res/abc", "HEAD", "refs/heads/"] {
+    fn every_ref_is_offered_but_the_secret_store() {
+        for name in ["refs/keys", "refs/keys/abc", "HEAD", "main", "refs/heads/"] {
             assert_eq!(validate_name(name).unwrap_err().status, 400, "{name}");
         }
         assert_eq!(validate_name("refs/heads/a..b").unwrap_err().status, 400);
-        validate_name("refs/heads/actors/counter").unwrap();
+        for name in [
+            "refs/heads/actors/counter",
+            "refs/caos/v4/sessions/abc/head",
+            "refs/caos/req/0123",
+            "refs/keysmith",
+        ] {
+            validate_name(name).unwrap_or_else(|e| panic!("{name}: {}", e.message()));
+        }
+    }
+
+    #[test]
+    fn several_refs_move_together_or_not_at_all() {
+        let repo = Repo::new("many");
+        let (a, b) = (repo.commit("a"), repo.commit("b"));
+        let x = "refs/caos/v4/sessions/s/head";
+        let y = "refs/caos/v4/sessions/t/head";
+        let update = |name: &str, new: &Value, expected: Expected| Update {
+            name: name.to_string(),
+            new: new.clone(),
+            expected,
+        };
+        let absent = Expected::Is(Value::Absent);
+
+        // Both created in one go.
+        set_many(
+            repo.path(),
+            &[update(x, &a, absent.clone()), update(y, &b, absent.clone())],
+        )
+        .unwrap();
+        assert_eq!(read(repo.path(), x).unwrap(), a);
+        assert_eq!(read(repo.path(), y).unwrap(), b);
+
+        // One expectation is stale: the 409 names that ref, and the other
+        // does not move although its own expectation held.
+        let lost = set_many(
+            repo.path(),
+            &[
+                update(x, &b, Expected::Is(a.clone())),
+                update(y, &a, Expected::Is(a.clone())),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(lost.status, 409);
+        assert!(lost.message().contains(y), "{}", lost.message());
+        assert_eq!(read(repo.path(), x).unwrap(), a);
+        assert_eq!(read(repo.path(), y).unwrap(), b);
+
+        // A create-only that finds the ref there also refuses the whole.
+        let exists = set_many(
+            repo.path(),
+            &[
+                update("refs/caos/req/z", &a, absent.clone()),
+                update(x, &b, absent),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(exists.status, 409);
+        assert_eq!(read(repo.path(), "refs/caos/req/z").unwrap(), Value::Absent);
+
+        // A move and a delete together.
+        set_many(
+            repo.path(),
+            &[
+                update(x, &b, Expected::Is(a.clone())),
+                update(y, &Value::Absent, Expected::Is(b.clone())),
+            ],
+        )
+        .unwrap();
+        assert_eq!(read(repo.path(), x).unwrap(), b);
+        assert_eq!(read(repo.path(), y).unwrap(), Value::Absent);
+
+        // The same ref twice is refused, and so is nothing at all.
+        assert_eq!(
+            set_many(
+                repo.path(),
+                &[update(x, &a, Expected::Any), update(x, &b, Expected::Any)]
+            )
+            .unwrap_err()
+            .status,
+            400
+        );
+        assert_eq!(set_many(repo.path(), &[]).unwrap_err().status, 400);
     }
 
     #[test]

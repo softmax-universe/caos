@@ -232,8 +232,18 @@ commit it needs itself, the
 trunk's new head and commits someone else pushed to a layer's branch, so do
 not run `caos-std/import-source` on the trunk or a branch before running it: start with
 `stack-sync`. It pushes nothing: run `stack-publish` after it, and every push
-is a fast-forward. A merge conflict stops it at that layer and names the
-`merge` call that gives you a ledger to resolve.
+is a fast-forward. A restack replays the layer's own change, as `git rebase
+--onto` does: the merge base is the layer below as it was before the sync, not
+the commit git would find. A layer above squash-merged ones therefore does not
+conflict in the lines it edits next to theirs, although the trunk holds their
+content in commits that share no history with them. A merge conflict stops it
+at that layer and names the `merge` call that gives you a ledger to resolve;
+for a replay it says so and the call carries the `merge-base`, so pass it as
+printed. It refuses a bottom-heavy
+stack, where a published layer lacks commits of the layer below it as the
+stack stands locally (you edited a lower layer after making the one above):
+run the `merge` call it names and check what came in before syncing. The
+restack is for what the remote moved, not for that.
 
 ```text
 run_tool(path="caos-std/stack-sync", arguments={"root": "sources/repo"})

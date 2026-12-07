@@ -91,6 +91,19 @@ fn run(args: &[String]) -> Result<(), String> {
             (Some(src), Some(dst), None) => caos::put_commit(&http()?, src, dst),
             _ => Err(usage(args)),
         },
+        // `cat-object <hash>` — print one object's `<kind> <length>` line and its
+        // raw content, without materializing it in the CAS.
+        Some("cat-object") => match &args[2..] {
+            [hash] => caos::cat_object(&http()?, hash, &mut std::io::stdout().lock()),
+            _ => Err(usage(args)),
+        },
+        // `put-object <blob|tree|commit> <src-file>` — store the file's bytes as
+        // one object of that kind and print its hash; nothing is recorded in the
+        // CAS.
+        Some("put-object") => match &args[2..] {
+            [kind, src] => caos::put_object_file(&http()?, kind, src),
+            _ => Err(usage(args)),
+        },
         // `hash <cas-path>` — print the git hash recorded on a CAS path (e.g. a
         // commit-valued arg whose hash becomes the next commit's parent).
         Some("hash") => match (args.get(2), args.get(3)) {
@@ -199,6 +212,8 @@ fn usage(args: &[String]) -> String {
          {prog} get [-r | --recursive[=<depth>]] <path>\n  \
          {prog} put <src-path> <cas-path>\n  \
          {prog} put-commit <src-file> <cas-path>\n  \
+         {prog} cat-object <hash>\n  \
+         {prog} put-object <blob|tree|commit> <src-file>\n  \
          {prog} hash <cas-path>\n  \
          {prog} forward <src-cas-path> <dst-cas-path>\n  \
          {prog} map-then <in-cas-path> [--map:<type>=<image>] [--then:<type>=<image>]\n      [--max-parallel=<n>]\n  \
@@ -207,7 +222,7 @@ fn usage(args: &[String]) -> String {
          {prog} run-request-then <arg-tree-hash|cas-path> [--then:<type>=<image>] [--catch]\n  \
          {prog} sub-run <arg-tree-hash>\n  \
          {prog} ref-get <ref> <cas-path>   (exit 2: no such ref)\n  \
-         {prog} ref-set <ref> (--new=<hash> | --new:@=<cas-path> | --delete)\n      (--expected=<hash|absent> | --expected:@=<cas-path> | --force)\n  \
+         {prog} ref-set <ref> (--new=<hash> | --new:@=<cas-path> | --delete)\n      (--expected=<hash|absent> | --expected:@=<cas-path> | --force) [<ref> ...]\n  \
          {prog} ref-then <ref> [--expected=<hash|absent> | --expected:@=<cas-path>]\n      [--timeout=<secs>] [--then:<type>=<image>] [--catch]\n  \
          {prog} trace-child <name> <arg-tree-hash>\n  \
          {prog} prepare-request --base:<type>=<image-or-arg tree> [--name=value | --name:@=path ...]\n  \

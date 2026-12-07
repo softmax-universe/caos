@@ -1,0 +1,6 @@
+100755 1ce22b408808708df4b75f440bde0c4af8e33b9d 1	dev/test-stack/worker.sh
+100755 04390c6565280430a2f2b30a50a43fea3f964505 2	dev/test-stack/worker.sh
+100755 65d64ef641400a4d42b01a67a9fd9f9371d78297 3	dev/test-stack/worker.sh
+
+Auto-merging dev/test-stack/worker.sh
+CONFLICT (content): Merge conflict in dev/test-stack/worker.sh

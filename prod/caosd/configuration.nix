@@ -178,9 +178,11 @@ in
       "amazon-ssm-agent.service"
     ] ++ lib.optional cfg.relay.enable "iroh-relay.service";
 
-    # Queue depth: caosd's own GET /metrics (jobs by phase, parked polls). The
-    # server publishes :9090 on the host, so the agent scrapes the loopback.
-    # Yields caos.runner.jobs{phase} and caos.runner.parked_polls.
+    # Queue depth and traffic: caosd's own GET /metrics. The server publishes
+    # :9090 on the host, so the agent scrapes the loopback. Yields the gauges
+    # caos.runner.jobs{phase} and caos.runner.parked_polls, and the counters
+    # caos.git.requests.count{op} and caos.work.requests.count{level}. The
+    # check names a counter without its `_total` and appends `.count`.
     #
     # openmetrics is a Python check and not in nixpkgs' default set. It goes in
     # extraIntegrations: the module rebuilds the agent's python from that option
@@ -196,6 +198,8 @@ in
           metrics = [
             { caos_runner_jobs = "runner.jobs"; }
             { caos_runner_parked_polls = "runner.parked_polls"; }
+            { caos_git_requests = "git.requests"; }
+            { caos_work_requests = "work.requests"; }
           ];
         }
       ];

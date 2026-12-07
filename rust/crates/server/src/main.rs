@@ -759,13 +759,14 @@ fn handle(config: Arc<Config>, mut request: Request) -> std::io::Result<()> {
     // Prometheus text, so it sets its own content type like the two above.
     if path == "/metrics" && *request.method() == Method::Get {
         return request.respond(
-            Response::from_string(runner::metrics()).with_header(
-                tiny_http::Header::from_bytes(
-                    &b"Content-Type"[..],
-                    &b"text/plain; version=0.0.4"[..],
-                )
-                .expect("static header"),
-            ),
+            Response::from_string(runner::metrics() + &git::metrics() + &compute::metrics())
+                .with_header(
+                    tiny_http::Header::from_bytes(
+                        &b"Content-Type"[..],
+                        &b"text/plain; version=0.0.4"[..],
+                    )
+                    .expect("static header"),
+                ),
         );
     }
     // `GET /run` answers with a receipt in its headers (README, "Run receipts"),

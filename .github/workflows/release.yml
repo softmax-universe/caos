@@ -488,10 +488,40 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: caos-client-${{ needs.client.outputs.tag }}
-          path: dist
+      # THE NEWEST PUBLISHED BUILD ON main, FOUND BY WALKING main's COMMITS. A
+      # build is named by its commit (`build-<12 hex>`), so the question is
+      # which of main's recent commits has a release. The head often has none
+      # yet: its own run is still building, and on a push to main that run is
+      # this one. A draft does not count -- it may hold only some of the
+      # assets, and `client` publishes only after proving all six are there.
+      #
+      # "Not found" moves on to the next commit; any other failure stops the
+      # job, so an API outage is not read as "main has no builds".
+      - name: Download the newest client published from main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_NO_UPDATE_NOTIFIER: 1
+        run: |
+          set -euo pipefail
+          err="$(mktemp)"
+          found=""
+          for sha in $(gh api "repos/$GH_REPO/commits?sha=main&per_page=30" --jq '.[].sha'); do
+            tag="build-${sha:0:12}"
+            if draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>"$err")"; then
+              if [ "$draft" = false ]; then found="$tag"; break; fi
+              echo "$tag is still a draft; trying the commit before it"
+            elif grep -q "release not found" "$err"; then
+              echo "$tag is not published; trying the commit before it"
+            else
+              cat "$err" >&2
+              exit 1
+            fi
+          done
+          test -n "$found" || { echo "none of main's last 30 commits has a published build" >&2; exit 1; }
+          echo "using the client from $found"
+          gh release download "$found" --dir dist \
+            --pattern caos-x86_64-linux --pattern git-remote-caos-x86_64-linux
 
       # `git` finds the `caos://` remote helper by name on PATH; the client
       # shells out to git for every push and fetch.

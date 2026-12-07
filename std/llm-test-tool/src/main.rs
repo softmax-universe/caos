@@ -1410,11 +1410,24 @@ fn trace_nodes(value: &serde_json::Value, nodes: &mut Vec<TraceNode>) {
     }
 }
 
-/// True once the whole dispatch is over: every node of the trace has ended. A
-/// node's `ended` covers the resolution of its continuation (the server's
-/// `status.rs`), so nothing under the request is queued or running any more.
+/// True once the whole dispatch is over: the ROOT of the trace has ended.
+///
+/// The server records a request's `ended` only after its promise is resolved
+/// (`run_dispatch` in the server's `compute.rs` wraps `resolve_promise`, which
+/// runs every child and `then` handler before it returns). A turn's later
+/// steps and its tool calls are all such promises (`run-request-then` with the
+/// step as the callback), so the root's `ended` means no step of this turn is
+/// queued or running, and none will be.
+///
+/// A DETACHED job (`caos sub-run`: a `run_async` task, a subagent's relay) is
+/// not in this trace at all, and may still be running. That does not matter
+/// here: such a job only appends a task or child record to the session ref. It
+/// never calls the model, so it cannot end the turn.
+///
+/// Only the root is asked. A child that was killed and caught has `started`
+/// and no `ended` for good, and the dispatch is over all the same.
 fn dispatch_finished(nodes: &[TraceNode]) -> bool {
-    !nodes.is_empty() && nodes.iter().all(|node| node.ended.is_some())
+    nodes.first().is_some_and(|root| root.ended.is_some())
 }
 
 fn print_trace(trace: &Result<Vec<TraceNode>, String>) {

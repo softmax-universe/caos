@@ -344,16 +344,9 @@ op_run_tests() {
       printf 'name=anthropic-api-key\n'
       printf 'value=mock-key-for-the-llm-call-stub\n'
       printf 'entropy=fedcba9876543210fedcba9876543210\n'
-<<<<<<< 09b01899115214fef8ba72a18cdffb938c9cf9a6
       for reader in "${readers[@]}"; do
-        printf 'reader:@@=%s=%s\n' "$at" "$reader"
+        printf 'reader:@@=%s=%s since=%s\n' "$at" "$reader" "$head"
       done
-=======
-      printf 'reader:@@=%s=std/llm-call since=%s\n' "$at" "$head"
-      printf 'reader:@@=%s=std/llm-step since=%s\n' "$at" "$head"
-      printf 'reader:@@=%s=dev/worker-test since=%s\n' "$at" "$head"
-      printf 'reader:@@=%s=std/go since=%s\n' "$at" "$head"
->>>>>>> 8b7035f2d72f2d80dae3418abccd6c1ab9050d87
     } > "$store/llm-mock"
 
     # A READER THAT IS NOT GRANTED IS AN ERROR HERE, and no test runs.

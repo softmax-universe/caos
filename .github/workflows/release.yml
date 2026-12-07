@@ -341,8 +341,8 @@ jobs:
       # met the failing endpoint, and 60 MB in series is seconds.
       #
       # Skipped on `merge_group`: queue validation commits are throwaway
-      # pre-merge commits, and `test` reads the Actions artifact uploaded
-      # above. Once the queue lands the commit on `main`, the `push` run
+      # pre-merge commits, and nothing resolves a client through one (`test`
+      # installs the newest build published from main). Once the queue lands the commit on `main`, the `push` run
       # publishes `build-<main_sha>` (reusing the nix cache closures pushed
       # here).
       - name: Publish the release

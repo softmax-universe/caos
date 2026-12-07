@@ -438,8 +438,7 @@ op_run_tests() {
       echo "this stack's logs, on the host: /caos-dev/runs/$(cat /etc/hostname)/logs"
     fi
     echo "stack logs: $logs_hash"
-    echo "  (caos-test-result hash=$logs_hash log=<name>; it holds:" \
-      "$(ls /tmp/suite/stack-logs | tr '\n' ' '))"
+    echo "  (caos-test-result hash=$logs_hash log=<name>, one of: $(stack_log_names))"
   } >> /tmp/suite/report
 
   # THE WHOLE RESULT TREE, not just the report. A tree with a `report` file has

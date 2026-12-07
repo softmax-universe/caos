@@ -162,6 +162,19 @@ func main() {
 		w.Get(r)
 		out := w.Read(r + "/stdout")
 		fmt.Fprintf(os.Stderr, "%s", out)
+		if strings.TrimSpace(w.Read("/cas/args/stage")) == "6" {
+			// 02 is published but lacks a commit 01 gained since 02 was made: the
+			// stack is bottom-heavy, so the sync refuses before it changes anything
+			// (the trunk did not move, so there is nothing else for it to do).
+			w.True(w.Exists(r+"/failed"), "the bottom-heavy stack was synced:\n%s", out)
+			w.True(!w.Exists(r+"/root"), "a refused sync returned a root:\n%s", out)
+			for _, phrase := range []string{"stack-sync refused; nothing changed", "02-tests does not contain 01-feature",
+				"bottom-heavy", "caos-std/merge", `"root": "<stack>/02-tests"`, `"theirs": "<stack>/01-feature"`} {
+				w.True(strings.Contains(out, phrase), "case 6 does not say %q:\n%s", phrase, out)
+			}
+			w.Report("stack-sync-merge: ALL PASS\n")
+			return
+		}
 		w.True(!w.Exists(r+"/failed"), "the sync failed:\n%s", out)
 		w.True(w.Exists(r+"/root"), "the sync returned no root:\n%s", out)
 		w.Get(r + "/root")

@@ -17,7 +17,8 @@ there is of something, never what: no hashes, names or paths appear in it.
 |---|---|---|---|
 | `caos_runner_jobs` | gauge | `phase` | `caos.runner.jobs` |
 | `caos_runner_parked_polls` | gauge | none | `caos.runner.parked_polls` |
-| `caos_git_requests_total` | counter | `op` | `caos.git.requests.count` |
+| `caos_git_reads_total` | counter | none | `caos.git.reads.count` |
+| `caos_git_writes_total` | counter | none | `caos.git.writes.count` |
 | `caos_work_requests_total` | counter | `level` | `caos.work.requests.count` |
 
 A gauge is the state at the moment of the scrape. A counter is a total since
@@ -42,12 +43,12 @@ above zero is the sign that there are too few.
 Runner polls waiting on the server for a job: the idle capacity. Zero while
 `pending` is above zero means every runner is busy.
 
-### `caos_git_requests_total{op}`
+### `caos_git_reads_total` and `caos_git_writes_total`
 
-Git client commands served over smart-HTTP:
+Git commands that clients ran against this server's store over smart-HTTP:
 
-- `op="fetch"`: one per `git fetch`, `git clone` or `git ls-remote`.
-- `op="push"`: one per `git push`.
+- a read is one `git fetch`, `git clone` or `git ls-remote`.
+- a write is one `git push`.
 
 A command is counted at its ref advertisement (`GET /info/refs`), because every
 command opens with exactly one. The POSTs that follow vary from none (a fetch
@@ -62,8 +63,9 @@ What follows from that:
   watchdog's `ls-remote` probe all add to the same series.
 - Git reached through `caos://` is counted: that transport carries the same
   HTTP requests.
-- `POST /git/import`, `POST /git/push` and `/object` are not Git smart-HTTP and
-  are not counted here.
+- Only Git commands run against this store are counted. What the server itself
+  fetches from or pushes to another repository (`POST /git/import`,
+  `POST /git/push`, a `:@@=` locator) is not, and neither is `/object`.
 
 ### `caos_work_requests_total{level}`
 
@@ -88,7 +90,7 @@ The production host's agent scrapes the endpoint with its openmetrics check
 under the namespace `caos`, which gives the names in the table above. The check
 names a counter without its `_total` and appends `.count`; the value it submits
 is the increase since the previous scrape, so a restart's return to zero is not
-reported as a negative step. Labels arrive as tags: `phase:pending`, `op:fetch`,
+reported as a negative step. Labels arrive as tags: `phase:pending`,
 `level:top`.
 
 Adding a series means adding it to the check's `metrics` list as well. One that

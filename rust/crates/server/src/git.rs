@@ -49,18 +49,20 @@ pub(crate) fn is_git_path(path: &str) -> bool {
 /// ref advertisement because every `git fetch`, `clone`, `ls-remote` and `push`
 /// opens with exactly one, whereas the POSTs that follow vary from none (a
 /// fetch that is already up to date) to several (negotiation rounds).
-static FETCHES: AtomicU64 = AtomicU64::new(0);
-static PUSHES: AtomicU64 = AtomicU64::new(0);
+static READS: AtomicU64 = AtomicU64::new(0);
+static WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// The git half of `GET /metrics`, in Prometheus text format.
 pub(crate) fn metrics() -> String {
     format!(
-        "# HELP caos_git_requests_total Git client commands served over smart-HTTP: fetch (fetch, clone, ls-remote) and push.\n\
-         # TYPE caos_git_requests_total counter\n\
-         caos_git_requests_total{{op=\"fetch\"}} {}\n\
-         caos_git_requests_total{{op=\"push\"}} {}\n",
-        FETCHES.load(Ordering::Relaxed),
-        PUSHES.load(Ordering::Relaxed)
+        "# HELP caos_git_reads_total Git commands that read this store over smart-HTTP: one per fetch, clone or ls-remote.\n\
+         # TYPE caos_git_reads_total counter\n\
+         caos_git_reads_total {}\n\
+         # HELP caos_git_writes_total Git commands that write this store over smart-HTTP: one per push.\n\
+         # TYPE caos_git_writes_total counter\n\
+         caos_git_writes_total {}\n",
+        READS.load(Ordering::Relaxed),
+        WRITES.load(Ordering::Relaxed)
     )
 }
 
@@ -76,9 +78,9 @@ pub(crate) fn serve(config: &Config, mut request: Request) -> std::io::Result<()
     let method = request.method().as_str().to_string();
     if path == "/info/refs" {
         if query.contains("service=git-upload-pack") {
-            FETCHES.fetch_add(1, Ordering::Relaxed);
+            READS.fetch_add(1, Ordering::Relaxed);
         } else if query.contains("service=git-receive-pack") {
-            PUSHES.fetch_add(1, Ordering::Relaxed);
+            WRITES.fetch_add(1, Ordering::Relaxed);
         }
     }
 

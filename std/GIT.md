@@ -233,7 +233,11 @@ trunk's new head and commits someone else pushed to a layer's branch, so do
 not run `caos-std/import-source` on the trunk or a branch before running it: start with
 `stack-sync`. It pushes nothing: run `stack-publish` after it, and every push
 is a fast-forward. A merge conflict stops it at that layer and names the
-`merge` call that gives you a ledger to resolve.
+`merge` call that gives you a ledger to resolve. It refuses a bottom-heavy
+stack, where a published layer lacks commits of the layer below it as the
+stack stands locally (you edited a lower layer after making the one above):
+run the `merge` call it names and check what came in before syncing. The
+restack is for what the remote moved, not for that.
 
 ```text
 run_tool(path="caos-std/stack-sync", arguments={"root": "sources/repo"})

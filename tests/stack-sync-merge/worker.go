@@ -9,6 +9,8 @@
 //     the unpublished 02 is restacked onto the new 01.
 //   - conflict: 01 changed the line the trunk changed, so the sync stops at
 //     01, naming the merge to run, and returns 00-base moved and 01 as it was.
+//   - bottom-heavy: 02 lacks a commit 01 gained since, so the sync refuses
+//     before it changes anything, naming the merge to run.
 //
 // Staged: each case is checked in the `then` of its own run.
 package main
@@ -162,6 +164,19 @@ func main() {
 		w.Get(r)
 		out := w.Read(r + "/stdout")
 		fmt.Fprintf(os.Stderr, "%s", out)
+		if strings.TrimSpace(w.Read("/cas/args/stage")) == "6" {
+			// 02 is published but lacks a commit 01 gained since 02 was made: the
+			// stack is bottom-heavy, so the sync refuses before it changes anything
+			// (the trunk did not move, so there is nothing else for it to do).
+			w.True(w.Exists(r+"/failed"), "the bottom-heavy stack was synced:\n%s", out)
+			w.True(!w.Exists(r+"/root"), "a refused sync returned a root:\n%s", out)
+			for _, phrase := range []string{"stack-sync refused; nothing changed", "02-tests does not contain 01-feature",
+				"bottom-heavy", "caos-std/merge", `"root": "<stack>/02-tests"`, `"theirs": "<stack>/01-feature"`} {
+				w.True(strings.Contains(out, phrase), "case 6 does not say %q:\n%s", phrase, out)
+			}
+			w.Report("stack-sync-merge: ALL PASS\n")
+			return
+		}
 		w.True(!w.Exists(r+"/failed"), "the sync failed:\n%s", out)
 		w.True(w.Exists(r+"/root"), "the sync returned no root:\n%s", out)
 		w.Get(r + "/root")
@@ -271,7 +286,18 @@ func main() {
 				w.True(strings.Contains(out, says), "case 5 does not say %q:\n%s", says, out)
 			}
 			w.True(!w.Exists(r+"/root/01-feature") && !w.Exists(r+"/root/02-tests"), "a squash-merged layer was not removed")
-			w.Report("stack-sync-merge: ALL PASS\n")
+
+			// A bottom-heavy stack: 01 gained a commit after 02 was made on it, so
+			// 02 does not contain 01. The sync refuses it rather than merging 01
+			// into 02 on its own.
+			base := commit(map[string]string{"a.txt": "one\ntwo\n"}, "base 7")
+			feature := commit(map[string]string{"a.txt": "one\ntwo\n", "feature.txt": "feature\n"}, "feature 7", base)
+			tests := commit(map[string]string{"a.txt": "one\ntwo\n", "feature.txt": "feature\n", "tests.txt": "tests\n"}, "tests 7", feature)
+			later := commit(map[string]string{"a.txt": "one\ntwo\n", "feature.txt": "feature 2\n"}, "feature again 7", feature)
+			launch(6, base, base, []layer{
+				{Name: "01-feature", Branch: "feature", Commit: later, Remote: later},
+				{Name: "02-tests", Branch: "tests", Commit: tests, Remote: tests},
+			}, map[string]string{"trunk": base})
 		default:
 			w.True(false, "unknown stage %q", stage)
 		}

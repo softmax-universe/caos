@@ -1253,38 +1253,266 @@ fn wait_terminal(
     )?
     .oid
     .clone();
+    let server = std::env::var("CAOS_SERVER_URL").ok();
+    if server.is_none() {
+        eprintln!(
+            "wait-terminal: no CAOS_SERVER_URL, so a job that finishes without ending \
+             the turn is only noticed by the {timeout_secs}s backstop"
+        );
+    }
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut next_look = Instant::now() + DISPATCH_POLL;
+    let mut finished_looks = 0;
+    let mut last_trace = Err("the job's trace was never read".to_string());
     let mut seen = None;
-    while Instant::now() < deadline {
-        let observed = store.read_ref(refname)?;
-        if observed != seen {
-            seen = observed.clone();
-            if observed.is_some() {
-                let Some(head) = store.fetch_ref(refname)? else {
-                    std::thread::sleep(Duration::from_millis(250));
-                    continue;
-                };
-                seen = Some(head.clone());
-                let prompt = Session::open(&store, &prompt_head)?.transcript_len()?;
-                match turn_outcome(&Session::open(&store, &head)?, prompt)? {
-                    Some(Ok(())) => {
-                        println!("head {head}");
-                        println!("status idle");
-                        return Ok(());
-                    }
-                    Some(Err(error)) => {
-                        println!("head {head}");
-                        println!("status failed");
-                        println!("error {error}");
-                        return Err(ToolError::code(1));
-                    }
-                    None => {}
+    loop {
+        if let Some(end) = turn_end(&store, refname, &prompt_head, &mut seen)? {
+            return report_turn_end(end);
+        }
+        let now = Instant::now();
+        if let (Some(server), true) = (&server, now >= next_look) {
+            next_look = now + DISPATCH_POLL;
+            last_trace = dispatch_trace(server, request);
+            let finished = last_trace.as_deref().is_ok_and(dispatch_finished);
+            finished_looks = if finished { finished_looks + 1 } else { 0 };
+            if finished_looks >= FINISHED_LOOKS {
+                // The step writes the session ref before the server records
+                // `ended`, so the end may have landed since the last look at the
+                // ref. Read it again, whatever was seen before.
+                seen = None;
+                if let Some(end) = turn_end(&store, refname, &prompt_head, &mut seen)? {
+                    return report_turn_end(end);
                 }
+                eprintln!(
+                    "wait-terminal: the turn's job {request} FINISHED and the transcript \
+                     shows no end to the turn, so nothing more is coming. The job ran and \
+                     stopped short; this is not a wait that ran out."
+                );
+                print_trace(&last_trace);
+                return Err(ToolError::code(3));
             }
+        }
+        if now >= deadline {
+            break;
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+    eprintln!(
+        "wait-terminal: the turn did not end in {timeout_secs}s and its job {request} is \
+         not known to have finished. This is the backstop for a job that hangs, not \
+         a bound on the queue: a node below with no started= is still waiting for a \
+         runner, and one with started= and no ended= is running or died."
+    );
+    print_trace(&last_trace);
     Err(ToolError::code(2))
+}
+
+/// The backstop of `wait-terminal`, for a job that hangs. NOT a bound on how
+/// long the turn's job may queue or run: a healthy wait ends when the
+/// transcript does, and a failed one when the server says the job is over
+/// ([`dispatch_finished`]). Both are causes, and neither depends on how busy
+/// the runner pool is, which every earlier bound here (30s, 120s, 240s, 300s)
+/// did.
+const BACKSTOP_SECS: u64 = 1800;
+
+/// How often `wait-terminal` asks the server whether the turn's job is over.
+const DISPATCH_POLL: Duration = Duration::from_secs(5);
+
+/// How many looks in a row must find the job over before that is believed.
+const FINISHED_LOOKS: u32 = 2;
+
+/// The session head at which the turn ended, and how.
+type TurnEnd = (Oid, Result<(), String>);
+
+/// Look at the session ref once. `seen` is the head last looked at, so an
+/// unchanged ref costs no fetch; clear it to force one.
+fn turn_end(
+    store: &GitStore,
+    refname: &str,
+    prompt_head: &Oid,
+    seen: &mut Option<Oid>,
+) -> Result<Option<TurnEnd>, ToolError> {
+    let observed = store.read_ref(refname)?;
+    if observed == *seen || observed.is_none() {
+        *seen = observed;
+        return Ok(None);
+    }
+    *seen = observed;
+    let Some(head) = store.fetch_ref(refname)? else {
+        return Ok(None);
+    };
+    *seen = Some(head.clone());
+    let prompt = Session::open(store, prompt_head)?.transcript_len()?;
+    let outcome = turn_outcome(&Session::open(store, &head)?, prompt)?;
+    Ok(outcome.map(|outcome| (head, outcome)))
+}
+
+fn report_turn_end((head, outcome): TurnEnd) -> Result<(), ToolError> {
+    println!("head {head}");
+    match outcome {
+        Ok(()) => {
+            println!("status idle");
+            Ok(())
+        }
+        Err(error) => {
+            println!("status failed");
+            println!("error {error}");
+            Err(ToolError::code(1))
+        }
+    }
+}
+
+/// One node of a request's trace, as `GET /status/<request>?all=1` gives it:
+/// milliseconds from the root's request, absent for what has not happened.
+#[derive(Debug, PartialEq, Eq)]
+struct TraceNode {
+    arg_tree: String,
+    requested: Option<i64>,
+    started: Option<i64>,
+    ended: Option<i64>,
+}
+
+/// Every node of the trace under `request`, root first.
+fn dispatch_trace(server: &str, request: &Oid) -> Result<Vec<TraceNode>, String> {
+    let body = http_get(server, &format!("/status/{request}?all=1"))?;
+    let value: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|error| format!("the status of {request} is not JSON: {error}"))?;
+    let mut nodes = Vec::new();
+    trace_nodes(&value, &mut nodes);
+    if nodes.is_empty() {
+        return Err(format!("the server has no trace for {request}"));
+    }
+    Ok(nodes)
+}
+
+fn trace_nodes(value: &serde_json::Value, nodes: &mut Vec<TraceNode>) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            if let Some(arg_tree) = fields.get("arg_tree").and_then(|v| v.as_str()) {
+                let time = |name: &str| fields.get(name).and_then(|v| v.as_i64());
+                nodes.push(TraceNode {
+                    arg_tree: arg_tree.to_string(),
+                    requested: time("requested"),
+                    started: time("started"),
+                    ended: time("ended"),
+                });
+            }
+            for child in fields.values() {
+                trace_nodes(child, nodes);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                trace_nodes(item, nodes);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// True once the whole dispatch is over: every node of the trace has ended. A
+/// node's `ended` covers the resolution of its continuation (the server's
+/// `status.rs`), so nothing under the request is queued or running any more.
+fn dispatch_finished(nodes: &[TraceNode]) -> bool {
+    !nodes.is_empty() && nodes.iter().all(|node| node.ended.is_some())
+}
+
+fn print_trace(trace: &Result<Vec<TraceNode>, String>) {
+    let show = |time: Option<i64>| time.map_or("-".to_string(), |ms| ms.to_string());
+    match trace {
+        Ok(nodes) => {
+            for node in nodes {
+                eprintln!(
+                    "  {} requested={} started={} ended={}",
+                    node.arg_tree,
+                    show(node.requested),
+                    show(node.started),
+                    show(node.ended)
+                );
+            }
+        }
+        Err(error) => eprintln!("  (no trace: {error})"),
+    }
+}
+
+/// `GET <path>` on the caos server, body only. `server` is `http://host[:port]`,
+/// what `CAOS_SERVER_URL` holds. HTTP/1.0, so the reply is neither chunked nor
+/// kept alive and ends where the connection does.
+fn http_get(server: &str, path: &str) -> Result<String, String> {
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    let hostport = server
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("{server} is not an http:// URL"))?
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let address = if hostport.contains(':') {
+        hostport.to_string()
+    } else {
+        format!("{hostport}:80")
+    };
+    let failed = |what: &str, error: std::io::Error| format!("{what} {address}: {error}");
+    let peer = address
+        .to_socket_addrs()
+        .map_err(|error| failed("resolving", error))?
+        .next()
+        .ok_or_else(|| format!("{address} resolves to no address"))?;
+    let mut stream = TcpStream::connect_timeout(&peer, Duration::from_secs(10))
+        .map_err(|error| failed("connecting to", error))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(30))))
+        .map_err(|error| failed("configuring the connection to", error))?;
+    write!(stream, "GET {path} HTTP/1.0\r\nHost: {hostport}\r\n\r\n")
+        .map_err(|error| failed("writing to", error))?;
+    let mut reply = Vec::new();
+    stream
+        .read_to_end(&mut reply)
+        .map_err(|error| failed("reading from", error))?;
+    let reply = String::from_utf8_lossy(&reply);
+    let (head, body) = reply
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("{address} sent no HTTP header"))?;
+    let status = head.lines().next().unwrap_or_default();
+    if status.split(' ').nth(1) != Some("200") {
+        return Err(format!("{address} answered {path} with {status:?}"));
+    }
+    Ok(body.to_string())
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    fn nodes(json: &str) -> Vec<TraceNode> {
+        let mut nodes = Vec::new();
+        trace_nodes(&serde_json::from_str(json).unwrap(), &mut nodes);
+        nodes
+    }
+
+    #[test]
+    fn a_dispatch_is_finished_only_when_every_node_has_ended() {
+        let running = nodes(
+            r#"{"arg_tree":"a","requested":0,"started":9,"children":[
+                {"arg_tree":"b","requested":20,"started":25,"ended":40},
+                {"arg_tree":"c","requested":50}]}"#,
+        );
+        assert_eq!(running.len(), 3);
+        assert_eq!(running[2].started, None);
+        assert!(!dispatch_finished(&running));
+
+        let over = nodes(
+            r#"{"arg_tree":"a","requested":0,"started":9,"ended":90,"children":[
+                {"arg_tree":"b","requested":20,"started":25,"ended":40}]}"#,
+        );
+        assert!(dispatch_finished(&over));
+    }
+
+    #[test]
+    fn no_trace_is_not_a_finished_dispatch() {
+        assert!(!dispatch_finished(&nodes("null")));
+    }
 }
 
 /// How the turn whose entries start at `from` ended, if it has: `Ok` for an

@@ -9,6 +9,8 @@
 //     the unpublished 02 is restacked onto the new 01.
 //   - conflict: 01 changed the line the trunk changed, so the sync stops at
 //     01, naming the merge to run, and returns 00-base moved and 01 as it was.
+//   - bottom-heavy: 02 lacks a commit 01 gained since, so the sync refuses
+//     before it changes anything, naming the merge to run.
 //
 // Staged: each case is checked in the `then` of its own run.
 package main

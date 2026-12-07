@@ -30,6 +30,7 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tiny_http::{Header, Request, Response, StatusCode};
 
@@ -44,6 +45,25 @@ pub(crate) fn is_git_path(path: &str) -> bool {
     )
 }
 
+/// Git client commands since this server started, by direction. Counted at the
+/// ref advertisement because every `git fetch`, `clone`, `ls-remote` and `push`
+/// opens with exactly one, whereas the POSTs that follow vary from none (a
+/// fetch that is already up to date) to several (negotiation rounds).
+static FETCHES: AtomicU64 = AtomicU64::new(0);
+static PUSHES: AtomicU64 = AtomicU64::new(0);
+
+/// The git half of `GET /metrics`, in Prometheus text format.
+pub(crate) fn metrics() -> String {
+    format!(
+        "# HELP caos_git_requests_total Git client commands served over smart-HTTP: fetch (fetch, clone, ls-remote) and push.\n\
+         # TYPE caos_git_requests_total counter\n\
+         caos_git_requests_total{{op=\"fetch\"}} {}\n\
+         caos_git_requests_total{{op=\"push\"}} {}\n",
+        FETCHES.load(Ordering::Relaxed),
+        PUSHES.load(Ordering::Relaxed)
+    )
+}
+
 /// Serve a git smart-HTTP request by delegating to `git http-backend` (CGI), then
 /// translating its CGI response back into an HTTP one. Consumes the request: it
 /// reads the body and sends the response itself.
@@ -54,6 +74,13 @@ pub(crate) fn serve(config: &Config, mut request: Request) -> std::io::Result<()
         None => (url.clone(), String::new()),
     };
     let method = request.method().as_str().to_string();
+    if path == "/info/refs" {
+        if query.contains("service=git-upload-pack") {
+            FETCHES.fetch_add(1, Ordering::Relaxed);
+        } else if query.contains("service=git-receive-pack") {
+            PUSHES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 
     // Forward the headers http-backend needs as CGI meta-variables. Content-Type
     // and Content-Length are the obvious two; Content-Encoding matters because git

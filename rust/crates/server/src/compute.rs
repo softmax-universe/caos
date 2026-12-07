@@ -670,6 +670,25 @@ fn result_key(config: &Config, arg_tree: &str) -> String {
     }
 }
 
+/// Work requests since this server started: `top` arrived with an empty run
+/// stack (a client's `/run`, or a node of its `/eval` walk), `sub` is one a
+/// running job left behind (a promise resolution or a `/sub-run`). Every
+/// arrival counts, whether it is then served from the cache or run.
+static TOP_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static SUB_REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+/// The compute half of `GET /metrics`, in Prometheus text format.
+pub(crate) fn metrics() -> String {
+    format!(
+        "# HELP caos_work_requests_total Work requests received: top (from a client) and sub (left behind by a running job). Cache hits included.\n\
+         # TYPE caos_work_requests_total counter\n\
+         caos_work_requests_total{{level=\"top\"}} {}\n\
+         caos_work_requests_total{{level=\"sub\"}} {}\n",
+        TOP_REQUESTS.load(Ordering::Relaxed),
+        SUB_REQUESTS.load(Ordering::Relaxed)
+    )
+}
+
 fn run_work_request(config: &Config, request: &WorkRequest) -> Result<String, HttpError> {
     run_work_request_receipt(config, request).map(|(result, _, _)| result)
 }
@@ -709,6 +728,11 @@ fn run_work_request_receipt(
     config: &Config,
     request: &WorkRequest,
 ) -> Result<(String, Origin, Option<String>), HttpError> {
+    if request.stack.is_empty() {
+        TOP_REQUESTS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        SUB_REQUESTS.fetch_add(1, Ordering::Relaxed);
+    }
     let (image, _) = read_arg_tree(config, request.arg_tree)?;
     let binding = bind_native_request(config, request.arg_tree, &image)?;
     let bound_request = WorkRequest {

@@ -31,7 +31,7 @@ printf '%s\n' '{"content":[{"type":"text","text":"done"}],"stop_reason":"end_tur
 start_stub /tmp/stub
 new_llm_session llm-import-path "$STUB_PORT" - "Import the requested code and report errors."
 dispatch_turn "Import the public Hello-World repository by path. ($SALT)"
-wait_turn 600
+wait_turn
 
 imported=$(source_tree_commit "$head" imports/hello/base)
 fetch_code "$imported" "fetching imported history"

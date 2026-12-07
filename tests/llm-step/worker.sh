@@ -108,7 +108,7 @@ stage "second turn: terminal-race interjection"
 admit_turn "and now?"
 admitted2=$head
 start_turn
-wait_for_file /tmp/stub/request-4.json 150 \
+wait_for_file /tmp/stub/request-4.json \
   || fail "second turn never reached the blocked response"
 
 interject_output=$($TOOL interject --repo /tmp/repo \

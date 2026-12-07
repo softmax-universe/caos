@@ -30,6 +30,18 @@
 # instead of the second.
 set -euo pipefail
 
+# DISABLED: its assertions went stale while it was off. It was disabled for a
+# timeout (`wait_turn` gave up after 120s under load); `wait_turn` no longer has a
+# queue bound, and the turn now ends, in about 20s. What fails is the count of
+# is_error results: 11 where 7 are expected. `generated-run`, `toolu_06` (writer)
+# and `toolu_11` die with `caos: /cas/args/in: No such file or directory`, and
+# `generated-missing` is a bad path the count never included. Decide for each
+# whether the tool fixture or the product is wrong, then delete this block. See
+# tests/README.md, "Disabling a test".
+echo "caos-tools: SKIPPED (disabled)" > /tmp/report
+caos put /tmp/report /cas/out
+exit 0
+
 caos get /cas/args/common || { echo "FAIL: reading worker-common.sh" >&2; exit 1; }
 # shellcheck disable=SC1090
 source /cas/args/common

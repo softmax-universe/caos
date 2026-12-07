@@ -1,0 +1,6 @@
+# tests/cas-store, as an ENTRY (design/caos-expr.md, Phase 3): evaluating this
+# directory yields the test's ARG TREE, which dev/run-test then runs.
+#
+# `caos put-object` / `caos cat-object` are the write and read halves of the
+# session-protocol `CasStore`; the worker needs no repository for either.
+curry --base:@=DEEP-DEPS/worker-test --worker1:@=worker.sh

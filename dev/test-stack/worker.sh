@@ -325,18 +325,61 @@ op_run_tests() {
     key=$("$CLI" secrets-init --dir="$store") || fail "creating the test store"
     git config caos.secret-readers "$key"
     local at="git+http://caos.invalid/caos-test?rev=$(git rev-parse HEAD)&dir"
+    local readers=(std/llm-call std/llm-step dev/worker-test std/go) reader
     {
       printf 'name=anthropic-api-key\n'
       printf 'value=mock-key-for-the-llm-call-stub\n'
       printf 'entropy=fedcba9876543210fedcba9876543210\n'
-      printf 'reader:@@=%s=std/llm-call\n' "$at"
-      printf 'reader:@@=%s=std/llm-step\n' "$at"
-      printf 'reader:@@=%s=dev/worker-test\n' "$at"
-      printf 'reader:@@=%s=std/go\n' "$at"
+      for reader in "${readers[@]}"; do
+        printf 'reader:@@=%s=%s\n' "$at" "$reader"
+      done
     } > "$store/llm-mock"
-    "$CLI" secrets-push --dir="$store" --server=http://127.0.0.1 >/dev/null || fail "pushing the test store"
+
+    # A READER THAT IS NOT GRANTED IS AN ERROR HERE, and no test runs.
+    # `secrets-push` asks the stack to evaluate each reader's directory at the
+    # commit, and by design a reader whose evaluation fails or times out (a cold
+    # core is the usual reason) only WARNS and "approves nothing": the push still
+    # succeeds, holding a key nobody is granted. That is right for a user's
+    # store, which covers old commits, and wrong for this one, which names one
+    # commit and four tools that must all exist. It used to be recorded as done
+    # regardless, and then surfaced a suite later as one test's guess ("the stub
+    # received no request at all", "a missing secret grant fails here") with the
+    # reason already discarded to /dev/null.
+    #
+    # THE CHECK IS POSITIVE: every reader must report `the tool at 1 of 1`, the
+    # line `approve` (crates/caos-cli/src/secret_store.rs) prints for a reader
+    # that approved a tree. Counting successes rather than grepping for
+    # `warning:` means a reworded message fails loudly here instead of passing
+    # in silence. Read from the client's stderr, not a flag on it: this script
+    # comes from the std the tool was run from and the client from the tree
+    # under test, so the two are different versions more often than not.
+    #
+    # NOT RETRIED. `fail` ends this daemon and its stack, so the next run starts
+    # a fresh one; a grant that fails is a problem to find, and its log is in
+    # the message and in the stack logs the message names.
+    local push_status=0 granted logs_hash
+    "$CLI" secrets-push --dir="$store" --server=http://127.0.0.1 \
+      >/dev/null 2>/tmp/secrets-push.log || push_status=$?
+    granted=$(grep -c ': the tool at 1 of 1 commit' /tmp/secrets-push.log || true)
+    if [ "$push_status" -ne 0 ] || [ "$granted" -ne "${#readers[@]}" ]; then
+      logs_hash=$(stack_logs 2>/dev/null) || logs_hash=""
+      {
+        echo "TEST-STACK FAIL: the mock API key was granted to $granted of ${#readers[@]} readers" \
+          "(secrets-push exit $push_status), so no test was run."
+        echo "Every test that calls the stub LLM would have failed for want of the key."
+        echo "--- secrets-push said:"
+        cat /tmp/secrets-push.log
+        if [ -n "$logs_hash" ]; then
+          echo "--- stack logs: $logs_hash"
+          echo "    (caos-test-result hash=$logs_hash log=<name>; it holds:" \
+            "$(ls /tmp/stack-logs."$n" | tr '\n' ' '))"
+        fi
+      } >&2
+      exit 1
+    fi
+    cat /tmp/secrets-push.log >&2
     touch /tmp/secrets.pushed
-    echo "==> granting llm-call, llm-step, dev/worker-test and std/go a mock key" >&2
+    echo "==> granted ${readers[*]} a mock key" >&2
   fi
 
   # THE SUITE'S REQUEST, NAMED BEFORE IT RUNS, so the suite hangs under THIS job

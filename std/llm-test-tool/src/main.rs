@@ -280,7 +280,7 @@ fn parse_args(args: Vec<String>) -> Result<ToolCommand, ToolError> {
                 .take("--timeout-secs")?
                 .map(|value| parse_u64(&value, "timeout"))
                 .transpose()?
-                .unwrap_or(120),
+                .unwrap_or(BACKSTOP_SECS),
         },
         "source-tree" => ToolCommand::SourceTree {
             repo: args.repo()?,
@@ -1481,40 +1481,6 @@ fn http_get(server: &str, path: &str) -> Result<String, String> {
     Ok(body.to_string())
 }
 
-#[cfg(test)]
-mod dispatch_tests {
-    use super::*;
-
-    fn nodes(json: &str) -> Vec<TraceNode> {
-        let mut nodes = Vec::new();
-        trace_nodes(&serde_json::from_str(json).unwrap(), &mut nodes);
-        nodes
-    }
-
-    #[test]
-    fn a_dispatch_is_finished_only_when_every_node_has_ended() {
-        let running = nodes(
-            r#"{"arg_tree":"a","requested":0,"started":9,"children":[
-                {"arg_tree":"b","requested":20,"started":25,"ended":40},
-                {"arg_tree":"c","requested":50}]}"#,
-        );
-        assert_eq!(running.len(), 3);
-        assert_eq!(running[2].started, None);
-        assert!(!dispatch_finished(&running));
-
-        let over = nodes(
-            r#"{"arg_tree":"a","requested":0,"started":9,"ended":90,"children":[
-                {"arg_tree":"b","requested":20,"started":25,"ended":40}]}"#,
-        );
-        assert!(dispatch_finished(&over));
-    }
-
-    #[test]
-    fn no_trace_is_not_a_finished_dispatch() {
-        assert!(!dispatch_finished(&nodes("null")));
-    }
-}
-
 /// How the turn whose entries start at `from` ended, if it has: `Ok` for an
 /// answer or an interruption, `Err` with the step's failure message.
 fn turn_outcome(
@@ -1632,7 +1598,7 @@ mod tests {
         assert!(matches!(
             command,
             ToolCommand::WaitTerminal {
-                timeout_secs: 120,
+                timeout_secs: BACKSTOP_SECS,
                 ..
             }
         ));
@@ -1699,5 +1665,34 @@ mod tests {
                 ..
             } if id == "toolu_01"
         ));
+    }
+
+    fn nodes(json: &str) -> Vec<TraceNode> {
+        let mut nodes = Vec::new();
+        trace_nodes(&serde_json::from_str(json).unwrap(), &mut nodes);
+        nodes
+    }
+
+    #[test]
+    fn a_dispatch_is_finished_only_when_every_node_has_ended() {
+        let running = nodes(
+            r#"{"arg_tree":"a","requested":0,"started":9,"children":[
+                {"arg_tree":"b","requested":20,"started":25,"ended":40},
+                {"arg_tree":"c","requested":50}]}"#,
+        );
+        assert_eq!(running.len(), 3);
+        assert_eq!(running[2].started, None);
+        assert!(!dispatch_finished(&running));
+
+        let over = nodes(
+            r#"{"arg_tree":"a","requested":0,"started":9,"ended":90,"children":[
+                {"arg_tree":"b","requested":20,"started":25,"ended":40}]}"#,
+        );
+        assert!(dispatch_finished(&over));
+    }
+
+    #[test]
+    fn no_trace_is_not_a_finished_dispatch() {
+        assert!(!dispatch_finished(&nodes("null")));
     }
 }

@@ -282,6 +282,11 @@ struct Job {
     key: Option<String>,
     /// The tenure whose owner this job was handed to, once it has been.
     tenure: Option<String>,
+    /// An eviction has already been issued for this job while it waited. It
+    /// stops two idle owners from both leaving for one job: the first leaves
+    /// slowly (SIGTERM, then a grace period), and the job is still pending
+    /// when the second parks.
+    kicked: bool,
 }
 
 /// The runner that owns one key: the only one that is ever handed a job for it.
@@ -510,6 +515,7 @@ pub(crate) fn dispatch(
                 events: event_tx,
                 key,
                 tenure: None,
+                kicked: false,
             },
         );
         offer_job(&mut st, id);
@@ -761,6 +767,7 @@ fn offer_job(st: &mut State, id: u64) {
         .map(|(i, _)| i);
     if let Some(i) = kick {
         let poll = st.parked.remove(i);
+        st.jobs.get_mut(&id).expect("job present under lock").kicked = true;
         // An evicted owner is released. Its queue is empty: a job for its key
         // is handed to a parked owner at once, so a parked owner never has one.
         if let Some(tenure) = &poll.tenure {
@@ -1060,7 +1067,8 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
                 // Answered from the queue at once.
                 return match reply_rx.recv() {
                     Ok(PollReply::Job(payload)) => reply_job(&payload),
-                    _ => Err(HttpError::new(500, "poll reply lost")),
+                    Ok(PollReply::Exit) => Ok(br#"{"exit":true}"#.to_vec()),
+                    Err(_) => Err(HttpError::new(500, "poll reply lost")),
                 };
             }
             id
@@ -1148,6 +1156,23 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
         claim(st, id, &poll.reply);
         return Ok(false);
     }
+    // `offer_job` can only evict an owner that is parked when a job is
+    // enqueued. An owner that was busy then parks here with that job still
+    // pending, so it is evicted now rather than holding its slot against it.
+    let waiting = st
+        .jobs
+        .iter()
+        .filter(|(_, job)| matches!(job.phase, Phase::Pending { .. }) && !job.kicked)
+        .filter(|(_, job)| poll.lineage.iter().any(|l| matches(l, &job.arg_entries)))
+        .min_by_key(|(_, job)| job.enqueued)
+        .map(|(&id, _)| id);
+    if let Some(id) = waiting {
+        st.jobs.get_mut(&id).expect("job present under lock").kicked = true;
+        release_owner(st, tenure);
+        let _ = poll.reply.send(PollReply::Exit);
+        return Ok(false);
+    }
+    let owner = st.owners.get_mut(tenure).expect("owner present under lock");
     owner.parked = Some(poll.id);
     st.parked.push(poll);
     Ok(true)
@@ -1499,6 +1524,7 @@ mod tests {
                 enqueued: Instant::now(),
                 events,
                 tenure: None,
+                kicked: false,
             },
         );
         offer_job(st, id);
@@ -1716,6 +1742,112 @@ mod tests {
         let (_other, _r) = submit(&mut st, args(&[("base", "other")]), "other");
         assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
         assert!(st.owners.is_empty() && st.by_key.is_empty());
+    }
+
+    /// A nix-runner owner, the way `caos next` polls: `required-nix` is its
+    /// lineage, so only a job that asks for that host can evict it.
+    fn nix_job(instance: &str) -> ArgTree {
+        args(&[
+            ("base", "image"),
+            ("affinity", instance),
+            ("required-nix", "true"),
+        ])
+    }
+
+    fn nix_owner_polls(
+        st: &mut State,
+        tenure: &str,
+        instance: &str,
+    ) -> (bool, mpsc::Receiver<PollReply>) {
+        let (reply, rx) = mpsc::channel();
+        let id = st.next_id;
+        st.next_id += 1;
+        let poll = ParkedPoll {
+            id,
+            required: nix_job(instance),
+            lineage: vec![args(&[("required-nix", "true")])],
+            matchable_until: Instant::now() + Duration::from_secs(60),
+            reply,
+            tenure: Some(tenure.to_string()),
+        };
+        let Ok(parked) = owner_poll(st, tenure, poll) else {
+            panic!("the tenure is not live");
+        };
+        (parked, rx)
+    }
+
+    /// An owner that is busy when a job for another instance is enqueued has
+    /// nobody parked to evict. When it finishes and parks, it leaves for that
+    /// job instead of holding its slot against it (a nix runner's slots all
+    /// held by idle test stacks while a job waited 2000 s).
+    #[test]
+    fn an_owner_that_parks_is_evicted_for_a_waiting_job() {
+        let mut st = State::default();
+        let (reply, runner) = mpsc::channel();
+        let id = st.next_id;
+        st.next_id += 1;
+        st.parked.push(ParkedPoll {
+            id,
+            required: args(&[("required-nix", "true")]),
+            lineage: Vec::new(),
+            matchable_until: Instant::now() + Duration::from_secs(60),
+            reply,
+            tenure: None,
+        });
+        let (j1, _r1) = submit(&mut st, nix_job("tree-a"), "a");
+        let tenure = answered_job(&runner)["tenure"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // Tree A's stack is busy; the job for tree B has no one to evict.
+        let (jb, _rb) = submit(&mut st, nix_job("tree-b"), "b");
+        assert!(matches!(st.jobs[&jb].phase, Phase::Pending { .. }));
+        st.jobs.remove(&j1);
+        settle_owner(&mut st, &tenure, true);
+        let (parked, rx) = nix_owner_polls(&mut st, &tenure, "tree-a");
+        assert!(!parked);
+        assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
+        assert!(st.owners.is_empty() && st.by_key.is_empty());
+    }
+
+    /// One waiting job is one eviction: the owner that leaves does so slowly,
+    /// and a second owner parking meanwhile stays.
+    #[test]
+    fn one_waiting_job_evicts_one_owner() {
+        let mut st = State::default();
+        let mut tenures = Vec::new();
+        for instance in ["a", "b"] {
+            let (reply, runner) = mpsc::channel();
+            let id = st.next_id;
+            st.next_id += 1;
+            st.parked.push(ParkedPoll {
+                id,
+                required: args(&[("required-nix", "true")]),
+                lineage: Vec::new(),
+                matchable_until: Instant::now() + Duration::from_secs(60),
+                reply,
+                tenure: None,
+            });
+            let (j, _r) = submit(&mut st, nix_job(instance), instance);
+            tenures.push((
+                instance,
+                answered_job(&runner)["tenure"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                j,
+            ));
+        }
+        let (_jc, _rc) = submit(&mut st, nix_job("tree-c"), "c");
+        let mut exits = 0;
+        for (instance, tenure, j) in tenures {
+            st.jobs.remove(&j);
+            settle_owner(&mut st, &tenure, true);
+            let (_parked, rx) = nix_owner_polls(&mut st, &tenure, instance);
+            exits += usize::from(matches!(rx.try_recv(), Ok(PollReply::Exit)));
+        }
+        assert_eq!(exits, 1);
+        assert_eq!(st.owners.len(), 1);
     }
 
     /// Two instances are two keys with two owners, never one's queue for the

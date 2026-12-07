@@ -1,16 +1,13 @@
 //! V3 session storage and exact-head append/retry.
 
-use std::fs;
-use std::process::{Command, Stdio};
-
 use session_protocol::v3::apply::{apply, inherited_signature, mint, Transition};
 use session_protocol::v3::paths;
-use session_protocol::v3::tree::encode_commit_bytes;
 use session_protocol::v3::view::Session;
 use session_protocol::v3::{
     Block, ChildRecord, GitStore, ObjectStore, Oid, RefUpdate, TranscriptEntry,
 };
-use worker_common::{path, scratch};
+
+use crate::cas_git::CasGit;
 
 pub(crate) const MAX_APPEND_ATTEMPTS: usize = 32;
 const MAX_RECOVERY_WALK: usize = 4096;
@@ -59,14 +56,32 @@ impl RefStore for GitStore {
     }
 }
 
-pub struct State<S: RefStore = GitStore> {
+pub struct State<S: RefStore = CasGit> {
     store: S,
     refname: String,
     head: Oid,
     fresh_after_append: bool,
 }
 
+/// An empty local git repository whose remote is the caos server: for what
+/// only git does (merging, history) and for creating a session.
 impl State<GitStore> {
+    pub fn scratch_store() -> Result<GitStore, String> {
+        scratch_git_store()
+    }
+}
+
+pub fn scratch_git_store() -> Result<GitStore, String> {
+    let server = server_url()?;
+    let store = GitStore::scratch("llm-step-git", &server)?;
+    // A read of one object is a read of one object: without this, a
+    // missing commit is fetched with its whole history and a missing
+    // tree with every file under it.
+    store.set_object_fetcher(Box::new(fetch_single_object));
+    Ok(store)
+}
+
+impl State<CasGit> {
     pub fn open(session: &str) -> Result<Self, String> {
         Self::open_if_present(session)?.ok_or_else(|| {
             let refname = session_protocol::v3::refs::head_ref(session)
@@ -79,9 +94,11 @@ impl State<GitStore> {
     /// case a caller may create it, which is a first prompt's.
     pub fn open_if_present(session: &str) -> Result<Option<Self>, String> {
         let refname = session_protocol::v3::refs::head_ref(session)?;
-        let store = Self::scratch_store()?;
-        crate::timing::phase("scratch store");
-        let fetched = store.fetch_ref(&refname)?;
+        // Nothing to build: objects are read from the server when they are
+        // wanted, and the ref is one request.
+        let mut store = CasGit::new();
+        crate::timing::phase("open store");
+        let fetched = store.fetch_ref_value(&refname)?;
         crate::timing::phase("fetch session ref");
         match fetched {
             Some(head) => Self::from_store(store, refname, head).map(Some),
@@ -89,49 +106,10 @@ impl State<GitStore> {
         }
     }
 
-    /// An empty local store whose remote is the caos server.
-    pub fn scratch_store() -> Result<GitStore, String> {
-        let server =
-            std::env::var("CAOS_SERVER_URL").map_err(|_| "CAOS_SERVER_URL not set".to_string())?;
-        let store = GitStore::scratch("llm-step-git", server.trim_end_matches('/'))?;
-        // A read of one object is a read of one object: without this, a
-        // missing commit is fetched with its whole history and a missing
-        // tree with every file under it.
-        store.set_object_fetcher(Box::new(fetch_single_object));
-        Ok(store)
-    }
-
-    /// Publish a commit object after its referenced tree and parents are known
-    /// to be present on the server. Unlike a content-addressed ref push, this
-    /// uses the in-process object endpoint and creates no advertised ref.
-    pub fn publish_commit(&mut self, commit: &Oid) -> Result<(), String> {
-        let info = self.store.read_commit(commit).map_err(String::from)?;
-        for object in std::iter::once(&info.tree).chain(&info.parents) {
-            require_server_object(commit, object)?;
-        }
-        let directory = scratch(&crate::fresh_name("publish-commit"))?;
-        let source = directory.join("commit");
-        fs::write(&source, encode_commit_bytes(&info))
-            .map_err(|error| format!("writing {}: {error}", source.display()))?;
-        let target = crate::fresh("published-commit");
-        let output = Command::new("caos")
-            .args(["put-commit", path(&source), &target])
-            .stderr(Stdio::inherit())
-            .output()
-            .map_err(|error| format!("running caos put-commit: {error}"))?;
-        if !output.status.success() {
-            return Err(format!("caos put-commit exited with {}", output.status));
-        }
-        let published = String::from_utf8(output.stdout)
-            .map_err(|error| format!("caos put-commit stdout is not UTF-8: {error}"))?;
-        let published = Oid::parse(published.trim(), "published commit oid")?;
-        if published != *commit {
-            return Err(format!(
-                "caos put-commit published {published}, expected {commit}"
-            ));
-        }
-        crate::timing::phase("publish commit");
-        Ok(())
+    /// Whether `commit` (a session head a request names) is on this session's
+    /// spine. Not git's ancestry: see [`CasGit::on_spine`].
+    pub fn on_spine(&self, commit: &Oid) -> Result<bool, String> {
+        self.store.on_spine(commit, &self.head)
     }
 
     /// Publish a code commit before a session record names it. The ref is
@@ -146,12 +124,11 @@ impl State<GitStore> {
     /// with a widening pause, because the winner's update may not have landed
     /// yet (`push_closure` in crates/caos measured the same race).
     pub fn push_code(&mut self, commit: &Oid) -> Result<(), String> {
-        self.store.ensure_local(commit)?;
         self.store.read_commit(commit).map_err(String::from)?;
         let refname = format!("refs/caos/req/{commit}");
         let mut last = String::new();
         for attempt in 0..4 {
-            let pushed = self.store.push(&[RefUpdate {
+            let pushed = self.store.ref_set(&[RefUpdate {
                 refname: refname.clone(),
                 expected: None,
                 new: Some(commit.clone()),
@@ -169,58 +146,23 @@ impl State<GitStore> {
         Err(format!("publishing code ref {refname}: {last}"))
     }
 
-    /// Publish a commit made here, with the trees made for it, over the
-    /// object API. Not a git push: a push packs from the local graph, and a
-    /// commit made from single objects has neither its parent's history nor
-    /// the trees it only names by hash.
+    /// A commit made here is already on the server: every object this store
+    /// writes is stored by `caos put-object`, which refuses one whose tree or
+    /// parents the server lacks. So there is nothing to publish; a ref is
+    /// what makes a commit reachable ([`State::push_code`]).
     pub fn publish_code(&mut self, commit: &Oid) -> Result<(), String> {
-        let tree = self.store.read_commit(commit).map_err(String::from)?.tree;
-        self.publish_tree(&tree)?;
-        self.publish_commit(commit)
+        self.store.read_commit(commit).map(|_| ()).map_err(String::from)
     }
 
-    /// Hand the server `tree` and whatever under it the server lacks. The walk
-    /// stops at the first tree the server holds, so it costs the depth of the
-    /// change, not the size of the tree.
-    fn publish_tree(&mut self, tree: &Oid) -> Result<(), String> {
-        if server_has_object(tree)? {
-            return Ok(());
-        }
-        let entries = self.store.read_tree(tree).map_err(String::from)?;
-        for entry in &entries {
-            if entry.mode == session_protocol::v3::Mode::Tree {
-                self.publish_tree(&entry.oid)?;
-            }
-        }
-        let content = session_protocol::v3::tree::encode_tree_bytes(&entries);
-        let mut body = format!("tree {}\0", content.len()).into_bytes();
-        body.extend_from_slice(&content);
-        let url = format!("{}/object/", server_url()?);
-        let response = minreq::post(&url)
-            .with_timeout(30)
-            .with_body(body)
-            .send()
-            .map_err(|error| format!("POST {url}: {error}"))?;
-        if !(200..=299).contains(&response.status_code) {
-            return Err(format!(
-                "POST {url}: {} {}",
-                response.status_code, response.reason_phrase
-            ));
-        }
-        let published = response
-            .as_str()
-            .map_err(|error| format!("POST {url}: {error}"))?;
-        if published.trim() != tree.as_str() {
-            return Err(format!(
-                "the server stored tree {tree} as {}",
-                published.trim()
-            ));
-        }
+    /// Same as [`State::publish_code`], for a commit the caller minted.
+    pub fn publish_commit(&mut self, commit: &Oid) -> Result<(), String> {
+        self.publish_code(commit)
+    }
+
+    /// Objects are read from the server when they are wanted, and one it
+    /// lacks fails that read, so there is nothing to fetch ahead of it.
+    pub fn fetch_object(&mut self, _oid: &Oid) -> Result<(), String> {
         Ok(())
-    }
-
-    pub fn fetch_object(&mut self, oid: &Oid) -> Result<(), String> {
-        self.store.ensure_local(oid)
     }
 
     /// Atomically close a spawn call and create its child ref. A failed push
@@ -261,7 +203,7 @@ impl State<GitStore> {
                 new: Some(child.initial_head.clone()),
             },
         ];
-        let pushed = self.store.push(&updates);
+        let pushed = self.store.ref_set(&updates);
         crate::timing::phase(&format!("push {}", kind.as_str()));
         if pushed.is_ok() {
             self.head = candidate.clone();
@@ -274,13 +216,13 @@ impl State<GitStore> {
         }
 
         let push_error = pushed.unwrap_err();
-        let observed_parent = self.store.fetch_ref(&self.refname).map_err(|read_error| {
+        let observed_parent = self.store.fetch_ref_value(&self.refname).map_err(|read_error| {
             format!(
                 "atomic spawn push failed ({push_error}); rereading {} also failed: {read_error}",
                 self.refname
             )
         })?;
-        let observed_child = self.store.fetch_ref(&child_ref).map_err(|read_error| {
+        let observed_child = self.store.fetch_ref_value(&child_ref).map_err(|read_error| {
             format!(
                 "atomic spawn push failed ({push_error}); rereading {child_ref} also failed: {read_error}"
             )
@@ -339,19 +281,6 @@ fn server_url() -> Result<String, String> {
     Ok(base.trim_end_matches('/').to_string())
 }
 
-fn server_has_object(object: &Oid) -> Result<bool, String> {
-    let url = format!("{}/object/{object}", server_url()?);
-    let response = minreq::head(&url)
-        .with_timeout(30)
-        .send()
-        .map_err(|error| format!("HEAD {url}: {error}"))?;
-    match response.status_code {
-        200..=299 => Ok(true),
-        404 => Ok(false),
-        status => Err(format!("HEAD {url}: {status} {}", response.reason_phrase)),
-    }
-}
-
 /// One object from the server's object API: what the store reads a missing
 /// object with, in place of a git fetch of that object's whole closure.
 fn fetch_single_object(oid: &Oid) -> Result<(String, Vec<u8>), String> {
@@ -381,23 +310,6 @@ fn fetch_single_object(oid: &Oid) -> Result<(String, Vec<u8>), String> {
     ))
 }
 
-fn require_server_object(commit: &Oid, object: &Oid) -> Result<(), String> {
-    let base =
-        std::env::var("CAOS_SERVER_URL").map_err(|_| "CAOS_SERVER_URL not set".to_string())?;
-    let url = format!("{}/object/{object}", base.trim_end_matches('/'));
-    let response = minreq::head(&url)
-        .with_timeout(30)
-        .send()
-        .map_err(|error| format!("HEAD {url}: {error}"))?;
-    match response.status_code {
-        200..=299 => Ok(()),
-        404 => Err(format!(
-            "cannot publish commit {commit}: server is missing object {object}"
-        )),
-        status => Err(format!("HEAD {url}: {status} {}", response.reason_phrase)),
-    }
-}
-
 impl<S: RefStore> State<S> {
     pub fn from_store(store: S, refname: String, head: Oid) -> Result<Self, String> {
         Ok(State {
@@ -422,10 +334,6 @@ impl<S: RefStore> State<S> {
 
     pub fn store_mut(&mut self) -> &mut S {
         &mut self.store
-    }
-
-    pub fn into_store(self) -> S {
-        self.store
     }
 
     pub fn session(&self) -> Result<Session<'_>, String> {

@@ -39,6 +39,7 @@ use session_protocol::v3::{
 };
 use worker_common::{read_arg, read_arg_opt};
 
+use crate::cas_git::CasGit;
 use crate::progress::{self, State, TryAppend};
 use crate::{forward_files, message_ordinal};
 
@@ -391,7 +392,8 @@ fn create_fork(session: &str, request: &Request, from: &Oid) -> Result<Option<St
     })
     .map_err(|error| format!("forking into {refname}: {error}"))?;
     if created {
-        State::from_store(state.into_store(), refname, claimed).map(Some)
+        // The session exists on the server now; from here it is read there.
+        State::from_store(CasGit::new(), refname, claimed).map(Some)
     } else {
         Ok(None)
     }
@@ -477,7 +479,7 @@ fn create(session: &str, request: &Request) -> Result<Option<State>, String> {
     })
     .map_err(|error| format!("creating {refname}: {error}"))?;
     if created {
-        State::from_store(state.into_store(), refname, claimed).map(Some)
+        State::from_store(CasGit::new(), refname, claimed).map(Some)
     } else {
         Ok(None)
     }

@@ -127,7 +127,12 @@ pub(crate) fn eval_path_locally(
         fn post_tree(&self, entries: Vec<Entry>) -> Result<gix::ObjectId, String> {
             super::post_tree(self.0, entries)
         }
-        fn dispatch(&self, image: &str, entries: Vec<Entry>) -> Result<(String, String), String> {
+        fn dispatch(
+            &self,
+            _line: &str,
+            image: &str,
+            entries: Vec<Entry>,
+        ) -> Result<(String, String), String> {
             let arg_tree = super::assemble_arg_tree(self.0, image, entries)?;
             super::request_compute(&self.0.server_url()?, &arg_tree, &Secrets::default())
         }

@@ -459,7 +459,8 @@ fn rebase(ts: u64, baseline: u64) -> i64 {
 /// `prefix` qualifies the node's own name, and comes from one of two places:
 ///
 /// - descending into a CHILD, it is the name the parent gave it — a map entry's
-///   name (a test name, for the suite) or an eval's expression path;
+///   name (a test name, for the suite) or an eval's expression path, its count
+///   and the `run` line dispatched;
 /// - following a COMPLETION, it is the name of the node we came from, because a
 ///   continuation handler is the same logical work one stage on.
 ///

@@ -145,7 +145,15 @@ new caosd starts with no claims.
    caos-cli secrets-push --dir=<d> --server=caos://<ticket>
    ```
 
-   It reports, per reader, the commits it approved.
+   It reports, per reader, the commits it approved. A reader on a branch
+   covers its newest 20 commits, so it also warns for each of those that the
+   new server cannot evaluate (`docker image "seeded-deep-deps" is mutable`
+   for commits before #496). Only a warning that names a branch's newest
+   commit means a tool is broken.
+
+   `drive` answering `OAuth access token has expired` is a different fault:
+   the token lasts 30 days. Mint one with `integrations/claude-code/drive/authorize.go`,
+   put it in `claude-oauth-token` and no other secret, and push again.
 7. **The session environment.** Sessions install the caos that the
    `caos-session` repo pins, not `main`. Move the pin there (its README,
    "Moving the pin": `nix flake update caos`, then both `rev=` values in
@@ -205,10 +213,14 @@ new caosd starts with no claims.
    `STALE INSTALL` until a second bump.
 
 Check it with a fresh session: `drive start --env=Caos
---repo=softmax-universe/caos-session` asking for the `caos_status` tool.
-It should report the pin as `REV`, with no `STALE INSTALL`. `drive info` shows
-only provisioning (look for "Setup script completed"); read the reply at the
-session's `view:` URL. Archive it after (`drive archive`).
+--repo=softmax-universe/caos-session` asking for caos `help` with no path
+(there is no `caos_status` tool). It should report `client CAOS_REV:
+build-<the first 12 characters of REV>` and `server: reachable`, with no
+`STALE INSTALL`. `drive info` shows only provisioning (look for "Running setup
+script"). Read the reply at the session's `view:` URL, or without a browser:
+`drive conv` prints the session's ref, and the reply is the last file under
+`.caos/transcript/` in that ref's tree, fetched into a scratch bare repository.
+Archive it after (`drive archive`).
 
 Run on one runner, and on 2026-12-08 on two runners and `nix-prod`. A revision
 whose runner protocol changed has not been tried.

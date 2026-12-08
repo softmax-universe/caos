@@ -702,16 +702,28 @@ func sync(s *State) {
 			}
 		}
 		if stopped == "" && !removed && !isAncestor(below, tip) {
-			base := mergeBase(below, tip)
-			if base == "" {
+			base, replay := restackBase(wasBelow, below, tip)
+			switch {
+			case base == "":
 				stopped = fmt.Sprintf("%s: shares no history with %s. %s", l.Name, belowName, hint(l.Name, below))
-			} else if commit, conflicts := merge(base, tip, below, fmt.Sprintf("stack-sync: restack %s onto %s", l.Name, belowName)); conflicts != nil {
-				stopped = fmt.Sprintf("restacking %s onto %s conflicts in %s. %s", l.Name, belowName, strings.Join(conflicts, ", "), hint(l.Name, below))
-			} else {
-				tip = commit
-				notes = append(notes, "restacked onto "+belowName)
+			case replay:
+				if commit, conflicts := merge(base, tip, below, fmt.Sprintf("stack-sync: restack %s onto %s, replaying its change over %s (%s)", l.Name, belowName, wasBelowName, base)); conflicts != nil {
+					stopped = fmt.Sprintf("restacking %s onto %s conflicts in %s. The restack is a replay of the layer's own change: the merge base is %s as it was before this sync (%s), not the commit git finds, so this is a conflict between what the layer changed and what %s now holds. %s",
+						l.Name, belowName, strings.Join(conflicts, ", "), wasBelowName, short(base), belowName, replayHint(l.Name, below, base))
+				} else {
+					tip = commit
+					notes = append(notes, fmt.Sprintf("restacked onto %s by replaying its own change over %s (%s)", belowName, wasBelowName, short(base)))
+				}
+			default:
+				if commit, conflicts := merge(base, tip, below, fmt.Sprintf("stack-sync: restack %s onto %s", l.Name, belowName)); conflicts != nil {
+					stopped = fmt.Sprintf("restacking %s onto %s conflicts in %s. %s", l.Name, belowName, strings.Join(conflicts, ", "), hint(l.Name, below))
+				} else {
+					tip = commit
+					notes = append(notes, "restacked onto "+belowName)
+				}
 			}
 		}
+		wasBelow, wasBelowName = l.Commit, l.Name
 		if stopped == "" && !removed {
 			if tip == l.Commit {
 				notes = append(notes, "unchanged")

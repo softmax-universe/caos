@@ -174,6 +174,8 @@ pub(crate) fn eval_endpoint(
     let by_hash = query_param(query, "root:hash");
     let by_locator = query_param(query, "root:@@");
     let path = query_param(query, "path");
+    let purpose = query_param(query, "for");
+    let purpose = purpose.as_deref();
     match (by_hash, by_locator) {
         (Some(_), Some(_)) => Err(HttpError::new(
             400,
@@ -187,7 +189,7 @@ pub(crate) fn eval_endpoint(
             let path = path.ok_or_else(|| {
                 HttpError::new(400, "root:hash=<oid> needs &path=<p> to evaluate within it")
             })?;
-            eval_in_tree(config, &root, &path, secrets)
+            eval_in_tree(config, &root, &path, secrets, purpose)
         }
         (None, Some(locator)) => {
             // A locator IS a path: `dir=` says which. Taking `&path=` as well
@@ -206,7 +208,7 @@ pub(crate) fn eval_endpoint(
                 return raw_root(config, &locator, &git_ref, &root).map(String::into_bytes);
             }
             let dir = git_ref.dir.as_deref().unwrap_or("");
-            eval_in_tree(config, &root.to_string(), dir, secrets).map_err(|e| {
+            eval_in_tree(config, &root.to_string(), dir, secrets, purpose).map_err(|e| {
                 HttpError::new(e.status(), format!("git ref {locator:?}: {}", e.message()))
             })
         }
@@ -221,8 +223,9 @@ fn eval_in_tree(
     root: &str,
     path: &str,
     secrets: &crate::secrets::Context,
+    purpose: Option<&str>,
 ) -> Result<Vec<u8>, HttpError> {
-    evaluate(config, root, path, secrets, None).map(String::into_bytes)
+    evaluate(config, root, path, secrets, None, purpose).map(String::into_bytes)
 }
 
 /// Walk `root` down to `path`, returning `"<kind> <hash>"`, memoized on the
@@ -234,12 +237,16 @@ fn eval_in_tree(
 /// ticket of the request that asked, so what it had to evaluate shows up in
 /// that request's trace. `None` names the walk's own continuation, which no
 /// one reads. A memo hit does no work and records nothing, as for any reuse.
+///
+/// `purpose` is what a caller with no ticket said the walk is for (`/eval`'s
+/// `for=`): it leads the walk's own trace label and decides nothing.
 fn evaluate(
     config: &Config,
     root: &str,
     path: &str,
     secrets: &crate::secrets::Context,
     parent: Option<&str>,
+    purpose: Option<&str>,
 ) -> Result<String, HttpError> {
     // Content-addressed by storing it, so the redis key is fixed-length.
     let identity = match secrets.walk_key() {
@@ -265,7 +272,10 @@ fn evaluate(
             crate::status::session_call(
                 config,
                 &config.trace_root,
-                &trace_label("eval", [path]),
+                &trace_label(
+                    &purpose.map_or("eval".into(), |p| format!("{p}: eval")),
+                    [path],
+                ),
                 &node,
             );
             let walked = walk(config, root, path, secrets, Some(&node));
@@ -387,7 +397,7 @@ fn evaluate_locator(
         return raw_root(config, locator, &git_ref, &root);
     }
     let dir = git_ref.dir.as_deref().unwrap_or("");
-    evaluate(config, &root.to_string(), dir, secrets, parent)
+    evaluate(config, &root.to_string(), dir, secrets, parent, None)
         .map_err(|e| HttpError::new(e.status(), format!("git ref {locator:?}: {}", e.message())))
 }
 
@@ -462,6 +472,7 @@ fn form_bundle(
                 &base_value,
                 secrets,
                 parent,
+                None,
             )?)?
             .1
         }
@@ -1551,6 +1562,7 @@ impl caos_eval::EvalHost for ServerEvalHost<'_> {
     }
     fn dispatch(
         &self,
+        line: &str,
         image: &str,
         entries: Vec<gix::objs::tree::Entry>,
     ) -> Result<(String, String), String> {
@@ -1569,7 +1581,7 @@ impl caos_eval::EvalHost for ServerEvalHost<'_> {
                     self.config,
                     self.parent,
                     "eval",
-                    &format!("{}#{n}", self.eval_path),
+                    &trace_label(&format!("{}#{n}", self.eval_path), [line]),
                     arg_tree,
                 )
             },

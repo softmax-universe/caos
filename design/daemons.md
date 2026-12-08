@@ -344,7 +344,10 @@ attributed to the current job for a failure report.
 
 A resident container still occupies a runner slot. Eviction is what keeps it
 from holding the slot against demand. Eviction applies only to a parked owner
-whose queue is empty.
+whose queue is empty. It is decided when a job is enqueued (an owner already
+parked leaves) and again when an owner parks (an owner that was busy at enqueue
+leaves for the job still waiting). A waiting job evicts one owner, not one per
+owner that parks.
 
 ## Opt-in and limits
 

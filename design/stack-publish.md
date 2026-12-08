@@ -238,8 +238,31 @@ Bottom to top:
      that still holds changes the trunk lacks is kept and flagged, and
      `stack-publish` refuses it.
    - **Restack.** If the layer does not contain the layer below it (or the new
-     `00-base`), the one below is merged in from their common ancestor. The
-     undescribed layers on top (`99-dirty`) are restacked too.
+     `00-base`), the one below is merged in. The merge is a REPLAY of the
+     layer's own change, `git rebase --onto <below now> <below as it was>
+     <layer>` done as one merge: its base is the layer below as it was before
+     this sync (the commit of a layer the sync removes, when that is what was
+     below), ours is the layer and theirs is what is below it now, and the
+     commit has parents [tip, below] like every other merge here. Where the
+     layer below only gained commits, that base is also their common
+     ancestor, the one git finds, and nothing differs. It differs when what
+     is below now does not descend from what was: the layers below were
+     squash-merged from GitHub's page and their branches not rebased, so the
+     trunk holds their content in commits of its own. The common ancestor is
+     then a commit from before those layers, both sides change the same
+     lines, and every line the layer edits next to them conflicts over
+     identical content (seen on 2026-12-07: a one-line addition in
+     `dev/stack-up` above four squash-merged layers, where the trunk's tree
+     was byte-identical to the layer below). The replay is used when the old
+     layer below is in the layer's history (checked before the sync for a
+     published layer) and the common ancestor is not later than it; a layer
+     that already holds commits of the new layer below, from a remote merge,
+     is merged from the common ancestor, which knows that. A replay can
+     still conflict, and should: the squash was not what the layer held (the
+     PR was edited before it merged), or the trunk changed the lines the
+     layer changes. The report says the restack was a replay and its `merge`
+     call carries the `merge-base`. The undescribed layers on top
+     (`99-dirty`) are restacked too.
 3. **Apply.** Every minted commit is pushed to the server's store, then the
    gitlinks (and the provenance file, and any removals) change in the same
    append that completes the call, so a sync is all or nothing.

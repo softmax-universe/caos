@@ -19,7 +19,7 @@ worker-common = { path = "worker-common" }
 # Spliced by rustc at `llm-client/` (the --dep0 mount, DEEP-DEPS/llm-client).
 llm-client = { path = "llm-client" }
 # Spliced by rustc at `session-protocol/` (the --dep1 mount).
-session-protocol = { path = "session-protocol", features = ["git-cli"] }
+session-protocol = { path = "session-protocol", features = ["git-cli", "cas"] }
 git-locator = { path = "git-locator" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

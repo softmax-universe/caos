@@ -294,6 +294,67 @@ func main() {
 			}
 			w.True(!w.Exists(r+"/root/01-feature") && !w.Exists(r+"/root/02-tests"), "a squash-merged layer was not removed")
 
+			// 01 and 02 were squash-merged, so the trunk holds their content in
+			// commits that share no ancestry with them, and has moved on since. 03
+			// adds one line next to the lines 01 and 02 changed. The last commit
+			// the trunk and 03 share is the one BEFORE 01, so merging from there
+			// has both sides changing the same lines and conflicts over content
+			// that is identical. Replaying 03's own change, from 02 as it was,
+			// is clean; the unpublished 04 above follows.
+			base := commit(map[string]string{"a.txt": "one\ntwo\nthree\nfour\n"}, "base 7")
+			one := commit(map[string]string{"a.txt": "one\nL1\nthree\nfour\n"}, "layer 1 of 7", base)
+			two := commit(map[string]string{"a.txt": "one\nL1\nL2\nfour\n"}, "layer 2 of 7", one)
+			top := commit(map[string]string{"a.txt": "one\nL1\nL2\nmine\nfour\n"}, "layer 3 of 7", two)
+			more := commit(map[string]string{"a.txt": "one\nL1\nL2\nmine\nfour\n", "more.txt": "more\n"}, "layer 4 of 7", top)
+			squash1 := commit(map[string]string{"a.txt": "one\nL1\nthree\nfour\n"}, "squash 1 of 7", base)
+			squash2 := commit(map[string]string{"a.txt": "one\nL1\nL2\nfour\n"}, "squash 2 of 7", squash1)
+			trunk := commit(map[string]string{"a.txt": "one\nL1\nL2\nfour\n", "trunk.txt": "trunk\n"}, "trunk 7", squash2)
+			launch(6, base, trunk, []layer{
+				{Name: "01-feature", Branch: "feature", Commit: one, Remote: one, Merged: 21, MergeCommit: squash1},
+				{Name: "02-tests", Branch: "tests", Commit: two, Remote: two, Merged: 22, MergeCommit: squash2},
+				{Name: "03-top", Branch: "top", Commit: top, Remote: top},
+				{Name: "04-more", Commit: more},
+			}, map[string]string{"trunk": trunk, "gone": "01-feature", "two": two})
+		case "6":
+			for _, says := range []string{
+				"01-feature  PR #21 is merged, everything it holds is on main, removed with its .pr.md",
+				"02-tests  PR #22 is merged, everything it holds is on main, removed with its .pr.md",
+				"03-top  top: in sync, restacked onto 00-base by replaying its own change over 02-tests (" + want["two"][:12] + ")",
+				"04-more  restacked onto 03-top", "Next: run caos-std/stack-publish"} {
+				w.True(strings.Contains(out, says), "case 6 does not say %q:\n%s", says, out)
+			}
+			w.True(!strings.Contains(out, "FAILED"), "case 6 failed:\n%s", out)
+			w.True(!w.Exists(r+"/root/01-feature") && !w.Exists(r+"/root/02-tests"), "a squash-merged layer was not removed")
+			t, m := files(got("03-top")), files(got("04-more"))
+			w.True(keys(t) == "a.txt trunk.txt", "03-top after the replay holds %s", keys(t))
+			w.True(t["a.txt"] == "one\nL1\nL2\nmine\nfour\n", "03-top's a.txt after the replay is %q", t["a.txt"])
+			w.True(keys(m) == "a.txt more.txt trunk.txt", "04-more after the replay holds %s", keys(m))
+			w.True(m["a.txt"] == "one\nL1\nL2\nmine\nfour\n", "04-more's a.txt after the replay is %q", m["a.txt"])
+
+			// The squash of 01 is not what 01 held: the line was edited before the
+			// PR merged. 02 changes that same line, so replaying 02's own change
+			// onto the trunk is a real conflict. The sync stops there, says the
+			// restack was a replay, and names the merge to run with its merge-base.
+			base = commit(map[string]string{"a.txt": "one\ntwo\nthree\n"}, "base 8")
+			one = commit(map[string]string{"a.txt": "one\nL1\nthree\n"}, "layer 1 of 8", base)
+			two = commit(map[string]string{"a.txt": "one\nL1 mine\nthree\n"}, "layer 2 of 8", one)
+			trunk = commit(map[string]string{"a.txt": "one\nL1 edited\nthree\n"}, "squash 8", base)
+			launch(7, base, trunk, []layer{
+				{Name: "01-feature", Branch: "feature", Commit: one, Remote: one, Merged: 23, MergeCommit: trunk},
+				{Name: "02-tests", Branch: "tests", Commit: two, Remote: two},
+			}, map[string]string{"trunk": trunk, "gone": "01-feature", "one": one, "two": two})
+		case "7":
+			for _, says := range []string{
+				"01-feature  PR #23 is merged, everything it holds is on main, removed with its .pr.md",
+				"FAILED: restacking 02-tests onto 00-base conflicts in a.txt",
+				"a replay of the layer's own change", "01-feature as it was before this sync (" + want["one"][:12] + ")",
+				"caos-std/merge", `"root": "<stack>/02-tests"`, `"theirs": "` + want["trunk"] + `"`,
+				`"merge-base": "` + want["one"] + `"`, "The layers below it are synced"} {
+				w.True(strings.Contains(out, says), "case 7 does not say %q:\n%s", says, out)
+			}
+			w.True(!w.Exists(r+"/root/01-feature"), "the merged layer was not removed")
+			w.True(got("02-tests") == want["two"], "the conflicting layer was changed")
+
 			// A bottom-heavy stack: 01 gained a commit after 02 was made on it, so
 			// 02 does not contain 01. The sync refuses it rather than merging 01
 			// into 02 on its own.

@@ -179,7 +179,7 @@ func main() {
 			w.True(!w.Exists(r+"/root"), "a refused sync returned a root:\n%s", out)
 			for _, phrase := range []string{"stack-sync refused; nothing changed", "02-tests does not contain 01-feature",
 				"bottom-heavy", "caos-std/merge", `"root": "<stack>/02-tests"`, `"theirs": "<stack>/01-feature"`} {
-				w.True(strings.Contains(out, phrase), "case 6 does not say %q:\n%s", phrase, out)
+				w.True(strings.Contains(out, phrase), "case 8 does not say %q:\n%s", phrase, out)
 			}
 			w.Report("stack-sync-merge: ALL PASS\n")
 			return

@@ -7,7 +7,9 @@
 // that directory with the layers' gitlinks moved, which the harness applies
 // as one change. It holds no token: reads and imports go through its
 // neighbour `DEEP-DEPS/github`. Merges are git's three-way `merge-tree`,
-// done here, as std/merge does them, and minted into caos.
+// done here, as std/merge does them, and minted into caos. A restack is a
+// REPLAY of the layer's own change (restackBase): its merge base is the layer
+// below as it was, not the commit git would find.
 //
 // Stages, by --stage:
 //
@@ -562,6 +564,39 @@ func hint(layer, theirs string) string {
 	return fmt.Sprintf("Run run_tool(path=\"caos-std/merge\", arguments={\"root\": \"<stack>/%s\", \"theirs\": \"%s\"}) to get a conflict ledger, resolve it, and run stack-sync again.", layer, theirs)
 }
 
+// replayHint is hint for a restack that was a replay: the merge to run names
+// the same base, or it would be git's own and conflict in other places.
+func replayHint(layer, theirs, base string) string {
+	return fmt.Sprintf("Run run_tool(path=\"caos-std/merge\", arguments={\"root\": \"<stack>/%s\", \"theirs\": \"%s\", \"merge-base\": \"%s\"}) to get a conflict ledger, resolve it, and run stack-sync again.", layer, theirs, base)
+}
+
+// restackBase is the base of the merge that restacks a layer (tip) onto the
+// layer below it as it now is (below), and whether that is a replay.
+//
+// A restack carries the layer's OWN change, what it holds over the layer below
+// as that was before this sync (wasBelow), onto what is below it now: `git
+// rebase --onto below wasBelow tip`, done as one merge whose base is wasBelow.
+// Where the layer below only gained commits, wasBelow is also the last commit
+// the two share, the base git finds, and nothing differs. It differs when what
+// is below now does not descend from what was: the layers below were
+// squash-merged, so the trunk holds their content in commits of its own, or a
+// branch was rewritten. Git's base is then a commit from BEFORE those layers,
+// both sides of the merge change the same lines, and every line the layer
+// edits next to them conflicts, although the content is identical.
+//
+// The replay needs wasBelow to be in the layer's history, which containsBelow
+// has checked for a published layer, and git's base to be no later than it:
+// a layer that already holds commits of the new layer below which wasBelow
+// lacks (a remote merge brought them in) is merged from git's base, which
+// knows that.
+func restackBase(wasBelow, below, tip string) (string, bool) {
+	found := mergeBase(below, tip)
+	if found != wasBelow && isAncestor(wasBelow, tip) && (found == "" || isAncestor(found, wasBelow)) {
+		return wasBelow, true
+	}
+	return found, false
+}
+
 // sync does the work, bottom to top, and answers with the new directory. A
 // layer that cannot be synced stops it there: the layers below it are synced
 // and returned, the ones above are not touched.
@@ -604,6 +639,10 @@ func sync(s *State) {
 	out.WriteString(header(s))
 	changed := map[string]string{} // entry name -> new commit, "" to remove
 	below, belowName := s.Base, "00-base"
+	// What was below the layer in hand before this sync changed anything, a
+	// layer the sync removes included: the base its own change is measured from
+	// (restackBase).
+	wasBelow, wasBelowName := s.Base, "00-base"
 	if s.TrunkHead == s.Base {
 		fmt.Fprintf(&out, "00-base  %s  %s  at the trunk's head\n", s.Trunk, short(s.Base))
 	} else {
@@ -669,16 +708,28 @@ func sync(s *State) {
 			}
 		}
 		if stopped == "" && !removed && !isAncestor(below, tip) {
-			base := mergeBase(below, tip)
-			if base == "" {
+			base, replay := restackBase(wasBelow, below, tip)
+			switch {
+			case base == "":
 				stopped = fmt.Sprintf("%s: shares no history with %s. %s", l.Name, belowName, hint(l.Name, below))
-			} else if commit, conflicts := merge(base, tip, below, fmt.Sprintf("stack-sync: restack %s onto %s", l.Name, belowName)); conflicts != nil {
-				stopped = fmt.Sprintf("restacking %s onto %s conflicts in %s. %s", l.Name, belowName, strings.Join(conflicts, ", "), hint(l.Name, below))
-			} else {
-				tip = commit
-				notes = append(notes, "restacked onto "+belowName)
+			case replay:
+				if commit, conflicts := merge(base, tip, below, fmt.Sprintf("stack-sync: restack %s onto %s, replaying its change over %s (%s)", l.Name, belowName, wasBelowName, base)); conflicts != nil {
+					stopped = fmt.Sprintf("restacking %s onto %s conflicts in %s. The restack is a replay of the layer's own change: the merge base is %s as it was before this sync (%s), not the commit git finds, so this is a conflict between what the layer changed and what %s now holds. %s",
+						l.Name, belowName, strings.Join(conflicts, ", "), wasBelowName, short(base), belowName, replayHint(l.Name, below, base))
+				} else {
+					tip = commit
+					notes = append(notes, fmt.Sprintf("restacked onto %s by replaying its own change over %s (%s)", belowName, wasBelowName, short(base)))
+				}
+			default:
+				if commit, conflicts := merge(base, tip, below, fmt.Sprintf("stack-sync: restack %s onto %s", l.Name, belowName)); conflicts != nil {
+					stopped = fmt.Sprintf("restacking %s onto %s conflicts in %s. %s", l.Name, belowName, strings.Join(conflicts, ", "), hint(l.Name, below))
+				} else {
+					tip = commit
+					notes = append(notes, "restacked onto "+belowName)
+				}
 			}
 		}
+		wasBelow, wasBelowName = l.Commit, l.Name
 		if stopped == "" && !removed {
 			if tip == l.Commit {
 				notes = append(notes, "unchanged")

@@ -52,13 +52,15 @@ boot switches to this flake's `nix-prod` the same way.
 
 ### Rolling out a revision
 
-A push to `main` is live in four places. Do them in this order, with one
-revision (`REV=$(git rev-parse origin/main)`) used in every step. **All four are
-part of the rollout, and whoever runs it does all four, in the same sitting,
-including step 5.** A rollout that stops after the server leaves every new
+A push to `main` is live in six places: the runners, the server, the watchdog,
+the secret store's grants, and the session environment's pin and setup script.
+Do them in this order, with one revision (`REV=$(git rev-parse origin/main)`)
+used in every step. **All of them are part of the rollout, and whoever runs it
+does them all, in the same sitting, including step 7.** A rollout that stops
+after the server leaves every new
 session on the previous client: when an arg or a protocol changed (2026-12-02,
 `required-caosd` to `required-nix`) those sessions build jobs no runner takes
-and fail. It is not finished until step 5's fresh-session check passes.
+and fail. It is not finished until step 7's fresh-session check passes.
 
 **caosd is stopped while the runners switch.** A claimed job has no execution
 deadline and the server keeps no record of which runner holds it. If a runner is
@@ -111,9 +113,40 @@ new caosd starts with no claims.
 
    Stopping caosd first and letting the driver start it was run on 2026-12-01
    (one runner, whose system did not change, so it did not restart): the driver
-   ran with caosd stopped, switched in 36 s and left caosd `active`. A rollout
-   that changes the runner config has not been run in this order.
-5. **The session environment.** Sessions install the caos that the
+   ran with caosd stopped, switched in 36 s and left caosd `active`. On
+   2026-12-08 it was run with two runners and `nix-prod`, whose systems all
+   changed: the driver took 2 min 56 s, most of it the stack's bring-up, and
+   the runners took jobs within 30 s of the stack coming up.
+5. **The watchdog**, over SSM on `watchdog-prod`. Its run probe executes the
+   `std/hello` of the revision the watchdog was built from, and a server can
+   refuse an older std: on 2026-12-08 the new server answered the old hello
+   with `docker image "seeded-deep-deps" is mutable`, and `caos.probe.run`
+   was CRITICAL every two minutes until the watchdog was switched.
+
+   ```sh
+   systemd-run --wait --collect --setenv=HOME=/root \
+     --setenv=PATH=/run/wrappers/bin:/run/current-system/sw/bin \
+     nixos-rebuild switch --refresh \
+       --flake "github:softmax-universe/caos/$REV#watchdog-prod"
+   systemctl start caos-watchdog-probe
+   journalctl -u caos-watchdog-probe -n 8 -o cat
+   ```
+
+   All three probes should read `OK`. The first `caos.probe.run` compiles the
+   new hello (4.9 s on 2026-12-08, against under 1 s cached).
+6. **The secret store.** A grant covers the commits a reader named when the
+   store was pushed (the root README, "Secrets"). Step 4 published a new
+   commit on `refs/caos/dev` and `main` has moved, so neither is granted: step
+   7's `drive` fails with `drive: no token at /secret/claude-oauth-token`.
+   Whoever holds the secrets directory pushes it again, from their own
+   machine:
+
+   ```sh
+   caos-cli secrets-push --dir=<d> --server=caos://<ticket>
+   ```
+
+   It reports, per reader, the commits it approved.
+7. **The session environment.** Sessions install the caos that the
    `caos-session` repo pins, not `main`. Move the pin there (its README,
    "Moving the pin": `nix flake update caos`, then both `rev=` values in
    `.caos-expr`), land it, then bump the first-line date of the `Caos`
@@ -177,8 +210,8 @@ It should report the pin as `REV`, with no `STALE INSTALL`. `drive info` shows
 only provisioning (look for "Setup script completed"); read the reply at the
 session's `view:` URL. Archive it after (`drive archive`).
 
-Tried once, on one runner. Several runners, and a revision whose runner
-protocol changed, have not been tried.
+Run on one runner, and on 2026-12-08 on two runners and `nix-prod`. A revision
+whose runner protocol changed has not been tried.
 
 ### Do not use `nixos-rebuild` directly
 

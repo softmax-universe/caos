@@ -9,6 +9,13 @@
 //     the unpublished 02 is restacked onto the new 01.
 //   - conflict: 01 changed the line the trunk changed, so the sync stops at
 //     01, naming the merge to run, and returns 00-base moved and 01 as it was.
+//   - replay: 01 and 02 were squash-merged, so the trunk holds their content
+//     with no ancestry to them, and 03 edits a line next to the lines they
+//     changed. 03 is restacked by replaying its own change (the merge base is
+//     02 as it was), which is clean; git's own merge base would conflict.
+//   - replay conflict: the squash of 01 differs from 01 in the line 02 edits,
+//     so the replay of 02 conflicts, and the failure says it was a replay and
+//     names the merge to run with its merge-base.
 //   - bottom-heavy: 02 lacks a commit 01 gained since, so the sync refuses
 //     before it changes anything, naming the merge to run.
 //

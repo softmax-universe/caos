@@ -637,6 +637,10 @@ func sync(s *State) {
 	out.WriteString(header(s))
 	changed := map[string]string{} // entry name -> new commit, "" to remove
 	below, belowName := s.Base, "00-base"
+	// What was below the layer in hand before this sync changed anything, a
+	// layer the sync removes included: the base its own change is measured from
+	// (restackBase).
+	wasBelow, wasBelowName := s.Base, "00-base"
 	if s.TrunkHead == s.Base {
 		fmt.Fprintf(&out, "00-base  %s  %s  at the trunk's head\n", s.Trunk, short(s.Base))
 	} else {

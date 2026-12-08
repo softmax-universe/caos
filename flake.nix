@@ -1545,12 +1545,21 @@ sandbox = false''
               # resolved by the ENGINE, which on macOS is a VM that sees only
               # the paths it has been given, while $CAOS_DATA is already shared
               # with it — the same reason the binaries used to be staged here.
-              # `cp -RL` because a nix store path is a symlink farm and the
-              # container must get files (CLAUDE.md, "everything an image's
-              # contents puts on disk is a SYMLINK").
+              # `cp -R`, not `-RL`: the flake source is plain files, and its
+              # symlinks are content. stack/core-layers/static/usr/bin/env is
+              # a link to /bin/env that a layer ships as a link; `-L` resolves
+              # it on the HOST, which fails on NixOS (no /bin/env) and
+              # elsewhere copies the host's `env` binary into the layer.
+              #
+              # The copy keeps the store's read-only directories until the
+              # chmod below, so one that failed half way has to be made
+              # writable before `rm` can remove it.
               echo "==> staging the tree into $CAOS_DATA/stack/tree" >&2
+              if [ -e "$CAOS_DATA/stack/tree.new" ]; then
+                chmod -R u+w "$CAOS_DATA/stack/tree.new"
+              fi
               rm -rf "$CAOS_DATA/stack/tree.new"
-              cp -RL ${self} "$CAOS_DATA/stack/tree.new"
+              cp -R ${self} "$CAOS_DATA/stack/tree.new"
               chmod -R u+w "$CAOS_DATA/stack/tree.new"
               rm -rf "$CAOS_DATA/stack/tree"
               mv "$CAOS_DATA/stack/tree.new" "$CAOS_DATA/stack/tree"

@@ -171,7 +171,7 @@ func main() {
 		w.Get(r)
 		out := w.Read(r + "/stdout")
 		fmt.Fprintf(os.Stderr, "%s", out)
-		if strings.TrimSpace(w.Read("/cas/args/stage")) == "6" {
+		if strings.TrimSpace(w.Read("/cas/args/stage")) == "8" {
 			// 02 is published but lacks a commit 01 gained since 02 was made: the
 			// stack is bottom-heavy, so the sync refuses before it changes anything
 			// (the trunk did not move, so there is nothing else for it to do).

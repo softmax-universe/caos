@@ -335,10 +335,10 @@ func main() {
 			// PR merged. 02 changes that same line, so replaying 02's own change
 			// onto the trunk is a real conflict. The sync stops there, says the
 			// restack was a replay, and names the merge to run with its merge-base.
-			base = commit(map[string]string{"a.txt": "one\ntwo\nthree\n"}, "base 8")
-			one = commit(map[string]string{"a.txt": "one\nL1\nthree\n"}, "layer 1 of 8", base)
-			two = commit(map[string]string{"a.txt": "one\nL1 mine\nthree\n"}, "layer 2 of 8", one)
-			trunk = commit(map[string]string{"a.txt": "one\nL1 edited\nthree\n"}, "squash 8", base)
+			base := commit(map[string]string{"a.txt": "one\ntwo\nthree\n"}, "base 8")
+			one := commit(map[string]string{"a.txt": "one\nL1\nthree\n"}, "layer 1 of 8", base)
+			two := commit(map[string]string{"a.txt": "one\nL1 mine\nthree\n"}, "layer 2 of 8", one)
+			trunk := commit(map[string]string{"a.txt": "one\nL1 edited\nthree\n"}, "squash 8", base)
 			launch(7, base, trunk, []layer{
 				{Name: "01-feature", Branch: "feature", Commit: one, Remote: one, Merged: 23, MergeCommit: trunk},
 				{Name: "02-tests", Branch: "tests", Commit: two, Remote: two},

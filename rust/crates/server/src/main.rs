@@ -1026,7 +1026,11 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
             runner::trace_child(config, &body)
         }
         Method::Post
-            if path == "/runner/poll" || path == "/runner/result" || path == "/runner/lease" =>
+            if path == "/runner/poll"
+                || path == "/runner/result"
+                || path == "/runner/lease"
+                || path == "/runner/reap-poll"
+                || path == "/runner/reaped" =>
         {
             let authorization = request
                 .headers()
@@ -1039,6 +1043,10 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
                 runner::poll(authorization.as_deref(), &body)
             } else if path == "/runner/lease" {
                 runner::lease(authorization.as_deref(), &body)
+            } else if path == "/runner/reap-poll" {
+                runner::reap_poll(authorization.as_deref(), &body)
+            } else if path == "/runner/reaped" {
+                runner::reaped(authorization.as_deref(), &body)
             } else {
                 runner::result(authorization.as_deref(), &body)
             }

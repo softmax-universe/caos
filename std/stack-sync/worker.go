@@ -7,7 +7,9 @@
 // that directory with the layers' gitlinks moved, which the harness applies
 // as one change. It holds no token: reads and imports go through its
 // neighbour `DEEP-DEPS/github`. Merges are git's three-way `merge-tree`,
-// done here, as std/merge does them, and minted into caos.
+// done here, as std/merge does them, and minted into caos. A restack is a
+// REPLAY of the layer's own change (restackBase): its merge base is the layer
+// below as it was, not the commit git would find.
 //
 // Stages, by --stage:
 //

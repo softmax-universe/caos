@@ -362,7 +362,7 @@ func main() {
 			feature := commit(map[string]string{"a.txt": "one\ntwo\n", "feature.txt": "feature\n"}, "feature 7", base)
 			tests := commit(map[string]string{"a.txt": "one\ntwo\n", "feature.txt": "feature\n", "tests.txt": "tests\n"}, "tests 7", feature)
 			later := commit(map[string]string{"a.txt": "one\ntwo\n", "feature.txt": "feature 2\n"}, "feature again 7", feature)
-			launch(6, base, base, []layer{
+			launch(8, base, base, []layer{
 				{Name: "01-feature", Branch: "feature", Commit: later, Remote: later},
 				{Name: "02-tests", Branch: "tests", Commit: tests, Remote: tests},
 			}, map[string]string{"trunk": base})

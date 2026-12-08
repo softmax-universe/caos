@@ -296,21 +296,25 @@ op_run_tests() {
   # stub HTTP server a test starts in its own container. Granted by locator to
   # paths in the commit above, so it is pushed ONCE: the store is a function of
   # that commit and a second push of an unchanged one is a no-op the server
-  # sequence check would refuse.
+  # sequence check would refuse. `since=` that same commit, because the suite
+  # runs no other: without it the push also evaluates the commit's ancestors,
+  # and each is a walk of its own from a root nothing else builds.
   local store=/tmp/caos-test-secrets
   if [ ! -e /tmp/secrets.pushed ]; then
     local key
     key=$("$CLI" secrets-init --dir="$store") || fail "creating the test store"
     git config caos.secret-readers "$key"
-    local at="git+http://caos.invalid/caos-test?rev=$(git rev-parse HEAD)&dir"
+    local head
+    head=$(git rev-parse HEAD)
+    local at="git+http://caos.invalid/caos-test?rev=$head&dir"
     {
       printf 'name=anthropic-api-key\n'
       printf 'value=mock-key-for-the-llm-call-stub\n'
       printf 'entropy=fedcba9876543210fedcba9876543210\n'
-      printf 'reader:@@=%s=std/llm-call\n' "$at"
-      printf 'reader:@@=%s=std/llm-step\n' "$at"
-      printf 'reader:@@=%s=dev/worker-test\n' "$at"
-      printf 'reader:@@=%s=std/go\n' "$at"
+      printf 'reader:@@=%s=std/llm-call since=%s\n' "$at" "$head"
+      printf 'reader:@@=%s=std/llm-step since=%s\n' "$at" "$head"
+      printf 'reader:@@=%s=dev/worker-test since=%s\n' "$at" "$head"
+      printf 'reader:@@=%s=std/go since=%s\n' "$at" "$head"
     } > "$store/llm-mock"
     "$CLI" secrets-push --dir="$store" --server=http://127.0.0.1 >/dev/null || fail "pushing the test store"
     touch /tmp/secrets.pushed

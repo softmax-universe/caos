@@ -198,9 +198,10 @@ fn tool_tree(server: &str, locator: &str, commit: &str) -> Result<Option<String>
 }
 
 /// Ask the server to evaluate a pinned locator: `GET /eval?root:@@=`, the
-/// question `caos-cli run` asks for a `:@@=` argument.
+/// question `caos-cli run` asks for a `:@@=` argument. `for=` says in the
+/// server's trace whose walk this is.
 fn eval(server: &str, locator: &str) -> Result<(String, String), String> {
-    let path = format!("/eval?root:@@={}", percent_encode(locator));
+    let path = format!("/eval?root:@@={}&for=secrets-push", percent_encode(locator));
     let answer = request(server, &path, None)?;
     let text = String::from_utf8_lossy(&answer).trim().to_string();
     let Some((kind, hash)) = text.split_once(' ') else {

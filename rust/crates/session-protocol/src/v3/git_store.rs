@@ -383,8 +383,9 @@ impl GitStore {
             .map_err(|error| format!("failed to run git: {error}"))?;
         if !output.status.success() {
             return Err(format!(
-                "git fetch of {commit} from {url} failed with {}",
-                output.status
+                "git fetch of {commit} from {url} failed with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
         if !self.has_local(commit)? {

@@ -203,8 +203,14 @@ pub trait EvalHost {
     fn post_tree(&self, entries: Vec<Entry>) -> Result<gix::ObjectId, String>;
     /// Assemble the ArgTree from `image` + `entries` and COMPUTE it, blocking,
     /// returning the result's `(kind, hash)`. The client uses `request_compute`,
-    /// the server `run_image`; both build a byte-identical ArgTree.
-    fn dispatch(&self, image: &str, entries: Vec<Entry>) -> Result<(String, String), String>;
+    /// the server `run_image`; both build a byte-identical ArgTree. `line` is
+    /// the `run` as the expression wrote it, for a trace to show.
+    fn dispatch(
+        &self,
+        line: &str,
+        image: &str,
+        entries: Vec<Entry>,
+    ) -> Result<(String, String), String>;
     /// Resolve a `:@@=` locator to the object it names, descending `dir=`
     /// through evaluation. A locator must become an oid *before* the request is
     /// formed, or its URL would sit in the cache key. The server overrides it.
@@ -731,7 +737,7 @@ fn eval_command_args(
         let oid = build_curry(host, &image_ref, entries)?;
         return Ok(("tree".to_string(), oid.to_string()));
     }
-    host.dispatch(&image_ref, entries)
+    host.dispatch(&format!("{verb} {}", tokens.join(" ")), &image_ref, entries)
 }
 
 /// `graft|mount [--in:<t>=<tree>] --<name>[:<t>]=<value> …` — the tree `--in`
@@ -1441,7 +1447,7 @@ mod evaluated_tests {
             gix::objs::Tree { entries }.write_to(&mut bytes).unwrap();
             Ok(self.put(gix::objs::Kind::Tree, bytes))
         }
-        fn dispatch(&self, _: &str, _: Vec<Entry>) -> Result<(String, String), String> {
+        fn dispatch(&self, _: &str, _: &str, _: Vec<Entry>) -> Result<(String, String), String> {
             Err("no runs here".into())
         }
         fn evaluated(

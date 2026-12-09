@@ -240,7 +240,7 @@ fn usage(args: &[String]) -> String {
          {prog} get-version\n  \
          {prog} watch <ticket>\n  \
          {prog} secrets-init --dir=<d>\n  \
-         {prog} secrets-push --dir=<d> [--server=<url>]"
+         {prog} secrets-push --dir=<d> [--server=<url>] [--max-parallel=<n>]"
     )
 }
 

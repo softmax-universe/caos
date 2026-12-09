@@ -290,7 +290,8 @@ resume_session() {
 # resume_call <call> <status>: the session after the step `call_then` ran, whose
 # call must have ended with <status>: `complete` for a call that ran (a tool's
 # own refusal is a complete call with an error result), `failed` for one the
-# harness refused before it ran. Its observation is left at
+# harness refused before it ran, or `any` for either (CALL_STATUS says which).
+# Its observation is left at
 # /tmp/<call>.observation.
 resume_call() {
   local call=$1 want=$2 status
@@ -303,7 +304,9 @@ resume_call() {
     | jq -r --arg id "$call" 'select(.id == $id) | .status') || status=""
   $TOOL tool-observation --repo /tmp/repo --head "$head" --id "$call" \
     > "/tmp/$call.observation" 2>/tmp/observation.err || true
-  if [ "$status" != "$want" ]; then
+  CALL_STATUS=$status
+  case "$want:$status" in any:complete | any:failed | "$status:$status") return 0 ;; esac
+  if true; then
     cat "/tmp/$call.observation" /tmp/observation.err >&2 || true
     fail "call $call ended ${status:-with no record}, not $want"
   fi

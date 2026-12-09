@@ -97,6 +97,10 @@ struct Config {
     merge_refs: Option<String>,
     model: String,
     base_url: String,
+    /// The model, as a caos request template to run for each round instead of
+    /// calling the API at `base_url` from this process. See
+    /// [`dispatch_model_round`].
+    model_request: Option<String>,
     session: String,
 }
 
@@ -146,8 +150,11 @@ impl Config {
         // tools for a session whose model is Claude Code's own, and requiring
         // an Anthropic key of it would refuse a turn over a call nothing makes.
         let answers_model = tools_only.is_none() && !list_tools && record.is_none();
+        // A step whose model is a request (see `dispatch_model_round`) calls no
+        // API itself, so it needs no key: the model request holds its own.
+        let model_request = image_arg("model-request")?;
         Ok(Self {
-            api_key: match answers_model {
+            api_key: match answers_model && model_request.is_none() {
                 true => secret("anthropic-api-key")?,
                 false => secret("anthropic-api-key").unwrap_or_default(),
             },
@@ -168,6 +175,7 @@ impl Config {
                 false => String::new(),
             },
             base_url: read_arg_opt("base-url")?.unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
+            model_request,
             // A listing describes tools, which no session owns.
             session: match (read_arg_opt("session")?.or(read_arg_opt("conversation")?), list_tools) {
                 (Some(session), _) => session,
@@ -279,6 +287,9 @@ fn last_matching<T>(
 fn callback(cfg: &Config, state: &mut progress::State, turn: &Turn) -> Result<(), String> {
     let id = read_arg("current-id")?;
     let tool = read_arg_opt("current-tool")?.unwrap_or_else(|| "bash".to_string());
+    if tool == MODEL_ROUND {
+        return model_callback(cfg, state, turn);
+    }
     timing::phase(&format!("tool wait {tool}"));
 
     // WHICH LEG. `run_tool`/`tool_help` carry `tool-lookup` only while they are
@@ -395,7 +406,10 @@ fn resume(cfg: &Config, state: &mut progress::State, turn: &Turn) -> Result<(), 
         let previous = state.head().clone();
         // Appended or not -- the transcript may have moved under the model, a
         // prompt or an interruption arriving -- the next look decides.
-        llm_round(cfg, state, messages, &source_trees, &previous)?;
+        if !llm_round(cfg, state, messages, &source_trees, &previous, turn)? {
+            // Dispatched as a request; `model_callback` carries on from its reply.
+            return Ok(());
+        }
     }
 }
 
@@ -831,7 +845,8 @@ fn dispatch_model_round(
 ) -> Result<(), String> {
     let dir = scratch("llm-step-model-message")?;
     let file = dir.join("message");
-    fs::write(&file, body.to_string()).map_err(|error| format!("staging the model message: {error}"))?;
+    fs::write(&file, body.to_string())
+        .map_err(|error| format!("staging the model message: {error}"))?;
     let message = fresh("model-message");
     caos(["put", path(&file), &message])?;
     let model = prepare_request(
@@ -3651,6 +3666,7 @@ fn self_curry(
         "tool-in",
         "tool-writer",
         "tool-root",
+        "model-previous",
         "op",
         "in",
         "result",

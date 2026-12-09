@@ -63,10 +63,7 @@ llm_test_setup() {
   caos get -r /cas/args/tool || fail "reading the llm-test-tool entry"
   caos get /cas/args/test-salt || fail "reading --test-salt"
   SALT=$(cat /cas/args/test-salt)
-  stub_bin=/tmp/llm-stub
   TOOL=/tmp/llm-test-tool
-  install -m 755 /cas/args/stub/bin/llm-stub "$stub_bin" \
-    || fail "staging llm-stub"
   install -m 755 /cas/args/tool/bin/llm-test-tool "$TOOL" \
     || fail "staging llm-test-tool"
   [ -e /cas/args/secret-hash ] \

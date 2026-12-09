@@ -35,6 +35,14 @@ pub(crate) fn commits(
     if let Ok(commits) = first_parent_commits(&config.git_dir, &rev, since) {
         return Ok(commits);
     }
+    // ONE AT A TIME. `secrets-push` asks about several readers at once, and
+    // readers of one repository share a staging repo: creating it is a check
+    // followed by `git init` and `remote add`, and two of those in one
+    // directory fail (the mock key's four readers got `502 … git ["init",
+    // "-q", "--bare"]` the first time they named a commit this server had to
+    // fetch). The fetch writes into the same repo, so it is under the lock too.
+    static STAGING: Mutex<()> = Mutex::new(());
+    let _staging = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let staging = staging_repo(config, &git_ref.fetch_url())?;
     git(
         &staging,

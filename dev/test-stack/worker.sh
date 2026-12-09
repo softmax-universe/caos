@@ -120,6 +120,21 @@ stack_log_names() {
   printf '%s' "${names% }"
 }
 
+# Percent-encode a value for a form body. The values here are ASCII (hashes,
+# locators, test names); curl's --data-urlencode cannot be used because a field
+# named `base:@@` reads to it as `name@file`.
+urlencode() {
+  local value=$1 out="" char i
+  for ((i = 0; i < ${#value}; i++)); do
+    char=${value:i:1}
+    case "$char" in
+      [a-zA-Z0-9._~-]) out+=$char ;;
+      *) printf -v char '%%%02X' "'$char"; out+=$char ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
 # ---- the stack --------------------------------------------------------------
 
 # This message's salt, for the inner client. See the header.
@@ -311,32 +326,44 @@ op_start() {
 op_run_tests() {
   ensure_stack
   cd "$WS"
-  phase "committing the tree and granting the mock key"
+  phase "naming the tree and granting the mock key"
 
-  # THE TESTED CLIENT GOES INTO THE SOURCE TREE. `:@=` ingests git-tracked paths
-  # inside the worktree and nothing else, so a client sitting in /caos-run is
-  # rejected as "outside the git worktree". The client is part of what the suite
-  # TESTS, so a tree that carries it re-keys when it changes. `add -f`, because
-  # .gitignore knows nothing about this path.
-  install -m 755 "$CLI" ./.caos-test-cli || fail "staging the tested client"
-  git add -f ./.caos-test-cli || fail "tracking the tested client"
+  # THE SUITE IS DRIVEN OVER HTTP, BY HASH AND BY LOCATOR, and not by the tested
+  # client from this checkout. The client names things by path (`--in:@=.`), so
+  # it needed the tree as a git worktree, the built client added to that tree,
+  # a commit of the result and a push of it to the dev stack: a second copy of a
+  # tree the host already holds. The expression endpoints (spec/http-api.md)
+  # have no `:@=` at all, and a `:@@=` locator is resolved by the server that
+  # receives it, so the dev stack is told where the tree is and fetches it.
+  #
+  # THE TREE IS A COMMIT ON THE HOST, because a locator pins a commit and this
+  # message carries a tree. One object, written at a fixed date so an unchanged
+  # tree is an unchanged commit, which is also why the second run-tests of a
+  # tree repeats this harmlessly. The host serves any object by hash
+  # (uploadpack.allowAnySHA1InWant), so the commit needs no ref.
+  local tree commit at
+  tree=$(arg affinity)
+  printf 'tree %s\nauthor caos <dev@caos> 0 +0000\ncommitter caos <dev@caos> 0 +0000\n\ntested tree\n' \
+    "$tree" > /tmp/tested.commit
+  commit=$(caos put-object commit /tmp/tested.commit) || fail "writing the tested tree's commit"
+  at="git+${CAOS_SERVER_URL%/}?rev=$commit"
 
-  local args=()
-  if have test-salt; then args+=("--test-salt=$(arg test-salt)"); fi
-  if have only; then args+=("--only=$(arg only)"); fi
+  # THE TESTED CLIENT IS ITS OWN ARGUMENT, a blob the dev stack is handed
+  # directly. It is part of what the suite tests, and as an argument it still
+  # re-keys the suite when it changes, without being a file in the tree.
+  local cli
+  cli=$(CAOS_SERVER_URL=http://127.0.0.1 caos put-object blob "$CLI") \
+    || fail "handing the tested client to the dev stack"
+
+  # The suite's own arguments, as form fields. `salt` is this message's, for the
+  # request's cache key (a worker has none of its own; see the header).
+  local fields=("base:@@=$at&dir=dev/run-tests" "in:@@=$at&raw=1" "cli:hash=$cli")
+  if [ -n "$(salt)" ]; then fields+=("salt=$(salt)"); fi
+  if have test-salt; then fields+=("test-salt=$(arg test-salt)"); fi
+  if have only; then fields+=("only=$(arg only)"); fi
   # HOW MANY TESTS RUN AT ONCE, passed to the suite's `map-then`, which is the
   # only place that can bound it.
-  if have max-parallel; then args+=("--max-parallel=$(arg max-parallel)"); fi
-
-  # THE TREE THE SUITE RUNS IS A COMMIT THE DEV STACK HOLDS, so a secret can be
-  # granted to a path in it by locator (SPEC, "Secrets"). Committed at a fixed
-  # date, like stack-up's, so an unchanged tree is an unchanged commit — which is
-  # also why the second run-tests of a tree repeats this harmlessly.
-  GIT_AUTHOR_DATE="@0 +0000" GIT_COMMITTER_DATE="@0 +0000" \
-    git -c user.name=caos -c user.email=dev@caos commit -q --allow-empty -m "tested client" \
-    || fail "committing the tested client"
-  git push -q http://127.0.0.1 "HEAD:refs/heads/caos-test/$(git rev-parse HEAD)" \
-    || fail "pushing the workspace commit to the dev stack"
+  if have max-parallel; then fields+=("max-parallel=$(arg max-parallel)"); fi
 
   # A MOCK KEY for std/llm-call, std/llm-step, dev/worker-test and std/go — not a
   # secret: the value is a constant, and the only thing that ever sees it is a
@@ -350,17 +377,14 @@ op_run_tests() {
   if [ ! -e /tmp/secrets.pushed ]; then
     local key
     key=$("$CLI" secrets-init --dir="$store") || fail "creating the test store"
-    git config caos.secret-readers "$key"
-    local head
-    head=$(git rev-parse HEAD)
-    local at="git+http://caos.invalid/caos-test?rev=$head&dir"
+    printf '%s' "$key" > /tmp/secret-readers.key
     local readers=(std/llm-call std/llm-step dev/worker-test std/go) reader
     {
       printf 'name=anthropic-api-key\n'
       printf 'value=mock-key-for-the-llm-call-stub\n'
       printf 'entropy=fedcba9876543210fedcba9876543210\n'
       for reader in "${readers[@]}"; do
-        printf 'reader:@@=%s=%s since=%s\n' "$at" "$reader" "$head"
+        printf 'reader:@@=%s&dir=%s since=%s\n' "$at" "$reader" "$commit"
       done
     } > "$store/llm-mock"
 
@@ -410,40 +434,36 @@ op_run_tests() {
     echo "==> granted ${readers[*]} a mock key" >&2
   fi
 
-  # THE SUITE'S REQUEST, NAMED BEFORE IT RUNS, so the suite hangs under THIS job
+  # THE SUITE'S TICKET, KNOWN BEFORE IT RUNS, so the suite hangs under THIS job
   # in the one trace a caller already has: the `trace:` hash every tool result
   # ends with. The dev stack writes its trace records to the SAME redis as the
   # host — a trace key carries no cache namespace — so both sets already sit side
   # by side; what links them is an edge from this job to the suite's, and `caos
-  # trace-child` records exactly that. `prepare-request` forms and pushes the very
-  # ArgTree the `run` below will form, so the hash is known before any work
-  # starts. The suite's own hash is deliberately NOT printed or put in the
-  # report: there is one root trace, and it already contains the suite.
+  # trace-child` records exactly that. `POST /start/run` answers with the ticket
+  # at once and runs the request on its own thread; `GET /wait/<ticket>` blocks
+  # for the answer. The ticket is deliberately NOT printed or put in the report:
+  # there is one root trace, and it already contains the suite.
   #
-  # CAOS_SALT IS SET HERE, for the inner client, from this message's file. The
-  # (A worker has no CAOS_SALT of its own; see the header.)
-  #
-  # NO COMMENT INSIDE THE BLOCKS BELOW: a continuation followed by a comment
-  # joins INTO the comment and severs the environment prefix.
-  phase "forming the suite request"
-  local suite_req
-  suite_req=$(CAOS_SALT="$(salt)" CAOS_SERVER_URL=http://127.0.0.1 \
-    "$CLI" prepare-request --base:@=dev/run-tests --in:@=. --cli:@=.caos-test-cli "${args[@]}") \
-    || fail "forming the suite request"
-  caos trace-child suite "$suite_req" || fail "linking the suite's trace to this job"
+  # The reader key rides as a header, where the client sent it from git config.
+  phase "starting the suite"
+  local body="" field ticket
+  for field in "${fields[@]}"; do
+    body+="${body:+&}${field%%=*}=$(urlencode "${field#*=}")"
+  done
+  ticket=$(curl -sS --fail-with-body -X POST http://127.0.0.1/start/run \
+    -H "X-Caos-Secret-Readers: $(cat /tmp/secret-readers.key)" --data "$body") \
+    || fail "starting the suite: $ticket"
+  caos trace-child suite "$ticket" || fail "linking the suite's trace to this job"
 
   phase "running the suite"
+  local answer
+  answer=$(curl -sS --fail-with-body "http://127.0.0.1/wait/$ticket") \
+    || fail "the suite did not produce a report: $answer"
   # A previous run's checkout is read-only, and this one is its replacement.
   if [ -e /tmp/suite ]; then chmod -R u+w /tmp/suite; fi
   rm -rf /tmp/suite
-  local status=0
-  CAOS_SALT="$(salt)" CAOS_SERVER_URL=http://127.0.0.1 \
-    "$CLI" run /tmp/suite --base:@=dev/run-tests --in:@=. --cli:@=.caos-test-cli "${args[@]}" \
-      >/tmp/run.out 2>/tmp/run.err || status=$?
-  if [ "$status" -ne 0 ]; then
-    cat /tmp/run.err >&2
-    fail "the suite did not produce a report (exit $status)"
-  fi
+  CAOS_SERVER_URL=http://127.0.0.1 "$CLI" get "${answer##* }" /tmp/suite \
+    || fail "reading the suite's result ($answer)"
 
   # WHERE THE STACK'S OWN LOGS ARE goes in the report, since this job's stderr is
   # relayed only when it FAILS. (There is no trace line: the call's trace is the

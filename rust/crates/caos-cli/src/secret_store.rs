@@ -55,11 +55,8 @@ pub fn cli_secrets_push(args: &[String]) -> Result<(), String> {
     };
     // Before signing: what is signed is the trees themselves, so the server
     // holds exactly what this user approved and decides nothing later.
-    approve(
-        &server,
-        &mut secrets,
-        max_parallel.unwrap_or(DEFAULT_MAX_PARALLEL),
-    )?;
+    let width = max_parallel.unwrap_or(DEFAULT_MAX_PARALLEL);
+    approve(&server, &mut secrets, width)?;
 
     let tree = tree_oid(&secrets)?;
     let sequence = std::time::SystemTime::now()

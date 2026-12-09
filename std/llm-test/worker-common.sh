@@ -221,7 +221,9 @@ turn_then() {
   shift
   # What an earlier stage carried here (and its turn's result) is replaced.
   local -a keep=()
-  for name in stage conv llm session-ref request model-ref session-base result; do
+  keep=(--turn-started="$(date +%s%3N)" --test-started="${LLM_TEST_STARTED:-$LLM_TEST_T0}")
+  for name in stage conv llm session-ref request model-ref session-base result \
+    turn-started test-started; do
     if [ -e "/cas/args/$name" ]; then keep+=(--unbind="$name"); fi
   done
   keep+=(--stage="$next" --conv="$conv" --llm:hash="$llm"

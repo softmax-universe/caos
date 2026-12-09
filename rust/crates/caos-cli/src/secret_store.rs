@@ -360,14 +360,21 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
-fn parse_flags(args: &[String]) -> Result<(PathBuf, Option<String>), String> {
+/// `--dir`, `--server` and `--max-parallel`, the last two when given.
+fn parse_flags(args: &[String]) -> Result<(PathBuf, Option<String>, Option<usize>), String> {
     let mut dir = None;
     let mut server = None;
+    let mut max_parallel = None;
     for arg in args {
         if let Some(d) = arg.strip_prefix("--dir=") {
             dir = Some(expand_home(d)?);
         } else if let Some(s) = arg.strip_prefix("--server=") {
             server = Some(s.to_string());
+        } else if let Some(n) = arg.strip_prefix("--max-parallel=") {
+            match n.parse::<usize>() {
+                Ok(n) if n > 0 => max_parallel = Some(n),
+                _ => return Err(format!("--max-parallel wants a positive integer, got {n:?}")),
+            }
         } else {
             return Err(format!("unknown argument {arg:?}"));
         }

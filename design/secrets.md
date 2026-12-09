@@ -212,6 +212,10 @@ nothing else, and this table's second row would read "no" for both.
    `tree=<oid>` line of the pushed secret.
 3. It signs and pushes. The signature covers the trees.
 
+Steps 1 and 2 are asked several at a time (8, or `--max-parallel=<n>`), and
+each question once however many secrets share the reader. The server runs
+each walk on a thread of its own and single-flights the jobs they share.
+
 The server then holds a list of trees per secret, in `secrets.git`, and
 decides nothing later. What follows from that:
 

@@ -759,6 +759,10 @@ fn llm_round(
         "tools": registry(cfg)?,
         "messages": messages,
     });
+    if let Some(template) = &cfg.model_request {
+        dispatch_model_round(template, &turn.request, &body, previous)?;
+        return Ok(false);
+    }
     let status = |text: &str| eprintln!("llm-step: {text}");
     let mut messages = messages;
     let mut blocks = Vec::new();

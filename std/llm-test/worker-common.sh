@@ -246,6 +246,8 @@ resume_session() {
   base=""
   if [ -e /cas/args/session-base ]; then base=$(carried session-base); fi
   LLM_TEST_NEW_SESSION=0
+  LLM_TEST_STARTED=$(carried test-started)
+  stage "stage $STAGE: turn took $((LLM_TEST_T0 - $(carried turn-started)))ms, test at $((LLM_TEST_T0 - LLM_TEST_STARTED))ms"
   # The turn has ended, so this reads its outcome without waiting.
   wait_turn 30 >/dev/null
 }

@@ -43,7 +43,12 @@ scripted_model tools-copy /tmp/stub
 
 new_llm_session tools-copy scripted "$ws"
 admit_turn "exercise copy"
-wait_turn || fail "the turn never reached a terminal head"
+turn_then check
+;;
+
+check)
+resume_session
+model_requests /tmp/stub
 
 $TOOL tools --repo /tmp/repo --head "$head" > /tmp/tools.jsonl
 jq -s -e '

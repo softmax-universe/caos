@@ -1,10 +1,11 @@
 #!/bin/bash
-# The scripted model (scripted-model.sh) as a RESIDENT worker (design/daemons.md)
-# instead of an actor: one process answers every request for its `affinity`,
+# A scripted model for session tests, as a RESIDENT worker (design/daemons.md)
+# baked into its image: one process answers every request for its `affinity`,
 # one at a time, so a model round is one job in a warm container.
 #
 #   script     response-N.json, the reply to the Nth distinct request
-#   state-ref  the branch its requests are recorded on, as state/request-N.json
+#   affinity   its name, and the branch its requests are recorded on (as
+#              state/request-N.json): refs/heads/actors/<name>
 #   message    this request: the body llm-step would have sent to the API
 #
 # The server gives a key one owner and serializes its jobs, so nothing races for

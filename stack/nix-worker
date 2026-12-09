@@ -84,8 +84,8 @@ chmod -R u+w /tmp/ws
 # registry; the tag says which tree and attr it came from.
 H=$(printf '%s %s' "$(caos hash /cas/args/in)" "$attr" | sha1sum | cut -d' ' -f1)
 tag="caos-registry:5000/caos:nix-$H"
-emit_image() {
-  local digest
+emit_image() { # <tag>
+  local tag=$1 digest
   digest=$(sk inspect --tls-verify=false --format '{{.Digest}}' "docker://$tag") \
     || fail "reading the pushed digest"
   mkdir -p /tmp/res
@@ -97,7 +97,7 @@ emit_image() {
 }
 if sk inspect --tls-verify=false "docker://$tag" >/dev/null 2>&1; then
   echo "nix: registry hit for $tag" >&2
-  emit_image
+  emit_image "$tag"
   exit 0
 fi
 
@@ -110,6 +110,23 @@ if [ -d "$built" ]; then
   caos put /tmp/res /cas/out
   exit 0
 fi
+# THE SAME IMAGE FROM A DIFFERENT TREE. The tag above names the whole flake
+# tree, so any edit to it misses, though most edits leave an image attr's store
+# path where it was: the cargo image depends on nothing in the workspace. What
+# follows a miss (gunzip, and skopeo reading every layer to find the registry
+# has it) took 47s for that 3.4 GB image, on every commit. So an image is also
+# tagged by its store path, which says what is in it, and one already pushed
+# from that path is answered like the hit above.
+out_tag="caos-registry:5000/caos:nix-out-$(printf '%s' "$built" | sha1sum | cut -d' ' -f1)"
+case "$built" in
+  *.tar.gz | *.tar)
+    if sk inspect --tls-verify=false "docker://$out_tag" >/dev/null 2>&1; then
+      echo "nix: registry hit for $built" >&2
+      emit_image "$out_tag"
+      exit 0
+    fi
+    ;;
+esac
 case "$built" in
   *.tar.gz) gunzip -c "$built" > /tmp/img.tar ;;
   *.tar) cp "$built" /tmp/img.tar ;;
@@ -121,4 +138,6 @@ case "$built" in
 esac
 sk copy --dest-tls-verify=false "docker-archive:/tmp/img.tar" "docker://$tag" >&2 \
   || fail "pushing $tag"
-emit_image
+sk copy --src-tls-verify=false --dest-tls-verify=false "docker://$tag" "docker://$out_tag" >&2 \
+  || fail "tagging $out_tag"
+emit_image "$tag"

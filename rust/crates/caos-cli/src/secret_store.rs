@@ -662,6 +662,35 @@ mod tests {
     }
 
     #[test]
+    fn questions_are_asked_a_few_at_a_time_and_answered_in_order() {
+        let items: Vec<usize> = (0..40).collect();
+        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let doubled = in_parallel(&items, 3, |n| {
+            most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            now.fetch_sub(1, Ordering::SeqCst);
+            n * 2
+        });
+        assert_eq!(doubled, items.iter().map(|n| n * 2).collect::<Vec<_>>());
+        let most = most.load(Ordering::SeqCst);
+        assert!((2..=3).contains(&most), "{most} in flight at once");
+        // Nothing to ask, and a width of more than there is to ask.
+        assert!(in_parallel(&[] as &[usize], 3, |n| *n).is_empty());
+        assert_eq!(in_parallel(&[7], 0, |n| *n), [7]);
+    }
+
+    #[test]
+    fn max_parallel_is_a_positive_integer() {
+        let flags = |args: &[&str]| {
+            parse_flags(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(flags(&["--dir=d"]).unwrap().2, None);
+        assert_eq!(flags(&["--dir=d", "--max-parallel=4"]).unwrap().2, Some(4));
+        assert!(flags(&["--dir=d", "--max-parallel=0"]).is_err());
+        assert!(flags(&["--dir=d", "--max-parallel=many"]).is_err());
+    }
+
+    #[test]
     fn hex_round_trips() {
         assert_eq!(unhex(&hex(&[0, 1, 254, 255])), Some(vec![0, 1, 254, 255]));
         assert_eq!(unhex("zz"), None);

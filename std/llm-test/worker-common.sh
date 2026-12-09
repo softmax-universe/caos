@@ -197,6 +197,19 @@ scripted_model() {
     || fail "currying the scripted model"
 }
 
+# seed_model: record a first state on the model's branch before it is ever
+# called, so its process starts the way one does after an eviction: by
+# loading the branch. Call it after scripted_model.
+seed_model() {
+  rm -rf /tmp/model-seed
+  mkdir -p /tmp/model-seed/state
+  echo "seeded" > /tmp/model-seed/state/log
+  caos put /tmp/model-seed /cas/model-seed >/dev/null || fail "publishing the model seed"
+  mint_commit /cas/model-seed-commit "$(caos hash /cas/model-seed)" "model state" >/dev/null
+  caos ref-set "$model_ref" --new:@=/cas/model-seed-commit --expected=absent \
+    || fail "seeding $model_ref"
+}
+
 # model_requests <dir>: the requests the scripted model answered, as
 # <dir>/request-N.json.
 model_requests() {

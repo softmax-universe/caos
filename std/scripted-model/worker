@@ -24,9 +24,10 @@ job=0
 while true; do
   job=$((job + 1))
   caos get /cas/args/message >/dev/null || fail "reading the message"
-  caos get /cas/args/state-ref >/dev/null || fail "reading --state-ref"
+  caos get /cas/args/affinity >/dev/null || fail "reading --affinity"
   caos get -r /cas/args/script >/dev/null || fail "reading the script"
-  ref=$(cat /cas/args/state-ref)
+  ref=$(cat /cas/args/affinity)
+  case "$ref" in refs/heads/actors/*) ;; *) fail "affinity $ref is not a branch under refs/heads/actors/" ;; esac
 
   if [ -z "$head" ]; then
     mkdir -p "$state"

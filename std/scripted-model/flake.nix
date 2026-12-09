@@ -1,19 +1,9 @@
 {
-  # dev/resident-test: a script worker image that DECLARES ITSELF RESIDENT
-  # (design/daemons.md), so a worker on it may call `caos next` instead of
-  # exiting. It exists for tests/resident, and for nothing else: residency is
-  # per image, declared by the image's author, and a caller cannot ask for it —
-  # so the only way to test it is an image that says yes.
-  #
-  # Otherwise it is std/bash: ./worker is the same script interpreter (fetch
-  # `worker1`, run it with bash). A resident `worker1` loops, so `bash` does not
-  # return until the daemon leaves.
-  #
-  # The knobs are short on purpose. A test cannot wait out a production poll
-  # or a production grace period:
-  #   CAOS_RESIDENT_POLL_MS   how long one poll hangs, and so how quickly the
-  #                           runner notices a worker that died between jobs
-  #   CAOS_RESIDENT_GRACE_SECS SIGTERM to SIGKILL
+  # std/scripted-model: a scripted model for session tests, as a RESIDENT worker
+  # (design/daemons.md) whose program is BAKED INTO THE IMAGE. A resident key is
+  # (base, affinity), so the base has to be the code: an image that ran a
+  # caller-supplied `worker1` would let any caller own a key and be handed every
+  # later job for it. ./worker says what the model does.
   description = "caos std/scripted-model — a scripted model for session tests, as a resident worker with its program baked in";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

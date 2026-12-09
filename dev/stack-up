@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # dev/stack-up — bring a dev stack up inside this worker, and publish std into
-# it. Run from a materialized workspace, in the std/dev image.
+# it. Run from a directory holding the tree's dev/stack-up and stack/, in the
+# std/dev image.
 #
 # THE `dev` PLACEMENT. stack/serve's header names the others — `test`, `host`,
 # `seed` — and says the container is the caller's decision, not the script's.
@@ -79,7 +80,7 @@ done
 
 state=/caos-dev
 [ -d "$state" ] || fail "no $state — this image must declare it in CAOS_GRANT_VOLUMES, and the job must carry --required-nix=true (only the nix runner grants volumes)"
-[ -f flake.nix ] || fail "no flake.nix in $PWD; run me from a materialized workspace"
+[ -f stack/serve ] || fail "no stack/serve in $PWD; run me where the tree's dev/stack-up and stack/ are"
 
 # ---- this stack's own corner of the shared volume ---------------------------
 # THE CONTAINER IS THE SCOPE, and its id is the name. Everything mutable and
@@ -111,23 +112,12 @@ ln -sfn "$run" /caos-run
 find "$state/runs" -mindepth 1 -maxdepth 1 -type d -mtime +2 \
   -exec rm -rf {} + 2>/dev/null || true
 
-# THE WORKSPACE BECOMES A GIT REPO, because `caos-cli` refuses to run outside a
-# working tree (crates/caos/src/lib.rs) and a stack exists to be driven by one.
-# Committed at a FIXED date so the commit is a pure function of the tree: a
-# commit carrying the wall clock would mint a new rev every run, and nix keys
-# its eval cache on the rev when a `.git` is present.
-#
-# `add -Af`: the tree is the truth. A caos `--in` carries what the client
-# pushed, so honoring the extracted `.gitignore` would drop real content.
-phase "git-init the workspace"
+# A GIT REPO FOR THE CLIENT TO STAND IN, with nothing committed to it.
+# `caos-cli` refuses to run outside a working tree (crates/caos/src/lib.rs), and
+# the caller reads results with it. The tree under test is not here: the caller
+# builds it from a commit and names it to the stack by locator.
 if [ ! -d .git ]; then
   git init -q -b main
-  phase "git add -Af"
-  git add -Af
-  phase "committing the workspace"
-  GIT_AUTHOR_DATE="@0 +0000" GIT_COMMITTER_DATE="@0 +0000" \
-    git -c user.name=caos -c user.email=dev@caos commit -q -m workspace \
-    || fail "committing the workspace"
 fi
 # ---- what this stack is made of --------------------------------------------
 # EVERYTHING IS THE CALLER'S, and this runs no `nix` at all. `--inputs` is one

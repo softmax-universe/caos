@@ -66,7 +66,8 @@ phase_end() {
 # Where this daemon keeps its own state. /tmp survives `caos next` (the runner's
 # narrow reset leaves the scratch directories alone) and dies with the container,
 # which is the lifetime of everything recorded here.
-WS=/tmp/ws                     # the tree under test, as a writable git workspace
+WS=/tmp/ws                     # the stack's own scripts, and the repo the client stands in
+SRC=/tmp/src.git               # the tree under test: a bare repo holding its one commit
 UP=/tmp/stack.up               # exists once the dev stack is ready
 STARTED=/tmp/stack.started     # when, in $SECONDS terms of this process
 IROH_PID=/tmp/iroh.pid
@@ -140,6 +141,21 @@ urlencode() {
 # This message's salt, for the inner client. See the header.
 salt() { opt salt; }
 
+# THE TREE UNDER TEST AS A COMMIT ON THE HOST, because a locator pins a commit,
+# nix builds from one, and a message carries a tree. One object, written at a
+# fixed date so an unchanged tree is an unchanged commit, which is also why a
+# second message for a tree repeats this harmlessly. The host serves any object
+# by hash (uploadpack.allowAnySHA1InWant), so the commit needs no ref.
+tested_commit() {
+  if [ ! -s /tmp/tested.commit.hash ]; then
+    printf 'tree %s\nauthor caos <dev@caos> 0 +0000\ncommitter caos <dev@caos> 0 +0000\n\ntested tree\n' \
+      "$(arg affinity)" > /tmp/tested.commit
+    caos put-object commit /tmp/tested.commit > /tmp/tested.commit.hash \
+      || fail "writing the tested tree's commit"
+  fi
+  cat /tmp/tested.commit.hash
+}
+
 # Bring the dev stack up from the tree under test, once. Everything that stood in
 # std/caos-test/worker.sh above "the suite" is here, unchanged but for being a
 # function: the stack's processes are children of THIS container and outlive the
@@ -147,28 +163,45 @@ salt() { opt salt; }
 ensure_stack() {
   if [ -e "$UP" ]; then return 0; fi
 
-  phase "materializing the tree under test"
-  caos get -r /cas/args/in || fail "materializing the source tree"
-  # A COPY, because /cas/args goes with this message and the stack's repo has to
-  # live as long as the stack. Writable: stack-up makes it a git repo.
-  rm -rf "$WS"
-  cp -R /cas/args/in "$WS"
-  chmod -R u+w "$WS"
-  cd "$WS"
+  # THE TREE IS NOT CHECKED OUT. It used to be: `caos get -r` on the message's
+  # `in`, one request per object (6.6 s for 813 files from this runner), then a
+  # copy, so that nix, stack-up and the tested client each had a directory. None
+  # of them needs one. The host holds a commit of the tree (`tested_commit`), so
+  # it arrives as one packed fetch into a bare repo; nix builds from that commit;
+  # and the suite names it by locator. The commit has no parent, so the fetch is
+  # the commit and its tree and the repo is not shallow.
+  phase "fetching the tree under test"
+  local commit
+  commit=$(tested_commit)
+  rm -rf "$SRC"
+  git init -q --bare -b main "$SRC"
+  git -C "$SRC" fetch -q "${CAOS_SERVER_URL%/}" "$commit" || fail "fetching the tree's commit from the host"
+  git -C "$SRC" update-ref refs/heads/main "$commit"
 
   # The wrong tree is a CLEAN RESULT, not an error: caos-test and caos-stack are
   # offered on every session, and run on one that is not caos they have no
   # stack to build. The routers say so before sending a message at all; this is
   # the same guard for a message that arrived without them.
-  if [ ! -f flake.nix ] || [ ! -x dev/stack-up ]; then
+  if ! git -C "$SRC" cat-file -e "$commit:flake.nix" 2>/dev/null \
+    || ! git -C "$SRC" cat-file -e "$commit:dev/stack-up" 2>/dev/null; then
     fail "this tree is not the caos codebase (no flake.nix / dev/stack-up)"
   fi
 
   # ONE nix build for everything the stack needs; stack-up resolves nothing.
+  # From the commit: nix exports the tree into its store itself, which is the
+  # only copy of it this container makes.
   phase "building the stack (nix build)"
-  inputs=$(nix build "path:$PWD#caos-test-stack-inputs" --no-link --print-out-paths) \
+  inputs=$(nix build "git+file://$SRC?rev=$commit#caos-test-stack-inputs" --no-link --print-out-paths) \
     || fail "building the stack inputs"
   echo "$inputs" > /tmp/stack.inputs
+
+  # What this container RUNS from the tree is stack-up and the scripts under
+  # stack/, so those are the files it has.
+  rm -rf "$WS"
+  mkdir -p "$WS"
+  git -C "$SRC" archive "$commit" dev/stack-up stack | tar -x -C "$WS" \
+    || fail "extracting the stack's scripts"
+  cd "$WS"
   phase "starting the dev stack"
   ./dev/stack-up --inputs="$inputs" >&2 || fail "bringing the dev stack up"
   [ -x "$CLI" ] || fail "no client at $CLI after stack-up"
@@ -275,15 +308,14 @@ op_build() {
 # from in here. The commit's parent is the workspace's HEAD, as `caosd up`'s is.
 ensure_dev_commit() {
   if [ -s /tmp/dev.commit ]; then cat /tmp/dev.commit; return 0; fi
-  local inputs idx tree commit
+  local inputs idx tree commit tested
   inputs=$(cat /tmp/stack.inputs)
+  tested=$(tested_commit)
   idx=/tmp/dev-publish.index
   rm -f "$idx"
   (
-    cd "$WS"
-    export GIT_INDEX_FILE=$idx
-    git read-tree --empty
-    git add -A
+    export GIT_DIR=$SRC GIT_INDEX_FILE=$idx
+    git read-tree "$tested"
     blob=$(git hash-object -w "$inputs/bin/caos-cli")
     git update-index --add --cacheinfo "100755,$blob,dev-bin/caos"
     blob=$(git hash-object -w "$inputs/bin/git-remote-caos")
@@ -292,9 +324,9 @@ ensure_dev_commit() {
   ) > /tmp/dev.tree || fail "snapshotting the tree for refs/caos/dev"
   tree=$(cat /tmp/dev.tree)
   commit=$(printf 'test stack dev publish: %s\n' "$(arg affinity)" \
-    | git -C "$WS" -c user.name=caos -c user.email=dev@caos commit-tree "$tree" -p HEAD) \
+    | git -C "$SRC" -c user.name=caos -c user.email=dev@caos commit-tree "$tree" -p "$tested") \
     || fail "committing refs/caos/dev"
-  git -C "$WS" push -q --force http://127.0.0.1 "$commit:refs/caos/dev" \
+  git -C "$SRC" push -q --force http://127.0.0.1 "$commit:refs/caos/dev" \
     || fail "publishing refs/caos/dev to the stack"
   rm -f "$idx"
   echo "$commit" > /tmp/dev.commit
@@ -336,16 +368,8 @@ op_run_tests() {
   # have no `:@=` at all, and a `:@@=` locator is resolved by the server that
   # receives it, so the dev stack is told where the tree is and fetches it.
   #
-  # THE TREE IS A COMMIT ON THE HOST, because a locator pins a commit and this
-  # message carries a tree. One object, written at a fixed date so an unchanged
-  # tree is an unchanged commit, which is also why the second run-tests of a
-  # tree repeats this harmlessly. The host serves any object by hash
-  # (uploadpack.allowAnySHA1InWant), so the commit needs no ref.
-  local tree commit at
-  tree=$(arg affinity)
-  printf 'tree %s\nauthor caos <dev@caos> 0 +0000\ncommitter caos <dev@caos> 0 +0000\n\ntested tree\n' \
-    "$tree" > /tmp/tested.commit
-  commit=$(caos put-object commit /tmp/tested.commit) || fail "writing the tested tree's commit"
+  local commit at
+  commit=$(tested_commit)
   at="git+${CAOS_SERVER_URL%/}?rev=$commit"
 
   # THE TESTED CLIENT IS ITS OWN ARGUMENT, a blob the dev stack is handed

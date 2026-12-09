@@ -36,8 +36,18 @@ while true; do
     caos ref-get "$ref" /cas/model-head || rc=$?
     case "$rc" in
       0)
-        caos get -r /cas/model-head/state >/dev/null || fail "reading the recorded state"
-        for seen in /cas/model-head/state/request-*.json; do cp "$seen" "$state/"; done
+        # The ref's value is the raw commit object; its first line names
+        # the tree, which holds the recorded state.
+        caos get /cas/model-head >/dev/null || fail "reading the recorded commit"
+        tree=$(head -n 1 /cas/model-head)
+        case "$tree" in
+          "tree "*) tree=${tree#tree } ;;
+          *) fail "the recorded commit names no tree" ;;
+        esac
+        caos get-hash "$tree" /cas/model-tree >/dev/null || fail "reading the recorded tree"
+        caos get -r /cas/model-tree >/dev/null || fail "reading the recorded state"
+        for seen in /cas/model-tree/state/*; do cp "$seen" "$state/"; done
+        chmod -R u+w "$state"
         head=$(caos hash /cas/model-head)
         ;;
       2) head=absent ;;

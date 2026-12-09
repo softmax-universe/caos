@@ -800,12 +800,96 @@ fn llm_round(
             break stop;
         }
     };
+    append_model_response(cfg, state, &blocks, &stop, previous)?;
+    Ok(true)
+}
+
+/// The id a model round's callback carries as `current-tool`. No tool can be
+/// named this: a tool name has no space in it.
+const MODEL_ROUND: &str = "model round";
+
+/// Ask for the next message by RUNNING A REQUEST instead of calling the API
+/// from this process: `template` with the request body bound as `message`, and
+/// this step as its callback. The step then exits, as it does for a tool call,
+/// and [`model_callback`] appends the reply.
+///
+/// `template` is any caos request template that takes `{message, request-id}`
+/// and returns the API's response JSON as a blob, the contract of an actor
+/// (std/actor/README.md), so a test can put a scripted model with its state on
+/// a branch there, and nothing has to stay alive to serve it. The model job owns
+/// a reply that hits the token cap: this step does not continue one.
+///
+/// `request-id` is the head the message will be appended to. It makes the
+/// request unique to this point in this session, so the answer to one round is
+/// never the cached answer to another, and a retry of the same round names the
+/// same request.
+fn dispatch_model_round(
+    template: &str,
+    request: &Oid,
+    body: &Value,
+    previous: &Oid,
+) -> Result<(), String> {
+    let dir = scratch("llm-step-model-message")?;
+    let file = dir.join("message");
+    fs::write(&file, body.to_string()).map_err(|error| format!("staging the model message: {error}"))?;
+    let message = fresh("model-message");
+    caos(["put", path(&file), &message])?;
+    let model = prepare_request(
+        Arg::Hash(template),
+        &[
+            ("message", Arg::Path(&message)),
+            ("request-id", Arg::Lit(previous.as_str())),
+        ],
+    )?;
+    let me = self_curry(
+        None,
+        request,
+        MODEL_ROUND,
+        &[
+            ("current-tool", Arg::Lit(MODEL_ROUND)),
+            ("model-previous", Arg::Lit(previous.as_str())),
+        ],
+    )?;
+    let dispatched = run_request_then_catching(&model, Arg::Hash(&me));
+    timing::phase("model dispatch");
+    dispatched.map_err(|error| format!("launching the model request {model}: {error}"))
+}
+
+/// The second leg of [`dispatch_model_round`]: the model request's reply, or
+/// its failure, which fails the turn as a failed API call does.
+fn model_callback(cfg: &Config, state: &mut progress::State, turn: &Turn) -> Result<(), String> {
+    timing::phase("model wait");
+    if Path::new(&arg("error")).exists() {
+        return Err(format!("the model request failed: {}", read_arg("error")?));
+    }
+    let previous = Oid::parse(&read_arg("model-previous")?, "model round head")?;
+    let response: Value = serde_json::from_str(&read_arg("result")?)
+        .map_err(|error| format!("the model request's reply is not JSON: {error}"))?;
+    let stop = response["stop_reason"].as_str().unwrap_or("").to_string();
+    let blocks = response["content"]
+        .as_array()
+        .cloned()
+        .ok_or("the model request's reply has no content array")?;
+    append_model_response(cfg, state, &blocks, &stop, &previous)?;
+    resume(cfg, state, turn)
+}
+
+/// Append the model's message on top of `previous`. One that lands on a moved
+/// head is not appended: the transcript changed under the model, and the caller
+/// looks again.
+fn append_model_response(
+    cfg: &Config,
+    state: &mut progress::State,
+    blocks: &[Value],
+    stop: &str,
+    previous: &Oid,
+) -> Result<(), String> {
     let tool_uses: Vec<Value> = blocks
         .iter()
         .filter(|block| block["type"] == "tool_use")
         .cloned()
         .collect();
-    let durable = validated_tool_calls(&stop, &tool_uses)?;
+    let durable = validated_tool_calls(stop, &tool_uses)?;
     if stop == "max_tokens" {
         return Err(format!(
             "LLM round still hit stop_reason \"max_tokens\" after {MAX_CONTINUATIONS} continuation(s); the response would not converge and the turn fails here"

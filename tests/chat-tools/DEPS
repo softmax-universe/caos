@@ -2,7 +2,7 @@
 # design/caos-expr.md.
 ../../std/llm-step llm-step
 ../../std/bash bash
-../../std/llm-stub llm-stub
+../../std/actor actor
 ../../std/llm-test llm-test
 ../../std/llm-test-tool llm-test-tool
 # The image this client test runs in, with the client-repo setup as its

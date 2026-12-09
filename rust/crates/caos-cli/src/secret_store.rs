@@ -687,9 +687,8 @@ mod tests {
 
     #[test]
     fn max_parallel_is_a_positive_integer() {
-        let flags = |args: &[&str]| {
-            parse_flags(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
-        };
+        let flags =
+            |args: &[&str]| parse_flags(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
         assert_eq!(flags(&["--dir=d"]).unwrap().2, None);
         assert_eq!(flags(&["--dir=d", "--max-parallel=4"]).unwrap().2, Some(4));
         assert!(flags(&["--dir=d", "--max-parallel=0"]).is_err());

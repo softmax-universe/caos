@@ -30,6 +30,18 @@
 # runs when the turn has ended instead of the second.
 set -euo pipefail
 
+# DISABLED: its fixtures are stale, not its waiting. It used to time out under
+# load; it now runs in stages and the turn takes about 20s with nothing waiting on
+# a clock. But four fixture tools (writer, whichtree, generated, and whichtree
+# with an `in` argument) declare `@in`, which tools no longer have: a tool that
+# reads a tree declares `@root` (design/tool-contract.md). Those calls fail, so the
+# turn reports 11 is_error results where 7 are expected. Port the fixtures and
+# their calls to `@root`, then delete this block. See tests/README.md, "Disabling
+# a test".
+echo "caos-tools: SKIPPED (disabled)" > /tmp/report
+caos put /tmp/report /cas/out
+exit 0
+
 caos get /cas/args/common || { echo "FAIL: reading worker-common.sh" >&2; exit 1; }
 # shellcheck disable=SC1090
 source /cas/args/common

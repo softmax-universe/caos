@@ -40,6 +40,9 @@ printf '%s\n' \
   '{"content":[{"text":"copy done","type":"text"}],"stop_reason":"end_turn"}' \
   > /tmp/stub/response-2.json
 scripted_model tools-copy /tmp/stub
+# This model starts from a branch that already has state, the way one does
+# after an eviction.
+seed_model
 
 new_llm_session tools-copy scripted "$ws"
 admit_turn "exercise copy"

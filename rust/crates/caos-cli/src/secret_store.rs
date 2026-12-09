@@ -109,45 +109,135 @@ pub fn cli_secrets_push(args: &[String]) -> Result<(), String> {
 /// has evaluated runs its expressions, which are jobs.
 const ASK_TIMEOUT_SECS: u64 = 600;
 
-/// Add to `spec.trees` the tree of each tool its `reader:@@=` lines name, at
-/// every commit they cover, as the server evaluates it (design/secrets.md).
+/// How many questions to the server are in flight at once, unless
+/// `--max-parallel=<n>` says otherwise. Each is a walk the server runs on a
+/// thread of its own, and a cold one dispatches jobs.
+const DEFAULT_MAX_PARALLEL: usize = 8;
+
+/// Add to each secret's `trees` the tree of each tool its `reader:@@=` lines
+/// name, at every commit they cover, as the server evaluates it
+/// (design/secrets.md).
 ///
 /// A commit where the path does not exist approves nothing, quietly: the
 /// newest of a branch's commits routinely include ones older than the tool.
 /// One that fails to evaluate is reported and approves nothing either. Neither
 /// fails the push.
-fn approve(server: &str, spec: &mut Spec) -> Result<(), String> {
-    let name = spec.name.clone();
-    let mut trees = std::mem::take(&mut spec.trees);
-    for reader in &spec.readers {
-        let fmt::Reader::Locator { locator, since } = reader else {
-            continue;
-        };
-        let commits = commits_of(server, locator, since.as_deref())
-            .map_err(|e| format!("secret {name}: {locator}: {e}"))?;
-        let mut found = 0;
-        for commit in &commits {
-            match tool_tree(server, locator, commit) {
-                Ok(Some(tree)) => {
-                    found += 1;
-                    if !trees.contains(&tree) {
-                        trees.push(tree);
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => eprintln!("{name}: warning: {locator} at {commit}: {e}"),
+///
+/// The questions are asked `width` at a time, and each once: secrets commonly
+/// share a reader (one per key a tool reads), and a reader's commits are
+/// independent of one another. What is reported, and in which order, is what
+/// asking them one by one reported.
+fn approve(server: &str, secrets: &mut [(Spec, String)], width: usize) -> Result<(), String> {
+    let readers = |spec: &Spec| -> Vec<(String, Option<String>)> {
+        let mut found = Vec::new();
+        for reader in &spec.readers {
+            if let fmt::Reader::Locator { locator, since } = reader {
+                found.push((locator.clone(), since.clone()));
             }
         }
-        let total = commits.len();
-        if found == 0 {
-            eprintln!("{name}: warning: {locator} approves nothing ({total} commit(s) tried)");
-        } else {
-            eprintln!("{name}: {locator}: the tool at {found} of {total} commit(s)");
+        found
+    };
+
+    // Which commits each reader covers.
+    let mut ranges: Vec<(String, Option<String>)> = Vec::new();
+    for (spec, _) in secrets.iter() {
+        for range in readers(spec) {
+            if !ranges.contains(&range) {
+                ranges.push(range);
+            }
         }
     }
-    trees.sort();
-    spec.trees = trees;
+    let listed = in_parallel(&ranges, width, |(locator, since)| {
+        commits_of(server, locator, since.as_deref())
+    });
+    let mut commits: HashMap<&(String, Option<String>), Vec<String>> = HashMap::new();
+    for (range, listed) in ranges.iter().zip(listed) {
+        if let Ok(listed) = listed {
+            commits.insert(range, listed);
+            continue;
+        }
+        // The first secret that names it, as when they were asked in order.
+        let name = secrets
+            .iter()
+            .find(|(spec, _)| readers(spec).contains(range))
+            .map_or("", |(spec, _)| spec.name.as_str());
+        let e = listed.unwrap_err();
+        return Err(format!("secret {name}: {}: {e}", range.0));
+    }
+
+    // The tool at each of them.
+    let mut asks: Vec<(String, String)> = Vec::new();
+    for range in &ranges {
+        for commit in &commits[range] {
+            let ask = (range.0.clone(), commit.clone());
+            if !asks.contains(&ask) {
+                asks.push(ask);
+            }
+        }
+    }
+    let answers = in_parallel(&asks, width, |(locator, commit)| {
+        tool_tree(server, locator, commit)
+    });
+    let tools: HashMap<&(String, String), Result<Option<String>, String>> =
+        asks.iter().zip(answers).collect();
+
+    for (spec, _) in secrets.iter_mut() {
+        let name = spec.name.clone();
+        let mut trees = std::mem::take(&mut spec.trees);
+        for range in readers(spec) {
+            let locator = &range.0;
+            let commits = &commits[&range];
+            let mut found = 0;
+            for commit in commits {
+                match &tools[&(locator.clone(), commit.clone())] {
+                    Ok(Some(tree)) => {
+                        found += 1;
+                        if !trees.contains(tree) {
+                            trees.push(tree.clone());
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("{name}: warning: {locator} at {commit}: {e}"),
+                }
+            }
+            let total = commits.len();
+            if found == 0 {
+                eprintln!("{name}: warning: {locator} approves nothing ({total} commit(s) tried)");
+            } else {
+                eprintln!("{name}: {locator}: the tool at {found} of {total} commit(s)");
+            }
+        }
+        trees.sort();
+        spec.trees = trees;
+    }
     Ok(())
+}
+
+/// `ask` of every item, at most `width` at a time, answers in the items'
+/// order. A fixed set of threads pulling an index, as the server maps a
+/// `map-then`: chunks of `width` would hold each group to its slowest member.
+fn in_parallel<T: Sync, R: Send>(
+    items: &[T],
+    width: usize,
+    ask: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..width.clamp(1, items.len().max(1)) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(i) else { return };
+                let answer = ask(item);
+                *slots[i].lock().expect("answer slot") = Some(answer);
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| slot.into_inner().expect("answer slot"))
+        .map(|answer| answer.expect("every item was asked"))
+        .collect()
 }
 
 /// The commits `locator` covers, newest first. The server answers, because it

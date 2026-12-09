@@ -175,9 +175,7 @@ fn approve(server: &str, secrets: &mut [(Spec, String)], width: usize) -> Result
             }
         }
     }
-    let answers = in_parallel(&asks, width, |(locator, commit)| {
-        tool_tree(server, locator, commit)
-    });
+    let answers = in_parallel(&asks, width, |(locator, commit)| tool_tree(server, locator, commit));
     let tools: HashMap<&(String, String), Result<Option<String>, String>> =
         asks.iter().zip(answers).collect();
 

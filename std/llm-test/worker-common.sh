@@ -54,7 +54,12 @@ wait_for_file() {
 LLM_TEST_TS=1700000000
 
 llm_test_setup() {
-  caos get -r /cas/args/stub || fail "reading the llm-stub entry"
+  if [ -e /cas/args/stub ]; then
+    caos get -r /cas/args/stub || fail "reading the llm-stub entry"
+    stub_bin=/tmp/llm-stub
+    install -m 755 /cas/args/stub/bin/llm-stub "$stub_bin" \
+      || fail "staging llm-stub"
+  fi
   caos get -r /cas/args/tool || fail "reading the llm-test-tool entry"
   caos get /cas/args/test-salt || fail "reading --test-salt"
   SALT=$(cat /cas/args/test-salt)

@@ -154,10 +154,87 @@ new_llm_session() {
   LLM_TEST_NEW_SESSION=1
   printf '%s' "$system" > /tmp/system.txt
   caos put /tmp/system.txt "/cas/system-$suffix" >/dev/null || fail "publishing the system prompt"
+  local model_arg="--base-url=http://$stub_host:$stub_port"
+  if [ "$stub_port" = scripted ]; then model_arg="--model-request:hash=$model"; fi
   llm=$(caos curry --base:hash="$LLM_TEST_LLM_STEP" \
     --system:@="/cas/system-$suffix" --model=test-model \
-    --base-url="http://$stub_host:$stub_port" --session="$conv") \
+    "$model_arg" --session="$conv") \
     || fail "$curry_failure"
+}
+
+# --- Scripted model and staged turns -----------------------------------------
+#
+# A test that scripts the model up front needs no server of its own, so it need
+# not stay alive while its turn runs. It runs as STAGES, each a new container:
+# one starts a turn with `turn_then <stage>` and exits, and the server runs that
+# stage once the turn has ended. Nothing waits and nothing polls.
+
+STAGE=start
+if [ -e /cas/args/stage ]; then
+  caos get /cas/args/stage || fail "reading --stage"
+  STAGE=$(cat /cas/args/stage)
+fi
+
+carried() {
+  caos get "/cas/args/$1" >/dev/null || fail "reading --$1"
+  cat "/cas/args/$1"
+}
+
+# scripted_model <suffix> <dir>: the model whose Nth reply is
+# <dir>/response-N.json, as the request template `model` for llm-step's
+# `model-request` (pass `scripted` as new_llm_session's stub port). It is an
+# actor (scripted-model.sh) on the branch `model_ref`, which records each
+# request it answers.
+scripted_model() {
+  local suffix=$1 dir=$2 inner
+  caos put "$dir" "/cas/script-$suffix" >/dev/null || fail "publishing the model script"
+  inner=$(caos curry --base:@=/cas/args/bash --worker1:@=/cas/args/scripted-model \
+    --script:@="/cas/script-$suffix") || fail "currying the scripted model"
+  model_ref="refs/heads/actors/llm-test-$(date +%s%N)-$$-$RANDOM-$suffix"
+  model=$(caos curry --base:@=/cas/args/actor --state-ref="$model_ref" \
+    --inner:hash="$inner") || fail "currying the model actor"
+}
+
+# model_requests <dir>: the requests the scripted model answered, as
+# <dir>/request-N.json.
+model_requests() {
+  local dir=$1 tip name
+  mkdir -p "$dir"
+  tip=$(remote_tip "$model_ref") || fail "the scripted model was never called"
+  fetch_code "$tip" "fetching the scripted model's state"
+  while read -r name; do
+    git show "$tip:state/$name" > "$dir/$name" || fail "reading $name"
+  done < <(git ls-tree --name-only "$tip:state")
+}
+
+# turn_then <stage> [--name=value ...]: run the admitted turn and continue this
+# test at <stage> when it has ended. The session and any extra args are carried
+# to that stage, which picks the session up with `resume_session`.
+turn_then() {
+  local next=$1 me
+  shift
+  local -a keep=(--stage="$next" --conv="$conv" --llm:hash="$llm"
+    --session-ref="$session_ref" --request="$request" --model-ref="$model_ref")
+  if [ -n "${base:-}" ]; then keep+=(--session-base="$base"); fi
+  me=$(caos curry --base:hash="$(caos hash /cas/args)" --unbind=result \
+    "${keep[@]}" "$@") || fail "currying stage $next"
+  stage "turn request $request, then $next"
+  caos run-request-then "$request" --then:hash="$me" || fail "dispatching the turn"
+  exit 0
+}
+
+# The session of the turn that led to this stage, at its terminal head.
+resume_session() {
+  conv=$(carried conv)
+  llm=$(caos hash /cas/args/llm) || fail "reading --llm"
+  session_ref=$(carried session-ref)
+  request=$(carried request)
+  model_ref=$(carried model-ref)
+  base=""
+  if [ -e /cas/args/session-base ]; then base=$(carried session-base); fi
+  LLM_TEST_NEW_SESSION=0
+  # The turn has ended, so this reads its outcome without waiting.
+  wait_turn 30 >/dev/null
 }
 
 admit_turn() {

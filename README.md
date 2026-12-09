@@ -598,7 +598,8 @@ granted too, so a client repo mounting caos' std needs nothing more.
 The push is what approves the code: it asks the server to evaluate each tool
 a reader names, at each commit, and stores the result. A grant does not
 follow a branch afterwards, so **push again after moving to a newer caos**
-(or after `caosd up`, for a `ref=refs/caos/dev` reader). Then:
+(or after `caosd up`, for a `ref=refs/caos/dev` reader). It asks 8 of those
+questions at a time, or `--max-parallel=<n>` of them. Then:
 
 ```text
 caos-cli secrets-push --dir=<d> --server=http://localhost:9090

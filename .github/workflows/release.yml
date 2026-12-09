@@ -341,8 +341,8 @@ jobs:
       # met the failing endpoint, and 60 MB in series is seconds.
       #
       # Skipped on `merge_group`: queue validation commits are throwaway
-      # pre-merge commits, and `test` reads the Actions artifact uploaded
-      # above. Once the queue lands the commit on `main`, the `push` run
+      # pre-merge commits, and nothing resolves a client through one (`test`
+      # installs the newest build published from main). Once the queue lands the commit on `main`, the `push` run
       # publishes `build-<main_sha>` (reusing the nix cache closures pushed
       # here).
       - name: Publish the release
@@ -454,7 +454,16 @@ jobs:
           retry "confirm $TAG is published" published
           echo "release ready at https://github.com/$GH_REPO/releases/tag/$TAG"
 
-  # Run the caos test suite on the prod server, with the client built above.
+  # Run the caos test suite on the prod server, with the newest client published
+  # from main.
+  #
+  # NOT THE CLIENT THIS RUN BUILDS, so this job does not wait for `client` and the
+  # two run side by side. The client is only transport here: it pushes the checkout
+  # to the server and prints the report, and the server does the building and the
+  # testing. Waiting for the build cost under 5 minutes warm and up to an hour on a
+  # cold nix cache, and a branch whose client did not build got no test results.
+  # What this gives up is the incidental check that the branch's client can talk to
+  # a real server; `client` still proves it builds, is static and runs.
   #
   # The runner does no testing itself: `caos-cli run-tool caos-test` ships this
   # checkout's tree to the server over the `caos` git remote and the server
@@ -468,7 +477,6 @@ jobs:
   # from fork PRs and this workflow does not run on pull_request, so only
   # pushes to this repository reach the server.
   test:
-    needs: client
     runs-on: ubuntu-latest
     # Runs queued behind other suites on the nix runner took up to 74 minutes
     # (2026-12-02); a hung one would hold a shared runner for GitHub's 6 h default.
@@ -480,10 +488,40 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: caos-client-${{ needs.client.outputs.tag }}
-          path: dist
+      # THE NEWEST PUBLISHED BUILD ON main, FOUND BY WALKING main's COMMITS. A
+      # build is named by its commit (`build-<12 hex>`), so the question is
+      # which of main's recent commits has a release. The head often has none
+      # yet: its own run is still building, and on a push to main that run is
+      # this one. A draft does not count -- it may hold only some of the
+      # assets, and `client` publishes only after proving all six are there.
+      #
+      # "Not found" moves on to the next commit; any other failure stops the
+      # job, so an API outage is not read as "main has no builds".
+      - name: Download the newest client published from main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_NO_UPDATE_NOTIFIER: 1
+        run: |
+          set -euo pipefail
+          err="$(mktemp)"
+          found=""
+          for sha in $(gh api "repos/$GH_REPO/commits?sha=main&per_page=30" --jq '.[].sha'); do
+            tag="build-${sha:0:12}"
+            if draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>"$err")"; then
+              if [ "$draft" = false ]; then found="$tag"; break; fi
+              echo "$tag is still a draft; trying the commit before it"
+            elif grep -q "release not found" "$err"; then
+              echo "$tag is not published; trying the commit before it"
+            else
+              cat "$err" >&2
+              exit 1
+            fi
+          done
+          test -n "$found" || { echo "none of main's last 30 commits has a published build" >&2; exit 1; }
+          echo "using the client from $found"
+          gh release download "$found" --dir dist \
+            --pattern caos-x86_64-linux --pattern git-remote-caos-x86_64-linux
 
       # `git` finds the `caos://` remote helper by name on PATH; the client
       # shells out to git for every push and fetch.

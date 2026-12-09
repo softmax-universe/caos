@@ -2,7 +2,10 @@
 //! (SPEC.md, "Secrets"). The local directory is the only copy; the server never
 //! returns a value.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use caos_world::secrets::{self as fmt, Spec, Value};
 use ed25519_dalek::{Signer, SigningKey};

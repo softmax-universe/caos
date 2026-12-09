@@ -375,7 +375,11 @@ fn parse_flags(args: &[String]) -> Result<(PathBuf, Option<String>, Option<usize
         } else if let Some(n) = arg.strip_prefix("--max-parallel=") {
             match n.parse::<usize>() {
                 Ok(n) if n > 0 => max_parallel = Some(n),
-                _ => return Err(format!("--max-parallel wants a positive integer, got {n:?}")),
+                _ => {
+                    return Err(format!(
+                        "--max-parallel wants a positive integer, got {n:?}"
+                    ))
+                }
             }
         } else {
             return Err(format!("unknown argument {arg:?}"));

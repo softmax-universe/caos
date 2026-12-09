@@ -11,18 +11,37 @@ joins them. The production scrape is in `prod/caosd/configuration.nix`.
 The endpoint takes no parameters and needs no credentials. It says how much
 there is of something, never what: no hashes, names or paths appear in it.
 
+## Probe traffic
+
+The production watchdog asks the server to do real work every two minutes
+(`prod/README.md`, "The watchdog"): an `ls-remote` and a run of `std/hello`. On
+a quiet day that is most of what the server does, so it is counted apart.
+
+A caller that sends the header `X-Caos-Probe` is a probe. The series that have a
+`probe` label put its traffic under `probe="true"` and everything else under
+`probe="false"`; add `probe:false` to a Datadog query to read real use alone.
+
+- The mark follows the request: the work requests a probe's run leaves behind,
+  the jobs that serve it and the evaluations it needs are all `probe="true"`.
+- It is a claim the caller makes, checked by nothing, and it changes only
+  which series is counted. `caos-cli` sends it when `CAOS_PROBE` is set, and
+  git sends it given `http.extraHeader`; the watchdog sets both.
+- A probe request answered from the cache, or one that joins an identical run
+  already in flight, is counted as a probe work request, but the job belongs
+  to whoever started the run.
+
 ## Series
 
 | series | type | labels | Datadog name |
 |---|---|---|---|
 | `caos_runner_jobs` | gauge | `phase` | `caos.runner.jobs` |
 | `caos_runner_parked_polls` | gauge | none | `caos.runner.parked_polls` |
-| `caos_git_reads_total` | counter | none | `caos.git.reads.count` |
-| `caos_git_writes_total` | counter | none | `caos.git.writes.count` |
-| `caos_work_requests_total` | counter | `level` | `caos.work.requests.count` |
-| `caos_job_queue_seconds` | histogram | none | `caos.job.queue.seconds` |
-| `caos_job_run_seconds` | histogram | none | `caos.job.run.seconds` |
-| `caos_eval_seconds` | histogram | none | `caos.eval.seconds` |
+| `caos_git_reads_total` | counter | `probe` | `caos.git.reads.count` |
+| `caos_git_writes_total` | counter | `probe` | `caos.git.writes.count` |
+| `caos_work_requests_total` | counter | `from`, `probe` | `caos.work.requests.count` |
+| `caos_job_queue_seconds` | histogram | `probe` | `caos.job.queue.seconds` |
+| `caos_job_run_seconds` | histogram | `probe` | `caos.job.run.seconds` |
+| `caos_eval_seconds` | histogram | `probe` | `caos.eval.seconds` |
 | `caos_secret_reader_keys_active` | gauge | none | `caos.secret_reader_keys.active` |
 
 A gauge is the state at the moment of the scrape. A counter is a total since
@@ -69,24 +88,28 @@ What follows from that:
 
 - A command counts whether or not it goes on to move any objects, and whether
   or not it then succeeds. A push the server refuses is counted.
-- Every caller is counted alike. A client, a worker and the production
-  watchdog's `ls-remote` probe all add to the same series.
+- A client and a worker are counted alike; only a probe is told apart (see
+  "Probe traffic").
 - Git reached through `caos://` is counted: that transport carries the same
   HTTP requests.
 - Only Git commands run against this store are counted. What the server itself
   fetches from or pushes to another repository (`POST /git/import`,
   `POST /git/push`, a `:@@=` locator) is not, and neither is `/object`.
 
-### `caos_work_requests_total{level}`
+### `caos_work_requests_total{from}`
 
-Work requests the server has been asked to answer, one per ArgTree per arrival:
+Work requests the server has been asked to answer, one per ArgTree per
+arrival, by what asked:
 
-- `level="top"`: the request has an empty run stack, so a client asked for it.
-  This is a `GET /run`, a started or evaluated expression, or a node an
-  evaluation walks.
-- `level="sub"`: a running job left it behind. This is a promise the server
+- `from="client"`: a caller over HTTP asked for exactly this run. This is a
+  `GET /run`, a started bundle (what `caos-cli run` sends), or a `run` in an
+  expression a client started.
+- `from="eval"`: an evaluation had to run it to walk a tree down to a path:
+  a `run` in a `.caos-expr` it met, such as a tool's image being built. Nobody
+  asked for this run by name.
+- `from="job"`: a running job left it behind. This is a promise the server
   resolves (`run-then`, `map-then` and the like, one per child) or a
-  `POST /sub-run`.
+  `POST /sub-run`. It includes what the jobs of an evaluation leave behind.
 
 Every arrival counts, before the cache is consulted. A cache hit, a waiter on an
 identical run in flight, and a request that then fails (an ArgTree with no
@@ -156,7 +179,7 @@ under the namespace `caos`, which gives the names in the table above. The check
 names a counter without its `_total` and appends `.count`; the value it submits
 is the increase since the previous scrape, so a restart's return to zero is not
 reported as a negative step. Labels arrive as tags: `phase:pending`,
-`level:top`.
+`from:client`, `probe:false`.
 
 The check sends each histogram as a Datadog distribution under its name, built
 from the buckets, with the `_sum` and `_count` as the counters `.sum` and

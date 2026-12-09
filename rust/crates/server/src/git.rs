@@ -49,20 +49,25 @@ pub(crate) fn is_git_path(path: &str) -> bool {
 /// ref advertisement because every `git fetch`, `clone`, `ls-remote` and `push`
 /// opens with exactly one, whereas the POSTs that follow vary from none (a
 /// fetch that is already up to date) to several (negotiation rounds).
-static READS: AtomicU64 = AtomicU64::new(0);
-static WRITES: AtomicU64 = AtomicU64::new(0);
+/// Each is a pair: real use, then a prober's (`PROBE_HEADER`).
+static READS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static WRITES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The git half of `GET /metrics`, in Prometheus text format.
 pub(crate) fn metrics() -> String {
     format!(
         "# HELP caos_git_reads_total Git commands that read this store over smart-HTTP: one per fetch, clone or ls-remote.\n\
          # TYPE caos_git_reads_total counter\n\
-         caos_git_reads_total {}\n\
+         caos_git_reads_total{{probe=\"false\"}} {}\n\
+         caos_git_reads_total{{probe=\"true\"}} {}\n\
          # HELP caos_git_writes_total Git commands that write this store over smart-HTTP: one per push.\n\
          # TYPE caos_git_writes_total counter\n\
-         caos_git_writes_total {}\n",
-        READS.load(Ordering::Relaxed),
-        WRITES.load(Ordering::Relaxed)
+         caos_git_writes_total{{probe=\"false\"}} {}\n\
+         caos_git_writes_total{{probe=\"true\"}} {}\n",
+        READS[0].load(Ordering::Relaxed),
+        READS[1].load(Ordering::Relaxed),
+        WRITES[0].load(Ordering::Relaxed),
+        WRITES[1].load(Ordering::Relaxed)
     )
 }
 
@@ -77,10 +82,14 @@ pub(crate) fn serve(config: &Config, mut request: Request) -> std::io::Result<()
     };
     let method = request.method().as_str().to_string();
     if path == "/info/refs" {
+        let probe = request
+            .headers()
+            .iter()
+            .any(|h| h.field.equiv(caos_world::secrets::PROBE_HEADER));
         if query.contains("service=git-upload-pack") {
-            READS.fetch_add(1, Ordering::Relaxed);
+            READS[probe as usize].fetch_add(1, Ordering::Relaxed);
         } else if query.contains("service=git-receive-pack") {
-            WRITES.fetch_add(1, Ordering::Relaxed);
+            WRITES[probe as usize].fetch_add(1, Ordering::Relaxed);
         }
     }
 

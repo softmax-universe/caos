@@ -873,6 +873,7 @@ fn secret_context(config: &Config, request: &Request) -> Result<secrets::Context
             .or_else(|| header(caos_world::secrets::LEGACY_SESSION_HEADER))
             .as_deref(),
     )
+    .map(|context| context.probing(header(caos_world::secrets::PROBE_HEADER).is_some()))
 }
 
 /// An expression's parameters: the query string, plus a form-style body when

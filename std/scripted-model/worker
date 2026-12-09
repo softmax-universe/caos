@@ -3,7 +3,12 @@
 # baked into its image: one process answers every request for its `affinity`,
 # one at a time, so a model round is one job in a warm container.
 #
-#   script     response-N.json, the reply to the Nth distinct request
+#   script     response-N.json, the reply to the Nth distinct request; where
+#              there is none, the first rules/<name>/ (in name order) whose
+#              `contains` lines are all in the request and whose `lacks`
+#              lines are not answers with its response.json
+#   state      on the branch: request-N.json, and `log`, one line per request
+#              saying what answered it
 #   affinity   its name, and the branch its requests are recorded on (as
 #              state/request-N.json): refs/heads/actors/<name>
 #   message    this request: the body llm-step would have sent to the API
@@ -52,7 +57,8 @@ while true; do
     case "$rc" in
       0)
         caos get -r /cas/model-head/state >/dev/null || fail "reading the recorded state"
-        for seen in /cas/model-head/state/request-*.json; do cp "$seen" "$state/"; done
+        for seen in /cas/model-head/state/*; do cp "$seen" "$state/"; done
+        chmod -R u+w "$state"
         head=$(caos hash /cas/model-head)
         ;;
       2) head=absent ;;
@@ -69,10 +75,10 @@ while true; do
       number=${number%.json}
     fi
   done
-  new=""
+  fresh=""
   if [ -z "$number" ]; then
     number=$((count + 1))
-    new=yes
+    fresh=yes
   fi
 
   # The reply: the numbered response, else the first rule whose `contains`
@@ -93,7 +99,7 @@ while true; do
   [ -n "$response" ] && [ -f "$response" ] \
     || fail "request $number is not scripted: $(head -c 2000 /cas/args/message)"
 
-  if [ -n "$new" ]; then
+  if [ -n "$fresh" ]; then
     cp /cas/args/message "$state/request-$number.json"
     echo "round $number: $answered" >> "$state/log"
     rm -rf /tmp/model-root

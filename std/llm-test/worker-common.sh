@@ -140,7 +140,10 @@ new_llm_session() {
   local suffix=$1 stub_port=$2 tree=$3 system=${4:-You are a coding agent.}
   local existing_base=${5:-} curry_failure=${6:-currying llm-step} test_run_id
   test_run_id="$(date +%s%N)-$$-$RANDOM"
-  conv="${test_run_id}-${suffix}"
+  # A test that must know the session id before the session exists (to script
+  # replies that name a child of it) picks the id first, as LLM_TEST_CONV.
+  conv=${LLM_TEST_CONV:-"${test_run_id}-${suffix}"}
+  LLM_TEST_CONV=""
   session_ref=""
   LLM_TEST_ROOT_WORKSPACE=""
   if [ "$tree" != - ]; then

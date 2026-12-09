@@ -1,0 +1,1 @@
+curry --base:@=DEEP-DEPS/devbox --worker1:@=worker.sh --required-nix=true

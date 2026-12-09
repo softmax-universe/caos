@@ -200,19 +200,29 @@ pub(crate) fn eval_endpoint(
                     "a locator carries its own `dir=`, so &path= has nothing to add",
                 ));
             }
-            let git_ref =
-                git_locator::parse_git_ref(&locator).map_err(|e| HttpError::new(400, e))?;
-            let root = crate::locator::resolve_root(config, &git_ref, token)
-                .map_err(|e| HttpError::new(502, format!("git ref {locator:?}: {e}")))?;
-            if git_ref.raw {
-                return raw_root(config, &locator, &git_ref, &root).map(String::into_bytes);
-            }
-            let dir = git_ref.dir.as_deref().unwrap_or("");
-            eval_in_tree(config, &root.to_string(), dir, secrets, purpose).map_err(|e| {
-                HttpError::new(e.status(), format!("git ref {locator:?}: {}", e.message()))
-            })
+            eval_locator(config, &locator, secrets, token, purpose)
         }
     }
+}
+
+/// What a pinned locator names, as `"<kind> <hash>"`: its commit's tree,
+/// descended to `dir=` by evaluation, or left unevaluated under `raw=1`.
+pub(crate) fn eval_locator(
+    config: &Config,
+    locator: &str,
+    secrets: &crate::secrets::Context,
+    token: Option<&str>,
+    purpose: Option<&str>,
+) -> Result<Vec<u8>, HttpError> {
+    let git_ref = git_locator::parse_git_ref(locator).map_err(|e| HttpError::new(400, e))?;
+    let root = crate::locator::resolve_root(config, &git_ref, token)
+        .map_err(|e| HttpError::new(502, format!("git ref {locator:?}: {e}")))?;
+    if git_ref.raw {
+        return raw_root(config, locator, &git_ref, &root).map(String::into_bytes);
+    }
+    let dir = git_ref.dir.as_deref().unwrap_or("");
+    eval_in_tree(config, &root.to_string(), dir, secrets, purpose)
+        .map_err(|e| HttpError::new(e.status(), format!("git ref {locator:?}: {}", e.message())))
 }
 
 /// [`eval_endpoint`]'s body once the root is an object this store holds. Both
@@ -3792,12 +3802,35 @@ fn bundle_ticket(
 /// What a started request is called in the live view of `Config::trace_root`: its
 /// verb and the start of its arguments, cut short so a long locator does not fill
 /// a line.
+///
+/// A full object hash is cut to its first eight characters. Forty characters of
+/// hash are half a label, and they sat in front of the part that says what
+/// runs: a locator's `rev=` before its `dir=`, a `--base:hash=` before every
+/// other argument. The node's ArgTree is what a reader goes to for identity.
 fn trace_label<'a>(verb: &str, args: impl IntoIterator<Item = &'a str>) -> String {
     const LABEL_CHARS: usize = 80;
-    let mut label = verb.to_string();
+    const HASH_CHARS: usize = 40;
+    let mut full = verb.to_string();
     for arg in args {
-        label.push(' ');
-        label.push_str(arg);
+        full.push(' ');
+        full.push_str(arg);
+    }
+    let mut label = String::new();
+    let mut run = 0;
+    for c in full.chars() {
+        run = if c.is_ascii_hexdigit() && !c.is_ascii_uppercase() {
+            run + 1
+        } else {
+            0
+        };
+        // The rest of a longer one (a sha256) goes with it.
+        if run > HASH_CHARS {
+            continue;
+        }
+        label.push(c);
+        if run == HASH_CHARS {
+            label.truncate(label.len() - (HASH_CHARS - 8));
+        }
     }
     match label.char_indices().nth(LABEL_CHARS) {
         Some((end, _)) => format!("{}…", &label[..end]),
@@ -4780,6 +4813,23 @@ mod trace_label_tests {
         assert_eq!(
             trace_label("run", ["path", "dev/run-tests"]),
             "run path dev/run-tests"
+        );
+    }
+
+    #[test]
+    fn a_full_hash_is_cut_to_eight_characters() {
+        let rev = "475c978a7f0ac48aebdd92851d60aa3bb1f0c0de";
+        assert_eq!(
+            trace_label(
+                "run",
+                [format!("--base:@@=git+http://x/y?rev={rev}&dir=dev/run-tests").as_str()]
+            ),
+            "run --base:@@=git+http://x/y?rev=475c978a&dir=dev/run-tests"
+        );
+        // Shorter runs of hex are words and numbers, and stay.
+        assert_eq!(
+            trace_label("run", ["--add=deadbeef", "cafe"]),
+            "run --add=deadbeef cafe"
         );
     }
 

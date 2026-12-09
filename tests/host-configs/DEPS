@@ -1,0 +1,14 @@
+# The image with nix and the shared store, then what the flake reads to
+# evaluate the release's attributes: itself, its lock, and the directories its
+# expressions name (`./rust`, `./std`, `./stack`, `./prod`, `./integrations`,
+# `./tools`). A change to any of these re-runs this test; a change to nothing
+# here (a test, a design note) is a cache hit.
+../../dev/devbox devbox
+../../flake.nix flake.nix
+../../flake.lock flake.lock
+../../rust rust
+../../std std
+../../stack stack
+../../prod prod
+../../integrations integrations
+../../tools tools

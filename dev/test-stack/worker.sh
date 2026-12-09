@@ -66,7 +66,8 @@ phase_end() {
 # Where this daemon keeps its own state. /tmp survives `caos next` (the runner's
 # narrow reset leaves the scratch directories alone) and dies with the container,
 # which is the lifetime of everything recorded here.
-WS=/tmp/ws                     # the tree under test, as a writable git workspace
+WS=/tmp/ws                     # the stack's own scripts, and the repo the client stands in
+SRC=/tmp/src.git               # the tree under test: a bare repo holding its one commit
 UP=/tmp/stack.up               # exists once the dev stack is ready
 STARTED=/tmp/stack.started     # when, in $SECONDS terms of this process
 IROH_PID=/tmp/iroh.pid
@@ -120,10 +121,57 @@ stack_log_names() {
   printf '%s' "${names% }"
 }
 
+# Percent-encode a value for a form body. The values here are ASCII (hashes,
+# locators, test names); curl's --data-urlencode cannot be used because a field
+# named `base:@@` reads to it as `name@file`.
+urlencode() {
+  local value=$1 out="" char i
+  for ((i = 0; i < ${#value}; i++)); do
+    char=${value:i:1}
+    case "$char" in
+      [a-zA-Z0-9._~-]) out+=$char ;;
+      *) printf -v char '%%%02X' "'$char"; out+=$char ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
 # ---- the stack --------------------------------------------------------------
 
 # This message's salt, for the inner client. See the header.
 salt() { opt salt; }
+
+# THE TREE UNDER TEST AS A COMMIT ON THE HOST, because a locator pins a commit,
+# nix builds from one, and a message carries a tree. One object, written at a
+# fixed date so an unchanged tree is an unchanged commit, which is also why a
+# second message for a tree repeats this harmlessly. The host serves any object
+# by hash (uploadpack.allowAnySHA1InWant), so the commit needs no ref.
+tested_commit() {
+  if [ ! -s /tmp/tested.commit.hash ]; then
+    printf 'tree %s\nauthor caos <dev@caos> 0 +0000\ncommitter caos <dev@caos> 0 +0000\n\ntested tree\n' \
+      "$(arg affinity)" > /tmp/tested.commit
+    caos put-object commit /tmp/tested.commit > /tmp/tested.commit.hash \
+      || fail "writing the tested tree's commit"
+  fi
+  cat /tmp/tested.commit.hash
+}
+
+# THE TREE IS NOT CHECKED OUT. It used to be: `caos get -r` on the message's
+# `in`, one request per object (6.6 s for 813 files from this runner), then a
+# copy, so that nix, stack-up and the tested client each had a directory. None
+# of them needs one. The host holds a commit of the tree (`tested_commit`), so
+# it arrives as one packed fetch into a bare repo, and nix builds from that
+# commit. The commit has no parent, so the fetch is the commit and its tree and
+# the repo is not shallow. Once per container: a later message finds it there.
+fetch_tree() {
+  local commit
+  commit=$(tested_commit)
+  if git -C "$SRC" cat-file -e "$commit^{commit}" 2>/dev/null; then return 0; fi
+  rm -rf "$SRC"
+  git init -q --bare -b main "$SRC"
+  git -C "$SRC" fetch -q "${CAOS_SERVER_URL%/}" "$commit" || fail "fetching the tree's commit from the host"
+  git -C "$SRC" update-ref refs/heads/main "$commit"
+}
 
 # Bring the dev stack up from the tree under test, once. Everything that stood in
 # std/caos-test/worker.sh above "the suite" is here, unchanged but for being a
@@ -132,28 +180,39 @@ salt() { opt salt; }
 ensure_stack() {
   if [ -e "$UP" ]; then return 0; fi
 
-  phase "materializing the tree under test"
-  caos get -r /cas/args/in || fail "materializing the source tree"
-  # A COPY, because /cas/args goes with this message and the stack's repo has to
-  # live as long as the stack. Writable: stack-up makes it a git repo.
-  rm -rf "$WS"
-  cp -R /cas/args/in "$WS"
-  chmod -R u+w "$WS"
-  cd "$WS"
+  phase "fetching the tree under test"
+  local commit
+  commit=$(tested_commit)
+  fetch_tree
 
   # The wrong tree is a CLEAN RESULT, not an error: caos-test and caos-stack are
   # offered on every session, and run on one that is not caos they have no
   # stack to build. The routers say so before sending a message at all; this is
   # the same guard for a message that arrived without them.
-  if [ ! -f flake.nix ] || [ ! -x dev/stack-up ]; then
+  if ! git -C "$SRC" cat-file -e "$commit:flake.nix" 2>/dev/null \
+    || ! git -C "$SRC" cat-file -e "$commit:dev/stack-up" 2>/dev/null; then
     fail "this tree is not the caos codebase (no flake.nix / dev/stack-up)"
   fi
 
   # ONE nix build for everything the stack needs; stack-up resolves nothing.
+  # From the commit: nix exports the tree into its store itself, which is the
+  # only copy of it this container makes.
   phase "building the stack (nix build)"
-  inputs=$(nix build "path:$PWD#caos-test-stack-inputs" --no-link --print-out-paths) \
+  inputs=$(nix build "git+file://$SRC?rev=$commit#caos-test-stack-inputs" --no-link --print-out-paths) \
     || fail "building the stack inputs"
   echo "$inputs" > /tmp/stack.inputs
+
+  # What this container RUNS from the tree is stack-up and the scripts under
+  # stack/, so those are the files it has. `flake.nix` is there because stack-up
+  # checks for it: stack-up is the TREE's, this script is the deployed std's, and
+  # the two are different versions more often than not, so what this hands it
+  # has to satisfy an older one. stack-up commits whatever it finds here; that
+  # commit is not the tree and nothing below uses it.
+  rm -rf "$WS"
+  mkdir -p "$WS"
+  git -C "$SRC" archive "$commit" flake.nix dev/stack-up stack | tar -x -C "$WS" \
+    || fail "extracting the stack's scripts"
+  cd "$WS"
   phase "starting the dev stack"
   ./dev/stack-up --inputs="$inputs" >&2 || fail "bringing the dev stack up"
   [ -x "$CLI" ] || fail "no client at $CLI after stack-up"
@@ -213,14 +272,15 @@ ensure_iroh() {
 # and exits like any other not-running op. The nix store is the persistent volume
 # either way, so a build after `start` or `run-tests` is a lookup.
 op_build() {
-  caos get -r /cas/args/in || fail "materializing the source tree"
-  cd /cas/args/in
+  phase "fetching the tree"
+  fetch_tree
 
-  # `path:`, so nix takes the directory as it stands rather than looking for a git
-  # input in it.
+  # From the tree's commit, as `ensure_stack` builds: nix exports the tree into
+  # its store itself, so nothing is checked out here.
+  phase "building (nix build)"
   local status=0
-  nix build "path:$PWD" > /tmp/build.log 2>&1 || status=$?
-  cd /tmp
+  nix build "git+file://$SRC?rev=$(tested_commit)" --no-link > /tmp/build.log 2>&1 || status=$?
+  phase_end "built"
 
   # A tree whose flake builds something else is not a failed build but the wrong
   # tree: the session root of an ordinary session is exactly this case, since
@@ -260,15 +320,14 @@ op_build() {
 # from in here. The commit's parent is the workspace's HEAD, as `caosd up`'s is.
 ensure_dev_commit() {
   if [ -s /tmp/dev.commit ]; then cat /tmp/dev.commit; return 0; fi
-  local inputs idx tree commit
+  local inputs idx tree commit tested
   inputs=$(cat /tmp/stack.inputs)
+  tested=$(tested_commit)
   idx=/tmp/dev-publish.index
   rm -f "$idx"
   (
-    cd "$WS"
-    export GIT_INDEX_FILE=$idx
-    git read-tree --empty
-    git add -A
+    export GIT_DIR=$SRC GIT_INDEX_FILE=$idx
+    git read-tree "$tested"
     blob=$(git hash-object -w "$inputs/bin/caos-cli")
     git update-index --add --cacheinfo "100755,$blob,dev-bin/caos"
     blob=$(git hash-object -w "$inputs/bin/git-remote-caos")
@@ -277,9 +336,9 @@ ensure_dev_commit() {
   ) > /tmp/dev.tree || fail "snapshotting the tree for refs/caos/dev"
   tree=$(cat /tmp/dev.tree)
   commit=$(printf 'test stack dev publish: %s\n' "$(arg affinity)" \
-    | git -C "$WS" -c user.name=caos -c user.email=dev@caos commit-tree "$tree" -p HEAD) \
+    | git -C "$SRC" -c user.name=caos -c user.email=dev@caos commit-tree "$tree" -p "$tested") \
     || fail "committing refs/caos/dev"
-  git -C "$WS" push -q --force http://127.0.0.1 "$commit:refs/caos/dev" \
+  git -C "$SRC" push -q --force http://127.0.0.1 "$commit:refs/caos/dev" \
     || fail "publishing refs/caos/dev to the stack"
   rm -f "$idx"
   echo "$commit" > /tmp/dev.commit
@@ -311,32 +370,43 @@ op_start() {
 op_run_tests() {
   ensure_stack
   cd "$WS"
-  phase "committing the tree and granting the mock key"
+  phase "handing the stack the tree and granting the mock key"
 
-  # THE TESTED CLIENT GOES INTO THE SOURCE TREE. `:@=` ingests git-tracked paths
-  # inside the worktree and nothing else, so a client sitting in /caos-run is
-  # rejected as "outside the git worktree". The client is part of what the suite
-  # TESTS, so a tree that carries it re-keys when it changes. `add -f`, because
-  # .gitignore knows nothing about this path.
-  install -m 755 "$CLI" ./.caos-test-cli || fail "staging the tested client"
-  git add -f ./.caos-test-cli || fail "tracking the tested client"
+  # THE SUITE IS DRIVEN OVER HTTP, BY HASH AND BY LOCATOR, and not by the tested
+  # client from a checkout. The client names things by path (`--in:@=.`), so it
+  # needed the tree as a git worktree, the built client added to that tree and a
+  # commit of the result. The expression endpoints (spec/http-api.md) have no
+  # `:@=` at all: a `:@@=` locator names the tree by its commit.
+  #
+  # THE DEV STACK IS GIVEN THE COMMIT, in one pack from the bare repo, and the
+  # locator's URL is a name nothing fetches from: a server answers a locator
+  # from its own store when it holds the pinned commit. Pointing the locator at
+  # the host instead, for the stack to fetch, works on a server that has this
+  # tree's fix to its grant-history staging repo and fails the mock key on one
+  # that does not (four readers at once race to create it), and the server here
+  # is whatever tree is under test.
+  local commit at
+  commit=$(tested_commit)
+  git -C "$SRC" push -q http://127.0.0.1 "$commit:refs/heads/caos-test/$commit" \
+    || fail "pushing the tree's commit to the dev stack"
+  at="git+http://caos.invalid/caos-test?rev=$commit"
 
-  local args=()
-  if have test-salt; then args+=("--test-salt=$(arg test-salt)"); fi
-  if have only; then args+=("--only=$(arg only)"); fi
+  # THE TESTED CLIENT IS ITS OWN ARGUMENT, a blob the dev stack is handed
+  # directly. It is part of what the suite tests, and as an argument it still
+  # re-keys the suite when it changes, without being a file in the tree.
+  local cli
+  cli=$(CAOS_SERVER_URL=http://127.0.0.1 caos put-object blob "$CLI") \
+    || fail "handing the tested client to the dev stack"
+
+  # The suite's own arguments, as form fields. `salt` is this message's, for the
+  # request's cache key (a worker has none of its own; see the header).
+  local fields=("base:@@=$at&dir=dev/run-tests" "in:@@=$at&raw=1" "cli:hash=$cli")
+  if [ -n "$(salt)" ]; then fields+=("salt=$(salt)"); fi
+  if have test-salt; then fields+=("test-salt=$(arg test-salt)"); fi
+  if have only; then fields+=("only=$(arg only)"); fi
   # HOW MANY TESTS RUN AT ONCE, passed to the suite's `map-then`, which is the
   # only place that can bound it.
-  if have max-parallel; then args+=("--max-parallel=$(arg max-parallel)"); fi
-
-  # THE TREE THE SUITE RUNS IS A COMMIT THE DEV STACK HOLDS, so a secret can be
-  # granted to a path in it by locator (SPEC, "Secrets"). Committed at a fixed
-  # date, like stack-up's, so an unchanged tree is an unchanged commit — which is
-  # also why the second run-tests of a tree repeats this harmlessly.
-  GIT_AUTHOR_DATE="@0 +0000" GIT_COMMITTER_DATE="@0 +0000" \
-    git -c user.name=caos -c user.email=dev@caos commit -q --allow-empty -m "tested client" \
-    || fail "committing the tested client"
-  git push -q http://127.0.0.1 "HEAD:refs/heads/caos-test/$(git rev-parse HEAD)" \
-    || fail "pushing the workspace commit to the dev stack"
+  if have max-parallel; then fields+=("max-parallel=$(arg max-parallel)"); fi
 
   # A MOCK KEY for std/llm-call, std/llm-step, dev/worker-test and std/go — not a
   # secret: the value is a constant, and the only thing that ever sees it is a
@@ -350,17 +420,14 @@ op_run_tests() {
   if [ ! -e /tmp/secrets.pushed ]; then
     local key
     key=$("$CLI" secrets-init --dir="$store") || fail "creating the test store"
-    git config caos.secret-readers "$key"
-    local head
-    head=$(git rev-parse HEAD)
-    local at="git+http://caos.invalid/caos-test?rev=$head&dir"
+    printf '%s' "$key" > /tmp/secret-readers.key
     local readers=(std/llm-call std/llm-step dev/worker-test std/go) reader
     {
       printf 'name=anthropic-api-key\n'
       printf 'value=mock-key-for-the-llm-call-stub\n'
       printf 'entropy=fedcba9876543210fedcba9876543210\n'
       for reader in "${readers[@]}"; do
-        printf 'reader:@@=%s=%s since=%s\n' "$at" "$reader" "$head"
+        printf 'reader:@@=%s&dir=%s since=%s\n' "$at" "$reader" "$commit"
       done
     } > "$store/llm-mock"
 
@@ -410,40 +477,36 @@ op_run_tests() {
     echo "==> granted ${readers[*]} a mock key" >&2
   fi
 
-  # THE SUITE'S REQUEST, NAMED BEFORE IT RUNS, so the suite hangs under THIS job
+  # THE SUITE'S TICKET, KNOWN BEFORE IT RUNS, so the suite hangs under THIS job
   # in the one trace a caller already has: the `trace:` hash every tool result
   # ends with. The dev stack writes its trace records to the SAME redis as the
   # host — a trace key carries no cache namespace — so both sets already sit side
   # by side; what links them is an edge from this job to the suite's, and `caos
-  # trace-child` records exactly that. `prepare-request` forms and pushes the very
-  # ArgTree the `run` below will form, so the hash is known before any work
-  # starts. The suite's own hash is deliberately NOT printed or put in the
-  # report: there is one root trace, and it already contains the suite.
+  # trace-child` records exactly that. `POST /start/run` answers with the ticket
+  # at once and runs the request on its own thread; `GET /wait/<ticket>` blocks
+  # for the answer. The ticket is deliberately NOT printed or put in the report:
+  # there is one root trace, and it already contains the suite.
   #
-  # CAOS_SALT IS SET HERE, for the inner client, from this message's file. The
-  # (A worker has no CAOS_SALT of its own; see the header.)
-  #
-  # NO COMMENT INSIDE THE BLOCKS BELOW: a continuation followed by a comment
-  # joins INTO the comment and severs the environment prefix.
-  phase "forming the suite request"
-  local suite_req
-  suite_req=$(CAOS_SALT="$(salt)" CAOS_SERVER_URL=http://127.0.0.1 \
-    "$CLI" prepare-request --base:@=dev/run-tests --in:@=. --cli:@=.caos-test-cli "${args[@]}") \
-    || fail "forming the suite request"
-  caos trace-child suite "$suite_req" || fail "linking the suite's trace to this job"
+  # The reader key rides as a header, where the client sent it from git config.
+  phase "starting the suite"
+  local body="" field ticket
+  for field in "${fields[@]}"; do
+    body+="${body:+&}${field%%=*}=$(urlencode "${field#*=}")"
+  done
+  ticket=$(curl -sS --fail-with-body -X POST http://127.0.0.1/start/run \
+    -H "X-Caos-Secret-Readers: $(cat /tmp/secret-readers.key)" --data "$body") \
+    || fail "starting the suite: $ticket"
+  caos trace-child suite "$ticket" || fail "linking the suite's trace to this job"
 
   phase "running the suite"
+  local answer
+  answer=$(curl -sS --fail-with-body "http://127.0.0.1/wait/$ticket") \
+    || fail "the suite did not produce a report: $answer"
   # A previous run's checkout is read-only, and this one is its replacement.
   if [ -e /tmp/suite ]; then chmod -R u+w /tmp/suite; fi
   rm -rf /tmp/suite
-  local status=0
-  CAOS_SALT="$(salt)" CAOS_SERVER_URL=http://127.0.0.1 \
-    "$CLI" run /tmp/suite --base:@=dev/run-tests --in:@=. --cli:@=.caos-test-cli "${args[@]}" \
-      >/tmp/run.out 2>/tmp/run.err || status=$?
-  if [ "$status" -ne 0 ]; then
-    cat /tmp/run.err >&2
-    fail "the suite did not produce a report (exit $status)"
-  fi
+  CAOS_SERVER_URL=http://127.0.0.1 "$CLI" get "${answer##* }" /tmp/suite \
+    || fail "reading the suite's result ($answer)"
 
   # WHERE THE STACK'S OWN LOGS ARE goes in the report, since this job's stderr is
   # relayed only when it FAILS. (There is no trace line: the call's trace is the

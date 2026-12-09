@@ -607,13 +607,15 @@ fn git_settings(hooks: Option<&std::path::Path>) -> Vec<(&'static str, String)> 
         // in just the three trees `git merge-tree` needs.
         ("uploadpack.allowFilter", "true"),
         // Request refs are transient negotiation anchors, result refs a
-        // server-written durability index, and a locator's pin-to-tree memo
-        // one ref per pin. None belongs in fetch advertisements. All stay
+        // server-written durability index, a locator's pin-to-tree memo one
+        // ref per pin, and a reader's approval memo one per commit and tool.
+        // None belongs in fetch advertisements. All stay
         // visible to receive-pack negotiation: a client can form its next
         // request from a result object that exists only on the server, so
         // hiding that result makes send-pack try (and fail) to read it.
         ("uploadpack.hideRefs", "refs/caos/req/"),
         ("uploadpack.hideRefs", locator::TREE_REF_PREFIX),
+        ("uploadpack.hideRefs", grant_history::APPROVED_REF_PREFIX),
         ("uploadpack.hideRefs", "refs/caos/res/"),
         // Validate every incoming object in git's quarantine, including
         // objects outside the updated refs.
@@ -934,6 +936,11 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
         // tell "not told" from "empty".
         Method::Get if path == "/version" => Ok(server_rev().into_bytes()),
         Method::Get if path == "/resolve-image" => compute::resolve_image_endpoint(config, &query),
+        Method::Get if path == "/secrets/tool-tree" => {
+            let secrets = secret_context(config, request)?;
+            let token = git_token(request)?;
+            grant_history::tool_tree_endpoint(config, &query, &secrets, token.as_deref())
+        }
         Method::Get if path == "/eval" => {
             let secrets = secret_context(config, request)?;
             let token = git_token(request)?;
@@ -1366,7 +1373,7 @@ mod tests {
             String::from_utf8_lossy(&output.stdout).into_owned()
         };
         assert_eq!(get("gc.auto").trim(), "0");
-        assert_eq!(get("uploadpack.hideRefs").lines().count(), 3);
+        assert_eq!(get("uploadpack.hideRefs").lines().count(), 4);
         // A process's own hooks directory is never written into a repo.
         assert!(get("core.hooksPath").is_empty());
         std::fs::remove_dir_all(dir).unwrap();

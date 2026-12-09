@@ -71,8 +71,20 @@ switched the server first and a runner 30 s later; a `systemctl restart caosd`
 cleared it). With the server stopped, a runner has nothing to claim, and the
 new caosd starts with no claims.
 
-1. **Wait for the `release` workflow on that commit.** It fills the binary
-   cache. Until it finishes, a host deploy builds instead of substituting.
+1. **Build the release for that commit, and wait for it.** Nothing builds it
+   on a push: the `release` workflow's `client` job runs when dispatched.
+
+   ```sh
+   gh workflow run release.yml --ref main
+   gh run watch "$(gh run list --workflow release.yml --event workflow_dispatch \
+     --limit 1 --json databaseId --jq '.[0].databaseId')" --exit-status
+   ```
+
+   Check the run's commit is `REV` (`gh run view <id> --json headSha`): it
+   builds whatever `main` is when dispatched. It fills the binary cache and
+   publishes `build-<the first 12 characters of REV>`, which step 7 pins and
+   which CI's `test` job then drives the suite with. Until it finishes, a host
+   deploy builds instead of substituting. About 3 to 6 minutes.
 2. **Stop caosd**, on caosd-prod over SSM. This drops everything in flight.
    Note `readlink -f /run/current-system` first: that is the rollback target.
 
@@ -156,8 +168,11 @@ new caosd starts with no claims.
    put it in `claude-oauth-token` and no other secret, and push again.
 7. **The session environment.** Sessions install the caos that the
    `caos-session` repo pins, not `main`. Move the pin there (its README,
-   "Moving the pin": `nix flake update caos`, then both `rev=` values in
-   `.caos-expr`), land it, then bump the first-line date of the `Caos`
+   "Moving the pin"), to `REV` and not to whatever `main` is by then:
+   `nix flake lock --override-input caos github:softmax-universe/caos/$REV`
+   (`nix flake update caos` takes `main`'s head, which had moved past the
+   deployed commit during the 2026-12-10 rollout). Then set both `rev=` values
+   in `.caos-expr`, land it, and bump the first-line date of the `Caos`
    environment's setup script with `drive env-update`
    (`integrations/claude-code/drive`), which takes the whole script. Change
    only that line. `drive env-show` and `env-update` print the setup line, which
@@ -204,7 +219,7 @@ new caosd starts with no claims.
    rejects the longer share form.
 
    `caos-session` has no branch protections, so push the pin commit straight to
-   `main` instead of opening a PR: it is `nix flake update caos` plus both
+   `main` instead of opening a PR: it is the lock update above plus both
    `rev=` edits, and earlier pin commits there were pushed that way. A direct
    push skips review, so pin only a commit whose release build succeeded
    (step 1). Land it BEFORE the `env-update`: an environment reruns its setup
@@ -414,9 +429,10 @@ the server when the runner protocol changes.
 Hosts never build caos. `s3://caos-nix-cache-109251245574` is a private
 binary cache in the account; both roles list it as a substituter with its
 public key (`prod/base.nix`) and read it through their instance role. The
-`release` GitHub Actions workflow fills it on every push, from the same
-build that ships the client (caos-tools, the deploy driver, the watchdog's
-system closure), so for any pushed commit a host deploy is substitution. To push by hand, for a commit CI has not
+`release` GitHub Actions workflow fills it when dispatched for a commit
+(rollout step 1), from the same build that ships the client (caos-tools, the
+deploy driver, the watchdog's system closure), so for a commit built that way
+a host deploy is substitution. To push by hand, for a commit CI has not
 built yet:
 
 ```sh

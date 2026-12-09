@@ -209,43 +209,109 @@ model_requests() {
   done < <(git ls-tree --name-only "$tip:state")
 }
 
-# turn_then <stage> [--name=value ...]: run the admitted turn and continue this
-# test at <stage> when it has ended. The session and any extra args are carried
-# to that stage, which picks the session up with `resume_session`.
-turn_then() {
-  local next=$1 me name
-  shift
-  # What an earlier stage carried here (and its turn's result) is replaced.
+# run_then <request> <stage> [--name=value ...]: run <request> and continue this
+# test at <stage> when it has ended. The session is carried to that stage, with
+# any extra args and every variable named in LLM_TEST_CARRY that is set.
+run_then() {
+  local run=$1 next=$2 me name arg
+  shift 2
+  # What an earlier stage carried here (and its run's result) is replaced.
   local -a keep
-  keep=(--turn-started="$(date +%s%3N)" --test-started="${LLM_TEST_STARTED:-$LLM_TEST_T0}")
-  for name in stage conv llm session-ref request model-ref session-base result \
-    turn-started test-started; do
+  keep=(--run-started="$(date +%s%3N)" --test-started="${LLM_TEST_STARTED:-$LLM_TEST_T0}")
+  for name in stage conv llm session-ref request human step model-ref session-base \
+    result run-started test-started; do
     if [ -e "/cas/args/$name" ]; then keep+=(--unbind="$name"); fi
   done
   keep+=(--stage="$next" --conv="$conv" --llm:hash="$llm"
-    --session-ref="$session_ref" --request="$request" --model-ref="$model_ref")
+    --session-ref="$session_ref" --request="$request" --human="$human"
+    --step="$run" --model-ref="$model_ref")
   if [ -n "${base:-}" ]; then keep+=(--session-base="$base"); fi
+  for name in ${LLM_TEST_CARRY:-}; do
+    arg="carry-${name//_/-}"
+    if [ -e "/cas/args/$arg" ]; then keep+=(--unbind="$arg"); fi
+    if [ -n "${!name:-}" ]; then keep+=("--$arg=${!name}"); fi
+  done
   me=$(caos curry --base:hash="$(caos hash /cas/args)" "${keep[@]}" "$@") \
     || fail "currying stage $next"
-  stage "turn request $request, then $next"
-  caos run-request-then "$request" --then:hash="$me" || fail "dispatching the turn"
+  stage "request $run, then $next"
+  caos run-request-then "$run" --then:hash="$me" || fail "dispatching $run"
   exit 0
 }
 
-# The session of the turn that led to this stage, at its terminal head.
-resume_session() {
+# turn_then <stage> [--name=value ...]: run the admitted turn, then <stage>,
+# which picks the session up with `resume_session`.
+turn_then() {
+  local next=$1
+  shift
+  run_then "$request" "$next" "$@"
+}
+
+# call_then <stage> <call>: run the step for one DECLARED call and nothing else
+# (`--tools-only`), then <stage>, which picks it up with `resume_call`. A fresh
+# arg tree each time, naming the prompt's request by `--run`: the request itself
+# is one ArgTree, so a second call that reused it would be answered from the
+# first's memo.
+call_then() {
+  local next=$1 call=$2 step
+  step=$(caos prepare-request --base:hash="$llm" --head:commit="$human" \
+    --run="$request" --tools-only="$call") \
+    || fail "preparing the tools-only run for $call"
+  run_then "$step" "$next"
+}
+
+# What run_then carried to this stage.
+restore_session() {
+  local name arg
   conv=$(carried conv)
   llm=$(caos hash /cas/args/llm) || fail "reading --llm"
   session_ref=$(carried session-ref)
   request=$(carried request)
+  human=$(carried human)
+  step=$(carried step)
   model_ref=$(carried model-ref)
   base=""
   if [ -e /cas/args/session-base ]; then base=$(carried session-base); fi
+  for name in ${LLM_TEST_CARRY:-}; do
+    arg="carry-${name//_/-}"
+    if [ -e "/cas/args/$arg" ]; then printf -v "$name" '%s' "$(carried "$arg")"; fi
+  done
   LLM_TEST_NEW_SESSION=0
   LLM_TEST_STARTED=$(carried test-started)
-  stage "stage $STAGE: turn took $((LLM_TEST_T0 - $(carried turn-started)))ms, test at $((LLM_TEST_T0 - LLM_TEST_STARTED))ms"
+  stage "stage $STAGE: the run took $((LLM_TEST_T0 - $(carried run-started)))ms, test at $((LLM_TEST_T0 - LLM_TEST_STARTED))ms"
+}
+
+# The session of the turn that led to this stage, at its terminal head.
+resume_session() {
+  restore_session
   # The turn has ended, so this reads its outcome without waiting.
   wait_turn 30 >/dev/null
+}
+
+# resume_call <call> <status>: the session after the step `call_then` ran, whose
+# call must have ended with <status>: `complete` for a call that ran (a tool's
+# own refusal is a complete call with an error result), `failed` for one the
+# harness refused before it ran. Its observation is left at
+# /tmp/<call>.observation.
+resume_call() {
+  local call=$1 want=$2 status
+  restore_session
+  head=$($TOOL fetch --repo /tmp/repo --ref "$session_ref") \
+    || fail "fetching the session after $call"
+  head=${head#head }
+  assert_oid "$head" "the session head after $call"
+  status=$($TOOL tools --repo /tmp/repo --head "$head" \
+    | jq -r --arg id "$call" 'select(.id == $id) | .status') || status=""
+  $TOOL tool-observation --repo /tmp/repo --head "$head" --id "$call" \
+    > "/tmp/$call.observation" 2>/tmp/observation.err || true
+  if [ "$status" != "$want" ]; then
+    cat "/tmp/$call.observation" /tmp/observation.err >&2 || true
+    fail "call $call ended ${status:-with no record}, not $want"
+  fi
+}
+
+# The scripted model was never asked anything.
+assert_model_unused() {
+  if remote_tip "$model_ref" >/dev/null; then fail "$1"; fi
 }
 
 admit_turn() {

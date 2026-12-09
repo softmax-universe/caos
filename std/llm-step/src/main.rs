@@ -2114,8 +2114,6 @@ fn root_callback(
             (mode, _) => mode,
         };
         match (mode, &old) {
-            // A source tree's new code: the harness commits it, a child of the
-            // commit it replaces.
             // The code it was given, returned as it was: nothing to commit.
             // A writer that only read (a shell command that printed
             // something) answers this way, and an empty child commit here
@@ -2125,6 +2123,8 @@ fn root_callback(
             {
                 old.clone()
             }
+            // A source tree's new code: the harness commits it, a child of the
+            // commit it replaces.
             (Mode::Tree, Some((Mode::Commit, parent))) => {
                 let parent = parent.clone();
                 // The new tree is named BY HASH and never read; of the

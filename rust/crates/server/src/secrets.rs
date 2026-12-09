@@ -20,8 +20,9 @@ use std::sync::{Arc, Mutex};
 
 use caos_eval::EvalHost;
 use caos_world::secrets::Reader;
+use sha2::Digest;
 
-use crate::compute::{list_append_many, list_read};
+use crate::compute::{list_append_many, list_read, sorted_set_count, sorted_set_touch};
 use crate::secret_store::Stored;
 use crate::{Config, HttpError};
 
@@ -38,6 +39,43 @@ pub(crate) struct Context {
     head: Option<String>,
 }
 
+/// How far back a SecretReaderKey still counts as active.
+const ACTIVE_WINDOW_SECS: u64 = 24 * 60 * 60;
+
+/// The redis sorted set of reader-key digests, scored by when each was last
+/// used. In redis so that a restart does not empty the count for a day.
+fn active_key(config: &Config) -> String {
+    if config.cache_namespace.is_empty() {
+        "caos:secret-readers:active".to_string()
+    } else {
+        format!("caos:secret-readers:active:{}", config.cache_namespace)
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// The secrets half of `GET /metrics`, in Prometheus text format. Nothing when
+/// redis cannot be asked: no series, since zero would be a claim.
+pub(crate) fn metrics(config: &Config) -> String {
+    let since = unix_now().saturating_sub(ACTIVE_WINDOW_SECS);
+    match sorted_set_count(&config.redis_addr, &active_key(config), since) {
+        Ok(count) => format!(
+            "# HELP caos_secret_reader_keys_active Distinct SecretReaderKeys that hold secrets and were named on a request in the last 24 hours.\n\
+             # TYPE caos_secret_reader_keys_active gauge\n\
+             caos_secret_reader_keys_active {count}\n"
+        ),
+        Err(error) => {
+            eprintln!("secrets: cannot count the reader keys in use: {error}");
+            String::new()
+        }
+    }
+}
+
 impl Context {
     /// Resolve a request's SecretReaderKeys (space-separated) and session.
     pub(crate) fn admit(
@@ -51,6 +89,24 @@ impl Context {
         }
         let (stored, trees) =
             crate::secret_store::load(config, &keys).map_err(|e| HttpError::new(400, e))?;
+        // Remember which keys were used, for `metrics`. By digest: a key is a
+        // credential, and the count needs only to tell two apart.
+        let used: Vec<String> = trees
+            .iter()
+            .map(|held| format!("{:x}", sha2::Sha256::digest(held.key.as_bytes())))
+            .collect();
+        if !used.is_empty() {
+            let now = unix_now();
+            if let Err(error) = sorted_set_touch(
+                &config.redis_addr,
+                &active_key(config),
+                now,
+                &used,
+                now.saturating_sub(ACTIVE_WINDOW_SECS),
+            ) {
+                eprintln!("secrets: cannot record the reader keys in use: {error}");
+            }
+        }
         let session = session.filter(|c| !c.is_empty()).map(str::to_string);
         let mut head = None;
         for reader in stored.iter().flat_map(|s| &s.readers) {
@@ -65,6 +121,7 @@ impl Context {
             }
         }
         let named = session.as_deref().unwrap_or("");
+        let trees: Vec<&str> = trees.iter().map(|held| held.tree.as_str()).collect();
         let scope = format!("{}|{named}", trees.join(","));
         Ok(Context {
             scope,

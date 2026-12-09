@@ -32,10 +32,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+use crate::histogram::Histogram;
 use crate::storage::{fetch_blob, fetch_object, fetch_tree, store_git_blob, store_git_tree};
 use crate::{Config, HttpError};
 
@@ -268,9 +269,10 @@ fn evaluate(
     if let Ok(Some(result)) = cache_get(&config.redis_addr, &key) {
         return Ok(result);
     }
+    let began = Instant::now();
     let result = match parent {
-        Some(_) => walk(config, root, path, secrets, parent)?,
-        None if config.trace_root.is_empty() => walk(config, root, path, secrets, None)?,
+        Some(_) => walk(config, root, path, secrets, parent),
+        None if config.trace_root.is_empty() => walk(config, root, path, secrets, None),
         None => {
             // A top-level walk on a stack that reports to a trace root (`Config::trace_root`).
             // It has no ticket, so what it dispatches (a tool's image build, which is where
@@ -290,9 +292,11 @@ fn evaluate(
             );
             let walked = walk(config, root, path, secrets, Some(&node));
             crate::status::ended(config, &node, walked.is_ok());
-            walked?
+            walked
         }
     };
+    EVAL_SECONDS.observe(began.elapsed());
+    let result = result?;
     let _ = cache_set(&config.redis_addr, &key, &result);
     Ok(result)
 }
@@ -712,6 +716,32 @@ fn result_key(config: &Config, arg_tree: &str) -> String {
     }
 }
 
+/// Work requests since this server started: `top` arrived with an empty run
+/// stack (a client's `/run`, or a node of its `/eval` walk), `sub` is one a
+/// running job left behind (a promise resolution or a `/sub-run`). Every
+/// arrival counts, whether it is then served from the cache or run.
+static TOP_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static SUB_REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+/// How long each evaluation took that was not answered from its memo: the
+/// walk down to the path, with whatever it had to build or run on the way.
+static EVAL_SECONDS: Histogram = Histogram::new();
+
+/// The compute half of `GET /metrics`, in Prometheus text format.
+pub(crate) fn metrics() -> String {
+    format!(
+        "# HELP caos_work_requests_total Work requests received: top (from a client) and sub (left behind by a running job). Cache hits included.\n\
+         # TYPE caos_work_requests_total counter\n\
+         caos_work_requests_total{{level=\"top\"}} {}\n\
+         caos_work_requests_total{{level=\"sub\"}} {}\n",
+        TOP_REQUESTS.load(Ordering::Relaxed),
+        SUB_REQUESTS.load(Ordering::Relaxed)
+    ) + &EVAL_SECONDS.render(
+        "caos_eval_seconds",
+        "How long an evaluation took that was not answered from its memo.",
+    )
+}
+
 fn run_work_request(config: &Config, request: &WorkRequest) -> Result<String, HttpError> {
     run_work_request_receipt(config, request).map(|(result, _, _)| result)
 }
@@ -751,6 +781,11 @@ fn run_work_request_receipt(
     config: &Config,
     request: &WorkRequest,
 ) -> Result<(String, Origin, Option<String>), HttpError> {
+    if request.stack.is_empty() {
+        TOP_REQUESTS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        SUB_REQUESTS.fetch_add(1, Ordering::Relaxed);
+    }
     let (image, _) = read_arg_tree(config, request.arg_tree)?;
     let binding = bind_native_request(config, request.arg_tree, &image)?;
     let bound_request = WorkRequest {
@@ -3236,6 +3271,45 @@ pub(crate) fn list_read(addr: &str, key: &str) -> Result<Vec<String>, String> {
         .write_all(&resp_command(&["LRANGE", key, "0", "-1"]))
         .map_err(|e| format!("write: {e}"))?;
     read_array_reply(&mut BufReader::new(stream))
+}
+
+/// `ZADD key score member…`, then `ZREMRANGEBYSCORE key 0 (expire_below`: mark
+/// each member as seen at `score` and forget the ones last seen before
+/// `expire_below`.
+pub(crate) fn sorted_set_touch(
+    addr: &str,
+    key: &str,
+    score: u64,
+    members: &[String],
+    expire_below: u64,
+) -> Result<(), String> {
+    let score = score.to_string();
+    let mut add = vec!["ZADD", key];
+    for member in members {
+        add.extend([score.as_str(), member.as_str()]);
+    }
+    let mut buf = resp_command(&add);
+    buf.extend_from_slice(&resp_command(&[
+        "ZREMRANGEBYSCORE",
+        key,
+        "0",
+        &format!("({expire_below}"),
+    ]));
+    let mut stream = redis_connect(addr)?;
+    stream.write_all(&buf).map_err(|e| format!("write: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    read_integer_reply(&mut reader)?;
+    read_integer_reply(&mut reader)?;
+    Ok(())
+}
+
+/// `ZCOUNT key min +inf`: the members scored `min` or later.
+pub(crate) fn sorted_set_count(addr: &str, key: &str, min: u64) -> Result<i64, String> {
+    let mut stream = redis_connect(addr)?;
+    stream
+        .write_all(&resp_command(&["ZCOUNT", key, &min.to_string(), "+inf"]))
+        .map_err(|e| format!("write: {e}"))?;
+    read_integer_reply(&mut BufReader::new(stream))
 }
 
 /// Connect to Redis with read/write timeouts so a stuck server can't hang us.

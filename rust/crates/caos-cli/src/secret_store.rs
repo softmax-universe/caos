@@ -152,17 +152,17 @@ fn approve(server: &str, secrets: &mut [(Spec, String)], width: usize) -> Result
     });
     let mut commits: HashMap<&(String, Option<String>), Vec<String>> = HashMap::new();
     for (range, listed) in ranges.iter().zip(listed) {
-        if let Ok(listed) = listed {
-            commits.insert(range, listed);
-            continue;
-        }
-        // The first secret that names it, as when they were asked in order.
-        let name = secrets
-            .iter()
-            .find(|(spec, _)| readers(spec).contains(range))
-            .map_or("", |(spec, _)| spec.name.as_str());
-        let e = listed.unwrap_err();
-        return Err(format!("secret {name}: {}: {e}", range.0));
+        match listed {
+            Ok(listed) => commits.insert(range, listed),
+            Err(e) => {
+                // The first secret that names it, as when they were asked in order.
+                let name = secrets
+                    .iter()
+                    .find(|(spec, _)| readers(spec).contains(range))
+                    .map_or("", |(spec, _)| spec.name.as_str());
+                return Err(format!("secret {name}: {}: {e}", range.0));
+            }
+        };
     }
 
     // The tool at each of them.

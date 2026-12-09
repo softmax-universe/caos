@@ -4315,6 +4315,29 @@ pub fn caos_trace_child(t: &dyn Transport, name: &str, arg_tree: &str) -> Result
     Ok(())
 }
 
+/// `trace-phase [<name>]` — say, in THIS job's trace record, what the job is
+/// doing from now on; with no name, that its last phase is over.
+///
+/// For what a worker does itself, between the jobs it dispatches: a build, a
+/// stack it brings up. Each phase is a child of the job in `caos-cli status`,
+/// timed from this call to the next one.
+pub fn caos_trace_phase(t: &dyn Transport, name: Option<&str>) -> Result<(), String> {
+    let nonce = runner::job_nonce()
+        .ok_or_else(|| "trace-phase is available only inside a running worker".to_string())?;
+    let body = serde_json::json!({"nonce": nonce, "name": name}).to_string();
+    server_call(
+        &t.server_url()?,
+        &ServerRequest {
+            method: "POST",
+            path: "/trace/phase",
+            headers: &[("content-type", "application/json".to_string())],
+            body: Some(body.as_bytes()),
+            timeout_secs: Some(5),
+        },
+    )?;
+    Ok(())
+}
+
 enum ContinuationSubject<'a> {
     Input(&'a str),
     Request(&'a str),

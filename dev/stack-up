@@ -236,7 +236,7 @@ flock -s 8
 trace_root=
 if [ -r /cas/nonce ] && command -v caos >/dev/null 2>&1; then
   trace_root=$(printf 'dev-stack/%s' "$(cat /cas/nonce)" | git hash-object --stdin)
-  if ! caos trace-child "dev-stack-${namespace:0:8}" "$trace_root" >&2; then
+  if ! caos trace-child "ran-on-dev-stack-${namespace:0:8}" "$trace_root" >&2; then
     echo "==> warning: could not link this stack's trace to the job; the job will show no children until the suite starts" >&2
     trace_root=
   fi

@@ -686,6 +686,9 @@ For any run, the server records the following in redis, in a single entry that i
 - child: a named child arg tree that was requested (one for a run-then, 0 or more for map-then, etc)
 - continuation: the continuation promise type (run, map, eval, etc) the arg tree of the continuation handler
 - out-trace: any perf data that the worker chooses to leave behind in /cas/out-trace
+- name: what the node is called, for one whose content does not say (a ticket is a hash of its request)
+
+A worker can mark what it is doing itself, between the jobs it dispatches: `caos trace-phase <name>` (`POST /trace/phase`) starts a phase and ends the one before it, and with no name ends the last. A phase is a child of the job with a record of its own (requested, started, ended) and no ArgTree behind it, so a build or a stack bring-up inside a worker shows in the trace with its own time. The test stack marks its build, its bring-up, the mock key grant and the suite this way.
 
 These fields are enough to fully express what happened:
 - If a parent arg tree depends on something that ended before its work started, then it was a cache hit

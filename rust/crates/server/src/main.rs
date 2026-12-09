@@ -1025,6 +1025,11 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
             request.as_reader().read_to_string(&mut body)?;
             runner::trace_child(config, &body)
         }
+        Method::Post if path == "/trace/phase" => {
+            let mut body = String::new();
+            request.as_reader().read_to_string(&mut body)?;
+            runner::trace_phase(config, &body)
+        }
         Method::Post
             if path == "/runner/poll" || path == "/runner/result" || path == "/runner/lease" =>
         {

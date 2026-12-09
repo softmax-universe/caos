@@ -42,6 +42,7 @@ use crate::Config;
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub(crate) struct Event {
     /// `requested` | `started` | `ended` | `child` | `continuation` | `out-trace`
+    /// | `name`
     pub(crate) kind: String,
     /// Unix microseconds. WALL clock, not a process-monotonic offset: these are
     /// compared ACROSS runs and across server processes (that is the whole of
@@ -52,7 +53,8 @@ pub(crate) struct Event {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ok: Option<bool>,
     /// `child`: the child's name (a map-then entry name, an eval's expression
-    /// path). `continuation`: the promise type (`map`/`run`/`request`/`eval`).
+    /// path, a phase). `continuation`: the promise type
+    /// (`map`/`run`/`request`/`eval`). `name`: what this node is called.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) name: Option<String>,
     /// `child`: the child's ArgTree. `continuation`: the handler's ArgTree —
@@ -112,6 +114,15 @@ fn record(config: &Config, arg_tree: &str, event: Event) {
     if let Err(err) = crate::compute::list_append(&config.redis_addr, &key(arg_tree), &encoded) {
         eprintln!("warning: cannot record trace event for {arg_tree}: {err}");
     }
+}
+
+/// What this node is called, for a node whose content does not say: a ticket
+/// is a hash of its request, and the request's verb and arguments are known
+/// only where it is started.
+pub(crate) fn named(config: &Config, arg_tree: &str, name: &str) {
+    let mut event = Event::new("name");
+    event.name = Some(name.to_string());
+    record(config, arg_tree, event);
 }
 
 /// The work was admitted and will run.
@@ -183,6 +194,36 @@ pub(crate) fn session_call(config: &Config, root: &str, name: &str, call: &str) 
         started(config, root);
     }
     child(config, root, "eval", name, call);
+}
+
+/// `parent`'s worker says it is now doing `name` (`caos trace-phase`), or with
+/// no name that its last phase is over.
+///
+/// A phase is a child with a record of its own and no ArgTree behind it: what a
+/// worker does itself between the jobs it dispatches (a build, bringing a stack
+/// up), which the trace otherwise shows only as the parent's time with nothing
+/// under it. Starting one ends the one before, so a worker marks only where
+/// each begins. One left open by a worker that died reads as in flight, like
+/// any record with a `started` and no `ended`.
+pub(crate) fn phase(config: &Config, parent: &str, name: Option<&str>) {
+    for (via, _, open) in read(config, parent).children() {
+        if via == "phase" && !read(config, &open).done() {
+            ended(config, &open, true);
+        }
+    }
+    let Some(name) = name else { return };
+    // Named by the parent, the phase and when: unique, and nothing reads it back.
+    let identity = format!("phase\u{0}{parent}\u{0}{name}\u{0}{}", now_us());
+    let id = gix::objs::compute_hash(
+        gix::hash::Kind::Sha1,
+        gix::objs::Kind::Blob,
+        identity.as_bytes(),
+    )
+    .expect("sha1 of a short string")
+    .to_string();
+    requested(config, &id);
+    started(config, &id);
+    child(config, parent, "phase", name, &id);
 }
 
 /// The promise this run left behind: its type, and the handler ArgTree that ran
@@ -257,18 +298,27 @@ impl Record {
 
     /// The children this run dispatched, in dispatch order:
     /// `(promise type, name, ArgTree)`.
+    ///
+    /// Each edge once. Several requests for one walk at the same time (a
+    /// `secrets-push` asking for three readers under one directory) each
+    /// record the dispatches of the node they share, and the view showed
+    /// every child three times over.
     pub(crate) fn children(&self) -> Vec<(String, String, String)> {
-        self.current()
-            .iter()
-            .filter(|e| e.kind == "child")
-            .filter_map(|e| {
-                Some((
-                    e.via.clone().unwrap_or_default(),
-                    e.name.clone()?,
-                    e.arg_tree.clone()?,
-                ))
-            })
-            .collect()
+        let mut children = Vec::new();
+        for event in self.current().iter().filter(|e| e.kind == "child") {
+            let (Some(name), Some(arg_tree)) = (&event.name, &event.arg_tree) else {
+                continue;
+            };
+            let edge = (
+                event.via.clone().unwrap_or_default(),
+                name.clone(),
+                arg_tree.clone(),
+            );
+            if !children.contains(&edge) {
+                children.push(edge);
+            }
+        }
+        children
     }
 
     /// The continuation handler's ArgTree, if this run left a promise with one.
@@ -281,6 +331,10 @@ impl Record {
         self.last("continuation").and_then(|e| e.arg_tree.clone())
     }
 
+    /// The name the node was given where it was started ([`named`]).
+    fn name(&self) -> Option<String> {
+        self.last("name").and_then(|e| e.name.clone())
+    }
     pub(crate) fn out_traces(&self) -> Vec<String> {
         self.current()
             .iter()
@@ -421,6 +475,7 @@ pub(crate) fn serve(
         config,
         arg_tree,
         None,
+        None,
         view,
         None,
         baseline,
@@ -489,6 +544,12 @@ fn rebase(ts: u64, baseline: u64) -> i64 {
 /// reused by two parents), and pruning those would silently drop real work.
 /// Only re-entering a node that is already on the current path is a cycle.
 ///
+/// `inherited` is what the node is called when neither `prefix` nor the node
+/// itself has a name: the name of the node that ran it as its `run` or
+/// `request` step. Such a child is the same work one hop on (a ticket's
+/// request, a tool's curried stage), and without this it showed as the short
+/// hash of its image.
+///
 /// `baseline` is the root request's `requested` time (absolute µs); every
 /// node's reported times are milliseconds relative to it. It is the same value
 /// for the whole walk, so the root reads 0 and the tree shares one origin.
@@ -497,6 +558,7 @@ fn walk(
     config: &Config,
     arg_tree: &str,
     prefix: Option<&str>,
+    inherited: Option<&str>,
     view: View,
     parent_started: Option<u64>,
     baseline: u64,
@@ -520,6 +582,7 @@ fn walk(
         config,
         arg_tree,
         prefix,
+        inherited,
         view,
         parent_started,
         baseline,
@@ -537,6 +600,7 @@ fn walk_inner(
     config: &Config,
     arg_tree: &str,
     prefix: Option<&str>,
+    inherited: Option<&str>,
     view: View,
     parent_started: Option<u64>,
     baseline: u64,
@@ -571,7 +635,9 @@ fn walk_inner(
     let reused = parent_started
         .is_some_and(|started| record.ended().is_some_and(|(ended, _)| ended < started));
     if reused {
-        return Some(leaf(config, arg_tree, prefix, &record, true, baseline));
+        return Some(leaf(
+            config, arg_tree, prefix, inherited, &record, true, baseline,
+        ));
     }
 
     // A promise that produced a handler HAS MOVED to that handler: the
@@ -592,7 +658,8 @@ fn walk_inner(
     // chain that ate its own links is not that shape.
     let carried = prefix
         .map(str::to_string)
-        .or_else(|| name_of(config, arg_tree));
+        .or_else(|| own_name(config, arg_tree, &record))
+        .or_else(|| inherited.map(str::to_string));
     if view == View::Live {
         if let Some(completion) = record.completion() {
             // Carry the qualifier we already have, else adopt this node's own
@@ -606,6 +673,7 @@ fn walk_inner(
                 config,
                 &completion,
                 carried.as_deref(),
+                None,
                 view,
                 parent_started,
                 baseline,
@@ -630,10 +698,16 @@ fn walk_inner(
             // a child usually names itself (a `run` step is often another
             // tool's ArgTree, `help` and all).
             let label = edge_names_child(&via).then_some(name);
+            let inherited = if label.is_none() {
+                carried.as_deref()
+            } else {
+                None
+            };
             walk(
                 config,
                 &child,
                 label.as_deref(),
+                inherited,
                 view,
                 started,
                 baseline,
@@ -648,6 +722,7 @@ fn walk_inner(
                 config,
                 &completion,
                 carried.as_deref(),
+                None,
                 view,
                 started,
                 baseline,
@@ -657,7 +732,9 @@ fn walk_inner(
         }
     }
 
-    let mut node = leaf(config, arg_tree, prefix, &record, false, baseline);
+    let mut node = leaf(
+        config, arg_tree, prefix, inherited, &record, false, baseline,
+    );
     node.children = children;
     Some(node)
 }
@@ -667,6 +744,7 @@ fn leaf(
     config: &Config,
     arg_tree: &str,
     prefix: Option<&str>,
+    inherited: Option<&str>,
     record: &Record,
     reused: bool,
     baseline: u64,
@@ -676,11 +754,11 @@ fn leaf(
     // characters of docker ref after its one distinguishing word, which pushes
     // the useful part off the terminal — measured on a live suite run, where
     // all 46 lines read `<test>: docker://caos-registry:5000/caos@sha256:…`.
-    let name = match (prefix, name_of(config, arg_tree)) {
+    let name = match (prefix, own_name(config, arg_tree, record)) {
         (Some(prefix), Some(own)) => format!("{prefix}: {own}"),
         (Some(prefix), None) => prefix.to_string(),
         (None, Some(own)) => own,
-        (None, None) => image_of(config, arg_tree),
+        (None, None) => inherited.map_or_else(|| image_of(config, arg_tree), str::to_string),
     };
     Node {
         arg_tree: arg_tree.to_string(),
@@ -694,6 +772,17 @@ fn leaf(
         origin_ms: None,
     }
 }
+
+/// What a node calls itself: the name it was given where it was started, else
+/// what its ArgTree says ([`name_of`]).
+fn own_name(config: &Config, arg_tree: &str, record: &Record) -> Option<String> {
+    record.name().or_else(|| name_of(config, arg_tree))
+}
+
+/// The arg a message to a resident worker says what it asks for with
+/// (design/daemons.md): `run-tests`, `start`, `status`. It names the node as a
+/// stage does, because a daemon's image carries no `help`.
+const OP_ARG: &str = "op";
 
 /// The arg a multi-stage worker uses to say which stage it is up to.
 ///
@@ -709,8 +798,9 @@ const STAGE_ARG: &str = "stage";
 /// edge. So is a `stack` edge, which is what `caos trace-child` records: a job
 /// linking another stack's request or trace root, which is often an id with no
 /// ArgTree behind it (a test stack's root) and so would otherwise be its short hash.
+/// And a `phase` edge (`caos trace-phase`), whose child is nothing but its name.
 fn edge_names_child(via: &str) -> bool {
-    matches!(via, "map" | "eval" | "stack")
+    matches!(via, "map" | "eval" | "stack" | "phase")
 }
 
 /// What a node calls itself: the first line of its `help`, else the stage it
@@ -777,7 +867,8 @@ fn describe_uncached(config: &Config, arg_tree: &str) -> Description {
     // The stage is read from the node's OWN args and nowhere else. A `base` is
     // an image, and a stage it happened to carry would name the run that built
     // it rather than this one.
-    let stage = arg_line(config, arg_tree, STAGE_ARG);
+    let stage =
+        arg_line(config, arg_tree, STAGE_ARG).or_else(|| arg_line(config, arg_tree, OP_ARG));
 
     // `help` and the image come out of one descent: `help` can sit on a curried
     // layer above the image, and the image is whatever the chain bottoms out at.
@@ -852,7 +943,7 @@ fn first_line(bytes: &[u8]) -> String {
 mod tests {
     #[test]
     fn map_eval_and_stack_edges_name_their_child() {
-        for via in ["map", "eval", "stack"] {
+        for via in ["map", "eval", "stack", "phase"] {
             assert!(edge_names_child(via), "{via}");
         }
         for via in ["run", "request", "child"] {

@@ -895,12 +895,12 @@ fn append_model_response(
             "LLM round still hit stop_reason \"max_tokens\" after {MAX_CONTINUATIONS} continuation(s); the response would not converge and the turn fails here"
         ));
     }
-    if !matches!(stop.as_str(), "end_turn" | "tool_use") {
+    if !matches!(stop, "end_turn" | "tool_use") {
         return Err(format!(
             "LLM round ended with stop_reason {stop:?} (only end_turn and tool_use are handled; the turn fails here by design for now)"
         ));
     }
-    let transition = model_transition(cfg, state, &blocks, durable.as_deref().unwrap_or(&[]))?;
+    let transition = model_transition(cfg, state, blocks, durable.as_deref().unwrap_or(&[]))?;
     let _ = state.try_append_at(previous, transition)?;
     Ok(())
 }

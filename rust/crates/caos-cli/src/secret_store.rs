@@ -17,9 +17,12 @@ const MIN_ENTROPY_LEN: usize = 16;
 /// `secrets-init --dir=<d>`: create the directory and its key pair, and print
 /// the SecretReaderKey. A directory that has one already just prints it.
 pub fn cli_secrets_init(args: &[String]) -> Result<(), String> {
-    let (dir, server) = parse_flags(args)?;
+    let (dir, server, max_parallel) = parse_flags(args)?;
     if server.is_some() {
         return Err("secrets-init takes no --server".to_string());
+    }
+    if max_parallel.is_some() {
+        return Err("secrets-init takes no --max-parallel".to_string());
     }
     let key_path = dir.join(WRITER_KEY_FILE);
     if key_path.exists() {

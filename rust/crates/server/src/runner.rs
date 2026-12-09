@@ -679,6 +679,42 @@ pub(crate) fn trace_child(config: &crate::Config, body: &str) -> Result<Vec<u8>,
     Ok(b"{}".to_vec())
 }
 
+/// `POST /trace/phase` — the CALLING job says what it is doing now
+/// (`{"nonce", "name"}`), or with no `name` that its last phase is over
+/// ([`crate::status::phase`]). The nonce is the authority, as for
+/// `/trace/child`: a caller marks phases only under itself.
+pub(crate) fn trace_phase(config: &crate::Config, body: &str) -> Result<Vec<u8>, HttpError> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|error| HttpError::new(400, format!("invalid trace-phase json: {error}")))?;
+    let nonce = value["nonce"].as_str().unwrap_or_default();
+    let name = value["name"].as_str();
+    if !valid_hex(nonce, 32) {
+        return Err(HttpError::new(
+            400,
+            "trace-phase needs a lowercase job nonce",
+        ));
+    }
+    if name.is_some_and(|name| {
+        name.is_empty()
+            || name.len() > 64
+            || !name.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+    }) {
+        return Err(HttpError::new(
+            400,
+            "trace-phase needs a short printable name",
+        ));
+    }
+    let parent = {
+        let st = lock();
+        let Some(id) = st.by_nonce.get(nonce) else {
+            return Err(HttpError::new(410, "unknown or consumed job nonce"));
+        };
+        st.jobs[id].arg_tree.clone()
+    };
+    crate::status::phase(config, &parent, name);
+    Ok(b"{}".to_vec())
+}
+
 fn valid_hex(value: &str, len: usize) -> bool {
     value.len() == len
         && value

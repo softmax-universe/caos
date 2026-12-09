@@ -233,5 +233,5 @@ Documented elsewhere; listed here so the surface is in one place.
 | `GET\|HEAD /object/<hash>`, `POST /object` | content-addressed storage | `design/commits.md` |
 | `POST /git/import`, `POST /git/push` | import / publish Git history (`push` takes `allow_ignored`; an ignored-files rejection is a `422` listing the paths) | `design/git-import.md`, `design/agent-publish.md` |
 | `/info/refs`, `/git-upload-pack`, `/git-receive-pack` | Git smart-HTTP | `rust/crates/server/src/git.rs` |
-| `POST /runner/poll`, `/runner/result`, `/runner/lease`, `POST /sub-run`, `POST /trace/child` | worker protocol | `design/runner-protocol.md` |
+| `POST /runner/poll`, `/runner/result`, `/runner/lease`, `POST /sub-run`, `POST /trace/child`, `POST /trace/phase` | worker protocol | `design/runner-protocol.md` |
 | `POST /secrets/push` | secret store updates | SPEC "Secrets" |

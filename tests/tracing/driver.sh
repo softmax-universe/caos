@@ -15,6 +15,10 @@ if [ -e /cas/args/then-img ]; then
   caos get /cas/args/then-img
   args+=(--then:hash="$(cat /cas/args/then-img)")
 fi
+# What this worker does itself, before it fans out, is a phase: a child of this
+# job in the trace, ended by the second call.
+caos trace-phase "getting ready"
+caos trace-phase
 echo "driver-fanned-out" > /tmp/perf
 caos put /tmp/perf /cas/out-trace
 caos map-then /cas/args/in "${args[@]}"

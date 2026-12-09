@@ -510,10 +510,12 @@ belongs to an earlier run.
 Node names are for display and may be truncated; the arg trees are what
 forensics reads. A node is named by the first of: the name its parent gave it
 (a map entry's name; an eval's expression path, its count and the `run` line it
-dispatched, as in `std#1 run --base:nix=v1 …`), the first line of its `help`,
-its `stage`, a short form of its image — with a qualifier carried down a promise
-chain, since `help` lives only on a tool's own ArgTree and is dropped at the
-first curry.
+dispatched, as in `std#1 run --base:nix=v1 …`; a phase's name), the name it was
+started under (a ticket's verb and arguments), the first line of its `help`,
+its `stage` or (a message to a resident worker) its `op`, the name of the node
+that ran it as its `run` or `request` step, a short form of its image — with a
+qualifier carried down a promise chain, since `help` lives only on a tool's own
+ArgTree and is dropped at the first curry.
 
 `caos-cli run` and `run-tool` poll the live view while they wait and draw it, on
 a terminal only. `caos-cli status [--all] <argTreeHash>` is either view on

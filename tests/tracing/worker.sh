@@ -182,6 +182,16 @@ echo "== a finished run has no current work ==" >&2
 [ ! -s after.json ] || fail "expected no current work after completion: $(cat after.json)"
 echo "  ok: the completed run renders as nothing" >&2
 
+echo "== a phase the worker marked is a timed child of its job ==" >&2
+# driver.sh marked one with `caos trace-phase` and ended it. It is finished, so
+# only the completed view shows it (the live children above were the two map
+# entries and nothing else).
+"$CAOS_CLI" status --all "$req" > all.json 2> all.err \
+  || fail "status --all failed: $(cat all.err)"
+jq -e '.children[] | select(.name == "getting ready") | has("started") and has("ended")' \
+  all.json > /dev/null || fail "no finished phase under the driver: $(cat all.json)"
+echo "  ok: the phase is there, with its start and end" >&2
+
 echo "== a malformed hash is refused rather than guessed at ==" >&2
 if "$CAOS_CLI" status not-a-hash > /dev/null 2> bad.err; then
   fail "expected a malformed hash to be refused"

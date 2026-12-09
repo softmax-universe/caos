@@ -46,8 +46,22 @@ fail() { echo "TEST-STACK FAIL: $*" >&2; exit 1; }
 
 # PHASE MARKERS, as everywhere in this tree: the container log is the only
 # account of where a minute went.
+#
+# EACH IS A NODE IN THIS MESSAGE'S TRACE TOO (`caos trace-phase`), lasting until
+# the next one, so `caos-cli status` shows the build and the bring-up as it
+# shows the suite: before this, they were the message's own time with nothing
+# under it. `phase_end` closes the last one. Best effort, like every trace
+# write, and for one more reason here: `caos` is the HOST's, which may be older
+# than this tree and not know the command.
 T0=$SECONDS
-phase() { echo "==> [+$((SECONDS - T0))s] $*" >&2; }
+phase() {
+  echo "==> [+$((SECONDS - T0))s] $*" >&2
+  caos trace-phase "$*" >/dev/null 2>&1 || true
+}
+phase_end() {
+  echo "==> [+$((SECONDS - T0))s] $*" >&2
+  caos trace-phase >/dev/null 2>&1 || true
+}
 
 # Where this daemon keeps its own state. /tmp survives `caos next` (the runner's
 # narrow reset leaves the scratch directories alone) and dies with the container,
@@ -104,16 +118,16 @@ ensure_stack() {
   fi
 
   # ONE nix build for everything the stack needs; stack-up resolves nothing.
-  phase "building the stack inputs"
+  phase "building the stack (nix build)"
   inputs=$(nix build "path:$PWD#caos-test-stack-inputs" --no-link --print-out-paths) \
     || fail "building the stack inputs"
   echo "$inputs" > /tmp/stack.inputs
-  phase "bringing the dev stack up"
+  phase "starting the dev stack"
   ./dev/stack-up --inputs="$inputs" >&2 || fail "bringing the dev stack up"
   [ -x "$CLI" ] || fail "no client at $CLI after stack-up"
   echo "$SECONDS" > "$STARTED"
   touch "$UP"
-  phase "the dev stack is up"
+  phase_end "the dev stack is up"
 }
 
 # Put the iroh listener in front of the stack, if it is not, and print its
@@ -265,6 +279,7 @@ op_start() {
 op_run_tests() {
   ensure_stack
   cd "$WS"
+  phase "committing the tree and granting the mock key"
 
   # THE TESTED CLIENT GOES INTO THE SOURCE TREE. `:@=` ingests git-tracked paths
   # inside the worktree and nothing else, so a client sitting in /caos-run is
@@ -374,7 +389,7 @@ op_run_tests() {
   # the report printed, and a FAILED banner in it marks the call a failure, while
   # `results/<test>` stays addressable, which is what lets `caos-test-result
   # <hash>` read one test's full output.
-  phase "done"
+  phase_end "done"
   reply /tmp/suite
 }
 

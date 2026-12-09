@@ -3712,12 +3712,32 @@ pub(crate) fn start_bundle(
     let json = parse_bundle_body(body)?;
     let ticket = bundle_ticket(config, &json, secrets)?;
     let (secrets, token) = (secrets.clone(), token.map(str::to_string));
-    let label = trace_label(
-        "run",
-        [&json["base"]["type"], &json["base"]["value"]]
-            .into_iter()
-            .filter_map(serde_json::Value::as_str),
-    );
+    // A locator is mostly its URL and a 40-character rev, which fill a label
+    // before it reaches the one part that says what runs: the `dir=`.
+    let base = json["base"]["value"].as_str().unwrap_or_default();
+    let label = match git_locator::parse_git_ref(base) {
+        Ok(git_locator::GitRef {
+            url,
+            rev: Some(rev),
+            dir,
+            ..
+        }) if json["base"]["type"] == "locator" => {
+            let repo = url.rsplit('/').next().unwrap_or_default();
+            trace_label(
+                "run",
+                [
+                    dir.as_deref().unwrap_or("."),
+                    &format!("({repo}@{})", &rev[..8]),
+                ],
+            )
+        }
+        _ => trace_label(
+            "run",
+            [&json["base"]["type"], &json["base"]["value"]]
+                .into_iter()
+                .filter_map(serde_json::Value::as_str),
+        ),
+    };
     start_work(config, &ticket, label, move |config, ticket| {
         let (arg_tree, _granted) =
             form_bundle(config, &json, &secrets, token.as_deref(), Some(ticket))?;
@@ -3848,6 +3868,7 @@ fn start_work(
         .spawn(move || {
             crate::status::requested(&guard.config, &guard.ticket);
             crate::status::started(&guard.config, &guard.ticket);
+            crate::status::named(&guard.config, &guard.ticket, &label);
             if !guard.config.trace_root.is_empty() {
                 crate::status::session_call(
                     &guard.config,

@@ -211,14 +211,16 @@ model_requests() {
 # test at <stage> when it has ended. The session and any extra args are carried
 # to that stage, which picks the session up with `resume_session`.
 turn_then() {
-  local next=$1 me
+  local next=$1 me name
   shift
-  local -a keep=(--stage="$next" --conv="$conv" --llm:hash="$llm"
+  # What an earlier stage carried here (and its turn's result) is replaced.
+  local -a keep=()
+  for name in stage conv llm session-ref request model-ref session-base result; do
+    if [ -e "/cas/args/$name" ]; then keep+=(--unbind="$name"); fi
+  done
+  keep+=(--stage="$next" --conv="$conv" --llm:hash="$llm"
     --session-ref="$session_ref" --request="$request" --model-ref="$model_ref")
   if [ -n "${base:-}" ]; then keep+=(--session-base="$base"); fi
-  # A stage reached from a turn carries that turn's result, which is not the
-  # next one's.
-  if [ -e /cas/args/result ]; then keep+=(--unbind=result); fi
   me=$(caos curry --base:hash="$(caos hash /cas/args)" "${keep[@]}" "$@") \
     || fail "currying stage $next"
   stage "turn request $request, then $next"

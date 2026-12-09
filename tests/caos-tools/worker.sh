@@ -26,25 +26,23 @@
 #
 # NOTHING HERE WAS EVER THE CLIENT'S. The tools run in workers, llm-step is a
 # worker, and the client only curried the turn and blocked on it —
-# std/llm-test/worker-common.sh does the first and polls the session ref
-# instead of the second.
+# std/llm-test/worker-common.sh does the first, and the next stage of this test
+# runs when the turn has ended instead of the second.
 set -euo pipefail
-
-# DISABLED: flaky under load. The one turn makes about 19 tool calls, each its own
-# sub-run, and `wait_turn` (std/llm-test/worker-common.sh) gives up after 120s; it
-# failed at 130s on CI. Its replies are already scripted up front, so this needs a
-# way to wait without a clock, not a new design. See tests/README.md, "Disabling a
-# test"; delete this block to re-enable it.
-echo "caos-tools: SKIPPED (disabled)" > /tmp/report
-caos put /tmp/report /cas/out
-exit 0
 
 caos get /cas/args/common || { echo "FAIL: reading worker-common.sh" >&2; exit 1; }
 # shellcheck disable=SC1090
 source /cas/args/common
 
-stage "stage the tooled source_tree"
+# In stages (worker-common.sh, "Scripted model and staged turns"): `start` runs
+# the turn, and `check` reads what it did. The turn makes about 19 tool calls,
+# each its own sub-run; no container waits on them.
 llm_test_setup
+
+case "$STAGE" in
+
+start)
+stage "stage the tooled source_tree"
 
 # The image the fixture tools name. A tool is a DIRECTORY carrying a
 # `.caos-expr` (SPEC, "CaosTools"), and that expression names the image it runs on
@@ -222,16 +220,18 @@ mkdir -p /tmp/stub
 printf '{"content":%s,"stop_reason":"tool_use"}' "$R1" > /tmp/stub/response-1.json
 printf '{"content":[{"text":"tools done","type":"text"}],"stop_reason":"end_turn"}' \
   > /tmp/stub/response-2.json
-start_stub /tmp/stub
+scripted_model ct /tmp/stub
 
-new_llm_session ct "$STUB_PORT" "$ws"
+new_llm_session ct scripted "$ws"
 
 stage "run the turn"
-dispatch_turn "run the hello tool"
-wait_turn || {
-  echo "--- stub log" >&2; cat /tmp/stub/log >&2 || true
-  fail "the turn never reached a terminal event"
-}
+admit_turn "run the hello tool"
+turn_then check
+;;
+
+check)
+resume_session
+model_requests /tmp/stub
 echo "  turn $head" >&2
 assistant_transcript=$(transcript_text "$head")
 grep -qF 'tools done' <<<"$assistant_transcript" \
@@ -444,3 +444,7 @@ grep -qF 'generated word=supplied input=original-source' /tmp/stub/request-2.jso
 grep -qF 'main/generator/tools/missing' /tmp/stub/request-2.json \
   || fail "missing generated path did not produce a useful error"
 pass caos-tools
+;;
+
+*) fail "unknown stage $STAGE" ;;
+esac

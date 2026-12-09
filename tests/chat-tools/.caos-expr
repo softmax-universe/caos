@@ -14,4 +14,4 @@
 # THE MODEL IS A SCRIPTED ACTOR (std/llm-test/scripted-model.sh on std/bash,
 # under std/actor), which llm-step calls as a caos request. So this test starts
 # no server and waits on nothing: it runs in stages, one per turn.
-curry --base:@=DEEP-DEPS/worker-test --worker1:@=worker.sh --bash:@=DEEP-DEPS/bash --llm-step:@=DEEP-DEPS/llm-step --actor:@=DEEP-DEPS/actor --scripted-model:@=DEEP-DEPS/llm-test/scripted-model.sh --tool:@=DEEP-DEPS/llm-test-tool --common:@=DEEP-DEPS/llm-test/worker-common.sh
+curry --base:@=DEEP-DEPS/worker-test --worker1:@=worker.sh --bash:@=DEEP-DEPS/bash --llm-step:@=DEEP-DEPS/llm-step --resident:@=DEEP-DEPS/resident-test --scripted-model:@=DEEP-DEPS/llm-test/scripted-model-resident.sh --tool:@=DEEP-DEPS/llm-test-tool --common:@=DEEP-DEPS/llm-test/worker-common.sh

@@ -382,7 +382,7 @@ fn parse_flags(args: &[String]) -> Result<(PathBuf, Option<String>, Option<usize
     // No default: the directory is the only copy of your secrets, so it goes
     // where you will find it and back it up.
     let dir = dir.ok_or("--dir=<d> is required: the directory that holds your secrets")?;
-    Ok((dir, server))
+    Ok((dir, server, max_parallel))
 }
 
 /// `d` with a leading `~` expanded: a shell leaves the one in `--dir=~/…`

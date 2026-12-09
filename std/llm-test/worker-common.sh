@@ -306,10 +306,8 @@ resume_call() {
     > "/tmp/$call.observation" 2>/tmp/observation.err || true
   CALL_STATUS=$status
   case "$want:$status" in any:complete | any:failed | "$status:$status") return 0 ;; esac
-  if true; then
-    cat "/tmp/$call.observation" /tmp/observation.err >&2 || true
-    fail "call $call ended ${status:-with no record}, not $want"
-  fi
+  cat "/tmp/$call.observation" /tmp/observation.err >&2 || true
+  fail "call $call ended ${status:-with no record}, not $want"
 }
 
 # The scripted model was never asked anything.

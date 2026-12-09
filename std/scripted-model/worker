@@ -54,9 +54,33 @@ while true; do
       number=${number%.json}
     fi
   done
+  new=""
   if [ -z "$number" ]; then
     number=$((count + 1))
+    new=yes
+  fi
+
+  # The reply: the numbered response, else the first rule whose `contains`
+  # needles are all in the request and whose `lacks` needles are not.
+  response=/cas/args/script/response-$number.json
+  answered="response-$number"
+  if [ ! -f "$response" ]; then
+    response=""
+    for rule in /cas/args/script/rules/*/; do
+      rule=${rule%/}
+      if needles "$rule/contains" all && needles "$rule/lacks" none; then
+        response=$rule/response.json
+        answered="rule ${rule##*/}"
+        break
+      fi
+    done
+  fi
+  [ -n "$response" ] && [ -f "$response" ] \
+    || fail "request $number is not scripted: $(head -c 2000 /cas/args/message)"
+
+  if [ -n "$new" ]; then
     cp /cas/args/message "$state/request-$number.json"
+    echo "round $number: $answered" >> "$state/log"
     rm -rf /tmp/model-root
     mkdir -p /tmp/model-root
     cp -r "$state" /tmp/model-root/state

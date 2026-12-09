@@ -64,7 +64,7 @@ scripted_model tools-mixed /tmp/stub
 new_llm_session tools-mixed scripted "$ws"
 [ "$base" = "$planned_base" ] || fail "the session base is not the commit the script was written for"
 admit_turn "write, run bash, edit, grep, and merge"
-turn_then check$EXTRA
+turn_then check --feature="$feature"
 ;;
 
 check)

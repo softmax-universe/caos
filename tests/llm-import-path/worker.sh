@@ -37,7 +37,7 @@ printf '%s\n' '{"content":[{"type":"text","text":"done"}],"stop_reason":"end_tur
 scripted_model llm-import-path /tmp/stub
 new_llm_session llm-import-path scripted - "Import the requested code and report errors."
 admit_turn "Import the public Hello-World repository by path. ($SALT)"
-turn_then check$EXTRA
+turn_then check
 ;;
 
 check)

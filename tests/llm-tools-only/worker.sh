@@ -141,13 +141,20 @@ fetch_code "$workspace" "fetching the source tree the tools produced"
 [ "$(git show "$workspace:greeting.txt")" = "hello tools" ] \
   || fail "the source tree lost the file it started with"
 
+stage "a command that only reads leaves the source tree's commit alone"
+declare_call toolu_look run_tool \
+  '{"arguments":{"root":"main","cmd":"cat out.txt","paths":["out.txt"]},"path":"main/tools/sh"}'
+run_tools_only toolu_look
+[ "$(source_tree_commit "$head" main)" = "$workspace" ] \
+  || fail "a read-only command made a commit on the source tree"
+
 stage "nothing but the facts is recorded"
-# The prompt and the two declarations: a tools-only run ends nothing, and
+# The prompt and the three declarations: a tools-only run ends nothing, and
 # records no turn of its own.
 roles=$($TOOL transcript --repo /tmp/repo --head "$head" \
   | while read -r _ role _; do printf '%s\n' "$role"; done | paste -sd,)
-[ "$roles" = user,assistant,assistant ] \
-  || fail "the transcript is $roles, not the prompt and two declarations"
+[ "$roles" = user,assistant,assistant,assistant ] \
+  || fail "the transcript is $roles, not the prompt and three declarations"
 assert_spine "$head"
 [ ! -f /tmp/stub/request-1.json ] || fail "a tools-only run called the model"
 

@@ -2114,6 +2114,15 @@ fn root_callback(
             (mode, _) => mode,
         };
         match (mode, &old) {
+            // The code it was given, returned as it was: nothing to commit.
+            // A writer that only read (a shell command that printed
+            // something) answers this way, and an empty child commit here
+            // would ride into every copy and publication of the source tree.
+            (Mode::Tree, Some((Mode::Commit, parent)))
+                if state.store().tree_of(parent)? == entry.oid =>
+            {
+                old.clone()
+            }
             // A source tree's new code: the harness commits it, a child of the
             // commit it replaces.
             (Mode::Tree, Some((Mode::Commit, parent))) => {

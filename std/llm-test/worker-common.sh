@@ -182,23 +182,16 @@ carried() {
 
 # scripted_model <suffix> <dir>: the model whose Nth reply is
 # <dir>/response-N.json, as the request template `model` for llm-step's
-# `model-request` (pass `scripted` as new_llm_session's stub port). It is an
-# actor (scripted-model.sh) on the branch `model_ref`, which records each
-# request it answers.
+# `model-request` (pass `scripted` as new_llm_session's stub port). It is the
+# resident worker std/scripted-model, named by the branch `model_ref`, which
+# is also where it records each request it answers.
 scripted_model() {
-  local suffix=$1 dir=$2 inner
+  local suffix=$1 dir=$2
   caos put "$dir" "/cas/script-$suffix" >/dev/null || fail "publishing the model script"
-  inner=$(caos curry --base:@=/cas/args/bash --worker1:@=/cas/args/scripted-model \
-    --script:@="/cas/script-$suffix") || fail "currying the scripted model"
   model_ref="refs/heads/actors/llm-test-$(date +%s%N)-$$-$RANDOM-$suffix"
-  if [ ! -e /cas/args/actor ]; then
-    model=$(caos curry --base:@=/cas/args/scripted-model \
-      --script:@="/cas/script-$suffix" \
-      --affinity="$model_ref") || fail "currying the resident model"
-    return
-  fi
-  model=$(caos curry --base:@=/cas/args/actor --state-ref="$model_ref" \
-    --inner:hash="$inner") || fail "currying the model actor"
+  model=$(caos curry --base:@=/cas/args/scripted-model \
+    --script:@="/cas/script-$suffix" --affinity="$model_ref") \
+    || fail "currying the scripted model"
 }
 
 # model_requests <dir>: the requests the scripted model answered, as

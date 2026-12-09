@@ -93,7 +93,7 @@ after-inline)
   new_llm_session tools-zero scripted - "You are a coding agent." "" \
     "currying zero-source_tree llm-step"
   admit_turn "exercise files without a source tree"
-  turn_then after-zero --unbind=session-base --unbind=model-requests
+  turn_then after-zero --unbind=session-base
   ;;
 
 after-zero)

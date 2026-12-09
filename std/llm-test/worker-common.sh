@@ -213,7 +213,7 @@ turn_then() {
   local next=$1 me name
   shift
   # What an earlier stage carried here (and its turn's result) is replaced.
-  local -a keep=()
+  local -a keep
   keep=(--turn-started="$(date +%s%3N)" --test-started="${LLM_TEST_STARTED:-$LLM_TEST_T0}")
   for name in stage conv llm session-ref request model-ref session-base result \
     turn-started test-started; do

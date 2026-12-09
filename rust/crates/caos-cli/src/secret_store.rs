@@ -40,10 +40,10 @@ pub fn cli_secrets_init(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `secrets-push --dir=<d> [--server=<url>]`: replace the server's tree for
-/// this key with the directory's secrets.
+/// `secrets-push --dir=<d> [--server=<url>] [--max-parallel=<n>]`: replace the
+/// server's tree for this key with the directory's secrets.
 pub fn cli_secrets_push(args: &[String]) -> Result<(), String> {
-    let (dir, server) = parse_flags(args)?;
+    let (dir, server, max_parallel) = parse_flags(args)?;
     let key = read_writer_key(&dir)?;
     let reader_key = hex(&key.verifying_key().to_bytes());
     let mut secrets = load_dir(&dir)?;

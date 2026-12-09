@@ -755,6 +755,9 @@ fn leaf(
     // the useful part off the terminal — measured on a live suite run, where
     // all 46 lines read `<test>: docker://caos-registry:5000/caos@sha256:…`.
     let name = match (prefix, own_name(config, arg_tree, record)) {
+        // A ticket joined to a trace root is given the same label by the edge
+        // and by its own record, and read `run path x: run path x`.
+        (Some(prefix), Some(own)) if prefix == own => own,
         (Some(prefix), Some(own)) => format!("{prefix}: {own}"),
         (Some(prefix), None) => prefix.to_string(),
         (None, Some(own)) => own,

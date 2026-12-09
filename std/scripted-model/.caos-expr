@@ -1,0 +1,4 @@
+# std/scripted-model: a resident image with its worker BAKED IN (see worker). This
+# directory is a flake (flake.nix + worker), so
+# its image is the flake-builder applied to the directory itself.
+run --base:@=DEEP-DEPS/flake-builder --in:@=. --lock:@=DEEP-DEPS/flake.lock

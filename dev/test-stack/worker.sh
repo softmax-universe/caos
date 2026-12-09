@@ -88,6 +88,38 @@ opt() { if have "$1"; then arg "$1"; fi; }
 reply() { caos put "$1" /cas/out >/dev/null; }
 reply_text() { printf '%s\n' "$*" > /tmp/reply; reply /tmp/reply; }
 
+# THE STACK'S OWN LOGS, AS A TREE ON THE OUTER SERVER: store a snapshot of every
+# member's log and print the tree's hash. $HOST_LOGS is a path on the host, which
+# only someone with a shell there can read; a hash is readable by whoever got
+# the report (`caos-test-result hash=<hash> log=<name>`, or `read` with
+# root=<hash>/<name>.log). Flat, one `<name>.log` per member, which is the shape
+# `caos-test-result` already reads a `log` from.
+#
+# A SNAPSHOT, copied before it is put: the members are still appending.
+# `secrets-push.log` is this daemon's own, the mock key push's stderr, which is
+# the only account of why a reader was not granted.
+stack_logs() {
+  local snap=/tmp/stack-logs.$n f
+  rm -rf /tmp/stack-logs.*
+  mkdir -p "$snap"
+  cat /etc/hostname > "$snap/container"
+  for f in "$RUN"/logs/*.log /tmp/secrets-push.log; do
+    if [ -f "$f" ]; then cp "$f" "$snap/"; fi
+  done
+  caos put "$snap" "/cas/stack-logs.$n" >/dev/null
+  caos hash "/cas/stack-logs.$n"
+}
+
+# The names `caos-test-result`'s `log` takes for the last snapshot, on one line.
+stack_log_names() {
+  local f base names=""
+  for f in "/tmp/stack-logs.$n"/*.log; do
+    base=${f##*/}
+    names+="${base%.log} "
+  done
+  printf '%s' "${names% }"
+}
+
 # ---- the stack --------------------------------------------------------------
 
 # This message's salt, for the inner client. See the header.
@@ -322,18 +354,60 @@ op_run_tests() {
     local head
     head=$(git rev-parse HEAD)
     local at="git+http://caos.invalid/caos-test?rev=$head&dir"
+    local readers=(std/llm-call std/llm-step dev/worker-test std/go) reader
     {
       printf 'name=anthropic-api-key\n'
       printf 'value=mock-key-for-the-llm-call-stub\n'
       printf 'entropy=fedcba9876543210fedcba9876543210\n'
-      printf 'reader:@@=%s=std/llm-call since=%s\n' "$at" "$head"
-      printf 'reader:@@=%s=std/llm-step since=%s\n' "$at" "$head"
-      printf 'reader:@@=%s=dev/worker-test since=%s\n' "$at" "$head"
-      printf 'reader:@@=%s=std/go since=%s\n' "$at" "$head"
+      for reader in "${readers[@]}"; do
+        printf 'reader:@@=%s=%s since=%s\n' "$at" "$reader" "$head"
+      done
     } > "$store/llm-mock"
-    "$CLI" secrets-push --dir="$store" --server=http://127.0.0.1 >/dev/null || fail "pushing the test store"
+
+    # A READER THAT IS NOT GRANTED IS AN ERROR HERE, and no test runs.
+    # `secrets-push` asks the stack to evaluate each reader's directory at the
+    # commit, and by design a reader whose evaluation fails or times out (a cold
+    # core is the usual reason) only WARNS and "approves nothing": the push still
+    # succeeds, holding a key nobody is granted. That is right for a user's
+    # store, which covers old commits, and wrong for this one, which names one
+    # commit and four tools that must all exist. It used to be recorded as done
+    # regardless, and then surfaced a suite later as one test's guess ("the stub
+    # received no request at all", "a missing secret grant fails here") with the
+    # reason already discarded to /dev/null.
+    #
+    # THE CHECK IS POSITIVE: every reader must report `the tool at <n> of`, the
+    # line `approve` (crates/caos-cli/src/secret_store.rs) prints for a reader
+    # that approved a tree. Counting successes rather than grepping for
+    # `warning:` means a reworded message fails loudly here instead of passing
+    # in silence. Read from the client's stderr, not a flag on it: this script
+    # comes from the std the tool was run from and the client from the tree
+    # under test, so the two are different versions more often than not.
+    #
+    # NOT RETRIED. `fail` ends this daemon and its stack, so the next run starts
+    # a fresh one; a grant that fails is a problem to find, and its log is in
+    # the message and in the stack logs the message names.
+    local push_status=0 granted logs_hash
+    "$CLI" secrets-push --dir="$store" --server=http://127.0.0.1 \
+      >/dev/null 2>/tmp/secrets-push.log || push_status=$?
+    granted=$(grep -c ': the tool at [1-9]' /tmp/secrets-push.log || true)
+    if [ "$push_status" -ne 0 ] || [ "$granted" -ne "${#readers[@]}" ]; then
+      logs_hash=$(stack_logs 2>/dev/null) || logs_hash=""
+      {
+        echo "TEST-STACK FAIL: the mock API key was granted to $granted of ${#readers[@]} readers" \
+          "(secrets-push exit $push_status), so no test was run."
+        echo "Every test that calls the stub LLM would have failed for want of the key."
+        echo "--- secrets-push said:"
+        cat /tmp/secrets-push.log
+        if [ -n "$logs_hash" ]; then
+          echo "--- stack logs: $logs_hash"
+          echo "    (caos-test-result hash=$logs_hash log=<name>, one of: $(stack_log_names))"
+        fi
+      } >&2
+      exit 1
+    fi
+    cat /tmp/secrets-push.log >&2
     touch /tmp/secrets.pushed
-    echo "==> granting llm-call, llm-step, dev/worker-test and std/go a mock key" >&2
+    echo "==> granted ${readers[*]} a mock key" >&2
   fi
 
   # THE SUITE'S REQUEST, NAMED BEFORE IT RUNS, so the suite hangs under THIS job
@@ -375,7 +449,15 @@ op_run_tests() {
   # relayed only when it FAILS. (There is no trace line: the call's trace is the
   # `trace:` hash the tool result already ends with.) The result tree is a
   # checkout, so its files are read-only.
-  chmod u+w /tmp/suite/report
+  #
+  # THE LOGS THEMSELVES RIDE IN THE RESULT TREE, as `stack-logs/<name>.log` beside
+  # `report` and `results/`, and their hash is the report's last line: the host
+  # path below is no use to a reader without a shell on the host, which is every
+  # CI run and every cloud session. A snapshot as of the end of this suite.
+  local logs_hash
+  logs_hash=$(stack_logs) || fail "storing the stack's logs"
+  chmod u+w /tmp/suite /tmp/suite/report
+  cp -R "/tmp/stack-logs.$n" /tmp/suite/stack-logs || fail "adding the stack's logs to the result"
   {
     echo
     if [ -f "$RUN/logs/runnerd.log" ]; then
@@ -383,6 +465,8 @@ op_run_tests() {
         "$(wc -l < "$RUN/logs/runnerd.log") lines"
       echo "this stack's logs, on the host: /caos-dev/runs/$(cat /etc/hostname)/logs"
     fi
+    echo "stack logs: $logs_hash"
+    echo "  (caos-test-result hash=$logs_hash log=<name>, one of: $(stack_log_names))"
   } >> /tmp/suite/report
 
   # THE WHOLE RESULT TREE, not just the report. A tree with a `report` file has

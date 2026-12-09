@@ -748,7 +748,8 @@ fn llm_round(
     messages: Vec<Value>,
     source_trees: &[String],
     previous: &Oid,
-) -> Result<(), String> {
+    turn: &Turn,
+) -> Result<bool, String> {
     let body = json!({
         "model": cfg.model,
         "max_tokens": MAX_TOKENS,

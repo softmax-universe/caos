@@ -183,7 +183,7 @@ in
     # caos.runner.jobs{phase}, caos.runner.parked_polls and
     # caos.secret_reader_keys.active, and the counters
     # caos.git.reads.count, caos.git.writes.count and
-    # caos.work.requests.count{level}. The check names a counter without its
+    # caos.work.requests.count{from}. The check names a counter without its
     # `_total` and appends `.count`.
     #
     # The three histograms (caos.job.queue.seconds, caos.job.run.seconds,

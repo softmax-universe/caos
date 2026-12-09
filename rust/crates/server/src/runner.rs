@@ -31,7 +31,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 
-use crate::histogram::Histogram;
+use crate::histogram::ByProbe;
 use crate::HttpError;
 
 /// A runner's required args / a job's ArgTree top level: name → git oid.
@@ -280,6 +280,8 @@ struct Job {
     enqueued: Instant,
     /// When it last began to wait (enqueued, or requeued) or to run (claimed).
     since: Instant,
+    /// The request it serves came from a prober, so its times are kept apart.
+    probe: bool,
     events: mpsc::Sender<DispatchEvent>,
     /// `(base, affinity)` for a keyed job (see [`job_key`]).
     key: Option<String>,
@@ -350,8 +352,8 @@ fn lock() -> std::sync::MutexGuard<'static, State> {
 /// hands back waits again, so it is in the first once per hand-off; one that
 /// never gets a result (handed back, or its owner's lease lapsed) is not in
 /// the second.
-static QUEUE_SECONDS: Histogram = Histogram::new();
-static RUN_SECONDS: Histogram = Histogram::new();
+static QUEUE_SECONDS: ByProbe = ByProbe::new();
+static RUN_SECONDS: ByProbe = ByProbe::new();
 
 /// `GET /metrics`: the rendezvous state in Prometheus text format, for the
 /// host's Datadog agent to scrape. Counts only, nothing about what a job is.
@@ -504,6 +506,7 @@ pub(crate) fn dispatch(
     arg_entries: ArgTree,
     image_ref: &str,
     secrets: Vec<(String, String)>,
+    probe: bool,
     mut start_sub_run: impl FnMut(&str) -> Result<(), HttpError>,
     mut on_note: impl FnMut(Note),
 ) -> Result<String, HttpError> {
@@ -530,6 +533,7 @@ pub(crate) fn dispatch(
                 },
                 enqueued: Instant::now(),
                 since: Instant::now(),
+                probe,
                 events: event_tx,
                 key,
                 tenure: None,
@@ -849,7 +853,7 @@ fn claim(st: &mut State, id: u64, reply: &mpsc::Sender<PollReply>) {
     }
     let job = st.jobs.get_mut(&id).expect("job present under lock");
     job.phase = Phase::Inflight;
-    QUEUE_SECONDS.observe(job.since.elapsed());
+    QUEUE_SECONDS.observe(job.probe, job.since.elapsed());
     job.since = Instant::now();
     let _ = job.events.send(DispatchEvent::Note(Note::Started));
     let body = payload(job);
@@ -1345,7 +1349,7 @@ pub(crate) fn result(authorization: Option<&str>, body: &str) -> Result<Vec<u8>,
         }
     }
     let job = remove_job(&mut st, id);
-    RUN_SECONDS.observe(job.since.elapsed());
+    RUN_SECONDS.observe(job.probe, job.since.elapsed());
     // Whether its runner stays the owner is the runner's word, not a guess: a
     // resident worker's `caos next` posts with `keep` and then polls for its
     // queue, and anything else is a runner that is done with the key, so the
@@ -1589,6 +1593,7 @@ mod tests {
                 },
                 enqueued: Instant::now(),
                 since: Instant::now(),
+                probe: false,
                 events,
                 tenure: None,
                 kicked: false,

@@ -37,6 +37,11 @@ pub(crate) struct Context {
     session: Option<String>,
     /// The session's head tree, when a `reader:@=` grant names it.
     head: Option<String>,
+    /// The caller said it is a synthetic probe (`PROBE_HEADER`). Nothing to do
+    /// with secrets: it is here because this context is what follows a request
+    /// into every sub-run and evaluation, which is where the metrics need it.
+    /// It decides no grant and is in no cache key.
+    probe: bool,
 }
 
 /// How far back a SecretReaderKey still counts as active.
@@ -128,7 +133,18 @@ impl Context {
             stored: Arc::new(stored),
             session,
             head,
+            probe: false,
         })
+    }
+
+    /// The same context, for a caller that did or did not mark itself a probe.
+    pub(crate) fn probing(mut self, probe: bool) -> Context {
+        self.probe = probe;
+        self
+    }
+
+    pub(crate) fn probe(&self) -> bool {
+        self.probe
     }
 
     pub(crate) fn is_empty(&self) -> bool {

@@ -191,6 +191,12 @@ scripted_model() {
   inner=$(caos curry --base:@=/cas/args/bash --worker1:@=/cas/args/scripted-model \
     --script:@="/cas/script-$suffix") || fail "currying the scripted model"
   model_ref="refs/heads/actors/llm-test-$(date +%s%N)-$$-$RANDOM-$suffix"
+  if [ -e /cas/args/resident ]; then
+    model=$(caos curry --base:@=/cas/args/resident --worker1:@=/cas/args/scripted-model \
+      --script:@="/cas/script-$suffix" --state-ref="$model_ref" \
+      --affinity="$model_ref") || fail "currying the resident model"
+    return
+  fi
   model=$(caos curry --base:@=/cas/args/actor --state-ref="$model_ref" \
     --inner:hash="$inner") || fail "currying the model actor"
 }

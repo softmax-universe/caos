@@ -71,6 +71,8 @@ while true; do
 
   response=/cas/args/script/response-$number.json
   [ -f "$response" ] || fail "request $number is not scripted: $(head -c 2000 /cas/args/message)"
+  # /tmp outlives a job here, and a copy out of /cas is read-only.
+  rm -f /tmp/model-reply
   cp "$response" /tmp/model-reply
   caos put /tmp/model-reply /cas/out >/dev/null || fail "publishing the reply"
 

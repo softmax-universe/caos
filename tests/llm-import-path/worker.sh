@@ -5,8 +5,14 @@ caos get /cas/args/common
 # shellcheck disable=SC1090
 source /cas/args/common
 
-stage "an import run by path, in an empty session"
+# In stages (worker-common.sh, "Scripted model and staged turns"): `start` runs
+# the turn, and `check` reads what it did.
 llm_test_setup
+
+case "$STAGE" in
+
+start)
+stage "an import run by path, in an empty session"
 # The turn helper fetches its configuration before publishing the session; git
 # refuses that when every server ref is hidden, so advertise one private fixture ref.
 fixture_ref="refs/heads/llm-import-path-fixture-$(date +%s%N)-$$"
@@ -28,10 +34,15 @@ cat > /tmp/stub/response-3.json <<'JSON'
 {"content":[{"type":"tool_use","id":"read","name":"read","input":{"file-path":"imports/hello/base/README"}},{"type":"tool_use","id":"occupied","name":"run_tool","input":{"path":"tools/import-source","arguments":{"root":"imports/hello","source":"https://github.com/octocat/Hello-World.git","into":"base"}}},{"type":"tool_use","id":"stray","name":"run_tool","input":{"path":"tools/import-source","arguments":{"root":"imports","source":"https://github.com/octocat/Hello-World.git","into":"other","branch":"main"}}},{"type":"tool_use","id":"local","name":"run_tool","input":{"path":"tools/import-source","arguments":{"root":"imports","source":"/tmp/repo","into":"local"}}},{"type":"tool_use","id":"missing","name":"run_tool","input":{"path":"tools/import-source","arguments":{"root":"imports","source":"https://github.com/octocat/Hello-World.git","revision":"refs/heads/caos-nonexistent-import-fixture","into":"missing"}}}],"stop_reason":"tool_use"}
 JSON
 printf '%s\n' '{"content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"}' > /tmp/stub/response-4.json
-start_stub /tmp/stub
-new_llm_session llm-import-path "$STUB_PORT" - "Import the requested code and report errors."
-dispatch_turn "Import the public Hello-World repository by path. ($SALT)"
-wait_turn 600
+scripted_model llm-import-path /tmp/stub
+new_llm_session llm-import-path scripted - "Import the requested code and report errors."
+admit_turn "Import the public Hello-World repository by path. ($SALT)"
+turn_then check$EXTRA
+;;
+
+check)
+resume_session
+model_requests /tmp/stub
 
 imported=$(source_tree_commit "$head" imports/hello/base)
 fetch_code "$imported" "fetching imported history"
@@ -61,3 +72,7 @@ done
 [ "$(source_tree_commit "$head" imports/hello/base)" = "$imported" ] || fail "the occupied import changed existing code"
 assert_spine "$head"
 pass llm-import-path
+;;
+
+*) fail "unknown stage $STAGE" ;;
+esac

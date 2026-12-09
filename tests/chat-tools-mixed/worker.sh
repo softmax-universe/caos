@@ -6,8 +6,14 @@ caos get /cas/args/common || { echo "FAIL: reading worker-common.sh" >&2; exit 1
 # shellcheck disable=SC1090
 source /cas/args/common
 
-stage "source tree and scripted mixed-tool turn"
+# In stages (worker-common.sh, "Scripted model and staged turns"): `start` runs
+# the turn, and `check` reads what it did.
 llm_test_setup
+
+case "$STAGE" in
+
+start)
+stage "source tree and scripted mixed-tool turn"
 
 mkdir -p /tmp/ws
 echo "fixture" > /tmp/ws/original.txt
@@ -24,14 +30,13 @@ feature_tree=$(publish_tree /tmp/feat /cas/feat "publishing the feature tree")
 # -- a directory whose `.caos-expr` names an image (std/bash-tool's, by hash).
 bash_tool_img=$(caos hash /cas/args/bash-tool)
 merge_img=$(caos hash /cas/args/merge)
-# The stub reads its scripted responses when the turn asks for them, so it can
-# start empty: the merge call below names the feature commit by hash, and that
-# commit is made on top of the session's own base, which needs the stub's port.
+# The merge call below names the feature commit by hash, and that commit is made
+# on top of the session's base. The script has to exist before the session can
+# name its model, so mint the base first: new_llm_session mints the same commit.
 mkdir -p /tmp/stub
-start_stub /tmp/stub
+planned_base=$(mint_commit /cas/planned-base "$ws" "base ($SALT)")
 
-new_llm_session tools-mixed "$STUB_PORT" "$ws"
-feature=$(mint_commit /cas/feature "$feature_tree" feature "$base")
+feature=$(mint_commit /cas/feature "$feature_tree" feature "$planned_base")
 fetch_code "$feature" "fetching the feature commit"
 git push -q caos "$feature:refs/caos/req/$feature" || fail "pushing feature closure"
 
@@ -55,10 +60,17 @@ printf '{"content":%s,"stop_reason":"tool_use"}' \
 printf '%s\n' \
   '{"content":[{"text":"mixed done","type":"text"}],"stop_reason":"end_turn"}' \
   > /tmp/stub/response-2.json
-dispatch_turn "write, run bash, edit, grep, and merge"
-# Several tool calls, a merge among them: under a full suite's load the turn has
-# taken longer than wait_turn's 120s default.
-wait_turn 240 || fail "the mixed turn never reached a terminal head"
+scripted_model tools-mixed /tmp/stub
+new_llm_session tools-mixed scripted "$ws"
+[ "$base" = "$planned_base" ] || fail "the session base is not the commit the script was written for"
+admit_turn "write, run bash, edit, grep, and merge"
+turn_then check$EXTRA
+;;
+
+check)
+resume_session
+model_requests /tmp/stub
+feature=$(carried feature)
 
 source_tree=$(source_tree_commit "$head")
 fetch_code "$source_tree" "fetching the mixed-tool source_tree"
@@ -122,3 +134,7 @@ fetch_code "$review" "fetching copied source tree"
 git merge-base --is-ancestor "$base" "$review" || fail "copy/move lost code ancestry"
 
 pass chat-tools-mixed
+;;
+
+*) fail "unknown stage $STAGE" ;;
+esac

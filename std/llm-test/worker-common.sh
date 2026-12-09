@@ -216,8 +216,11 @@ turn_then() {
   local -a keep=(--stage="$next" --conv="$conv" --llm:hash="$llm"
     --session-ref="$session_ref" --request="$request" --model-ref="$model_ref")
   if [ -n "${base:-}" ]; then keep+=(--session-base="$base"); fi
-  me=$(caos curry --base:hash="$(caos hash /cas/args)" --unbind=result \
-    "${keep[@]}" "$@") || fail "currying stage $next"
+  # A stage reached from a turn carries that turn's result, which is not the
+  # next one's.
+  if [ -e /cas/args/result ]; then keep+=(--unbind=result); fi
+  me=$(caos curry --base:hash="$(caos hash /cas/args)" "${keep[@]}" "$@") \
+    || fail "currying stage $next"
   stage "turn request $request, then $next"
   caos run-request-then "$request" --then:hash="$me" || fail "dispatching the turn"
   exit 0

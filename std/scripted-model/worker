@@ -79,8 +79,11 @@ while true; do
   caos put /tmp/model-reply /cas/out >/dev/null || fail "publishing the reply"
 
   # 0: the next request's args are at /cas/args. 10: leave.
-  if caos next; then continue; fi
-  rc=$?
-  if [ "$rc" -eq 10 ]; then exit 0; fi
-  exit "$rc"
+  rc=0
+  caos next || rc=$?
+  case "$rc" in
+    0) ;;
+    10) exit 0 ;;
+    *) exit "$rc" ;;
+  esac
 done

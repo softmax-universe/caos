@@ -10,6 +10,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::process::{Command, Output};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::oid::{object_id, ObjectKind, Oid};
@@ -35,11 +36,45 @@ pub fn commands_run() -> u64 {
 /// Runs `caos` with these arguments. The store's only contact with the outside.
 type Runner = Box<dyn Fn(&[String]) -> std::io::Result<Output>>;
 
+/// The most a [`Cache`] holds before it starts again from nothing.
+const CACHE_BYTES: usize = 256 << 20;
+
+/// Objects by name: kind and content. An object is named by the hash of its
+/// content and is checked against that name before it is kept, so an entry can
+/// never be stale or wrong for its name, whoever asked for it first.
+#[derive(Default)]
+struct Cache {
+    objects: HashMap<Oid, (ObjectKind, Vec<u8>)>,
+    bytes: usize,
+}
+
+impl Cache {
+    fn insert(&mut self, oid: Oid, kind: ObjectKind, content: Vec<u8>) {
+        if self.bytes + content.len() > CACHE_BYTES {
+            self.objects.clear();
+            self.bytes = 0;
+        }
+        self.bytes += content.len();
+        if let Some((_, replaced)) = self.objects.insert(oid, (kind, content)) {
+            self.bytes -= replaced.len();
+        }
+    }
+}
+
+thread_local! {
+    /// The objects every [`CasStore::new`] of this thread shares. A worker that
+    /// stays for its session's next step (a resident llm-step) opens a new
+    /// store for each, and what the last step read of the session is most of
+    /// what this one will ask for.
+    static SHARED: Rc<RefCell<Cache>> = Rc::default();
+}
+
 pub struct CasStore {
     run: Runner,
     program: String,
-    /// Objects already read or written through this store: kind and content.
-    cache: RefCell<HashMap<Oid, (ObjectKind, Vec<u8>)>>,
+    /// Objects already read or written: through this store, or, for a store
+    /// made by [`CasStore::new`], through any of its thread.
+    cache: Rc<RefCell<Cache>>,
     /// Session refs read under their pre-rename name because the v4 ref did
     /// not exist yet (`refs::legacy_ref`), with the value read. A move whose
     /// expectation is that value expects the v4 ref to be ABSENT instead: it
@@ -54,8 +89,12 @@ impl Default for CasStore {
 }
 
 impl CasStore {
+    /// A store over `caos`, sharing the objects this thread's other stores
+    /// have read or written.
     pub fn new() -> CasStore {
-        CasStore::with_program("caos")
+        let mut store = CasStore::with_program("caos");
+        store.cache = SHARED.with(Rc::clone);
+        store
     }
 
     /// A store that runs `program` instead of `caos` from the PATH.
@@ -71,7 +110,7 @@ impl CasStore {
         CasStore {
             run,
             program: program.to_string(),
-            cache: RefCell::new(HashMap::new()),
+            cache: Rc::default(),
             legacy_reads: RefCell::new(HashMap::new()),
         }
     }
@@ -84,7 +123,7 @@ impl CasStore {
     }
 
     fn fetch(&self, oid: &Oid) -> Result<(ObjectKind, Vec<u8>), StoreError> {
-        if let Some((kind, bytes)) = self.cache.borrow().get(oid) {
+        if let Some((kind, bytes)) = self.cache.borrow().objects.get(oid) {
             return Ok((*kind, bytes.clone()));
         }
         let output = self
@@ -101,7 +140,7 @@ impl CasStore {
         let (kind, content) = parse_cat_object(oid, &output.stdout)?;
         self.cache
             .borrow_mut()
-            .insert(oid.clone(), (kind, content.clone()));
+            .insert(oid.clone(), kind, content.clone());
         Ok((kind, content))
     }
 
@@ -118,7 +157,7 @@ impl CasStore {
 
     fn store(&mut self, kind: ObjectKind, bytes: &[u8]) -> Result<Oid, StoreError> {
         let oid = object_id(kind, bytes);
-        if self.cache.borrow().contains_key(&oid) {
+        if self.cache.borrow().objects.contains_key(&oid) {
             return Ok(oid);
         }
         let file = std::env::temp_dir().join(format!(
@@ -151,7 +190,7 @@ impl CasStore {
         }
         self.cache
             .borrow_mut()
-            .insert(oid.clone(), (kind, bytes.to_vec()));
+            .insert(oid.clone(), kind, bytes.to_vec());
         Ok(oid)
     }
 

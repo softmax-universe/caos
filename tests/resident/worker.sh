@@ -21,6 +21,16 @@
 # needs a clock a test cannot wait out, and the server side of each is covered
 # by the unit tests in crates/server/src/runner.rs.
 #
+# EVICTION CAN STILL REACH THIS TEST. Since #588 an owner that parks while a job
+# is waiting for a slot is released at once, with no clock involved, and in a
+# full suite jobs are waiting most of the time. `after-stop` assumes the process
+# that answered the batch is still there for `stop`; it failed once in CI
+# (2026-12-10) with `stop` answered by a new process, n=1, 0.4 s after the
+# batch. That is what an eviction in the gap would look like, and it was not
+# confirmed: the server did not log evictions then. It does now
+# (`caos-server: evicting …`, in the stack's server log), so if this fails
+# again, read that log first.
+#
 # THE INSTANCE NAME IS MADE ONCE, at `start`, and carried: it is part of every
 # message's cache key, so a name that repeated across runs would answer from the
 # cache and never reach a daemon at all.

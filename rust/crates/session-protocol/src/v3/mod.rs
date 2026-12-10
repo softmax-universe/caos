@@ -41,3 +41,5 @@ pub use validate::{validate_commit, validate_spine, Validated};
 
 #[cfg(test)]
 mod content_tests;
+#[cfg(test)]
+mod scaling_tests;

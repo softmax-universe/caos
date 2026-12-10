@@ -187,7 +187,7 @@ fn validate_commit_inner(store: &dyn ObjectStore, commit: &Oid) -> Result<Valida
         None
     };
     let transition = reconstruct(kind, parent_view.as_ref(), &child, &changes, fork_content)?;
-    let applied = apply(
+    let mut applied = apply(
         &mut dry_run,
         (kind != Kind::SessionRoot).then_some(&parent),
         &transition,
@@ -195,6 +195,19 @@ fn validate_commit_inner(store: &dyn ObjectStore, commit: &Oid) -> Result<Valida
     .map_err(|error| format!("{}: {error}", kind.as_str()))?;
     if applied.events != child.current_events()? {
         return Err("execution events do not match the transition".into());
+    }
+    // Replay old forks using their original identity representation. New
+    // writers add fork_source, but that must not invalidate existing history.
+    if kind == Kind::SessionFork {
+        let bytes = child
+            .snapshot()
+            .read(paths::IDENTITY)?
+            .ok_or("missing identity")?;
+        if parse_canonical(&bytes)?.get("fork_source").is_none() {
+            let mut legacy = TreeBuilder::from(Some(applied.tree));
+            legacy.put(paths::IDENTITY, Mode::Blob, bytes);
+            applied.tree = legacy.build(&mut dry_run)?;
+        }
     }
     if applied.tree != info.tree {
         return Err(first_differing_path(

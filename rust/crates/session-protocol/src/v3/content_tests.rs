@@ -77,7 +77,9 @@ fn execution_roundtrip_leaves_no_lifecycle_files() {
     );
     let identity =
         String::from_utf8(fork_view.snapshot().read(paths::IDENTITY).unwrap().unwrap()).unwrap();
-    assert!(!identity.contains("source"));
+    let identity: serde_json::Value = serde_json::from_str(&identity).unwrap();
+    assert_eq!(identity["fork_source"], serde_json::json!(source));
+    assert!(identity.get("source").is_none());
 }
 
 #[test]

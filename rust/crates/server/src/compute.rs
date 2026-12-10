@@ -200,19 +200,29 @@ pub(crate) fn eval_endpoint(
                     "a locator carries its own `dir=`, so &path= has nothing to add",
                 ));
             }
-            let git_ref =
-                git_locator::parse_git_ref(&locator).map_err(|e| HttpError::new(400, e))?;
-            let root = crate::locator::resolve_root(config, &git_ref, token)
-                .map_err(|e| HttpError::new(502, format!("git ref {locator:?}: {e}")))?;
-            if git_ref.raw {
-                return raw_root(config, &locator, &git_ref, &root).map(String::into_bytes);
-            }
-            let dir = git_ref.dir.as_deref().unwrap_or("");
-            eval_in_tree(config, &root.to_string(), dir, secrets, purpose).map_err(|e| {
-                HttpError::new(e.status(), format!("git ref {locator:?}: {}", e.message()))
-            })
+            eval_locator(config, &locator, secrets, token, purpose)
         }
     }
+}
+
+/// What a pinned locator names, as `"<kind> <hash>"`: its commit's tree,
+/// descended to `dir=` by evaluation, or left unevaluated under `raw=1`.
+pub(crate) fn eval_locator(
+    config: &Config,
+    locator: &str,
+    secrets: &crate::secrets::Context,
+    token: Option<&str>,
+    purpose: Option<&str>,
+) -> Result<Vec<u8>, HttpError> {
+    let git_ref = git_locator::parse_git_ref(locator).map_err(|e| HttpError::new(400, e))?;
+    let root = crate::locator::resolve_root(config, &git_ref, token)
+        .map_err(|e| HttpError::new(502, format!("git ref {locator:?}: {e}")))?;
+    if git_ref.raw {
+        return raw_root(config, locator, &git_ref, &root).map(String::into_bytes);
+    }
+    let dir = git_ref.dir.as_deref().unwrap_or("");
+    eval_in_tree(config, &root.to_string(), dir, secrets, purpose)
+        .map_err(|e| HttpError::new(e.status(), format!("git ref {locator:?}: {}", e.message())))
 }
 
 /// [`eval_endpoint`]'s body once the root is an object this store holds. Both

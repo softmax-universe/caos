@@ -264,45 +264,19 @@ fn commits_of(server: &str, locator: &str, since: Option<&str>) -> Result<Vec<St
 /// pushing the image would take and cost.
 fn tool_tree(server: &str, locator: &str, commit: &str) -> Result<Option<String>, String> {
     let (url, query) = locator.split_once('?').unwrap_or((locator, ""));
-    let mut dir = "";
+    let mut at = format!("{url}?rev={commit}");
     for pair in query.split('&') {
-        if let Some(value) = pair.strip_prefix("dir=") {
-            dir = value;
+        if pair.starts_with("dir=") {
+            at.push_str(&format!("&{pair}"));
         }
     }
-    let parts: Vec<&str> = dir.split('/').filter(|c| !c.is_empty()).collect();
-    let Some((name, parents)) = parts.split_last() else {
-        // The repository's root is the tool: its tree as committed.
-        let (_, root) = eval(server, &format!("{url}?rev={commit}&raw=1"))?;
-        return Ok(Some(root));
-    };
-    let mut at = format!("{url}?rev={commit}");
-    if !parents.is_empty() {
-        at.push_str(&format!("&dir={}", parents.join("/")));
-    }
-    let (kind, holder) = match eval(server, &at) {
-        Ok(answer) => answer,
-        Err(e) if e.contains("no such path") => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if kind != "tree" {
-        return Ok(None);
-    }
-    let object = request(server, &format!("/object/{holder}"), None)?;
-    child_tree(&object, name)
-}
-
-/// Ask the server to evaluate a pinned locator: `GET /eval?root:@@=`, the
-/// question `caos-cli run` asks for a `:@@=` argument. `for=` says in the
-/// server's trace whose walk this is.
-fn eval(server: &str, locator: &str) -> Result<(String, String), String> {
-    let path = format!("/eval?root:@@={}&for=secrets-push", percent_encode(locator));
+    // One question, and the server remembers its answer per commit: it
+    // evaluates the expressions above the tool the first time a commit is
+    // asked about and never again (`GET /secrets/tool-tree`).
+    let path = format!("/secrets/tool-tree?locator={}", percent_encode(&at));
     let answer = request(server, &path, None)?;
-    let text = String::from_utf8_lossy(&answer).trim().to_string();
-    let Some((kind, hash)) = text.split_once(' ') else {
-        return Err(format!("unexpected answer {text:?}"));
-    };
-    Ok((kind.to_string(), hash.to_string()))
+    let tree = String::from_utf8_lossy(&answer).trim().to_string();
+    Ok((!tree.is_empty()).then_some(tree))
 }
 
 /// One request to the server, a POST when it has a body. It carries no
@@ -327,24 +301,6 @@ fn request(server: &str, path: &str, body: Option<&[u8]>) -> Result<Vec<u8>, Str
         ));
     }
     Ok(response.body)
-}
-
-/// The tree named `name` in a serialized tree object (`tree <size>\0…`), or
-/// `None` when it has no such entry or the entry is not a directory.
-fn child_tree(object: &[u8], name: &str) -> Result<Option<String>, String> {
-    let start = object.iter().position(|byte| *byte == 0);
-    let start = start.ok_or("the server sent a malformed object")?;
-    let tree = gix::objs::TreeRef::from_bytes(&object[start + 1..], gix::hash::Kind::Sha1)
-        .map_err(|e| format!("the server sent a malformed tree: {e}"))?;
-    let mut entries = tree.entries.iter();
-    let entry = entries.find(|entry| entry.filename == name.as_bytes());
-    let Some(entry) = entry else {
-        return Ok(None);
-    };
-    if !entry.mode.is_tree() {
-        return Ok(None);
-    }
-    Ok(Some(entry.oid.to_string()))
 }
 
 /// Percent-encode a URL component: everything but the unreserved set, as the
@@ -641,29 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_is_a_directory_of_the_tree_that_holds_it() {
-        use gix::objs::tree::{Entry, EntryKind};
-        use gix::objs::WriteTo;
-        let oid = gix::ObjectId::from_hex(b"4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap();
-        let entries = vec![
-            Entry {
-                mode: EntryKind::Blob.into(),
-                filename: "file".into(),
-                oid,
-            },
-            Entry {
-                mode: EntryKind::Tree.into(),
-                filename: "tool".into(),
-                oid,
-            },
-        ];
-        let mut object = b"tree 0\0".to_vec();
-        gix::objs::Tree { entries }.write_to(&mut object).unwrap();
-        let tool = child_tree(&object, "tool").unwrap();
-        assert_eq!(tool, Some(oid.to_string()));
-        assert_eq!(child_tree(&object, "file").unwrap(), None);
-        assert_eq!(child_tree(&object, "absent").unwrap(), None);
-        assert!(child_tree(b"no header", "tool").is_err());
+    fn a_locator_is_encoded_as_one_query_value() {
         assert_eq!(percent_encode("a?b=c&d"), "a%3Fb%3Dc%26d");
     }
 

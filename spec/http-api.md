@@ -235,3 +235,4 @@ Documented elsewhere; listed here so the surface is in one place.
 | `/info/refs`, `/git-upload-pack`, `/git-receive-pack` | Git smart-HTTP | `rust/crates/server/src/git.rs` |
 | `POST /runner/poll`, `/runner/result`, `/runner/lease`, `POST /sub-run`, `POST /trace/child`, `POST /trace/phase` | worker protocol | `design/runner-protocol.md` |
 | `POST /secrets/push` | secret store updates | SPEC "Secrets" |
+| `POST /secrets/commits`, `GET /secrets/tool-tree?locator=` | what a `reader:@@=` covers and approves, for `secrets-push` | `design/secrets.md` |

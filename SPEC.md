@@ -870,9 +870,10 @@ thing the two forms differ in:
 - `root:@@=<locator>` starts from a pin. A locator carries its own `dir=`, so it
   already says which path and `&path=` alongside it is refused.
 
-`&for=<name>` says whose walk it is, for the trace: `secrets-push` sends
-`for=secrets-push`, and the walk is labelled `secrets-push: eval <path>`. It
-changes nothing about the answer or its cache key.
+`&for=<name>` says whose walk it is, for the trace: a walk made with
+`for=secrets-push` is labelled `secrets-push: eval <path>`, which is how the
+walks `GET /secrets/tool-tree` makes are labelled. It changes nothing about the
+answer or its cache key.
 
 The locator form is the ONLY thing that resolves a `:@@=`: a client and a
 worker both ask here. The server answers from

@@ -74,10 +74,9 @@ const PROMISE_KIND: &str = "promise";
 const REF_WAIT_DEFAULT_SECS: u64 = 600;
 
 /// Marker entry naming a curry node — a tree pairing a `base` image ref with an
-/// `args` subtree of bound arguments (mirrors the client's `CURRY_MARKER`).
-/// Promise resolution unwraps these server-side so `map`/`then` can be
-/// curried images.
-const CURRY_MARKER: &str = ".caos-curry";
+/// `args` subtree of bound arguments. Promise resolution unwraps these
+/// server-side so `map`/`then` can be curried images.
+use caos_eval::CURRY_MARKER;
 
 /// Reserved suffix for the per-entry permission sidecars `import-image` writes.
 const META_SUFFIX: &str = ".caosmeta";
@@ -510,50 +509,12 @@ fn form_bundle(
             call.push(named_entry(name, caos_eval::mode_of_kind(&kind), oid));
         }
     }
-    // A base may itself be a formed request, carried forward with more args.
-    let (image, call) = match flat_arg_tree(config, &image)? {
-        Some((inner, bound)) => (inner, merge_entries(bound, call)),
-        None => (image, call),
-    };
+    // A base may itself be a formed request, carried forward with more args:
+    // `form_arg_tree` peels it (`unwrap_curry`) and the call's args win.
     let salt = json["salt"].as_str().unwrap_or("");
     let arg_tree = form_arg_tree(config, &image, call, salt)?;
     let granted = crate::secrets::granted_names(config, secrets, &args_entries(config, &arg_tree)?);
     Ok((arg_tree, granted.join(" ")))
-}
-
-/// A formed ArgTree's `base` and its other entries; `None` for anything else.
-/// A git-docker image carries a `base` of its own, and `config.json`, which no
-/// arg can be named.
-fn flat_arg_tree(
-    config: &Config,
-    hash: &str,
-) -> Result<Option<(String, Vec<gix::objs::tree::Entry>)>, HttpError> {
-    if !(hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())) {
-        return Ok(None);
-    }
-    let Ok(entries) = fetch_tree(config, hash) else {
-        return Ok(None);
-    };
-    if entries
-        .iter()
-        .any(|e| e.name == CURRY_MARKER || e.name == "config.json")
-    {
-        return Ok(None);
-    }
-    let Some(base) = entries.iter().find(|e| e.name == "base") else {
-        return Ok(None);
-    };
-    let base = if base.mode.is_tree() {
-        base.oid.to_string()
-    } else {
-        blob_string(config, &base.oid.to_string())?
-    };
-    let bound = entries
-        .into_iter()
-        .filter(|e| e.name != "base")
-        .map(|e| named_entry(&e.name, e.mode, e.oid))
-        .collect();
-    Ok(Some((base, bound)))
 }
 
 /// `GET /run?req=<argTreeHash>` — run the ArgTree `<argTreeHash>` (which carries
@@ -2280,58 +2241,29 @@ pub(crate) fn image_entries(
     Ok(entries)
 }
 
-/// Peel any curry layers off `image_ref`, returning the underlying plain image
-/// and the args bound into it (outer layers win). The server-side counterpart of
-/// the client's `unwrap_curry`, reading straight from the object database. A
-/// hash that isn't a curry node (a git image, or any other object) passes
-/// through unchanged.
+/// Peel every curry / args-tree layer off `image_ref`, returning the underlying
+/// plain image and the args bound into it — [`caos_eval::unwrap_curry`], the
+/// implementation the client and the evaluator share, read straight from the
+/// object database. It used to be a copy that peeled only curry nodes, so a
+/// flat args tree as a base formed a different ArgTree here than on the client.
 fn unwrap_curry(
     config: &Config,
     image_ref: &str,
 ) -> Result<(String, Vec<gix::objs::tree::Entry>), HttpError> {
-    let mut image = image_ref.to_string();
-    let mut bound: Vec<gix::objs::tree::Entry> = Vec::new();
-    while image.len() == 40 && image.bytes().all(|b| b.is_ascii_hexdigit()) {
-        // Not a tree at all → not a curry node; let image resolution complain if
-        // it isn't an image either.
-        let Ok(entries) = fetch_tree(config, &image) else {
-            break;
-        };
-        if !entries.iter().any(|e| e.name == CURRY_MARKER) {
-            break;
-        }
-        let find = |name: &str| {
-            entries
-                .iter()
-                .find(|e| e.name == name)
-                .map(|e| e.oid.to_string())
-                .ok_or_else(|| HttpError::new(500, format!("curry node {image} missing {name:?}")))
-        };
-        let base = blob_string(config, &find("base")?)?;
-        let args = fetch_tree(config, &find("args")?)
-            .map_err(|e| HttpError::new(500, format!("curry node {image} args: {e}")))?
-            .into_iter()
-            .map(|e| named_entry(&e.name, e.mode, e.oid))
-            .collect();
-        // `bound` holds outer layers, which win over this deeper one.
-        bound = merge_entries(args, bound);
-        image = base;
-    }
-    Ok((image, bound))
+    caos_eval::unwrap_curry(&Odb(config), image_ref)
+        .map_err(|e| HttpError::new(400, format!("unwrapping {image_ref}: {e}")))
 }
 
-/// Merge two sets of tree entries by filename; entries in `high` override those
-/// in `low`. Order is irrelevant — `store_tree` sorts before encoding.
-fn merge_entries(
-    low: Vec<gix::objs::tree::Entry>,
-    high: Vec<gix::objs::tree::Entry>,
-) -> Vec<gix::objs::tree::Entry> {
-    let mut by_name = std::collections::BTreeMap::new();
-    for e in low.into_iter().chain(high) {
-        by_name.insert(e.filename.to_vec(), e);
+/// The object database as the evaluator's [`caos_eval::ObjectReader`].
+struct Odb<'a>(&'a Config);
+
+impl caos_eval::ObjectReader for Odb<'_> {
+    fn read_object(&self, oid: &str) -> Result<(String, Vec<u8>), String> {
+        fetch_object(self.0, oid)
     }
-    by_name.into_values().collect()
 }
+
+use caos_eval::merge_entries;
 
 /// A gix tree entry with the given name.
 fn named_entry(

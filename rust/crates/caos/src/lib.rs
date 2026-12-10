@@ -370,7 +370,7 @@ pub const BASE_ARG: &str = "base";
 /// args' [`BASE_ARG`] entry) so the server only ever sees an ordinary args tree. The
 /// marker lets it be told apart from a
 /// git-docker image tree, which it otherwise resembles. See `unwrap_curry`.
-pub const CURRY_MARKER: &str = ".caos-curry";
+pub use caos_eval::CURRY_MARKER;
 
 /// Directory under which objects are materialized. Override (e.g. for local
 /// runs outside the container) with `CAOS_CAS_DIR`.
@@ -4963,123 +4963,25 @@ fn curry_from_entries(
     post_tree(t, entries)
 }
 
-/// Peel any curry layers off `image` (a resolved ref: `docker://…` or a git
-/// hash), returning the underlying plain image and the args bound into it. A
-/// caller merges these *under* its own args, so call-time args win; with curry's
-/// flattening there is normally a single layer, but nested layers are handled
-/// defensively (an outer binding wins over an inner one for the same name).
+/// Peel every curry / args-tree layer off `image`, returning the underlying
+/// plain image and the args bound into it — [`caos_eval::unwrap_curry`], the
+/// one implementation the server and the evaluator share, read through this
+/// transport. The ArgTree a request forms from the result is the cache key, so
+/// the client must not have a copy of its own to drift.
 fn unwrap_curry(
     t: &dyn Transport,
     image: &str,
 ) -> Result<(String, Vec<gix::objs::tree::Entry>), String> {
-    let mut image = image.to_string();
-    let mut bound = Vec::new();
-    while is_hex_hash(&image) {
-        if let Some((inner_image, inner_args)) = curry_node(t, &image)? {
-            // `bound` holds outer layers, which win over this deeper one.
-            bound = merge_entries(inner_args, bound);
-            image = inner_image;
-            continue;
-        }
-        // The OTHER form of an ArgTree: a flat args tree `{image, …args}` (no
-        // curry marker), which is what the server materializes at `/cas/args`
-        // and `own_args_tree` names. Its `image` entry is the base; its other
-        // entries are bound args. Recognizing it lets `curry` carry a whole
-        // ArgTree forward — bind/unbind onto it — not just re-bind onto a bare
-        // base image.
-        if let Some((inner_image, inner_args)) = args_tree_node(t, &image)? {
-            bound = merge_entries(inner_args, bound);
-            image = inner_image;
-            continue;
-        }
-        break; // a plain image (git-docker/flake), not an ArgTree
-    }
-    Ok((image, bound))
+    caos_eval::unwrap_curry(&TransportReader(t), image)
 }
 
-/// If `hash` names a flat **args tree** — a tree carrying the reserved `base`
-/// entry but no [`CURRY_MARKER`] — return its base image ref (from the `base`
-/// entry: a git image's tree oid, or a `docker://` blob's contents) and its
-/// remaining entries as bound args. This is the shape the server materializes at
-/// `/cas/args` (hence what `own_args_tree` names); `None` for a curry node, a
-/// plain image, or any tree without a `base` entry.
-///
-/// `base` ALONE DOES NOT SAY "args tree": a git-docker image tree carries its
-/// own `base` — the `docker://` ref its `layer<NN>`s are a delta over (SPEC,
-/// "Git-tree image"). Reading one as an args tree peels it into its own base and
-/// scatters `config.json`/`layer<NN>` into the caller's args, so the run goes to
-/// the raw registry ref instead of the converted image, and `run-tool test` dies
-/// at `lookup caos-registry ... no such host` — the SERVER's name for the
-/// registry, which the host daemon cannot resolve. `config.json` is the
-/// discriminator: the converter requires it on every image tree, and it can
-/// never be an arg name (arg names are `[a-z][a-z0-9-]*` — no dot).
-fn args_tree_node(
-    t: &dyn Transport,
-    hash: &str,
-) -> Result<Option<(String, Vec<gix::objs::tree::Entry>)>, String> {
-    let entries = match fetch_tree_entries(t, hash)? {
-        Some(entries) => entries,
-        None => return Ok(None),
-    };
-    if entries
-        .iter()
-        .any(|e| entry_name(e) == CURRY_MARKER.as_bytes())
-    {
-        return Ok(None); // a curry node — handled by `curry_node`
-    }
-    if entries.iter().any(|e| entry_name(e) == b"config.json") {
-        return Ok(None); // a git-docker image tree, whose `base` is its own
-    }
-    let Some(image) = entries.iter().find(|e| entry_name(e) == b"base") else {
-        return Ok(None); // no reserved `base` entry — not an args tree
-    };
-    // A git image rides embedded (the entry IS its tree, so the ref is the oid);
-    // a `docker://` ref rides as a blob naming the registry ref.
-    let base_ref = if image.mode.is_tree() {
-        image.oid.to_string()
-    } else {
-        fetch_blob_string(t, &image.oid.to_string())?
-    };
-    let bound = entries
-        .into_iter()
-        .filter(|e| entry_name(e) != b"base")
-        .collect();
-    Ok(Some((base_ref, bound)))
-}
+/// A [`Transport`] as the evaluator's [`caos_eval::ObjectReader`].
+struct TransportReader<'a>(&'a dyn Transport);
 
-/// If `hash` names a curry node, return its base image ref and bound-args
-/// entries; otherwise `None` (a blob, or a tree without the [`CURRY_MARKER`] —
-/// e.g. a git-docker image).
-fn curry_node(
-    t: &dyn Transport,
-    hash: &str,
-) -> Result<Option<(String, Vec<gix::objs::tree::Entry>)>, String> {
-    let entries = match fetch_tree_entries(t, hash)? {
-        Some(entries) => entries,
-        None => return Ok(None),
-    };
-    if !entries
-        .iter()
-        .any(|e| entry_name(e) == CURRY_MARKER.as_bytes())
-    {
-        return Ok(None);
+impl caos_eval::ObjectReader for TransportReader<'_> {
+    fn read_object(&self, oid: &str) -> Result<(String, Vec<u8>), String> {
+        self.0.get_object(oid)
     }
-    let oid_of = |name: &[u8]| {
-        entries
-            .iter()
-            .find(|e| entry_name(e) == name)
-            .map(|e| e.oid)
-            .ok_or_else(|| {
-                format!(
-                    "curry node {hash} missing {:?}",
-                    String::from_utf8_lossy(name)
-                )
-            })
-    };
-    let base_ref = fetch_blob_string(t, &oid_of(b"base")?.to_string())?;
-    let args = fetch_tree_entries(t, &oid_of(b"args")?.to_string())?
-        .ok_or_else(|| format!("curry node {hash} 'args' is not a tree"))?;
-    Ok(Some((base_ref, args)))
 }
 
 /// A tree entry's filename as raw bytes (pins the `AsRef` impl `BString` offers).
@@ -5087,18 +4989,7 @@ fn entry_name(e: &gix::objs::tree::Entry) -> &[u8] {
     e.filename.as_ref()
 }
 
-/// Merge two sets of tree entries by filename; entries in `high` override those
-/// in `low`. Order is irrelevant — `post_tree` sorts before encoding.
-fn merge_entries(
-    low: Vec<gix::objs::tree::Entry>,
-    high: Vec<gix::objs::tree::Entry>,
-) -> Vec<gix::objs::tree::Entry> {
-    let mut by_name = std::collections::BTreeMap::new();
-    for e in low.into_iter().chain(high) {
-        by_name.insert(e.filename.to_vec(), e);
-    }
-    by_name.into_values().collect()
-}
+use caos_eval::merge_entries;
 
 /// 128 random bits as 32 hex chars.
 pub fn fresh_entropy() -> Result<String, String> {

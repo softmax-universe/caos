@@ -807,6 +807,10 @@ fn offer_job(st: &mut State, id: u64) {
         // An evicted owner is released. Its queue is empty: a job for its key
         // is handed to a parked owner at once, so a parked owner never has one.
         if let Some(tenure) = &poll.tenure {
+            eprintln!(
+                "caos-server: evicting parked owner {tenure} for waiting job {}",
+                st.jobs[&id].arg_tree
+            );
             release_owner(st, tenure);
         }
         let _ = poll.reply.send(PollReply::Exit);
@@ -1204,6 +1208,10 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
         .map(|(&id, _)| id);
     if let Some(id) = waiting {
         st.jobs.get_mut(&id).expect("job present under lock").kicked = true;
+        eprintln!(
+            "caos-server: evicting owner {tenure} as it parks, for waiting job {}",
+            st.jobs[&id].arg_tree
+        );
         release_owner(st, tenure);
         let _ = poll.reply.send(PollReply::Exit);
         return Ok(false);

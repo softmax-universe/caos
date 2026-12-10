@@ -3792,12 +3792,35 @@ fn bundle_ticket(
 /// What a started request is called in the live view of `Config::trace_root`: its
 /// verb and the start of its arguments, cut short so a long locator does not fill
 /// a line.
+///
+/// A full object hash is cut to its first eight characters. Forty characters of
+/// hash are half a label, and they sat in front of the part that says what
+/// runs: a locator's `rev=` before its `dir=`, a `--base:hash=` before every
+/// other argument. The node's ArgTree is what a reader goes to for identity.
 fn trace_label<'a>(verb: &str, args: impl IntoIterator<Item = &'a str>) -> String {
     const LABEL_CHARS: usize = 80;
-    let mut label = verb.to_string();
+    const HASH_CHARS: usize = 40;
+    let mut full = verb.to_string();
     for arg in args {
-        label.push(' ');
-        label.push_str(arg);
+        full.push(' ');
+        full.push_str(arg);
+    }
+    let mut label = String::new();
+    let mut run = 0;
+    for c in full.chars() {
+        run = if c.is_ascii_hexdigit() && !c.is_ascii_uppercase() {
+            run + 1
+        } else {
+            0
+        };
+        // The rest of a longer one (a sha256) goes with it.
+        if run > HASH_CHARS {
+            continue;
+        }
+        label.push(c);
+        if run == HASH_CHARS {
+            label.truncate(label.len() - (HASH_CHARS - 8));
+        }
     }
     match label.char_indices().nth(LABEL_CHARS) {
         Some((end, _)) => format!("{}…", &label[..end]),
@@ -4780,6 +4803,23 @@ mod trace_label_tests {
         assert_eq!(
             trace_label("run", ["path", "dev/run-tests"]),
             "run path dev/run-tests"
+        );
+    }
+
+    #[test]
+    fn a_full_hash_is_cut_to_eight_characters() {
+        let rev = "475c978a7f0ac48aebdd92851d60aa3bb1f0c0de";
+        assert_eq!(
+            trace_label(
+                "run",
+                [format!("--base:@@=git+http://x/y?rev={rev}&dir=dev/run-tests").as_str()]
+            ),
+            "run --base:@@=git+http://x/y?rev=475c978a&dir=dev/run-tests"
+        );
+        // Shorter runs of hex are words and numbers, and stay.
+        assert_eq!(
+            trace_label("run", ["--add=deadbeef", "cafe"]),
+            "run --add=deadbeef cafe"
         );
     }
 

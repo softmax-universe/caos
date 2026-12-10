@@ -168,8 +168,11 @@ new caosd starts with no claims.
    put it in `claude-oauth-token` and no other secret, and push again.
 7. **The session environment.** Sessions install the caos that the
    `caos-session` repo pins, not `main`. Move the pin there (its README,
-   "Moving the pin": `nix flake update caos`, then both `rev=` values in
-   `.caos-expr`), land it, then bump the first-line date of the `Caos`
+   "Moving the pin"), to `REV` and not to whatever `main` is by then:
+   `nix flake lock --override-input caos github:softmax-universe/caos/$REV`
+   (`nix flake update caos` takes `main`'s head, which had moved past the
+   deployed commit during the 2026-12-10 rollout). Then set both `rev=` values
+   in `.caos-expr`, land it, and bump the first-line date of the `Caos`
    environment's setup script with `drive env-update`
    (`integrations/claude-code/drive`), which takes the whole script. Change
    only that line. `drive env-show` and `env-update` print the setup line, which
@@ -216,7 +219,7 @@ new caosd starts with no claims.
    rejects the longer share form.
 
    `caos-session` has no branch protections, so push the pin commit straight to
-   `main` instead of opening a PR: it is `nix flake update caos` plus both
+   `main` instead of opening a PR: it is the lock update above plus both
    `rev=` edits, and earlier pin commits there were pushed that way. A direct
    push skips review, so pin only a commit whose release build succeeded
    (step 1). Land it BEFORE the `env-update`: an environment reruns its setup

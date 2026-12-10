@@ -255,6 +255,18 @@ struct Turn {
 
 fn run() -> Result<(), String> {
     let cfg = Config::read()?;
+    // The server hands every job that names an `affinity` to the process that
+    // owns it (`main`), and a caller chooses the value. So it is not a free
+    // choice: it is the session, and a job that names another's is refused
+    // before it reads or writes anything.
+    if let Some(affinity) = read_arg_opt("affinity")? {
+        if affinity != cfg.session {
+            return Err(format!(
+                "--affinity is {affinity:?}, not this job's session {:?}",
+                cfg.session
+            ));
+        }
+    }
     if cfg.list_tools {
         return list_tools(&cfg);
     }

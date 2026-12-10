@@ -89,7 +89,8 @@ Where the code differs from, or settles, what the sections below say:
   and leases are the HOST's `server`, `runnerd` and `caos`, so a change to those
   needs `nix build && caosd up`. The stack inside still builds them from the tree.
 - **`std/llm-step` is resident.** A session's steps carry the session's id as
-  `affinity` (the client and the test harness add it beside `--session`), and
+  `affinity` (the client and the test harness add it beside `--session`, and
+  llm-step refuses a job whose `affinity` is not its session), and
   llm-step ends a step with `caos next` when it has one, so the legs of a tool
   call and the calls of a session are answered by one process. It keeps the
   objects it has read, by hash, and nothing else: each job opens the session

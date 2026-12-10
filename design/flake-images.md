@@ -142,7 +142,7 @@ pass only `--src`. A tool that needs a richer userland may pass an
 to select the literal-flake `std/git-runner` without changing the shared seeded
 runner or the runtime on which rustc itself executes.
 
-### image-with-worker: a compiled worker as a layer
+### image-with-worker: a compiled worker as a layer of an image
 
 An interpreter-style image runs whatever its caller binds as `worker1`. That is
 wrong for a RESIDENT image (`design/daemons.md`), whose process is handed every
@@ -164,8 +164,8 @@ certificates, `CAOS_RESIDENT=1`, no `/worker`). So the contract above has one
 more way to be met: `/worker` comes from the flake, or from a layer baked onto
 it. It is still never an addition caos makes on its own.
 
-image-with-worker reads the binary out of what rustc returns, a curry node
-(`args/worker1`), and ignores the runner that node names.
+The binary comes from rustc's `--output=binary`, which returns it alone, with
+no runner bound around it.
 
 ## Bootstrap
 

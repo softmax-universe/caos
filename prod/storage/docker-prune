@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Host maintenance only. No system/container/volume prune and no forced rm.
+set -euo pipefail
+cutoff=$(date -u -d '24 hours ago' +%s)
+# Capture before iterating: failure to list/inspect is fatal, not an empty list.
+ids=$(docker ps -aq --filter label=caos.runnerd.owner --filter status=exited --filter status=dead)
+for id in $ids; do
+  info=$(docker inspect "$id")
+  name=$(jq -r '.[0].Name' <<< "$info")
+  case "$name" in /caos-worker-*) ;; *) continue ;; esac
+  if ! jq -e '.[0] | (.Config.Labels["caos.runnerd.owner"] | length > 0)
+      and (.State.Running == false)
+      and (all(.Mounts[]?; .Source as $s |
+        ($s == "/" or $s == "/data" or $s == "/data/caos" or
+        ($s | startswith("/data/caos/stack"))) | not))'       <<< "$info" >/dev/null; then
+    continue
+  fi
+  finished=$(jq -r '.[0].State.FinishedAt' <<< "$info")
+  if [ "$(date -u -d "$finished" +%s)" -lt "$cutoff" ]; then
+    # A concurrent start makes Docker reject rm; never force it, and do not
+    # let one refused container abort the rest of the sweep.
+    if ! docker rm "$id" >/dev/null; then
+      echo "caos-docker-prune: left $id (rm refused)" >&2
+    fi
+  fi
+done
+# Docker protects images referenced by ANY container (including stopped stacks).
+# No --volumes, network pruning or direct filesystem deletion.
+docker image prune --force --filter until=168h
+docker builder prune --force --filter until=168h
+docker image prune --all --force --filter until=720h

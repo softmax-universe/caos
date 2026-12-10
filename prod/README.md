@@ -433,6 +433,24 @@ Then on the host, `nixos-rebuild switch --refresh --flake
 github:softmax-universe/caos#watchdog-prod` is substitution, not compilation, and
 `deploy-caosd-prod` on the server stops rebuilding 498 crates.
 
+## Storage hygiene and backups
+
+Both Docker roles schedule safe old-worker/image/cache pruning through
+`caos-docker-prune.timer`; watchdog remains Docker-free. On caosd-prod,
+`sudo caos-store-census` prints a **read-only** P14 baseline (Git object/ref
+counts and sizes, registry blobs, Redis prefixes, Docker usage and Nix store).
+For a local filesystem-only report: `bash prod/storage/store-census <stack-dir>
+--offline`.
+
+See [the storage runbook](storage/README.md) for exact age/label safeguards,
+the interactive `caos-interactive` marker in a dev repo's Git directory,
+explicit **offline-only** `caos-registry-gc` maintenance, and opt-in age-encrypted
+S3/KMS backups of `secrets.git` and `iroh/key`. `caos.backup.bucket` has no
+default; backups are disabled until bucket, IAM/KMS and an off-host age recovery
+identity are provisioned and all backup options set. No resources are assumed,
+and no registry/object GC runs automatically. Deployment and restore drills
+remain human rollout steps, in the order documented there.
+
 ## Adding a role
 
 Add `prod/<daemon>/configuration.nix` and a `nixosConfigurations.<daemon>-<env>`

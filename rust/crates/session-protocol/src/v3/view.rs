@@ -1,5 +1,5 @@
 use super::events::Event;
-use std::cell::OnceCell;
+use std::cell::{Ref, RefCell};
 use std::collections::BTreeMap;
 
 use super::kinds::Kind;
@@ -25,9 +25,27 @@ struct Execution {
     fork_source: Option<Oid>,
 }
 
+/// How much of the spine has been read into `seen`, newest commit first.
+/// `next` is the commit to read next: `None` once the root has been read.
+struct Walk {
+    seen: Execution,
+    next: Option<Oid>,
+    in_context: bool,
+}
+
+impl Walk {
+    fn from(head: Option<Oid>) -> Walk {
+        Walk {
+            seen: Execution::default(),
+            next: head,
+            in_context: true,
+        }
+    }
+}
+
 pub struct Session<'s> {
     store: &'s dyn ObjectStore,
-    execution: OnceCell<Execution>,
+    walk: RefCell<Walk>,
     commit: Option<Oid>,
     parent: Option<Oid>,
     kind: Option<Kind>,
@@ -45,7 +63,7 @@ impl<'s> Session<'s> {
         }
         let mut session = Session {
             store,
-            execution: OnceCell::new(),
+            walk: RefCell::new(Walk::from(Some(commit.clone()))),
             commit: Some(commit.clone()),
             parent: info.parents.first().cloned(),
             kind: None,
@@ -62,7 +80,7 @@ impl<'s> Session<'s> {
     pub fn open_tree(store: &'s dyn ObjectStore, tree: &Oid) -> Result<Session<'s>, String> {
         let session = Session {
             store,
-            execution: OnceCell::new(),
+            walk: RefCell::new(Walk::from(None)),
             commit: None,
             parent: None,
             kind: None,
@@ -103,6 +121,16 @@ impl<'s> Session<'s> {
     }
 
     pub fn identity(&self) -> Result<Identity, String> {
+        if self.indexed()? {
+            let mut value =
+                super::canonical::parse_canonical(&self.required_blob(paths::IDENTITY)?)?;
+            value["kind"] = serde_json::json!("root");
+            if let Some(bytes) = self.optional_blob(paths::FORK_SOURCE)? {
+                value["kind"] = serde_json::json!("fork");
+                value["source"] = serde_json::json!(Oid::parse_line(&bytes, "fork source")?);
+            }
+            return Identity::from_value(&value);
+        }
         let mut value = super::canonical::parse_canonical(&self.required_blob(paths::IDENTITY)?)?;
         value["kind"] = serde_json::json!("root");
         if let Some(source) = &self.execution()?.fork_source {
@@ -214,66 +242,108 @@ impl<'s> Session<'s> {
             .collect()
     }
 
-    fn execution(&self) -> Result<&Execution, String> {
-        if self.execution.get().is_none() {
-            let mut result = Execution::default();
-            let mut current = self.commit.clone();
-            let mut in_context = true;
-            while let Some(head) = current {
-                let info = self.store.read_commit(&head).map_err(String::from)?;
-                let (kind, events) = super::events::decode(&info.message)?;
-                for event in events.into_iter().rev() {
-                    match event {
-                        Event::Tool(record) => {
-                            result.tools.entry(record.id.clone()).or_insert(record);
-                        }
-                        Event::Child(record) => {
-                            result
-                                .children
-                                .entry(record.id.clone())
-                                .or_insert((in_context, record));
-                        }
-                        Event::Async(record) if in_context => {
-                            result.tasks.entry(record.task.clone()).or_insert(record);
-                        }
-                        Event::Publication(record) if in_context => {
-                            if kind == Kind::PublicationPending {
-                                result.publication_order.push(record.id.clone());
-                            }
-                            result
-                                .publications
-                                .entry(record.id.clone())
-                                .or_insert(record);
-                        }
-                        Event::Payload { path, bytes } => {
-                            result.payloads.entry(path).or_insert(bytes);
-                        }
-                        _ => {}
+    /// Read one more commit of the spine into what has been seen.
+    fn step(&self) -> Result<(), String> {
+        let mut walk = self.walk.borrow_mut();
+        let Some(head) = walk.next.clone() else {
+            return Ok(());
+        };
+        let info = self.store.read_commit(&head).map_err(String::from)?;
+        let (kind, events) = super::events::decode(&info.message)?;
+        let in_context = walk.in_context;
+        let seen = &mut walk.seen;
+        for event in events.into_iter().rev() {
+            match event {
+                Event::Tool(record) => {
+                    seen.tools.entry(record.id.clone()).or_insert(record);
+                }
+                Event::Child(record) => {
+                    seen.children
+                        .entry(record.id.clone())
+                        .or_insert((in_context, record));
+                }
+                Event::Async(record) if in_context => {
+                    seen.tasks.entry(record.task.clone()).or_insert(record);
+                }
+                Event::Publication(record) if in_context => {
+                    if kind == Kind::PublicationPending {
+                        seen.publication_order.push(record.id.clone());
                     }
+                    seen.publications.entry(record.id.clone()).or_insert(record);
                 }
-                if kind == Kind::SessionFork && in_context {
-                    result.fork_source =
-                        Some(info.parents.first().ok_or("fork has no source")?.clone());
-                    in_context = false;
+                Event::Payload { path, bytes } => {
+                    seen.payloads.entry(path).or_insert(bytes);
                 }
-                if kind == Kind::SessionRoot {
+                _ => {}
+            }
+        }
+        if kind == Kind::SessionFork && in_context {
+            walk.seen.fork_source = Some(info.parents.first().ok_or("fork has no source")?.clone());
+            walk.in_context = false;
+        }
+        walk.next = match kind {
+            Kind::SessionRoot => None,
+            _ => info.parents.first().cloned(),
+        };
+        Ok(())
+    }
+
+    /// Read the spine, newest commit first, until `enough` says that what has
+    /// been seen answers the question, or there is no more of it. The newest
+    /// record of anything is the first one met, so a question about one thing
+    /// stops at it; only a question about everything reads to the root.
+    fn walk_until(
+        &self,
+        enough: impl Fn(&Execution) -> bool,
+    ) -> Result<Ref<'_, Execution>, String> {
+        loop {
+            {
+                let walk = self.walk.borrow();
+                if walk.next.is_none() || enough(&walk.seen) {
                     break;
                 }
-                current = info.parents.first().cloned();
             }
-            let _ = self.execution.set(result);
+            self.step()?;
         }
-        Ok(self.execution.get().expect("loaded"))
+        Ok(Ref::map(self.walk.borrow(), |walk| &walk.seen))
+    }
+
+    /// The whole of it: every commit of the session, read once. What a v8
+    /// session asks of its tree instead (`indexed`).
+    fn execution(&self) -> Result<Ref<'_, Execution>, String> {
+        self.walk_until(|_| false)
     }
 
     /// The record of the call with this id, in this session or inherited by
     /// a fork. A call id is unique within a session.
     pub fn tool(&self, id: &str) -> Result<Option<CallRecord>, String> {
+        if self.indexed()? {
+            return self.record(&paths::call_record_path(id), CallRecord::parse);
+        }
+        if let Some(record) = self
+            .walk_until(|seen| seen.tools.contains_key(id))?
+            .tools
+            .get(id)
+        {
+            return Ok(Some(record.clone()));
+        }
         Ok(self.execution()?.tools.get(id).cloned())
     }
 
     /// Every call record, by id.
     pub fn tools(&self) -> Result<Vec<CallRecord>, String> {
+        if self.indexed()? {
+            let mut records = Vec::new();
+            for outer in self.list_optional(paths::CALL_RECORDS_DIR)? {
+                let outer = format!("{}/{}", paths::CALL_RECORDS_DIR, outer.name);
+                for inner in self.list_optional(&outer)? {
+                    let inner = format!("{outer}/{}", inner.name);
+                    records.extend(self.records(&inner, CallRecord::parse)?);
+                }
+            }
+            records.sort_by(|left, right| left.id.cmp(&right.id));
+            return Ok(records);
+        }
         Ok(self.execution()?.tools.values().cloned().collect())
     }
 
@@ -360,6 +430,21 @@ impl<'s> Session<'s> {
 
     pub fn payload(&self, path: &str) -> Result<Vec<u8>, String> {
         paths::validate_tree_path(path)?;
+        // The tree first, which is a lookup. A payload is in the tree or in an
+        // event, never both (`apply` refuses a call payload at a path the tree
+        // has), and one in an event is found by reading back to it: a call just
+        // made is a commit or two behind the head.
+        if let Some(bytes) = self.snapshot.read(path)? {
+            return Ok(bytes);
+        }
+        if let Some(bytes) = self
+            .walk_until(|seen| seen.payloads.contains_key(path))?
+            .payloads
+            .get(path)
+        {
+            return Ok(bytes.clone());
+        }
+        paths::validate_tree_path(path)?;
         if let Some(bytes) = self.execution()?.payloads.get(path) {
             return Ok(bytes.clone());
         }
@@ -369,18 +454,39 @@ impl<'s> Session<'s> {
     }
 
     pub fn async_task(&self, task: &Oid) -> Result<Option<AsyncRecord>, String> {
+        if self.indexed()? {
+            return self.record(&paths::task_record_path(task), AsyncRecord::parse);
+        }
         Ok(self.execution()?.tasks.get(task).cloned())
     }
 
     pub fn async_tasks(&self) -> Result<Vec<AsyncRecord>, String> {
+        if self.indexed()? {
+            return self.records(paths::TASK_RECORDS_DIR, AsyncRecord::parse);
+        }
         Ok(self.execution()?.tasks.values().cloned().collect())
     }
 
     pub fn child(&self, id: &str) -> Result<Option<ChildRecord>, String> {
+        if self.indexed()? {
+            for dir in [
+                paths::CHILD_RECORDS_DIR,
+                paths::INHERITED_CHILD_RECORDS_DIR,
+            ] {
+                let path = paths::child_record_path(dir, id);
+                if let Some(record) = self.record(&path, ChildRecord::parse)? {
+                    return Ok(Some(record));
+                }
+            }
+            return Ok(None);
+        }
         Ok(self.execution()?.children.get(id).map(|(_, r)| r.clone()))
     }
 
     pub fn children(&self) -> Result<Vec<ChildRecord>, String> {
+        if self.indexed()? {
+            return self.records(paths::CHILD_RECORDS_DIR, ChildRecord::parse);
+        }
         Ok(self
             .execution()?
             .children
@@ -411,15 +517,33 @@ impl<'s> Session<'s> {
     }
 
     pub fn publication(&self, id: &str) -> Result<Option<PublicationRecord>, String> {
+        if self.indexed()? {
+            return match self.publication_record_path(id)? {
+                Some(path) => self.record(&path, PublicationRecord::parse),
+                None => Ok(None),
+            };
+        }
         Ok(self.execution()?.publications.get(id).cloned())
     }
 
     pub fn publications(&self) -> Result<Vec<PublicationRecord>, String> {
+        if self.indexed()? {
+            let mut records =
+                self.records(paths::PUBLICATION_RECORDS_DIR, PublicationRecord::parse)?;
+            records.sort_by(|left, right| left.id.cmp(&right.id));
+            return Ok(records);
+        }
         Ok(self.execution()?.publications.values().cloned().collect())
     }
 
     /// Latest publication states, newest creation first within this context.
     pub fn publications_by_creation(&self) -> Result<Vec<PublicationRecord>, String> {
+        if self.indexed()? {
+            let mut records =
+                self.records(paths::PUBLICATION_RECORDS_DIR, PublicationRecord::parse)?;
+            records.reverse();
+            return Ok(records);
+        }
         let execution = self.execution()?;
         if execution.publication_order.len() != execution.publications.len() {
             return Err(
@@ -436,6 +560,69 @@ impl<'s> Session<'s> {
     pub fn file(&self, relative: &str) -> Result<Option<Vec<u8>>, String> {
         paths::validate_tree_path(relative)?;
         self.snapshot.read(&paths::files_path(relative))
+    }
+
+    /// Whether this session keeps the latest record of every call, task,
+    /// subagent and publication in its tree (`paths::RECORDS_DIR`), so that
+    /// reading one does not read the session's history. A v8 session does.
+    pub fn indexed(&self) -> Result<bool, String> {
+        Ok(self.format()? == paths::Format::V8)
+    }
+
+    fn record<T>(
+        &self,
+        path: &str,
+        parse: fn(&[u8]) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        self.optional_blob(path)?
+            .map(|bytes| parse(&bytes).map_err(|error| format!("record {path}: {error}")))
+            .transpose()
+    }
+
+    /// The records in one directory, in the order of their names.
+    fn records<T>(
+        &self,
+        dir: &str,
+        parse: fn(&[u8]) -> Result<T, String>,
+    ) -> Result<Vec<T>, String> {
+        let mut records = Vec::new();
+        for entry in self.list_optional(dir)? {
+            records.extend(self.record(&format!("{dir}/{}", entry.name), parse)?);
+        }
+        Ok(records)
+    }
+
+    /// Where an indexed session keeps this publication's record, if it has one.
+    pub(crate) fn publication_record_path(&self, id: &str) -> Result<Option<String>, String> {
+        let suffix = format!("-{id}.json");
+        Ok(self
+            .list_optional(paths::PUBLICATION_RECORDS_DIR)?
+            .into_iter()
+            .find(|entry| entry.name.len() == 12 + suffix.len() && entry.name.ends_with(&suffix))
+            .map(|entry| format!("{}/{}", paths::PUBLICATION_RECORDS_DIR, entry.name)))
+    }
+
+    pub(crate) fn publication_count(&self) -> Result<u64, String> {
+        Ok(self.list_optional(paths::PUBLICATION_RECORDS_DIR)?.len() as u64)
+    }
+
+    /// Every subagent this session can name: its own, and those of the
+    /// sessions it was forked from.
+    pub(crate) fn all_children(&self) -> Result<Vec<ChildRecord>, String> {
+        if self.indexed()? {
+            let mut children = self.records(paths::CHILD_RECORDS_DIR, ChildRecord::parse)?;
+            children.extend(self.records(
+                paths::INHERITED_CHILD_RECORDS_DIR,
+                ChildRecord::parse,
+            )?);
+            return Ok(children);
+        }
+        Ok(self
+            .execution()?
+            .children
+            .values()
+            .map(|(_, record)| record.clone())
+            .collect())
     }
 
     fn require_format(&self) -> Result<(), String> {

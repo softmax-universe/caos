@@ -171,8 +171,8 @@ new caosd starts with no claims.
    "Moving the pin"), to `REV` and not to whatever `main` is by then:
    `nix flake lock --override-input caos github:softmax-universe/caos/$REV`
    (`nix flake update caos` takes `main`'s head, which had moved past the
-   deployed commit during the 2026-12-10 rollout), then both `rev=` values in
-   `.caos-expr`), land it, then bump the first-line date of the `Caos`
+   deployed commit during the 2026-12-10 rollout). Then set both `rev=` values
+   in `.caos-expr`, land it, and bump the first-line date of the `Caos`
    environment's setup script with `drive env-update`
    (`integrations/claude-code/drive`), which takes the whole script. Change
    only that line. `drive env-show` and `env-update` print the setup line, which

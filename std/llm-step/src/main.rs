@@ -43,18 +43,68 @@ use serde_json::{json, Value};
 use worker_common::{
     arg, caos, caos_curry, caos_recurry, cas_hash, cas_kind, eval_then_catching, link,
     own_args_tree, path, prepare_request, read_arg, read_arg_opt, run_request_then_catching,
-    run_worker, scratch, secret, Arg,
+    scratch, secret, Arg,
 };
 
 const MAX_TOKENS: u64 = 64000;
 const MAX_CONTINUATIONS: u32 = 8;
 
+/// One step, or every step of one session.
+///
+/// A job that names an `affinity` (its caller passes the session) on an image
+/// that declares itself resident (std/llm-step-runtime) is answered by a
+/// process that STAYS: it finishes with `caos next`, and the server hands the
+/// session's next step to it rather than to a new container
+/// (design/daemons.md). A tool call is three steps, so that is three starts
+/// saved, and what the last step read of the session is already in hand
+/// (`CasStore::new`).
+///
+/// What is kept between jobs is objects, by the hash of their content, and
+/// nothing else: every job opens the session from its own arguments, as a new
+/// process would. The program is part of the image (std/bake-worker), so a
+/// caller that names a session's affinity gets this code and no other.
+///
+/// A step that fails ends the process, as it always has. The job fails, and
+/// the session's next step starts a new one.
 fn main() -> std::process::ExitCode {
-    timing::start();
-    let exit = run_worker("llm-step", run);
-    timing::phase("exit");
-    timing::leave();
-    exit
+    use std::process::ExitCode;
+    loop {
+        timing::start();
+        let outcome = run();
+        if let Err(error) = &outcome {
+            eprintln!("llm-step: {error}");
+        }
+        timing::phase("exit");
+        timing::leave();
+        if outcome.is_err() {
+            return ExitCode::FAILURE;
+        }
+        if !stays() {
+            return ExitCode::SUCCESS;
+        }
+        // `caos next` posts this job's result and returns with the next job's
+        // arguments at /cas/args: 0 for a job, 10 to leave.
+        match std::process::Command::new("caos").arg("next").status() {
+            Ok(status) if status.success() => {}
+            Ok(status) if status.code() == Some(10) => return ExitCode::SUCCESS,
+            Ok(status) => {
+                eprintln!("llm-step: caos next: {status}");
+                return ExitCode::FAILURE;
+            }
+            Err(error) => {
+                eprintln!("llm-step: running caos next: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+}
+
+/// Whether to stay for the session's next step: the image allows it and the
+/// job is keyed. `caos next` is refused otherwise, and a refusal would fail a
+/// job that had succeeded.
+fn stays() -> bool {
+    std::env::var_os("CAOS_RESIDENT").is_some_and(|value| value == "1")
+        && std::path::Path::new(&arg("affinity")).exists()
 }
 
 #[derive(Clone)]

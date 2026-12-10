@@ -314,9 +314,11 @@ impl IrohTransport {
             request.body,
             request.timeout_secs.map(std::time::Duration::from_secs),
         )?;
+        // Headers ride along: receipts such as `X-Caos-Cache` are only in them.
         Ok(caos::ServerResponse {
             status: response.status,
             reason: response.reason,
+            headers: response.headers,
             body: response.body,
         })
     }

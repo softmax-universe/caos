@@ -152,6 +152,7 @@ mod tests {
             Ok(crate::ServerResponse {
                 status,
                 reason: String::new(),
+                headers: Vec::new(),
                 body: body.into_bytes(),
             })
         };

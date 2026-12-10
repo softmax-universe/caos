@@ -31,11 +31,13 @@ func targets() []map[string]any {
 	}
 }
 
+// ci is std/github's answer to the one `checks` operation over both heads,
+// which has already done any wait.
 func ci(runs1, runs2 string) string {
 	r := func(runs string) string {
-		return `{"op":"api","ok":true,"status":200,"body":{"check_runs":[` + runs + `]}},{"op":"api","ok":true,"status":200,"body":{"statuses":[]}}`
+		return `{"check_runs":[` + runs + `],"status":{"statuses":[]}}`
 	}
-	return "[" + r(runs1) + "," + r(runs2) + "]"
+	return `[{"op":"checks","ok":true,"settled":true,"reads":1,"commits":[` + r(runs1) + "," + r(runs2) + "]}]"
 }
 
 const (

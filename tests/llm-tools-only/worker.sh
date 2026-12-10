@@ -203,39 +203,60 @@ settled_cost() {
   return 1
 }
 
-read_greeting='{"source_tree":"main","file-path":"greeting.txt"}'
-declare_call toolu_short read "$read_greeting"
-run_tools_only toolu_short
-short=$(settled_cost "$arg_tree" /tmp/short.phases 1) || fail "measuring the short session's call"
-short_legs=${short%% *}
-short_commands=${short##* }
+# Run one call and measure it: `cost_legs` and `cost_commands`, with its phases
+# in /tmp/<call>.phases. $4 is the fewest legs to wait for.
+measure_call() {
+  local call=$1 tool=$2 input=$3 least=$4 cost
+  declare_call "$call" "$tool" "$input"
+  run_tools_only "$call"
+  cost=$(settled_cost "$arg_tree" "/tmp/$call.phases" "$least") || fail "measuring $call"
+  cost_legs=${cost%% *}
+  cost_commands=${cost##* }
+}
+
+# Two shapes of call. A tool the step runs itself is one leg. A tool reached by
+# path is several: the step evaluates the path, dispatches the tool, and is
+# called back with its result, and each leg opens the session afresh.
+builtin_input='{"source_tree":"main","file-path":"greeting.txt"}'
+by_path_input='{"arguments":{"root":"main","cmd":"cat out.txt","paths":["out.txt"]},"path":"main/tools/sh"}'
+
+measure_call toolu_short_builtin read "$builtin_input" 1
+short_builtin_legs=$cost_legs short_builtin=$cost_commands
+measure_call toolu_short_by_path run_tool "$by_path_input" 2
+short_by_path_legs=$cost_legs short_by_path=$cost_commands
 
 # Longer by PADDING commits and transcript entries: calls that are declared and
 # never run, which is the cheapest thing that lengthens both.
 PADDING=30
 for ((n = 0; n < PADDING; n++)); do
-  declare_call "toolu_pad_$n" read "$read_greeting"
+  declare_call "toolu_pad_$n" read "$builtin_input"
 done
 
-declare_call toolu_long read "$read_greeting"
-run_tools_only toolu_long
-long=$(settled_cost "$arg_tree" /tmp/long.phases "$short_legs") \
-  || fail "measuring the long session's call"
-long_legs=${long%% *}
-long_commands=${long##* }
-stage "commands: $short_commands over $short_legs legs, then $long_commands over $long_legs legs with $PADDING more entries"
+measure_call toolu_long_builtin read "$builtin_input" "$short_builtin_legs"
+long_builtin_legs=$cost_legs long_builtin=$cost_commands
+measure_call toolu_long_by_path run_tool "$by_path_input" "$short_by_path_legs"
+long_by_path_legs=$cost_legs long_by_path=$cost_commands
 
-[ "$long_legs" = "$short_legs" ] \
-  || fail "the same call took $short_legs legs, then $long_legs"
-# A few of slack, for a push that was retried. Nothing like one per entry.
-if [ "$long_commands" -gt $((short_commands + 3)) ]; then
-  {
-    echo "---- short session: phases (ms, commands so far, name) ----"
-    cat /tmp/short.phases
-    echo "---- $PADDING entries longer ----"
-    cat /tmp/long.phases
-  } >&2
-  fail "a call's cost grew with its session: $short_commands commands, then $long_commands after $PADDING more entries. The phase whose count grew is the one reading history."
-fi
+stage "commands, short then $PADDING entries longer: a tool of the step $short_builtin then $long_builtin ($short_builtin_legs leg); a tool by path $short_by_path then $long_by_path ($short_by_path_legs legs)"
+
+[ "$long_builtin_legs" = "$short_builtin_legs" ] && [ "$long_by_path_legs" = "$short_by_path_legs" ] \
+  || fail "the same calls took $short_builtin_legs and $short_by_path_legs legs, then $long_builtin_legs and $long_by_path_legs"
+
+# A few of slack per leg, for a push that was retried. Nothing like one per
+# entry.
+grew=""
+for shape in builtin by_path; do
+  short=short_$shape long=long_$shape legs=short_${shape}_legs
+  if [ "${!long}" -gt $((${!short} + 3 * ${!legs})) ]; then
+    grew="$grew $shape"
+    {
+      echo "---- $shape, short session: phases (ms, commands so far, name) ----"
+      cat "/tmp/toolu_short_$shape.phases"
+      echo "---- $shape, $PADDING entries longer ----"
+      cat "/tmp/toolu_long_$shape.phases"
+    } >&2
+  fi
+done
+[ -z "$grew" ] || fail "a call's cost grew with its session ($grew): a tool of the step ran $short_builtin commands, then $long_builtin after $PADDING more entries; a tool by path $short_by_path, then $long_by_path. The phase whose count grew is the one reading history."
 
 pass llm-tools-only

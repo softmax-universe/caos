@@ -440,6 +440,13 @@ pub trait Transport {
     /// Fetch a git object's `(kind, content)` by hex hash.
     fn get_object(&self, hash: &str) -> Result<(String, Vec<u8>), String>;
 
+    /// This transport, if several threads may fetch through it at once: then
+    /// `get -r` loads a tree's entries concurrently. `None` keeps them in order
+    /// on one thread.
+    fn concurrent(&self) -> Option<&(dyn Transport + Sync)> {
+        None
+    }
+
     /// Is this object already stored? Cheap — no content crosses the wire.
     ///
     /// The server stores dependencies before owners, so a hit lets `store`
@@ -523,6 +530,10 @@ impl Transport for HttpTransport {
         let text = std::str::from_utf8(&answer)
             .map_err(|e| format!("POST /object/: invalid response: {e}"))?;
         parse_oid(text)
+    }
+
+    fn concurrent(&self) -> Option<&(dyn Transport + Sync)> {
+        Some(self)
     }
 
     fn get_object(&self, hash: &str) -> Result<(String, Vec<u8>), String> {
@@ -2281,55 +2292,96 @@ pub fn env_u32(key: &str) -> Option<u32> {
     std::env::var(key).ok().and_then(|v| v.trim().parse().ok())
 }
 
+/// How many objects `get -r` fetches at once. Each fetch is one request to the
+/// server, and a worker on another machine pays a round trip for every one: a
+/// tree of 813 files took 6.6 s one at a time.
+const GET_FETCHES: usize = 16;
+
 /// Materialize the placeholder at `target` from its recorded hash, then — if it
 /// became a directory and `depth` allows another level — expand each child the
 /// same way. `depth` is the number of levels left to load: `Some(1)` stops after
 /// `target` (a plain `get`), `Some(n)` descends `n - 1` more levels, and `None`
 /// loads the whole subtree. (A git object graph is a finite DAG, so unbounded
 /// recursion always terminates at the blobs.)
-fn expand(t: &dyn Transport, target: &Path, depth: Option<u32>) -> Result<(), String> {
-    // A symlink is materialized in full the moment its tree is written (its
-    // target path is its only content), so there is nothing to load and nothing
-    // to descend into — and we must not follow it, since `is_dir`/`read_dir`
-    // below would otherwise traverse the link's destination.
-    if std::fs::symlink_metadata(target)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        return Ok(());
-    }
-    // Fetch only an unexpanded placeholder. An already-loaded node is left as is
-    // and we just descend into it, so `get -r` is idempotent and can finish
-    // loading a tree that was already partially expanded (e.g. after `get-hash`).
-    // Re-fetching here would also fail anyway: renaming the fresh copy over a
-    // non-empty directory is `ENOTEMPTY`.
-    if !is_loaded(target) {
-        let hash = read_hash(target)?;
-        fetch_and_materialize(t, target, &hash)?;
-    }
+///
+/// A LEVEL AT A TIME, so the placeholders of one level can be fetched together
+/// ([`GET_FETCHES`]) when the transport allows it. Each node is written by
+/// renaming a temporary sibling over its own placeholder, so two nodes of a
+/// level never touch the same path.
+fn expand(t: &dyn Transport, target: &Path, mut depth: Option<u32>) -> Result<(), String> {
+    let mut level = vec![target.to_path_buf()];
+    loop {
+        // A symlink is materialized in full the moment its tree is written (its
+        // target path is its only content), so there is nothing to load and
+        // nothing to descend into — and we must not follow it, since `is_dir`
+        // and `read_dir` below would otherwise traverse the link's destination.
+        level.retain(|path| {
+            !std::fs::symlink_metadata(path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+        });
+        // Fetch only an unexpanded placeholder. An already-loaded node is left
+        // as is and we just descend into it, so `get -r` is idempotent and can
+        // finish loading a tree that was already partially expanded (e.g. after
+        // `get-hash`). Re-fetching here would also fail anyway: renaming the
+        // fresh copy over a non-empty directory is `ENOTEMPTY`.
+        let unloaded: Vec<&PathBuf> = level.iter().filter(|path| !is_loaded(path)).collect();
+        let load =
+            |t: &dyn Transport, path: &Path| fetch_and_materialize(t, path, &read_hash(path)?);
+        match t.concurrent() {
+            Some(shared) if unloaded.len() > 1 => {
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let failed = std::sync::Mutex::new(None);
+                std::thread::scope(|scope| {
+                    for _ in 0..GET_FETCHES.min(unloaded.len()) {
+                        scope.spawn(|| loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(path) = unloaded.get(i) else { return };
+                            if let Err(e) = load(shared, path) {
+                                // Past the end: the other threads stop at their next turn.
+                                next.store(unloaded.len(), std::sync::atomic::Ordering::Relaxed);
+                                failed
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get_or_insert(e);
+                                return;
+                            }
+                        });
+                    }
+                });
+                if let Some(e) = failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                    return Err(e);
+                }
+            }
+            _ => {
+                for path in unloaded {
+                    load(t, path)?;
+                }
+            }
+        }
 
-    let child_depth = match depth {
-        Some(1) => return Ok(()), // this was the last level to load
-        Some(n) => Some(n - 1),
-        None => None, // unbounded
-    };
+        depth = match depth {
+            Some(1) => return Ok(()), // this was the last level to load
+            Some(n) => Some(n - 1),
+            None => None, // unbounded
+        };
 
-    // A tree just got materialized as a directory of child placeholders. Collect
-    // them before recursing: expanding a child renames a temp sibling into this
-    // same directory, so we must finish reading it first.
-    if target.is_dir() {
+        // Every tree of this level is now a directory of child placeholders:
+        // they are the next level.
         let mut children = Vec::new();
-        for entry in
-            std::fs::read_dir(target).map_err(|e| format!("reading {}: {e}", target.display()))?
-        {
-            let entry = entry.map_err(|e| format!("reading {}: {e}", target.display()))?;
-            children.push(entry.path());
+        for path in level.iter().filter(|path| path.is_dir()) {
+            for entry in
+                std::fs::read_dir(path).map_err(|e| format!("reading {}: {e}", path.display()))?
+            {
+                let entry = entry.map_err(|e| format!("reading {}: {e}", path.display()))?;
+                children.push(entry.path());
+            }
         }
-        for child in children {
-            expand(t, &child, child_depth)?;
+        if children.is_empty() {
+            return Ok(());
         }
+        level = children;
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

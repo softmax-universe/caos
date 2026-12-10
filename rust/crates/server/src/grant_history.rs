@@ -70,6 +70,110 @@ pub(crate) fn commits_endpoint(config: &Config, body: &[u8]) -> Result<Vec<u8>, 
     Ok(format!("{}\n", found.join("\n")).into_bytes())
 }
 
+/// Where the tool a locator approves is remembered, one ref per commit and
+/// directory: `refs/caos/approved/<commit>/<digest of dir>`, pointing at the
+/// tool's tree, or at the empty blob when the commit has no such directory.
+pub(crate) const APPROVED_REF_PREFIX: &str = "refs/caos/approved/";
+
+/// `GET /secrets/tool-tree?locator=<locator pinned to one commit>`: the tree
+/// that locator approves at its commit, as one line, or nothing when the
+/// commit has no such directory. It is the tool's directory as a walk from the
+/// commit's root holds it when it is about to apply the tool's own
+/// `.caos-expr` (design/secrets.md), so answering means evaluating every
+/// expression above the tool; a repository's root is its tree as committed.
+///
+/// REMEMBERED PER COMMIT, outside the result cache. That cache is keyed by the
+/// build of caos (`CAOS_CACHE_NAMESPACE`), so each deploy forgot every walk,
+/// and the next `secrets-push` evaluated all the commits its readers cover
+/// again: about 14 root walks and four minutes on prod, for commits that had
+/// not changed. What a reader approves is the directory, and the directory is
+/// a property of the commit: its parents' expressions are run by the commit's
+/// own core, and nothing in it is built by this server. The answer is kept in
+/// a ref so it outlives a deploy and a redis flush. A request that presents
+/// reader keys is not remembered and does not read the memo, because under
+/// secrets a walk decides and records grants.
+///
+/// The memo is wrong only if a later server evaluates a parent expression to a
+/// different directory. Then a grant made from it does not match what a run
+/// forms, and the fix is to delete `refs/caos/approved/` and push again.
+pub(crate) fn tool_tree_endpoint(
+    config: &Config,
+    query: &str,
+    secrets: &crate::secrets::Context,
+    token: Option<&str>,
+) -> Result<Vec<u8>, HttpError> {
+    let bad = |e: String| HttpError::new(400, e);
+    let locator = crate::compute::query_param(query, "locator")
+        .ok_or_else(|| bad("tool-tree needs ?locator=<pinned locator>".to_string()))?;
+    let git_ref = git_locator::parse_git_ref(&locator).map_err(bad)?;
+    let rev = git_ref
+        .rev
+        .clone()
+        .ok_or_else(|| bad("tool-tree needs a locator that pins rev=<sha>".to_string()))?;
+    let dir = git_ref.dir.clone().unwrap_or_default();
+    let digest =
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, dir.as_bytes())
+            .map_err(|e| HttpError::new(500, format!("hashing {dir:?}: {e}")))?;
+    let memo = format!("{APPROVED_REF_PREFIX}{rev}/{digest}");
+    let git_dir = Path::new(&config.git_dir);
+    let answer = |tree: Option<&str>| match tree {
+        Some(tree) => format!("{tree}\n").into_bytes(),
+        None => Vec::new(),
+    };
+    // The empty blob marks "no such directory at this commit": a tool is a
+    // tree, so a memo that is not one cannot be mistaken for an approval.
+    let absent = git(git_dir, &["hash-object", "-w", "-t", "blob", "/dev/null"])
+        .map_err(|e| HttpError::new(500, e))?;
+    let absent = absent.trim();
+    if secrets.is_empty() {
+        if let Ok(found) = git(git_dir, &["rev-parse", "--verify", "--quiet", &memo]) {
+            let found = found.trim();
+            return Ok(answer((found != absent).then_some(found)));
+        }
+    }
+
+    let (url, _) = locator.split_once('?').unwrap_or((&locator, ""));
+    let parts: Vec<&str> = dir.split('/').filter(|c| !c.is_empty()).collect();
+    let evaluate = |at: &str| {
+        let found = crate::compute::eval_locator(config, at, secrets, token, Some("secrets-push"))?;
+        let text = String::from_utf8_lossy(&found).trim().to_string();
+        text.split_once(' ')
+            .map(|(kind, hash)| (kind.to_string(), hash.to_string()))
+            .ok_or_else(|| HttpError::new(500, format!("malformed result {text:?}")))
+    };
+    let tree = match parts.split_last() {
+        // The repository's root is the tool: its tree as committed.
+        None => Some(evaluate(&format!("{url}?rev={rev}&raw=1"))?.1),
+        Some((name, parents)) => {
+            let mut at = format!("{url}?rev={rev}");
+            if !parents.is_empty() {
+                at.push_str(&format!("&dir={}", parents.join("/")));
+            }
+            let holder = match evaluate(&at) {
+                Ok((kind, holder)) => (kind == "tree").then_some(holder),
+                Err(e) if e.message().contains("no such path") => None,
+                Err(e) => return Err(e),
+            };
+            match holder {
+                None => None,
+                Some(holder) => crate::storage::fetch_tree(config, &holder)
+                    .map_err(|e| HttpError::new(500, e))?
+                    .into_iter()
+                    .find(|entry| entry.name == *name && entry.mode.is_tree())
+                    .map(|entry| entry.oid.to_string()),
+            }
+        }
+    };
+    if secrets.is_empty() {
+        git(
+            git_dir,
+            &["update-ref", &memo, tree.as_deref().unwrap_or(absent)],
+        )
+        .map_err(|e| HttpError::new(500, e))?;
+    }
+    Ok(answer(tree.as_deref()))
+}
+
 /// A grant's locator with any `ref=` replaced by the commit the branch names
 /// now. `git+caos://` is this server, so its refs are read here; any other URL
 /// is asked with `ls-remote`, remembered for [`REF_TTL`].

@@ -206,10 +206,12 @@ nothing else, and this table's second row would read "no" for both.
 1. For each `reader:@@=`, it asks the server for the reader's commits
    (`POST /secrets/commits`). The server resolves a `ref=` and reads the
    history; nothing is evaluated.
-2. For each commit it asks the server to evaluate the parent of `dir`
-   (`GET /eval?root:@@=`, the request `caos-cli run` makes for a `:@@=`
-   argument), reads that tree, and takes the child. That oid becomes a
-   `tree=<oid>` line of the pushed secret.
+2. For each commit it asks the server for the tool's tree
+   (`GET /secrets/tool-tree?locator=`). The server evaluates the parent of
+   `dir` and takes the child. That oid becomes a `tree=<oid>` line of the
+   pushed secret. The server remembers the answer per commit and directory,
+   in a ref under `refs/caos/approved/`, so a commit is evaluated the first
+   time any push asks about it and not again.
 3. It signs and pushes. The signature covers the trees.
 
 Steps 1 and 2 are asked several at a time (8, or `--max-parallel=<n>`), and
@@ -233,7 +235,17 @@ decides nothing later. What follows from that:
   push again. Updating automatically is not built.
 - **Old commits are the user's choice.** A session pinned to a commit older
   than the newest 20 needs a `since=` that reaches it. A long `since=` makes
-  a long push: every commit in it is evaluated.
+  a long first push: every commit in it is evaluated once.
+- **A deploy does not make the next push slow.** The result cache is keyed by
+  the build of caos, so every deploy empties it, and before the per-commit
+  memo the push after one evaluated every covered commit again: about 14
+  root walks and four minutes on prod (2026-12-10). The memo is not keyed by
+  the build, because what a reader approves is the directory and the
+  directory is a property of the commit: the expressions above a tool are run
+  by the commit's own core. It would be wrong only if a later server
+  evaluated a parent expression to a different directory; then a grant made
+  from it would not match what a run forms, and the remedy is to delete
+  `refs/caos/approved/` and push again.
 
 A commit where `dir` does not exist approves nothing and is not reported;
 the newest commits of a branch routinely include ones older than the tool.

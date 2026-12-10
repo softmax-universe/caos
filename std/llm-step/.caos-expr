@@ -4,12 +4,12 @@
 # `--src:@=.` hands rustc the tool (Cargo.toml + src/);
 # rustc skips the caos metadata — .caos-expr, DEPS,
 # DEEP-DEPS/. `--dep0:@=…` and `--dep1:@=…` hand it the llm-client and shared
-# session-protocol crates. What rustc returns is the binary bound to a runner
-# as `worker1`; std/bake-worker takes the binary out of that and adds it to
+# session-protocol crates. `--output=binary` asks rustc for the binary alone,
+# not bound to a runner as `worker1`; std/image-with-worker adds it to
 # std/llm-step-runtime as a layer, so the step's image IS its program. That
 # image is resident (std/llm-step/src/main.rs, `main`), and a resident image
 # must not run a program its caller binds (design/flake-images.md,
-# "bake-worker").
+# "image-with-worker").
 #
 # THE TOOL IMAGES ARE BOUND HERE, not by the caller. Each `curry --base:@=x`
 # resolves that mount through its own `.caos-expr` to the image it builds (a
@@ -22,6 +22,6 @@
 GREP=curry --base:@=DEEP-DEPS/rgrep
 
 ASYNC_WORKER=curry --base:@=DEEP-DEPS/run-and-update-ref
-BUILT=run --base:@=DEEP-DEPS/rustc --src:@=. --dep0:@=DEEP-DEPS/llm-client --dep1:@=DEEP-DEPS/session-protocol --dep2:@=DEEP-DEPS/git-locator
-STEP=run --base:@=DEEP-DEPS/bake-worker --image:@=DEEP-DEPS/llm-step-runtime --worker=$BUILT
+BUILT=run --base:@=DEEP-DEPS/rustc --src:@=. --dep0:@=DEEP-DEPS/llm-client --dep1:@=DEEP-DEPS/session-protocol --dep2:@=DEEP-DEPS/git-locator --output=binary
+STEP=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/llm-step-runtime --worker=$BUILT
 curry --base=$STEP --grep-image=$GREP --run-and-update-ref-image=$ASYNC_WORKER

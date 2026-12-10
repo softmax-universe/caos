@@ -61,7 +61,7 @@ const MAX_CONTINUATIONS: u32 = 8;
 ///
 /// What is kept between jobs is objects, by the hash of their content, and
 /// nothing else: every job opens the session from its own arguments, as a new
-/// process would. The program is part of the image (std/bake-worker), so a
+/// process would. The program is part of the image (std/image-with-worker), so a
 /// caller that names a session's affinity gets this code and no other.
 ///
 /// A step that fails ends the process, as it always has. The job fails, and

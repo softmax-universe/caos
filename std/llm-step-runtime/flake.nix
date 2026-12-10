@@ -5,7 +5,7 @@
   # session from one process.
   #
   # THERE IS NO /worker HERE. std/llm-step's expression compiles llm-step and
-  # std/bake-worker adds the binary as a layer of the image, so the program is
+  # std/image-with-worker adds the binary as a layer of the image, so the program is
   # part of the image and of its hash. A resident key is (base, affinity): an
   # image that ran a caller-supplied `worker1`, as std/git-runner does, would
   # let any caller own a session's key and be handed its later steps. Nothing

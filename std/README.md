@@ -140,7 +140,7 @@ property of the container. A tool that has to fetch something can.
 | `flake-input-loader` | Splices a flake input's tree into the consumer's own, so a repo reaches caos' `std/` by path; with `--output-path=.` it replaces the consumer's tree, for an expression kept in a directory of its own. |
 | `git-runner` | An opt-in git runtime for compiled workers, for the one thing caos has no verb for. |
 | `llm-step-runtime` | The resident image `llm-step` runs on: git and CA certificates, and no worker of its own. |
-| `bake-worker` | Put a compiled worker into an image, as a layer of it, where a worker must not be an argument. |
+| `image-with-worker` | Put a compiled worker into an image, as a layer of it, where a worker must not be an argument. |
 | `llm-step` | The agent harness: one turn of a session, and the registry of tools it offers a model. |
 | `llm-client` | The Anthropic API client `llm-step` posts through. |
 | `llm-call` | A single model call as an entry, for an expression that wants one without a session. |

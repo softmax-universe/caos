@@ -96,7 +96,7 @@ Where the code differs from, or settles, what the sections below say:
   from its own arguments. A failed step ends the process. A subagent is given
   its own id as `affinity`, so it does not wait behind its parent. A caller
   that passes no `affinity` gets a process per step, as before. The binary is
-  baked into the image (`design/flake-images.md`, "bake-worker"), not bound as
+  baked into the image (`design/flake-images.md`, "image-with-worker"), not bound as
   `worker1`. One consequence: a session's steps now run one at a time, so a
   step that arrives while another is calling the model waits for it.
 - **Tests:** `tests/resident` (a resident image under `dev/resident-test`: one

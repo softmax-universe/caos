@@ -142,7 +142,7 @@ pass only `--src`. A tool that needs a richer userland may pass an
 to select the literal-flake `std/git-runner` without changing the shared seeded
 runner or the runtime on which rustc itself executes.
 
-### bake-worker: a compiled worker as a layer
+### image-with-worker: a compiled worker as a layer
 
 An interpreter-style image runs whatever its caller binds as `worker1`. That is
 wrong for a RESIDENT image (`design/daemons.md`), whose process is handed every
@@ -151,9 +151,9 @@ later job for its key `(base, affinity)`: there the base has to be the code.
 A compiled worker cannot, because the flake would have to hold the binary, and
 every source edit would then be a new `nix build` and a new image.
 
-`std/bake-worker` does it without a build. An image is a git tree (`base`,
+`std/image-with-worker` does it without a build. An image is a git tree (`base`,
 `config.json`, `layer<NN>` directories) and the server makes a layer of each
-directory when it converts the tree, so bake-worker takes the tree
+directory when it converts the tree, so image-with-worker takes the tree
 flake-builder returned and the binary rustc built, and returns the same tree
 with one more `layer<NN>` holding the binary at `/worker`. The flake's image is
 built once; a new binary costs one small layer; and the binary is part of the
@@ -164,7 +164,7 @@ certificates, `CAOS_RESIDENT=1`, no `/worker`). So the contract above has one
 more way to be met: `/worker` comes from the flake, or from a layer baked onto
 it. It is still never an addition caos makes on its own.
 
-bake-worker reads the binary out of what rustc returns, a curry node
+image-with-worker reads the binary out of what rustc returns, a curry node
 (`args/worker1`), and ignores the runner that node names.
 
 ## Bootstrap

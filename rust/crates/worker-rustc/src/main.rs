@@ -13,7 +13,8 @@
 //! `curry(runner, worker1=<the binary>)` — normally the shared, warm-pooled
 //! runner it DEPENDS on (std/rustc/DEPS). A caller may bind `output-runner` to
 //! select a more capable runtime for the finished binary without changing the
-//! runner on which rustc itself executes. Static musl means the binary runs on
+//! runner on which rustc itself executes. `--output=binary` asks for the binary
+//! alone, a blob, with no runner. Static musl means the binary runs on
 //! any base (the glibc runner today, scratch eventually).
 //!
 //! So building a worker is itself a worker — memoized end to end: this run on
@@ -35,7 +36,7 @@ use std::process::ExitCode;
 
 use worker_common::{
     arg, caos, caos_curry, entries, file_name, link, own_image, path, read_arg, read_arg_opt,
-    run_then, run_worker, scratch, Arg,
+    forward, run_then, run_worker, scratch, Arg,
 };
 
 /// An image bound as an arg, in either form a curry can carry: a blob holding
@@ -172,6 +173,12 @@ fn start() -> Result<(), String> {
     let output_runner = arg("output-runner");
     let mut kvs: Vec<(&str, Arg)> =
         vec![("stage", Arg::Lit("finish")), ("runner", runner.as_arg())];
+    // `finish` reads `output` too, and it is ours to forward: a curry onto our
+    // own image carries nothing the caller bound.
+    let output = output_kind()?;
+    if output == Output::Binary {
+        kvs.push(("output", Arg::Lit("binary")));
+    }
     if Path::new(&output_runner).exists() {
         kvs.push(("output-runner", Arg::Path(&output_runner)));
     }
@@ -201,6 +208,9 @@ fn finish() -> Result<(), String> {
     if !Path::new(&bin).exists() {
         return Err("cargo result carries no bin/worker".to_string());
     }
+    if output_kind()? == Output::Binary {
+        return forward(&bin, "/cas/out");
+    }
     // The default runner rides as a hash LITERAL (like `cargo`), while an
     // explicit output-runner is an already-resolved ArgTree at a CAS path.
     let output_runner = arg("output-runner");
@@ -213,6 +223,29 @@ fn finish() -> Result<(), String> {
     };
     let curried = caos_curry(runtime, &[("worker1", Arg::Path(&bin))])?;
     caos(["get-hash", &curried, "/cas/out"])
+}
+
+/// What `--output` asks for.
+#[derive(PartialEq)]
+enum Output {
+    /// A ready-to-run worker: `curry(<runner>, worker1=<the binary>)`.
+    Worker,
+    /// The binary alone, a blob. For a caller that puts it somewhere a runner
+    /// does not: std/image-with-worker makes it a layer of an image, which is
+    /// how a worker gets to be RESIDENT (design/flake-images.md,
+    /// "image-with-worker"). No runner is involved, so `output-runner` is not
+    /// read.
+    Binary,
+}
+
+fn output_kind() -> Result<Output, String> {
+    match read_arg_opt("output")?.as_deref() {
+        None | Some("worker") => Ok(Output::Worker),
+        Some("binary") => Ok(Output::Binary),
+        Some(other) => Err(format!(
+            "--output is {other:?}: it is `worker` (the default) or `binary`"
+        )),
+    }
 }
 
 /// The generated manifest: the user's source as the `worker` binary, with the

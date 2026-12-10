@@ -1,4 +1,4 @@
 # std/llm-step-runtime: the image llm-step's compiled worker is baked onto
-# (std/bake-worker). This directory is a flake, so its image is the
+# (std/image-with-worker). This directory is a flake, so its image is the
 # flake-builder applied to the directory itself. It has no /worker of its own.
 run --base:@=DEEP-DEPS/flake-builder --in:@=. --lock:@=DEEP-DEPS/flake.lock

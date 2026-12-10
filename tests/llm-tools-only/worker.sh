@@ -275,6 +275,29 @@ cat /tmp/short_builtin.phases /tmp/short_by_path.phases /tmp/long_builtin.phases
 grep -qE $'\tjob ([2-9]|[1-9][0-9]+)$' /tmp/all.phases \
   || fail "no step was answered by a process that had stayed: $(grep -E $'\tjob |^-- ' /tmp/all.phases | tr '\t\n' ' :')"
 
+stage "a job whose affinity is not its session is refused"
+# `affinity` picks the process a job is handed to, and a caller chooses it. The
+# step holds it to the session, so naming another's gets a refusal and not that
+# session's process. `--catch`: the failure is the assertion.
+stranger=$(caos curry --base:hash="$llm" --unbind=affinity --affinity="not-$conv") \
+  || fail "currying a step with another affinity"
+refused=$(caos prepare-request --base:hash="$stranger" --head:commit="$human" \
+  --run="$request" --tools-only=toolu_stranger) \
+  || fail "preparing the step with another affinity"
+keep=(--unbind=stage --stage=after-stranger)
+if [ -e /cas/args/result ]; then keep+=(--unbind=result); fi
+me=$(caos curry --base:hash="$(caos hash /cas/args)" "${keep[@]}") \
+  || fail "currying stage after-stranger"
+caos run-request-then "$refused" --then:hash="$me" --catch || fail "dispatching $refused"
+exit 0
+;;
+
+after-stranger)
+[ -e /cas/args/error ] || fail "a step whose affinity was not its session ran"
+caos get /cas/args/error >/dev/null || fail "reading the refusal"
+grep -qF -- "--affinity is" /cas/args/error \
+  || fail "the step failed, but not for its affinity: $(cat /cas/args/error)"
+
 pass llm-tools-only
 ;;
 

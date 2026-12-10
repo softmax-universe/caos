@@ -6,8 +6,14 @@ caos get /cas/args/common || { echo "FAIL: reading worker-common.sh" >&2; exit 1
 # shellcheck disable=SC1090
 source /cas/args/common
 
-stage "source tree and scripted copy turn"
+# In stages (worker-common.sh, "Scripted model and staged turns"): `start` runs
+# the turn, and `check` reads what it did.
 llm_test_setup
+
+case "$STAGE" in
+
+start)
+stage "source tree and scripted copy turn"
 
 mkdir -p /tmp/ws/dir/sub
 echo "alpha" > /tmp/ws/a.txt
@@ -33,11 +39,19 @@ printf '{"content":%s,"stop_reason":"tool_use"}' \
 printf '%s\n' \
   '{"content":[{"text":"copy done","type":"text"}],"stop_reason":"end_turn"}' \
   > /tmp/stub/response-2.json
-start_stub /tmp/stub
+scripted_model tools-copy /tmp/stub
+# This model starts from a branch that already has state, the way one does
+# after an eviction.
+seed_model
 
-new_llm_session tools-copy "$STUB_PORT" "$ws"
-dispatch_turn "exercise copy"
-wait_turn || fail "the turn never reached a terminal head"
+new_llm_session tools-copy scripted "$ws"
+admit_turn "exercise copy"
+turn_then check
+;;
+
+check)
+resume_session
+model_requests /tmp/stub
 
 $TOOL tools --repo /tmp/repo --head "$head" > /tmp/tools.jsonl
 jq -s -e '
@@ -97,3 +111,7 @@ git merge-base --is-ancestor "$base" "$review" || fail "copy lost the source tre
 if git cat-file -e "$source_tree:extra" 2>/dev/null; then fail "copy into review leaked into main"; fi
 
 pass copy-tool
+;;
+
+*) fail "unknown stage $STAGE" ;;
+esac

@@ -10,4 +10,8 @@
 # dev/worker-test, not std/bash: reading and writing the session REF is the
 # one thing caos gives a worker no verb for, so this needs git — and nothing
 # else the client was providing.
-curry --base:@=DEEP-DEPS/worker-test --worker1:@=worker.sh --bash:@=DEEP-DEPS/bash --llm-step:@=DEEP-DEPS/llm-step --stub:@=DEEP-DEPS/llm-stub --tool:@=DEEP-DEPS/llm-test-tool --common:@=DEEP-DEPS/llm-test/worker-common.sh
+#
+# THE MODEL IS SCRIPTED: std/scripted-model, a resident worker that llm-step
+# calls as a caos request. So this test starts no server and waits on nothing:
+# it runs in stages, one per turn.
+curry --base:@=DEEP-DEPS/worker-test --worker1:@=worker.sh --bash:@=DEEP-DEPS/bash --llm-step:@=DEEP-DEPS/llm-step --scripted-model:@=DEEP-DEPS/scripted-model --tool:@=DEEP-DEPS/llm-test-tool --common:@=DEEP-DEPS/llm-test/worker-common.sh

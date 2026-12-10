@@ -63,6 +63,7 @@ mod compute;
 mod eval_cache;
 mod git;
 mod grant_history;
+mod histogram;
 mod import;
 mod locator;
 mod loose;
@@ -759,7 +760,13 @@ fn handle(config: Arc<Config>, mut request: Request) -> std::io::Result<()> {
     // Prometheus text, so it sets its own content type like the two above.
     if path == "/metrics" && *request.method() == Method::Get {
         return request.respond(
-            Response::from_string(runner::metrics()).with_header(
+            Response::from_string(
+                runner::metrics()
+                    + &git::metrics()
+                    + &compute::metrics()
+                    + &secrets::metrics(&config),
+            )
+            .with_header(
                 tiny_http::Header::from_bytes(
                     &b"Content-Type"[..],
                     &b"text/plain; version=0.0.4"[..],
@@ -866,6 +873,7 @@ fn secret_context(config: &Config, request: &Request) -> Result<secrets::Context
             .or_else(|| header(caos_world::secrets::LEGACY_SESSION_HEADER))
             .as_deref(),
     )
+    .map(|context| context.probing(header(caos_world::secrets::PROBE_HEADER).is_some()))
 }
 
 /// An expression's parameters: the query string, plus a form-style body when

@@ -54,14 +54,16 @@ wait_for_file() {
 LLM_TEST_TS=1700000000
 
 llm_test_setup() {
-  caos get -r /cas/args/stub || fail "reading the llm-stub entry"
+  if [ -e /cas/args/stub ]; then
+    caos get -r /cas/args/stub || fail "reading the llm-stub entry"
+    stub_bin=/tmp/llm-stub
+    install -m 755 /cas/args/stub/bin/llm-stub "$stub_bin" \
+      || fail "staging llm-stub"
+  fi
   caos get -r /cas/args/tool || fail "reading the llm-test-tool entry"
   caos get /cas/args/test-salt || fail "reading --test-salt"
   SALT=$(cat /cas/args/test-salt)
-  stub_bin=/tmp/llm-stub
   TOOL=/tmp/llm-test-tool
-  install -m 755 /cas/args/stub/bin/llm-stub "$stub_bin" \
-    || fail "staging llm-stub"
   install -m 755 /cas/args/tool/bin/llm-test-tool "$TOOL" \
     || fail "staging llm-test-tool"
   [ -e /cas/args/secret-hash ] \
@@ -138,7 +140,10 @@ new_llm_session() {
   local suffix=$1 stub_port=$2 tree=$3 system=${4:-You are a coding agent.}
   local existing_base=${5:-} curry_failure=${6:-currying llm-step} test_run_id
   test_run_id="$(date +%s%N)-$$-$RANDOM"
-  conv="${test_run_id}-${suffix}"
+  # A test that must know the session id before the session exists (to script
+  # replies that name a child of it) picks the id first, as LLM_TEST_CONV.
+  conv=${LLM_TEST_CONV:-"${test_run_id}-${suffix}"}
+  LLM_TEST_CONV=""
   session_ref=""
   LLM_TEST_ROOT_WORKSPACE=""
   if [ "$tree" != - ]; then
@@ -152,10 +157,175 @@ new_llm_session() {
   LLM_TEST_NEW_SESSION=1
   printf '%s' "$system" > /tmp/system.txt
   caos put /tmp/system.txt "/cas/system-$suffix" >/dev/null || fail "publishing the system prompt"
+  local model_arg="--base-url=http://$stub_host:$stub_port"
+  if [ "$stub_port" = scripted ]; then model_arg="--model-request:hash=$model"; fi
   llm=$(caos curry --base:hash="$LLM_TEST_LLM_STEP" \
     --system:@="/cas/system-$suffix" --model=test-model \
-    --base-url="http://$stub_host:$stub_port" --session="$conv") \
+    "$model_arg" --session="$conv") \
     || fail "$curry_failure"
+}
+
+# --- Scripted model and staged turns -----------------------------------------
+#
+# A test that scripts the model up front needs no server of its own, so it need
+# not stay alive while its turn runs. It runs as STAGES, each a new container:
+# one starts a turn with `turn_then <stage>` and exits, and the server runs that
+# stage once the turn has ended. Nothing waits and nothing polls.
+
+STAGE=start
+if [ -e /cas/args/stage ]; then
+  caos get /cas/args/stage || fail "reading --stage"
+  STAGE=$(cat /cas/args/stage)
+fi
+
+carried() {
+  caos get "/cas/args/$1" >/dev/null || fail "reading --$1"
+  cat "/cas/args/$1"
+}
+
+# scripted_model <suffix> <dir>: the model whose Nth reply is
+# <dir>/response-N.json, as the request template `model` for llm-step's
+# `model-request` (pass `scripted` as new_llm_session's stub port). It is the
+# resident worker std/scripted-model, named by the branch `model_ref`, which
+# is also where it records each request it answers.
+scripted_model() {
+  local suffix=$1 dir=$2
+  caos put "$dir" "/cas/script-$suffix" >/dev/null || fail "publishing the model script"
+  model_ref="refs/heads/actors/llm-test-$(date +%s%N)-$$-$RANDOM-$suffix"
+  model=$(caos curry --base:@=/cas/args/scripted-model \
+    --script:@="/cas/script-$suffix" --affinity="$model_ref") \
+    || fail "currying the scripted model"
+}
+
+# seed_model: record a first state on the model's branch before it is ever
+# called, so its process starts the way one does after an eviction: by
+# loading the branch. Call it after scripted_model.
+seed_model() {
+  rm -rf /tmp/model-seed
+  mkdir -p /tmp/model-seed/state
+  echo "seeded" > /tmp/model-seed/state/log
+  caos put /tmp/model-seed /cas/model-seed >/dev/null || fail "publishing the model seed"
+  mint_commit /cas/model-seed-commit "$(caos hash /cas/model-seed)" "model state" >/dev/null
+  caos ref-set "$model_ref" --new:@=/cas/model-seed-commit --expected=absent \
+    || fail "seeding $model_ref"
+}
+
+# model_requests <dir>: the requests the scripted model answered, as
+# <dir>/request-N.json.
+model_requests() {
+  local dir=$1 tip name
+  mkdir -p "$dir"
+  tip=$(remote_tip "$model_ref") || fail "the scripted model was never called"
+  fetch_code "$tip" "fetching the scripted model's state"
+  while read -r name; do
+    git show "$tip:state/$name" > "$dir/$name" || fail "reading $name"
+  done < <(git ls-tree --name-only "$tip:state")
+}
+
+# run_then <request> <stage> [--name=value ...]: run <request> and continue this
+# test at <stage> when it has ended. The session is carried to that stage, with
+# any extra args and every variable named in LLM_TEST_CARRY that is set.
+run_then() {
+  local run=$1 next=$2 me name arg
+  shift 2
+  # What an earlier stage carried here (and its run's result) is replaced.
+  local -a keep
+  keep=(--run-started="$(date +%s%3N)" --test-started="${LLM_TEST_STARTED:-$LLM_TEST_T0}")
+  for name in stage conv llm session-ref request human step model-ref session-base \
+    result run-started test-started; do
+    if [ -e "/cas/args/$name" ]; then keep+=(--unbind="$name"); fi
+  done
+  keep+=(--stage="$next" --conv="$conv" --llm:hash="$llm"
+    --session-ref="$session_ref" --request="$request" --human="$human"
+    --step="$run" --model-ref="$model_ref")
+  if [ -n "${base:-}" ]; then keep+=(--session-base="$base"); fi
+  for name in ${LLM_TEST_CARRY:-}; do
+    arg="carry-${name//_/-}"
+    if [ -e "/cas/args/$arg" ]; then keep+=(--unbind="$arg"); fi
+    if [ -n "${!name:-}" ]; then keep+=("--$arg=${!name}"); fi
+  done
+  me=$(caos curry --base:hash="$(caos hash /cas/args)" "${keep[@]}" "$@") \
+    || fail "currying stage $next"
+  stage "request $run, then $next"
+  caos run-request-then "$run" --then:hash="$me" || fail "dispatching $run"
+  exit 0
+}
+
+# turn_then <stage> [--name=value ...]: run the admitted turn, then <stage>,
+# which picks the session up with `resume_session`.
+turn_then() {
+  local next=$1
+  shift
+  run_then "$request" "$next" "$@"
+}
+
+# call_then <stage> <call>: run the step for one DECLARED call and nothing else
+# (`--tools-only`), then <stage>, which picks it up with `resume_call`. A fresh
+# arg tree each time, naming the prompt's request by `--run`: the request itself
+# is one ArgTree, so a second call that reused it would be answered from the
+# first's memo.
+call_then() {
+  local next=$1 call=$2 step
+  step=$(caos prepare-request --base:hash="$llm" --head:commit="$human" \
+    --run="$request" --tools-only="$call") \
+    || fail "preparing the tools-only run for $call"
+  run_then "$step" "$next"
+}
+
+# What run_then carried to this stage.
+restore_session() {
+  local name arg
+  conv=$(carried conv)
+  llm=$(caos hash /cas/args/llm) || fail "reading --llm"
+  session_ref=$(carried session-ref)
+  request=$(carried request)
+  human=$(carried human)
+  step=$(carried step)
+  model_ref=$(carried model-ref)
+  base=""
+  if [ -e /cas/args/session-base ]; then base=$(carried session-base); fi
+  for name in ${LLM_TEST_CARRY:-}; do
+    arg="carry-${name//_/-}"
+    if [ -e "/cas/args/$arg" ]; then printf -v "$name" '%s' "$(carried "$arg")"; fi
+  done
+  LLM_TEST_NEW_SESSION=0
+  LLM_TEST_STARTED=$(carried test-started)
+  stage "stage $STAGE: the run took $((LLM_TEST_T0 - $(carried run-started)))ms, test at $((LLM_TEST_T0 - LLM_TEST_STARTED))ms"
+}
+
+# The session of the turn that led to this stage, at its terminal head.
+resume_session() {
+  restore_session
+  # The turn has ended, so this reads its outcome without waiting.
+  wait_turn 30 >/dev/null
+}
+
+# resume_call <call> <status>: the session after the step `call_then` ran, whose
+# call must have ended with <status>: `complete` for a call that ran (a tool's
+# own refusal is a complete call with an error result), `failed` for one the
+# harness refused before it ran, or `any` for either (CALL_STATUS says which).
+# Its observation is left at
+# /tmp/<call>.observation.
+resume_call() {
+  local call=$1 want=$2 status
+  restore_session
+  head=$($TOOL fetch --repo /tmp/repo --ref "$session_ref") \
+    || fail "fetching the session after $call"
+  head=${head#head }
+  assert_oid "$head" "the session head after $call"
+  status=$($TOOL tools --repo /tmp/repo --head "$head" \
+    | jq -r --arg id "$call" 'select(.id == $id) | .status') || status=""
+  $TOOL tool-observation --repo /tmp/repo --head "$head" --id "$call" \
+    > "/tmp/$call.observation" 2>/tmp/observation.err || true
+  CALL_STATUS=$status
+  case "$want:$status" in any:complete | any:failed | "$status:$status") return 0 ;; esac
+  cat "/tmp/$call.observation" /tmp/observation.err >&2 || true
+  fail "call $call ended ${status:-with no record}, not $want"
+}
+
+# The scripted model was never asked anything.
+assert_model_unused() {
+  if remote_tip "$model_ref" >/dev/null; then fail "$1"; fi
 }
 
 admit_turn() {

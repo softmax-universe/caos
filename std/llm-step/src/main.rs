@@ -97,6 +97,10 @@ struct Config {
     merge_refs: Option<String>,
     model: String,
     base_url: String,
+    /// The model, as a caos request template to run for each round instead of
+    /// calling the API at `base_url` from this process. See
+    /// [`dispatch_model_round`].
+    model_request: Option<String>,
     session: String,
 }
 
@@ -146,8 +150,11 @@ impl Config {
         // tools for a session whose model is Claude Code's own, and requiring
         // an Anthropic key of it would refuse a turn over a call nothing makes.
         let answers_model = tools_only.is_none() && !list_tools && record.is_none();
+        // A step whose model is a request (see `dispatch_model_round`) calls no
+        // API itself, so it needs no key: the model request holds its own.
+        let model_request = image_arg("model-request")?;
         Ok(Self {
-            api_key: match answers_model {
+            api_key: match answers_model && model_request.is_none() {
                 true => secret("anthropic-api-key")?,
                 false => secret("anthropic-api-key").unwrap_or_default(),
             },
@@ -168,6 +175,7 @@ impl Config {
                 false => String::new(),
             },
             base_url: read_arg_opt("base-url")?.unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
+            model_request,
             // A listing describes tools, which no session owns.
             session: match (read_arg_opt("session")?.or(read_arg_opt("conversation")?), list_tools) {
                 (Some(session), _) => session,
@@ -279,6 +287,9 @@ fn last_matching<T>(
 fn callback(cfg: &Config, state: &mut progress::State, turn: &Turn) -> Result<(), String> {
     let id = read_arg("current-id")?;
     let tool = read_arg_opt("current-tool")?.unwrap_or_else(|| "bash".to_string());
+    if tool == MODEL_ROUND {
+        return model_callback(cfg, state, turn);
+    }
     timing::phase(&format!("tool wait {tool}"));
 
     // WHICH LEG. `run_tool`/`tool_help` carry `tool-lookup` only while they are
@@ -395,7 +406,10 @@ fn resume(cfg: &Config, state: &mut progress::State, turn: &Turn) -> Result<(), 
         let previous = state.head().clone();
         // Appended or not -- the transcript may have moved under the model, a
         // prompt or an interruption arriving -- the next look decides.
-        llm_round(cfg, state, messages, &source_trees, &previous)?;
+        if !llm_round(cfg, state, messages, &source_trees, &previous, turn)? {
+            // Dispatched as a request; `model_callback` carries on from its reply.
+            return Ok(());
+        }
     }
 }
 
@@ -748,7 +762,8 @@ fn llm_round(
     messages: Vec<Value>,
     source_trees: &[String],
     previous: &Oid,
-) -> Result<(), String> {
+    turn: &Turn,
+) -> Result<bool, String> {
     let body = json!({
         "model": cfg.model,
         "max_tokens": MAX_TOKENS,
@@ -758,6 +773,10 @@ fn llm_round(
         "tools": registry(cfg)?,
         "messages": messages,
     });
+    if let Some(template) = &cfg.model_request {
+        dispatch_model_round(template, &turn.request, &body, previous)?;
+        return Ok(false);
+    }
     let status = |text: &str| eprintln!("llm-step: {text}");
     let mut messages = messages;
     let mut blocks = Vec::new();
@@ -795,23 +814,108 @@ fn llm_round(
             break stop;
         }
     };
+    append_model_response(cfg, state, &blocks, &stop, previous)?;
+    Ok(true)
+}
+
+/// The id a model round's callback carries as `current-tool`. No tool can be
+/// named this: a tool name has no space in it.
+const MODEL_ROUND: &str = "model round";
+
+/// Ask for the next message by RUNNING A REQUEST instead of calling the API
+/// from this process: `template` with the request body bound as `message`, and
+/// this step as its callback. The step then exits, as it does for a tool call,
+/// and [`model_callback`] appends the reply.
+///
+/// `template` is any caos request template that takes `{message, request-id}`
+/// and returns the API's response JSON as a blob, the contract of an actor
+/// (std/actor/README.md), so a test can put a scripted model with its state on
+/// a branch there, and nothing has to stay alive to serve it. The model job owns
+/// a reply that hits the token cap: this step does not continue one.
+///
+/// `request-id` is the head the message will be appended to. It makes the
+/// request unique to this point in this session, so the answer to one round is
+/// never the cached answer to another, and a retry of the same round names the
+/// same request.
+fn dispatch_model_round(
+    template: &str,
+    request: &Oid,
+    body: &Value,
+    previous: &Oid,
+) -> Result<(), String> {
+    let dir = scratch("llm-step-model-message")?;
+    let file = dir.join("message");
+    fs::write(&file, body.to_string())
+        .map_err(|error| format!("staging the model message: {error}"))?;
+    let message = fresh("model-message");
+    caos(["put", path(&file), &message])?;
+    let model = prepare_request(
+        Arg::Hash(template),
+        &[
+            ("message", Arg::Path(&message)),
+            ("request-id", Arg::Lit(previous.as_str())),
+        ],
+    )?;
+    let me = self_curry(
+        None,
+        request,
+        MODEL_ROUND,
+        &[
+            ("current-tool", Arg::Lit(MODEL_ROUND)),
+            ("model-previous", Arg::Lit(previous.as_str())),
+        ],
+    )?;
+    let dispatched = run_request_then_catching(&model, Arg::Hash(&me));
+    timing::phase("model dispatch");
+    dispatched.map_err(|error| format!("launching the model request {model}: {error}"))
+}
+
+/// The second leg of [`dispatch_model_round`]: the model request's reply, or
+/// its failure, which fails the turn as a failed API call does.
+fn model_callback(cfg: &Config, state: &mut progress::State, turn: &Turn) -> Result<(), String> {
+    timing::phase("model wait");
+    if Path::new(&arg("error")).exists() {
+        return Err(format!("the model request failed: {}", read_arg("error")?));
+    }
+    let previous = Oid::parse(&read_arg("model-previous")?, "model round head")?;
+    let response: Value = serde_json::from_str(&read_arg("result")?)
+        .map_err(|error| format!("the model request's reply is not JSON: {error}"))?;
+    let stop = response["stop_reason"].as_str().unwrap_or("").to_string();
+    let blocks = response["content"]
+        .as_array()
+        .cloned()
+        .ok_or("the model request's reply has no content array")?;
+    append_model_response(cfg, state, &blocks, &stop, &previous)?;
+    resume(cfg, state, turn)
+}
+
+/// Append the model's message on top of `previous`. One that lands on a moved
+/// head is not appended: the transcript changed under the model, and the caller
+/// looks again.
+fn append_model_response(
+    cfg: &Config,
+    state: &mut progress::State,
+    blocks: &[Value],
+    stop: &str,
+    previous: &Oid,
+) -> Result<(), String> {
     let tool_uses: Vec<Value> = blocks
         .iter()
         .filter(|block| block["type"] == "tool_use")
         .cloned()
         .collect();
-    let durable = validated_tool_calls(&stop, &tool_uses)?;
+    let durable = validated_tool_calls(stop, &tool_uses)?;
     if stop == "max_tokens" {
         return Err(format!(
             "LLM round still hit stop_reason \"max_tokens\" after {MAX_CONTINUATIONS} continuation(s); the response would not converge and the turn fails here"
         ));
     }
-    if !matches!(stop.as_str(), "end_turn" | "tool_use") {
+    if !matches!(stop, "end_turn" | "tool_use") {
         return Err(format!(
             "LLM round ended with stop_reason {stop:?} (only end_turn and tool_use are handled; the turn fails here by design for now)"
         ));
     }
-    let transition = model_transition(cfg, state, &blocks, durable.as_deref().unwrap_or(&[]))?;
+    let transition = model_transition(cfg, state, blocks, durable.as_deref().unwrap_or(&[]))?;
     let _ = state.try_append_at(previous, transition)?;
     Ok(())
 }
@@ -3562,6 +3666,7 @@ fn self_curry(
         "tool-in",
         "tool-writer",
         "tool-root",
+        "model-previous",
         "op",
         "in",
         "result",

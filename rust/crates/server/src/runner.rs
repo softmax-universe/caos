@@ -31,6 +31,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 
+use crate::histogram::ByProbe;
 use crate::HttpError;
 
 /// A runner's required args / a job's ArgTree top level: name → git oid.
@@ -277,6 +278,10 @@ struct Job {
     nonce: String,
     phase: Phase,
     enqueued: Instant,
+    /// When it last began to wait (enqueued, or requeued) or to run (claimed).
+    since: Instant,
+    /// The request it serves came from a prober, so its times are kept apart.
+    probe: bool,
     events: mpsc::Sender<DispatchEvent>,
     /// `(base, affinity)` for a keyed job (see [`job_key`]).
     key: Option<String>,
@@ -342,6 +347,14 @@ fn lock() -> std::sync::MutexGuard<'static, State> {
     state().lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// How long a job waited for a runner each time one took it, and how long the
+/// runner then held it before posting a result or a failure. A job a runner
+/// hands back waits again, so it is in the first once per hand-off; one that
+/// never gets a result (handed back, or its owner's lease lapsed) is not in
+/// the second.
+static QUEUE_SECONDS: ByProbe = ByProbe::new();
+static RUN_SECONDS: ByProbe = ByProbe::new();
+
 /// `GET /metrics`: the rendezvous state in Prometheus text format, for the
 /// host's Datadog agent to scrape. Counts only, nothing about what a job is.
 /// The server never counts workers (design/runner-protocol.md), so this is
@@ -366,6 +379,12 @@ pub(crate) fn metrics() -> String {
          # TYPE caos_runner_parked_polls gauge\n\
          caos_runner_parked_polls {}\n",
         st.parked.len()
+    ) + &QUEUE_SECONDS.render(
+        "caos_job_queue_seconds",
+        "How long a job waited for a runner, each time one took it.",
+    ) + &RUN_SECONDS.render(
+        "caos_job_run_seconds",
+        "How long a runner held a job before posting its result or failure.",
     )
 }
 
@@ -487,6 +506,7 @@ pub(crate) fn dispatch(
     arg_entries: ArgTree,
     image_ref: &str,
     secrets: Vec<(String, String)>,
+    probe: bool,
     mut start_sub_run: impl FnMut(&str) -> Result<(), HttpError>,
     mut on_note: impl FnMut(Note),
 ) -> Result<String, HttpError> {
@@ -512,6 +532,8 @@ pub(crate) fn dispatch(
                     defer_generic_until: None,
                 },
                 enqueued: Instant::now(),
+                since: Instant::now(),
+                probe,
                 events: event_tx,
                 key,
                 tenure: None,
@@ -736,6 +758,7 @@ fn requeue(st: &mut State, id: u64, defer_generic: Option<Duration>) {
     let old = {
         let job = st.jobs.get_mut(&id).expect("job present under lock");
         let old = std::mem::replace(&mut job.nonce, nonce.clone());
+        job.since = Instant::now();
         job.phase = Phase::Pending {
             deadline: Instant::now() + pending_timeout(),
             defer_generic_until: defer_generic.map(|d| Instant::now() + d),
@@ -830,6 +853,8 @@ fn claim(st: &mut State, id: u64, reply: &mpsc::Sender<PollReply>) {
     }
     let job = st.jobs.get_mut(&id).expect("job present under lock");
     job.phase = Phase::Inflight;
+    QUEUE_SECONDS.observe(job.probe, job.since.elapsed());
+    job.since = Instant::now();
     let _ = job.events.send(DispatchEvent::Note(Note::Started));
     let body = payload(job);
     let _ = reply.send(PollReply::Job(body));
@@ -1324,6 +1349,7 @@ pub(crate) fn result(authorization: Option<&str>, body: &str) -> Result<Vec<u8>,
         }
     }
     let job = remove_job(&mut st, id);
+    RUN_SECONDS.observe(job.probe, job.since.elapsed());
     // Whether its runner stays the owner is the runner's word, not a guess: a
     // resident worker's `caos next` posts with `keep` and then polls for its
     // queue, and anything else is a runner that is done with the key, so the
@@ -1566,6 +1592,8 @@ mod tests {
                     defer_generic_until: None,
                 },
                 enqueued: Instant::now(),
+                since: Instant::now(),
+                probe: false,
                 events,
                 tenure: None,
                 kicked: false,

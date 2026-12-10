@@ -32,10 +32,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+use crate::histogram::ByProbe;
 use crate::storage::{fetch_blob, fetch_object, fetch_tree, store_git_blob, store_git_tree};
 use crate::{Config, HttpError};
 
@@ -91,6 +92,17 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// cached; `stack` rides alongside it. The ArgTree carries the
 /// worker image and salt under reserved entries, so its hash *is* the whole
 /// cache key (`SPEC.md`: "The ArgTree is the cache key").
+/// What asked for a run.
+#[derive(Clone, Copy)]
+enum Asker {
+    /// A caller over HTTP: `GET /run`, or a ticket's own request.
+    Client,
+    /// An evaluation, which had to run this to walk a tree down to a path.
+    Eval,
+    /// A job: a promise it left behind, or its `POST /sub-run`.
+    Job,
+}
+
 #[derive(Clone, Copy)]
 struct WorkRequest<'a> {
     /// The ArgTree hash — the request's identity and cache key.
@@ -101,6 +113,8 @@ struct WorkRequest<'a> {
     /// matched + injected at every dispatch, threaded into promise sub-runs.
     /// NOT part of the ArgTree or the cache key.
     secrets: &'a crate::secrets::Context,
+    /// What asked for this run. For the metrics only.
+    asker: Asker,
 }
 
 /// `GET /resolve-image?image=<hex hash | docker://ref>` — the reference a
@@ -268,9 +282,10 @@ fn evaluate(
     if let Ok(Some(result)) = cache_get(&config.redis_addr, &key) {
         return Ok(result);
     }
+    let began = Instant::now();
     let result = match parent {
-        Some(_) => walk(config, root, path, secrets, parent)?,
-        None if config.trace_root.is_empty() => walk(config, root, path, secrets, None)?,
+        Some(_) => walk(config, root, path, secrets, parent),
+        None if config.trace_root.is_empty() => walk(config, root, path, secrets, None),
         None => {
             // A top-level walk on a stack that reports to a trace root (`Config::trace_root`).
             // It has no ticket, so what it dispatches (a tool's image build, which is where
@@ -290,9 +305,11 @@ fn evaluate(
             );
             let walked = walk(config, root, path, secrets, Some(&node));
             crate::status::ended(config, &node, walked.is_ok());
-            walked?
+            walked
         }
     };
+    EVAL_SECONDS.observe(secrets.probe(), began.elapsed());
+    let result = result?;
     let _ = cache_set(&config.redis_addr, &key, &result);
     Ok(result)
 }
@@ -334,8 +351,15 @@ fn walk(
     // here (no `then`, so no pool inheritance reads it): the asking request's
     // ticket when there is one, else the continuation names itself.
     let cont = cont.to_string();
-    let (result, _caught) =
-        resolve_promise(config, parent.unwrap_or(&cont), &cont, "", &[], secrets)?;
+    let (result, _caught) = resolve_promise(
+        config,
+        parent.unwrap_or(&cont),
+        &cont,
+        "",
+        &[],
+        secrets,
+        Asker::Eval,
+    )?;
     Ok(result)
 }
 
@@ -591,6 +615,7 @@ pub(crate) fn run(
                 arg_tree,
                 stack: &[],
                 secrets,
+                asker: Asker::Client,
             },
         )
     })
@@ -712,6 +737,34 @@ fn result_key(config: &Config, arg_tree: &str) -> String {
     }
 }
 
+/// Work requests since this server started, by [`Asker`] and then by whether
+/// the request was a prober's. Every arrival counts, whether it is then
+/// served from the cache or run.
+static WORK_REQUESTS: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
+
+/// How long each evaluation took that was not answered from its memo: the
+/// walk down to the path, with whatever it had to build or run on the way.
+static EVAL_SECONDS: ByProbe = ByProbe::new();
+
+/// The compute half of `GET /metrics`, in Prometheus text format.
+pub(crate) fn metrics() -> String {
+    let mut text = "# HELP caos_work_requests_total Work requests received, by what asked: a client, an evaluation, or a running job. Cache hits included.\n\
+                    # TYPE caos_work_requests_total counter\n"
+        .to_string();
+    for (asker, counts) in ["client", "eval", "job"].iter().zip(&WORK_REQUESTS) {
+        for probe in [false, true] {
+            text.push_str(&format!(
+                "caos_work_requests_total{{from=\"{asker}\",probe=\"{probe}\"}} {}\n",
+                counts[probe as usize].load(Ordering::Relaxed)
+            ));
+        }
+    }
+    text + &EVAL_SECONDS.render(
+        "caos_eval_seconds",
+        "How long an evaluation took that was not answered from its memo.",
+    )
+}
+
 fn run_work_request(config: &Config, request: &WorkRequest) -> Result<String, HttpError> {
     run_work_request_receipt(config, request).map(|(result, _, _)| result)
 }
@@ -751,6 +804,8 @@ fn run_work_request_receipt(
     config: &Config,
     request: &WorkRequest,
 ) -> Result<(String, Origin, Option<String>), HttpError> {
+    WORK_REQUESTS[request.asker as usize][request.secrets.probe() as usize]
+        .fetch_add(1, Ordering::Relaxed);
     let (image, _) = read_arg_tree(config, request.arg_tree)?;
     let binding = bind_native_request(config, request.arg_tree, &image)?;
     let bound_request = WorkRequest {
@@ -775,6 +830,7 @@ fn run_prepared_request(
         arg_tree,
         stack,
         secrets: _,
+        asker: _,
     } = *request;
     // Unpack the ArgTree's reserved worker `base` (an embedded tree for a git
     // image, a ref blob for `docker://`) and cache-busting `salt`. Both are part
@@ -944,6 +1000,7 @@ fn run_dispatch_inner(
         arg_tree,
         stack,
         secrets,
+        asker: _,
     } = *request;
     let fail = |e: HttpError| (e.status(), e.message().to_string());
 
@@ -983,6 +1040,7 @@ fn run_dispatch_inner(
             arg_entries,
             &image_ref,
             granted,
+            secrets.probe(),
             |sub_request| start_sub_run(config, sub_request, &child_stack, secrets),
             |note| match note {
                 crate::runner::Note::Started => crate::status::started(config, arg_tree),
@@ -1004,7 +1062,16 @@ fn run_dispatch_inner(
     let (result, caught) = match result.split_once(' ') {
         Some((PROMISE_KIND, cont)) => {
             eprintln!("resolving promise: arg_tree={arg_tree} -> continuation {cont}");
-            resolve_promise(config, arg_tree, cont, salt, &child_stack, secrets).map_err(fail)?
+            resolve_promise(
+                config,
+                arg_tree,
+                cont,
+                salt,
+                &child_stack,
+                secrets,
+                Asker::Job,
+            )
+            .map_err(fail)?
         }
         _ => (result, false),
     };
@@ -1054,6 +1121,7 @@ fn start_sub_run(
                 arg_tree: &arg_tree,
                 stack: &stack,
                 secrets: &secrets,
+                asker: Asker::Job,
             },
         );
         match result {
@@ -1453,6 +1521,7 @@ struct ServerEvalHost<'a> {
     salt: &'a str,
     stack: &'a [String],
     secrets: &'a crate::secrets::Context,
+    asker: Asker,
     /// The promising ArgTree whose continuation this walk is, and the path it
     /// was asked to evaluate — together the name under which each dispatch is
     /// recorded as that node's child.
@@ -1586,6 +1655,7 @@ impl caos_eval::EvalHost for ServerEvalHost<'_> {
             self.salt,
             self.stack,
             self.secrets,
+            self.asker,
             |arg_tree| {
                 crate::status::child(
                     self.config,
@@ -1649,6 +1719,7 @@ fn resolve_promise(
     salt: &str,
     stack: &[String],
     secrets: &crate::secrets::Context,
+    asker: Asker,
 ) -> Result<(String, bool), HttpError> {
     use gix::objs::tree::EntryKind;
 
@@ -1778,6 +1849,7 @@ fn resolve_promise(
                                     salt,
                                     stack,
                                     secrets,
+                                    asker,
                                     // The map entry's own name — which for the
                                     // test suite is the test name, and is the
                                     // only thing that gives a 29-way fan-out
@@ -1834,6 +1906,7 @@ fn resolve_promise(
                 salt,
                 stack,
                 secrets,
+                asker,
                 |arg_tree| crate::status::child(config, parent, "run", "run", arg_tree),
             ),
             catch,
@@ -1851,6 +1924,7 @@ fn resolve_promise(
                     arg_tree,
                     stack,
                     secrets,
+                    asker,
                 },
             ),
             catch,
@@ -1867,6 +1941,7 @@ fn resolve_promise(
             salt,
             stack,
             secrets,
+            asker,
             parent,
             eval_path: path,
             dispatches: std::sync::atomic::AtomicUsize::new(0),
@@ -1991,6 +2066,7 @@ fn resolve_promise(
                     salt,
                     stack,
                     secrets,
+                    asker,
                     // The handler's ArgTree is the one thing in a continuation
                     // that is NOT derivable: its extra arg is the middle step's
                     // RESULT (the `children` tree, `--result`, or a caught
@@ -2172,6 +2248,7 @@ fn run_image(
     salt: &str,
     stack: &[String],
     secrets: &crate::secrets::Context,
+    asker: Asker,
     record: impl FnOnce(&str),
 ) -> Result<String, HttpError> {
     let arg_tree = form_arg_tree(config, image_ref, call_args, salt)?;
@@ -2182,6 +2259,7 @@ fn run_image(
             arg_tree: &arg_tree,
             stack,
             secrets,
+            asker,
         },
     )
 }
@@ -3238,6 +3316,45 @@ pub(crate) fn list_read(addr: &str, key: &str) -> Result<Vec<String>, String> {
     read_array_reply(&mut BufReader::new(stream))
 }
 
+/// `ZADD key score member…`, then `ZREMRANGEBYSCORE key 0 (expire_below`: mark
+/// each member as seen at `score` and forget the ones last seen before
+/// `expire_below`.
+pub(crate) fn sorted_set_touch(
+    addr: &str,
+    key: &str,
+    score: u64,
+    members: &[String],
+    expire_below: u64,
+) -> Result<(), String> {
+    let score = score.to_string();
+    let mut add = vec!["ZADD", key];
+    for member in members {
+        add.extend([score.as_str(), member.as_str()]);
+    }
+    let mut buf = resp_command(&add);
+    buf.extend_from_slice(&resp_command(&[
+        "ZREMRANGEBYSCORE",
+        key,
+        "0",
+        &format!("({expire_below}"),
+    ]));
+    let mut stream = redis_connect(addr)?;
+    stream.write_all(&buf).map_err(|e| format!("write: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    read_integer_reply(&mut reader)?;
+    read_integer_reply(&mut reader)?;
+    Ok(())
+}
+
+/// `ZCOUNT key min +inf`: the members scored `min` or later.
+pub(crate) fn sorted_set_count(addr: &str, key: &str, min: u64) -> Result<i64, String> {
+    let mut stream = redis_connect(addr)?;
+    stream
+        .write_all(&resp_command(&["ZCOUNT", key, &min.to_string(), "+inf"]))
+        .map_err(|e| format!("write: {e}"))?;
+    read_integer_reply(&mut BufReader::new(stream))
+}
+
 /// Connect to Redis with read/write timeouts so a stuck server can't hang us.
 fn redis_connect(addr: &str) -> Result<TcpStream, String> {
     let stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
@@ -3480,6 +3597,7 @@ fn eval_expression(
         salt: &expression.salt,
         stack: &[],
         secrets,
+        asker: Asker::Client,
         parent: ticket,
         eval_path: "",
         dispatches: std::sync::atomic::AtomicUsize::new(0),
@@ -3759,6 +3877,7 @@ pub(crate) fn start_bundle(
                 arg_tree: &arg_tree,
                 stack: &[],
                 secrets: &secrets,
+                asker: Asker::Client,
             },
         )
     })?;

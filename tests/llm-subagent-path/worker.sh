@@ -5,8 +5,14 @@ set -euo pipefail
 caos get /cas/args/common || { echo "FAIL: reading worker-common.sh" >&2; exit 1; }
 source /cas/args/common
 
-stage "source tree and scripted parent/child model"
+# In stages (worker-common.sh, "Scripted model and staged turns"): `start` runs
+# the turn, and `check` reads what it did.
 llm_test_setup
+
+case "$STAGE" in
+
+start)
+stage "source tree and scripted parent/child model"
 
 rm -rf /tmp/ws
 mkdir -p /tmp/ws
@@ -35,16 +41,13 @@ jq -n --arg s "$spawn_img" --arg w "$wait_img" --arg h "$harvest_img" --arg a "$
   {type:"tool_use",id:"toolu_async",name:"run_tool",input:{path:"tools/run-async",arguments:{request:$request}}},
   {type:"tool_use",id:"toolu_spawn",name:"run_tool",input:{path:"tools/agent-spawn",arguments:{prompt:$prompt}}}],
   stop_reason:"tool_use"}' > /tmp/stub/response-1.json
-start_stub /tmp/stub
+# The session id, chosen before the session exists: the replies scripted below
+# name the child, whose id is derived from it.
+LLM_TEST_CONV="$(date +%s%N)-$$-$RANDOM-llm-subagent-path"
+conv=$LLM_TEST_CONV
 
-new_llm_session llm-subagent-path "$STUB_PORT" "$ws" \
-  "You are a coding agent operating on a git source_tree."
-LLM_TEST_USERNAME=Alice
-admit_turn "delegate a focused edit"
-request1=$request
-
-# The parent and the child share one stub and race for its next reply, so no reply can
-# be tied to a request NUMBER. Each is tied to what the request SAYS instead (std/llm-stub,
+# The parent and the child share one model and race for its next reply, so no reply can
+# be tied to a request NUMBER. Each is tied to what the request SAYS instead (std/scripted-model,
 # "rules"), and all of them are written before the turn starts. The test then only waits
 # for the turn: nothing polls for a request, and the order the two agents arrive in does
 # not matter.
@@ -96,20 +99,19 @@ rule 04-parent-harvests "$(run_tool_call toolu_harvest tools/agent-harvest)" \
   '"tool_use_id":"toolu_wait"'
 rule 05-parent-waits "$(run_tool_call toolu_wait tools/agent-wait)"
 
-# On any failure below, say what the stub saw and what the session looks like.
-diagnose_failure() {
-  local status=$?
-  if [ "$status" -ne 0 ]; then
-    echo "--- llm-stub log ---" >&2
-    cat /tmp/stub/log >&2 || true
-    dump_session "$session_ref" "$request1" || true
-  fi
-  llm_test_cleanup
-}
-trap diagnose_failure EXIT
+scripted_model llm-subagent-path /tmp/stub
+new_llm_session llm-subagent-path scripted "$ws" \
+  "You are a coding agent operating on a git source_tree."
+LLM_TEST_USERNAME=Alice
+admit_turn "delegate a focused edit"
+turn_then check --child-id="$child_id"
+;;
 
-start_turn
-wait_turn || fail "the parent turn never reached a terminal event"
+check)
+LLM_TEST_USERNAME=Alice
+resume_session
+model_requests /tmp/stub
+child_id=$(carried child-id)
 
 head1=$head
 
@@ -164,3 +166,7 @@ $TOOL tool-observation --repo /tmp/repo --head "$head1" --id toolu_async > /tmp/
 grep -qF "$async_task" /tmp/async-observation.json || fail "run-async's answer omitted the task: $(cat /tmp/async-observation.json)"
 assert_spine "$head1"
 pass llm-subagent-path
+;;
+
+*) fail "unknown stage $STAGE" ;;
+esac

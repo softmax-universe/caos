@@ -20,40 +20,16 @@ declare_call() {
   assert_oid "$head" "the declared session head"
 }
 
-# Run the step for one declared call. A FRESH ARG TREE each time, naming the
-# prompt's request by `--run`: the request itself is one ArgTree, so a second
-# call that reused it would be answered from the first's memo.
-#
-# `sub-run` starts the job and returns, so the call's own record is what says
-# it is done: nothing about a turn is recorded, so there is nothing terminal to
-# wait on.
-run_tools_only() {
-  local call=$1 attempt status
-  arg_tree=$(caos prepare-request --base:hash="$llm" --head:commit="$human" \
-    --run="$request" --tools-only="$call") \
-    || fail "preparing the tools-only run for $call"
-  caos sub-run "$arg_tree" >/dev/null || fail "dispatching the tools-only step for $call"
-  for ((attempt = 0; attempt < 600; attempt++)); do
-    head=$($TOOL fetch --repo /tmp/repo --ref "$session_ref") \
-      || fail "fetching the session after $call"
-    head=${head#head }
-    assert_oid "$head" "the session head after $call"
-    status=$($TOOL tools --repo /tmp/repo --head "$head" \
-      | jq -r --arg id "$call" 'select(.id == $id) | .status') || status=""
-    case "$status" in
-      complete) return 0 ;;
-      failed | cancelled)
-        $TOOL tool-observation --repo /tmp/repo --head "$head" --id "$call" >&2 || true
-        fail "call $call ended $status"
-        ;;
-    esac
-    sleep 0.2
-  done
-  fail "call $call never completed"
-}
 
-stage "workspace and a step with no model to call"
+# In stages (worker-common.sh, "Scripted model and staged turns"): each call's step
+# runs with no test container alive, and the next stage checks it.
+LLM_TEST_CARRY="workspace"
 llm_test_setup
+
+case "$STAGE" in
+
+start)
+stage "workspace and a step with no model to call"
 
 rm -rf /tmp/ws
 mkdir -p /tmp/ws
@@ -66,19 +42,23 @@ printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/bash-tool)" \
   > /tmp/ws/tools/sh/.caos-expr
 ws=$(publish_tree /tmp/ws /cas/ws "publishing the workspace")
 
-# EMPTY on purpose: the stub has no scripted response, so a step that reaches
+# EMPTY on purpose: the model has no scripted response, so a step that reaches
 # the model fails rather than passing on a fixture. Tools-only never should.
 rm -rf /tmp/stub
 mkdir -p /tmp/stub
-start_stub /tmp/stub
+scripted_model tools-only /tmp/stub
 
-new_llm_session tools-only "$STUB_PORT" "$ws" \
+new_llm_session tools-only scripted "$ws" \
   "You are a coding agent operating on a git workspace."
 admit_turn "read the greeting, then write a file"
 
 stage "a read the harness declared, run by the step"
 declare_call toolu_read read '{"source_tree":"main","file-path":"greeting.txt"}'
-run_tools_only toolu_read
+call_then after-toolu_read toolu_read
+;;
+
+after-toolu_read)
+resume_call toolu_read complete
 $TOOL tool-observation --repo /tmp/repo --head "$head" \
   --id toolu_read > /tmp/read.observation \
   || fail "the read call recorded no observation"
@@ -91,7 +71,7 @@ stage "the step leaves its phase timings beside its result"
 status_json=/tmp/step-status.json
 out_traces=""
 for ((attempt = 0; attempt < 50; attempt++)); do
-  curl -fsS "$CAOS_SERVER_URL/status/$arg_tree?all=1" > "$status_json" 2>/dev/null || true
+  curl -fsS "$CAOS_SERVER_URL/status/$step?all=1" > "$status_json" 2>/dev/null || true
   out_traces=$(jq -r '[.. | objects | .out_trace? // empty | .[]?] | unique | .[]' \
     "$status_json" 2>/dev/null || true)
   [ -n "$out_traces" ] && break
@@ -127,7 +107,11 @@ stage "phases (ms, commands, name): $(tail -n +2 /tmp/step-timing.txt | tr '\t\n
 stage "a second call, in its own run, mutating the source tree"
 declare_call toolu_write run_tool \
   '{"arguments":{"root":"main","cmd":"echo written > out.txt"},"path":"main/tools/sh"}'
-run_tools_only toolu_write
+call_then after-toolu_write toolu_write
+;;
+
+after-toolu_write)
+resume_call toolu_write complete
 $TOOL tool-observation --repo /tmp/repo --head "$head" \
   --id toolu_write > /tmp/write.observation \
   || fail "the bash call recorded no observation"
@@ -144,7 +128,11 @@ fetch_code "$workspace" "fetching the source tree the tools produced"
 stage "a command that only reads leaves the source tree's commit alone"
 declare_call toolu_look run_tool \
   '{"arguments":{"root":"main","cmd":"cat out.txt","paths":["out.txt"]},"path":"main/tools/sh"}'
-run_tools_only toolu_look
+call_then after-toolu_look toolu_look
+;;
+
+after-toolu_look)
+resume_call toolu_look complete
 [ "$(source_tree_commit "$head" main)" = "$workspace" ] \
   || fail "a read-only command made a commit on the source tree"
 
@@ -156,7 +144,7 @@ roles=$($TOOL transcript --repo /tmp/repo --head "$head" \
 [ "$roles" = user,assistant,assistant,assistant ] \
   || fail "the transcript is $roles, not the prompt and three declarations"
 assert_spine "$head"
-[ ! -f /tmp/stub/request-1.json ] || fail "a tools-only run called the model"
+assert_model_unused "a tools-only run called the model"
 
 stage "a call costs the same however long its session is"
 # What made a small tool take 30 seconds in a long session: every leg of the
@@ -260,3 +248,7 @@ done
 [ -z "$grew" ] || fail "a call's cost grew with its session ($grew): a tool of the step ran $short_builtin commands, then $long_builtin after $PADDING more entries; a tool by path $short_by_path, then $long_by_path. The phase whose count grew is the one reading history."
 
 pass llm-tools-only
+;;
+
+*) fail "unknown stage $STAGE" ;;
+esac

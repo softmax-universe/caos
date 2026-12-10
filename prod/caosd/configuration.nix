@@ -178,9 +178,17 @@ in
       "amazon-ssm-agent.service"
     ] ++ lib.optional cfg.relay.enable "iroh-relay.service";
 
-    # Queue depth: caosd's own GET /metrics (jobs by phase, parked polls). The
-    # server publishes :9090 on the host, so the agent scrapes the loopback.
-    # Yields caos.runner.jobs{phase} and caos.runner.parked_polls.
+    # Queue depth and traffic: caosd's own GET /metrics. The server publishes
+    # :9090 on the host, so the agent scrapes the loopback. Yields the gauges
+    # caos.runner.jobs{phase}, caos.runner.parked_polls and
+    # caos.secret_reader_keys.active, and the counters
+    # caos.git.reads.count, caos.git.writes.count and
+    # caos.work.requests.count{from}. The check names a counter without its
+    # `_total` and appends `.count`.
+    #
+    # The three histograms (caos.job.queue.seconds, caos.job.run.seconds,
+    # caos.eval.seconds) are sent as Datadog distributions, which is what lets
+    # a query ask for a percentile, with their `.sum` and `.count` beside them.
     #
     # openmetrics is a Python check and not in nixpkgs' default set. It goes in
     # extraIntegrations: the module rebuilds the agent's python from that option
@@ -196,7 +204,15 @@ in
           metrics = [
             { caos_runner_jobs = "runner.jobs"; }
             { caos_runner_parked_polls = "runner.parked_polls"; }
+            { caos_git_reads = "git.reads"; }
+            { caos_git_writes = "git.writes"; }
+            { caos_work_requests = "work.requests"; }
+            { caos_job_queue_seconds = "job.queue.seconds"; }
+            { caos_job_run_seconds = "job.run.seconds"; }
+            { caos_eval_seconds = "eval.seconds"; }
+            { caos_secret_reader_keys_active = "secret_reader_keys.active"; }
           ];
+          collect_counters_with_distributions = true;
         }
       ];
     };

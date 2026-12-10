@@ -104,8 +104,32 @@ Agents can read session protocol files, but cannot edit them.
 
 Execution events in commit messages record which computation ran, its input,
 tool calls and results, and subagent activity. The TUI reads these events in
-first-parent order to determine what is running or finished. An event can create
-a new `C` without changing its tree.
+first-parent order to determine what is running or finished.
+
+The events are the history. A v8 session (`.caos/format` is `caos-session-v8`)
+also keeps the LATEST record of every call, task, subagent and publication in
+its tree, under `.caos/records/`, written by the same transition that records
+the event:
+
+- `tools/<x>/<y>/<call id>.json`, in two levels of sixteen directories chosen
+  by a hash of the id, so that adding a call rewrites a short listing and not
+  one that grows with the session;
+- `tasks/<task hash>.json`, `children/<child id>.json` and
+  `publications/<sequence>-<id>.json`;
+- `inherited-children/` for the subagents of the session a fork came from, and
+  `fork-source`, the commit it was forked from.
+
+This is an index, not a second source of truth: validation re-applies each
+commit's transition and requires the same tree, so a record that disagrees with
+its event is a malformed commit. It exists because every step asks what a call
+last was, and without it the answer is a read of every commit of the session,
+which made a tool call slower the longer its session had run. A call's payloads
+(its arguments, its observation) stay in the events; they are read back from
+the head, and the ones a step wants are a commit or two behind it.
+
+A v7 session has no index. It is read and appended to as v7, its records found
+by reading its history (newest first, stopping at the answer), and forking it
+makes a v8 session whose fork commit writes the index once.
 
 For a user message and an agent turn:
 

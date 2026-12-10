@@ -87,7 +87,8 @@ impl CasStore {
         if let Some((kind, bytes)) = self.cache.borrow().get(oid) {
             return Ok((*kind, bytes.clone()));
         }
-        let output = self.caos(&["cat-object".to_string(), oid.to_string()])
+        let output = self
+            .caos(&["cat-object".to_string(), oid.to_string()])
             .map_err(|e| StoreError::Other(format!("running {}: {e}", self.program)))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -205,7 +206,8 @@ impl CasStore {
             std::process::id(),
             SCRATCH_FILES.fetch_add(1, Ordering::Relaxed)
         );
-        let output = self.caos(&["ref-get".to_string(), refname.to_string(), at.clone()])
+        let output = self
+            .caos(&["ref-get".to_string(), refname.to_string(), at.clone()])
             .map_err(|e| format!("running {}: {e}", self.program))?;
         match output.status.code() {
             Some(0) => {}
@@ -218,7 +220,8 @@ impl CasStore {
                 ))
             }
         }
-        let output = self.caos(&["hash".to_string(), at])
+        let output = self
+            .caos(&["hash".to_string(), at])
             .map_err(|e| format!("running {}: {e}", self.program))?;
         if !output.status.success() {
             return Err(format!(
@@ -250,7 +253,9 @@ impl CasStore {
             };
             args.push(format!("--expected={expected}"));
         }
-        let output = self.caos(&args).map_err(|e| format!("running {}: {e}", self.program))?;
+        let output = self
+            .caos(&args)
+            .map_err(|e| format!("running {}: {e}", self.program))?;
         if !output.status.success() {
             return Err(format!(
                 "caos ref-set: {}",

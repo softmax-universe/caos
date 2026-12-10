@@ -81,14 +81,18 @@ fn execution_roundtrip_leaves_no_lifecycle_files() {
 }
 
 #[test]
-fn event_only_commits_validate_and_tampered_events_do_not() {
+fn a_start_changes_only_its_record_and_tampered_events_do_not_validate() {
     let mut store = MemoryStore::new();
     let mut cursor = fixtures::golden(&mut store);
     loop {
         let mut info = store.read_commit(&cursor).unwrap();
         let (kind, mut events) = events::decode(&info.message).unwrap();
         if kind == Kind::ToolStart {
-            assert_eq!(info.tree, store.read_commit(&info.parents[0]).unwrap().tree);
+            // A start changes no content: only the call's record in the index.
+            let before = store.read_commit(&info.parents[0]).unwrap().tree;
+            let changed = tree::diff(&store, Some(&before), &info.tree).unwrap();
+            assert_eq!(changed.len(), 1);
+            assert!(changed[0].path.starts_with(paths::CALL_RECORDS_DIR));
             validate_commit(&store, &cursor).unwrap();
             let Some(Event::Tool(record)) = events.last_mut() else {
                 panic!("tool event")

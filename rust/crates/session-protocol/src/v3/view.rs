@@ -469,10 +469,7 @@ impl<'s> Session<'s> {
 
     pub fn child(&self, id: &str) -> Result<Option<ChildRecord>, String> {
         if self.indexed()? {
-            for dir in [
-                paths::CHILD_RECORDS_DIR,
-                paths::INHERITED_CHILD_RECORDS_DIR,
-            ] {
+            for dir in [paths::CHILD_RECORDS_DIR, paths::INHERITED_CHILD_RECORDS_DIR] {
                 let path = paths::child_record_path(dir, id);
                 if let Some(record) = self.record(&path, ChildRecord::parse)? {
                     return Ok(Some(record));
@@ -611,10 +608,7 @@ impl<'s> Session<'s> {
     pub(crate) fn all_children(&self) -> Result<Vec<ChildRecord>, String> {
         if self.indexed()? {
             let mut children = self.records(paths::CHILD_RECORDS_DIR, ChildRecord::parse)?;
-            children.extend(self.records(
-                paths::INHERITED_CHILD_RECORDS_DIR,
-                ChildRecord::parse,
-            )?);
+            children.extend(self.records(paths::INHERITED_CHILD_RECORDS_DIR, ChildRecord::parse)?);
             return Ok(children);
         }
         Ok(self

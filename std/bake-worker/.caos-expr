@@ -1,0 +1,5 @@
+# std/bake-worker: put a compiled worker INTO an image, as a layer of it
+# (worker.sh says how and why). A script on std/bash.
+#
+#   run --base:@=<this> --image:@=<a flake image with no /worker> --worker=$BUILT
+curry --base:@=DEEP-DEPS/bash --worker1:@=worker.sh

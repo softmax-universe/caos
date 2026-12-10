@@ -18,5 +18,6 @@
 GREP=curry --base:@=DEEP-DEPS/rgrep
 
 ASYNC_WORKER=curry --base:@=DEEP-DEPS/run-and-update-ref
-STEP=run --base:@=DEEP-DEPS/rustc --src:@=. --dep0:@=DEEP-DEPS/llm-client --dep1:@=DEEP-DEPS/session-protocol --dep2:@=DEEP-DEPS/git-locator --output-runner:@=DEEP-DEPS/git-runner
+BUILT=run --base:@=DEEP-DEPS/rustc --src:@=. --dep0:@=DEEP-DEPS/llm-client --dep1:@=DEEP-DEPS/session-protocol --dep2:@=DEEP-DEPS/git-locator
+STEP=run --base:@=DEEP-DEPS/bake-worker --image:@=DEEP-DEPS/llm-step-runtime --worker=$BUILT
 curry --base=$STEP --grep-image=$GREP --run-and-update-ref-image=$ASYNC_WORKER

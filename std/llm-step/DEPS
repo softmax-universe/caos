@@ -12,7 +12,8 @@
 # which shell the agent greps with. `.caos-expr` binds them, so resolving
 # llm-step yields a step image with its tools already attached.
 ../../caos-core/rustc rustc
-../git-runner git-runner
+../bake-worker bake-worker
+../llm-step-runtime llm-step-runtime
 ../llm-client llm-client
 ../../rust/crates/session-protocol session-protocol
 ../rgrep rgrep

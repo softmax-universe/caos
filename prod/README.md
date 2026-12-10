@@ -71,8 +71,20 @@ switched the server first and a runner 30 s later; a `systemctl restart caosd`
 cleared it). With the server stopped, a runner has nothing to claim, and the
 new caosd starts with no claims.
 
-1. **Wait for the `release` workflow on that commit.** It fills the binary
-   cache. Until it finishes, a host deploy builds instead of substituting.
+1. **Build the release for that commit, and wait for it.** Nothing builds it
+   on a push: the `release` workflow's `client` job runs when dispatched.
+
+   ```sh
+   gh workflow run release.yml --ref main
+   gh run watch "$(gh run list --workflow release.yml --event workflow_dispatch \
+     --limit 1 --json databaseId --jq '.[0].databaseId')" --exit-status
+   ```
+
+   Check the run's commit is `REV` (`gh run view <id> --json headSha`): it
+   builds whatever `main` is when dispatched. It fills the binary cache and
+   publishes `build-<the first 12 characters of REV>`, which step 7 pins and
+   which CI's `test` job then drives the suite with. Until it finishes, a host
+   deploy builds instead of substituting. About 3 to 6 minutes.
 2. **Stop caosd**, on caosd-prod over SSM. This drops everything in flight.
    Note `readlink -f /run/current-system` first: that is the rollback target.
 
@@ -414,9 +426,10 @@ the server when the runner protocol changes.
 Hosts never build caos. `s3://caos-nix-cache-109251245574` is a private
 binary cache in the account; both roles list it as a substituter with its
 public key (`prod/base.nix`) and read it through their instance role. The
-`release` GitHub Actions workflow fills it on every push, from the same
-build that ships the client (caos-tools, the deploy driver, the watchdog's
-system closure), so for any pushed commit a host deploy is substitution. To push by hand, for a commit CI has not
+`release` GitHub Actions workflow fills it when dispatched for a commit
+(rollout step 1), from the same build that ships the client (caos-tools, the
+deploy driver, the watchdog's system closure), so for a commit built that way
+a host deploy is substitution. To push by hand, for a commit CI has not
 built yet:
 
 ```sh

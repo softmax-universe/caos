@@ -21,10 +21,21 @@
 # this needs no network-policy change at all.
 name: release
 
-# Builds AND releases on every push: the release is how an unauthenticated
-# machine gets the binary at all, so gating it on a tag meant no cloud session
-# could be tested without minting a version first. A tag names itself; a branch
-# build is named `build-<commit>`, by the commit alone.
+# THE CLIENT IS BUILT ON REQUEST, NOT ON EVERY PUSH. `client` runs when this
+# workflow is dispatched by hand (`gh workflow run release.yml --ref <branch>`)
+# and for a tag; `test` runs on every push. What `client` makes is used in two
+# places only: by the prod hosts and cloud sessions, for a commit of `main` that
+# is being deployed (prod/README.md, "Rolling out a revision", step 1), and by
+# someone trying a branch in a cloud session. For every other commit it only
+# proved that the thing builds, and that cost 3.5 to 6.5 minutes of each push:
+# 131 s of build on a commit that changed no Rust (2026-12-10), nearly all of it
+# evaluating, downloading and assembling the two NixOS system closures. What a
+# push still checks: the test stack builds the workspace with nix on every run,
+# and tests/host-configs evaluates the client, the deploy driver and the hosts'
+# configurations without building them.
+#
+# A tag names itself; any other build is named `build-<commit>`, by the commit
+# alone.
 #
 # `caos/**` is excluded deliberately: the tui publishes each session to
 # `caos/<session-id>` (rust/crates/caos-cli/TUI.md), so building those
@@ -66,6 +77,9 @@ concurrency:
 
 jobs:
   client:
+    # Skipped on a push or a merge-queue entry (see the top of this file). A
+    # skipped job still satisfies the required `client` check.
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     runs-on: ubuntu-latest
     # A cold nix cache builds ~176 crates; warm runs take under 5 minutes.
     timeout-minutes: 60
@@ -339,14 +353,7 @@ jobs:
       # which is nothing, and a re-run of the job finds that draft and
       # finishes it. Uploads go one at a time: the concurrent burst was what
       # met the failing endpoint, and 60 MB in series is seconds.
-      #
-      # Skipped on `merge_group`: queue validation commits are throwaway
-      # pre-merge commits, and nothing resolves a client through one (`test`
-      # installs the newest build published from main). Once the queue lands the commit on `main`, the `push` run
-      # publishes `build-<main_sha>` (reusing the nix cache closures pushed
-      # here).
       - name: Publish the release
-        if: github.event_name != 'merge_group'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -488,15 +495,14 @@ jobs:
         with:
           fetch-depth: 0
 
-      # THE NEWEST PUBLISHED BUILD ON main, FOUND BY WALKING main's COMMITS. A
-      # build is named by its commit (`build-<12 hex>`), so the question is
-      # which of main's recent commits has a release. The head often has none
-      # yet: its own run is still building, and on a push to main that run is
-      # this one. A draft does not count -- it may hold only some of the
-      # assets, and `client` publishes only after proving all six are there.
-      #
-      # "Not found" moves on to the next commit; any other failure stops the
-      # job, so an API outage is not read as "main has no builds".
+      # THE NEWEST PUBLISHED BUILD ON main, which is the one prod was last
+      # deployed from: a build is published when a commit is rolled out, and
+      # named by its commit (`build-<12 hex>`). So the question is which of
+      # main's recent commits has a release, asked with two listings: the
+      # published releases, and main's commits newest first. A draft does not
+      # count: it may hold only some of the assets, and `client` publishes only
+      # after proving all six are there. A branch's build is never picked,
+      # because only main's commits are looked up.
       - name: Download the newest client published from main
         env:
           GH_TOKEN: ${{ github.token }}
@@ -504,21 +510,14 @@ jobs:
           GH_NO_UPDATE_NOTIFIER: 1
         run: |
           set -euo pipefail
-          err="$(mktemp)"
+          published="$(gh api "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.draft == false) | .tag_name')"
           found=""
-          for sha in $(gh api "repos/$GH_REPO/commits?sha=main&per_page=30" --jq '.[].sha'); do
+          for sha in $(gh api "repos/$GH_REPO/commits?sha=main&per_page=100" --jq '.[].sha'); do
             tag="build-${sha:0:12}"
-            if draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>"$err")"; then
-              if [ "$draft" = false ]; then found="$tag"; break; fi
-              echo "$tag is still a draft; trying the commit before it"
-            elif grep -q "release not found" "$err"; then
-              echo "$tag is not published; trying the commit before it"
-            else
-              cat "$err" >&2
-              exit 1
-            fi
+            if grep -qx "$tag" <<<"$published"; then found="$tag"; break; fi
           done
-          test -n "$found" || { echo "none of main's last 30 commits has a published build" >&2; exit 1; }
+          test -n "$found" || { echo "none of main's last 100 commits has a published build among the newest 100 releases" >&2; exit 1; }
           echo "using the client from $found"
           gh release download "$found" --dir dist \
             --pattern caos-x86_64-linux --pattern git-remote-caos-x86_64-linux

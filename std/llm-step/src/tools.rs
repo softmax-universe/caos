@@ -81,7 +81,7 @@ const MOVE_HELP: &str = "Move or rename a file or directory to a new session pat
 const REMOVE_HELP: &str = "Remove a file or directory, and everything under it, from the session. Removing a source tree removes the whole tree from the session. Prefer this over rm via bash — it needs no `paths` declaration.
 @param file-path Session path to remove, such as feature/01-change/old.txt.";
 
-const TOOL_HELP_HELP: &str = "Describe the repository tool at a session path: what it does and which parameters `run_tool` accepts for it. A tool is a directory carrying a `.caos-expr` that binds a `help`, such as feature/01-change/caos-tools/test. Tools are NOT listed for you; they are documented in each repository's own docs (AGENTS.md, README, and so on), and this tool is the authoritative description of what one takes. Call it before `run_tool` whenever you have not been told a tool's parameters, or the docs might be stale. It evaluates the path, including the target expression, and reads the resulting help. This may build the tool but does not invoke it.
+const TOOL_HELP_HELP: &str = "Describe the repository tool at a session path: what it does and which parameters `run_tool` accepts for it. A tool is a directory carrying a `.caos-expr` that binds a `help`, such as feature/01-change/caos-tools/test. Tools are NOT listed for you; they are documented in each repository's own docs (AGENTS.md, README, and so on), and this tool is the authoritative description of what one takes. Call it before `run_tool` whenever you have not been told a tool's parameters, or the docs might be stale. It reads the help from the tool's own `.caos-expr` and builds nothing; only a path that exists solely in the evaluated tree (such as caos-std/<name>) is evaluated to find its help, which may build that tool. It never invokes the tool.
 @param path Session-relative directory of the tool, such as feature/01-change/caos-tools/test.";
 
 const GREP_HELP: &str = "Search the session tree, including code references, with a regular expression (Rust regex syntax, line-based). Returns matches as `path:linenum:line`. Scope with `path` (a directory or file) to narrow the search; results are cached per unchanged subtree, so repeated and scoped greps are cheap. Pass `root` (a commit or tree hash, such as one `eval_path` printed) to search as of another revision or inside an evaluated result. Prefer this over grep/find via bash.
@@ -96,8 +96,14 @@ const EVAL_PATH_HELP: &str = "Evaluate a path and return the hash of what it pro
 /// Build a built-in tool's registry entry from its help text, through the very
 /// same `parse_help` → `tree_tool_declaration` path a discovered caos-tools
 /// tool takes.
+///
+/// A built-in's help is a constant of this file, so a defect in it is a bug in
+/// the harness, caught by `every_builtin_help_parses` before it ships.
 pub(crate) fn builtin_tool(name: &str, help: &str) -> TreeTool {
-    TreeTool::new(name, parse_help(&format!("built-in {name}"), help))
+    match parse_help(&format!("built-in {name}"), help) {
+        Ok(parsed) => TreeTool::new(name, parsed),
+        Err(error) => panic!("{error}"),
+    }
 }
 
 fn builtin_declaration(name: &str, help: &str) -> Value {
@@ -470,13 +476,16 @@ fn block_tag(line: &str) -> Option<&str> {
 /// `@root` and `@request-id` set flags, and `@op <name>` names an operation of
 /// the step.
 ///
-/// **An unrecognized tag is reported, never absorbed.** A misspelled `@writer`
+/// **A tag this parser cannot act on FAILS THE TOOL.** A misspelled `@writer`
 /// would otherwise leave a writer silently read-only — and then its proposal is
 /// discarded as a value, so the edit simply does not happen, with no error
-/// anywhere. Same reasoning as the `@param` message below: a tag this parser
-/// cannot act on is a defect in the tool, and the only place it can be noticed
-/// is here. A tag that was removed is reported with what replaced it.
-fn parse_help(ctx: &str, text: &str) -> Help {
+/// anywhere. It used to be reported on the worker's stderr, which nobody reads
+/// mid-session, and the tool loaded anyway. Now an unknown or removed tag, an
+/// unusable `@param` and a malformed `@op` are all an `Err` naming every
+/// defect at once, so the registry refuses the tool and `tool_help`/`run_tool`
+/// answer the model with what to fix. A tag that was removed is reported with
+/// what replaced it.
+fn parse_help(ctx: &str, text: &str) -> Result<Help, String> {
     let mut doc: Vec<&str> = Vec::new();
     let mut args = Vec::new();
     let mut writer = false;
@@ -484,6 +493,7 @@ fn parse_help(ctx: &str, text: &str) -> Help {
     let mut root = false;
     let mut op: Option<String> = None;
     let mut in_tags = false;
+    let mut defects: Vec<String> = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
         // `@param` must END there: `strip_prefix` alone would read `@params x`
@@ -496,7 +506,10 @@ fn parse_help(ctx: &str, text: &str) -> Help {
             in_tags = true;
             match parse_arg(rest.trim()) {
                 Some(a) => args.push(a),
-                None => eprintln!("{ctx}: unusable @param tag: {line}"),
+                None => defects.push(format!(
+                    "unusable @param tag {trimmed:?} (a lowercase name, optionally \
+                     [bracketed] and preceded by a known {{type}}; not one of {RESERVED_ARGS:?})"
+                )),
             }
         } else if trimmed == "@writer" {
             in_tags = true;
@@ -514,35 +527,39 @@ fn parse_help(ctx: &str, text: &str) -> Help {
             in_tags = true;
             let name = rest.trim();
             if name.is_empty() || name.contains(char::is_whitespace) {
-                eprintln!("{ctx}: @op names one operation, got {rest:?} — ignored");
+                defects.push(format!("@op names one operation, got {rest:?}"));
             } else {
                 op = Some(name.to_string());
             }
         } else if let Some(tag) = block_tag(trimmed) {
             in_tags = true;
-            match REMOVED_TAGS.iter().find(|(removed, _)| *removed == tag) {
-                Some((_, instead)) => eprintln!(
-                    "{ctx}: @{tag} was removed — ignored; {instead} \
-                     (design/tool-contract.md, \"Tags\")"
-                ),
-                None => eprintln!(
-                    "{ctx}: unknown block tag @{tag} — ignored \
-                     (known: @param, @root, @writer, @request-id, @op)"
-                ),
-            }
+            defects.push(
+                match REMOVED_TAGS.iter().find(|(removed, _)| *removed == tag) {
+                    Some((_, instead)) => {
+                        format!("@{tag} was removed; {instead} (design/tool-contract.md, \"Tags\")")
+                    }
+                    None => format!(
+                        "unknown block tag @{tag} (known: @param, @root, @writer, \
+                         @request-id, @op)"
+                    ),
+                },
+            );
         } else if !in_tags {
             // Description text — everything before the first block tag.
             doc.push(trimmed);
         }
     }
-    Help {
+    if !defects.is_empty() {
+        return Err(format!("{ctx}: bad help: {}", defects.join("; ")));
+    }
+    Ok(Help {
         doc: doc.join(" ").trim().to_string(),
         args,
         writer,
         request_id,
         root,
         op,
-    }
+    })
 }
 
 /// The tags design/tool-contract.md removed, each with what a tool declares
@@ -559,16 +576,14 @@ const REMOVED_TAGS: &[(&str, &str)] = &[
 /// passes as `--help=$HELP`, or a one-line `--help=<literal>`.
 ///
 /// **Read, not evaluated, and that is the point.** Evaluating a tool would
-/// dispatch the runs its expression names (a compiled tool builds), and a
-/// worker may not block on a run — discovery happens mid-turn, in the middle of
-/// this worker's function, where there is no continuation to tail-call into. So
-/// listing reads the bytes the expression authors, and INVOCATION evaluates
+/// dispatch the runs its expression names (a compiled tool builds), and asking
+/// what a tool takes must not cost its build. So `tool_help` reads the bytes
+/// the expression authors (`static_tool`), and only INVOCATION evaluates
 /// (`eval-path-then`). The two agree because they read the same here-string:
 /// the arg tree's `--help` is this text.
 ///
 /// `None` when the expression binds no `help` — a directory that is not a tool,
 /// or a tool whose docs went missing; the caller says which and skips it.
-#[cfg(test)]
 fn expr_help(expr: &str) -> Option<String> {
     let mut here: Vec<(String, String)> = Vec::new();
     let mut value_lines: Vec<&str> = Vec::new();
@@ -613,6 +628,46 @@ fn expr_help(expr: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// `tool_help` WITHOUT BUILDING: the tool at `relative` (within the source tree
+/// materialized at `ws`), described from its own `.caos-expr`'s text.
+///
+/// `Ok(None)` when there is nothing to read — no `.caos-expr` at that path, or
+/// one that binds no `help` literally — which is a path only EVALUATION
+/// produces (a mount such as `caos-std/`, or a generated tool), and the caller
+/// falls back to evaluating it. A help that is there but malformed is `Err`:
+/// the tool would fail the same way when run, and saying so now is the answer.
+pub fn static_tool(ws: &str, relative: &str, display: &str) -> Result<Option<TreeTool>, String> {
+    let hash = worker_common::cas_hash(ws)?;
+    let expr = if relative.is_empty() {
+        ".caos-expr".to_string()
+    } else {
+        format!("{}/.caos-expr", relative.trim_end_matches('/'))
+    };
+    let destination = fresh("tool-expr");
+    let found = std::process::Command::new("caos")
+        .args(["resolve", &hash, &expr, &destination])
+        .output()
+        .map_err(|e| format!("launching caos resolve: {e}"))?;
+    if !found.status.success() || !Path::new(&destination).is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&destination)
+        .map_err(|e| format!("reading {display}/.caos-expr: {e}"))?;
+    tool_from_expr(display, &text)
+}
+
+/// The tool an expression's text declares, if it binds a `help` literally.
+fn tool_from_expr(display: &str, expr: &str) -> Result<Option<TreeTool>, String> {
+    let Some(help) = expr_help(expr) else {
+        return Ok(None);
+    };
+    Ok(Some(TreeTool::named(
+        display,
+        parse_help(display, &help)?,
+        &format!("Tool {display} (no description)."),
+    )))
 }
 
 /// A harness-provided std tool (std/caos-build, std/caos-test), described by the
@@ -669,7 +724,7 @@ fn tool_from_help(name: &str, help_path: &str) -> Result<Option<TreeTool>, Strin
     let help = fs::read_to_string(help_path).map_err(|e| format!("reading {help_path}: {e}"))?;
     Ok(Some(TreeTool::named(
         name,
-        parse_help(&format!("std/{name}"), &help),
+        parse_help(name, &help)?,
         &format!("Built-in tool {name} (no description)."),
     )))
 }
@@ -1088,8 +1143,10 @@ pub fn resolve_object(
 
 /// The tool_result block for a tree tool's result — a VALUE whose shape the
 /// tool chose, rendered by `caos-cli run-tool`'s conventions: a tree with a
-/// `report` shows the report (a FAILED banner renders `is_error`); a plain
-/// blob shows its text; any other tree shows its top-level listing.
+/// `report` shows the report (`is_error` when the tree carries a `failed`
+/// marker beside it — the verdict is that file, never a word in the report;
+/// SPEC, "CaosTools"); a plain blob shows its text; any other tree shows its
+/// top-level listing.
 pub fn tree_tool_result_block(id: &str, result: &str) -> Result<Value, String> {
     caos(["get", result])?;
     let p = Path::new(result);
@@ -1099,8 +1156,8 @@ pub fn tree_tool_result_block(id: &str, result: &str) -> Result<Value, String> {
             caos(["get", path(&report)])?;
             let text = fs::read_to_string(&report)
                 .map_err(|e| format!("reading {}: {e}", report.display()))?;
-            let failed = text.contains("FAILED");
-            (text, failed)
+            let marker = p.join("failed");
+            (text, marker.exists() || marker.is_symlink())
         } else {
             let mut names: Vec<String> = fs::read_dir(p)
                 .map_err(|e| format!("reading {}: {e}", p.display()))?
@@ -1781,6 +1838,18 @@ fn rebuild(ws: &str, comps: &[String], content: &[u8], mode: Option<u32>) -> Res
 
 #[cfg(test)]
 mod tests {
+    /// A help this test expects to parse.
+    fn parse_help_ok(ctx: &str, text: &str) -> Help {
+        parse_help(ctx, text).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    #[test]
+    fn every_builtin_help_parses() {
+        // `builtin_tool` panics on a defect, so building them all is the test.
+        assert!(!declarations().is_empty());
+        let _ = grep_declaration();
+    }
+
     use super::*;
 
     #[test]
@@ -1811,7 +1880,7 @@ mod tests {
                     A second description line.\n\
                     @param hash The record hash.\n\
                     @param [log] Which inner-stack log.";
-        let h = parse_help("t", help);
+        let h = parse_help_ok("t", help);
         assert_eq!(h.doc, "Print one test's record. A second description line.");
         assert!(!h.writer, "a tool is read-only unless it says otherwise");
         assert_eq!(h.args.len(), 2);
@@ -1826,16 +1895,22 @@ mod tests {
     fn removed_tags_are_ignored_and_no_params() {
         // `@in`, `@git`, `@scope` and `@call` are gone (design/tool-contract.md,
         // "Tags"): reported, and they add neither a flag nor a parameter.
-        for tag in ["@in", "@git", "@scope src", "@call"] {
-            let h = parse_help("t", &format!("Just a description.\n{tag}"));
-            assert_eq!(h.doc, "Just a description.");
-            assert!(h.args.is_empty(), "{tag}");
-            assert!(!h.root && !h.writer && !h.request_id, "{tag}");
+        for (tag, instead) in [
+            ("@in", "declare @root"),
+            ("@git", "gitlink"),
+            ("@scope src", "source tree"),
+            ("@call", "@request-id"),
+        ] {
+            let error = parse_help("t", &format!("Just a description.\n{tag}"))
+                .err()
+                .unwrap_or_else(|| panic!("{tag} was accepted"));
+            assert!(error.contains("was removed"), "{error}");
+            assert!(error.contains(instead), "names the replacement: {error}");
         }
         assert!(REMOVED_TAGS.iter().any(|(tag, _)| *tag == "in"));
 
         // Empty help → empty description (the caller placeholders it) and no args.
-        let h = parse_help("t", "");
+        let h = parse_help_ok("t", "");
         assert!(h.doc.is_empty());
         assert!(h.args.is_empty());
         assert!(!h.writer);
@@ -1843,7 +1918,7 @@ mod tests {
 
     #[test]
     fn object_types_are_strings_to_the_model_and_survive_a_tail_call() {
-        let h = parse_help(
+        let h = parse_help_ok(
             "t",
             "Test a tree.\n@param {tree} src The tree to test.\n\
              @param {commit} [against] What to compare with.",
@@ -1895,7 +1970,7 @@ mod tests {
         // whose whole input is its arguments.
         let reader = TreeTool::new(
             "caos-test-result",
-            parse_help("t", "Print a record.\n@param hash The hash."),
+            parse_help_ok("t", "Print a record.\n@param hash The hash."),
         );
         assert_eq!(reader.args.len(), 1);
         let text = describe(&reader, "std/caos-test-result");
@@ -1904,7 +1979,7 @@ mod tests {
 
     #[test]
     fn a_declared_type_reaches_the_schema_and_the_binding() {
-        let h = parse_help(
+        let h = parse_help_ok(
             "t",
             "Run a command.\n@param cmd The command.\n\
              @param {array} [paths] Paths to materialize.\n\
@@ -1946,29 +2021,29 @@ mod tests {
 
         // An UNKNOWN type fails the whole tag rather than defaulting to a
         // string: silently narrowing an array parameter removes a capability.
-        let h = parse_help("t", "d\n@param {nope} x The x.");
-        assert!(h.args.is_empty());
+        let error = parse_help("t", "d\n@param {nope} x The x.").err().unwrap();
+        assert!(error.contains("unusable @param"), "{error}");
     }
 
     #[test]
     fn writer_is_opt_in_and_independent_of_root() {
-        let h = parse_help("t", "Merges a branch in.\n@writer");
+        let h = parse_help_ok("t", "Merges a branch in.\n@writer");
         assert!(h.writer);
         assert!(!h.root);
         assert_eq!(h.doc, "Merges a branch in.");
 
         // Both tags, in either order, and the description still stops at the
         // first one.
-        let h = parse_help("t", "Walks history and edits.\n@writer\n@root");
+        let h = parse_help_ok("t", "Walks history and edits.\n@writer\n@root");
         assert!(h.writer && h.root);
         assert_eq!(h.doc, "Walks history and edits.");
-        let h = parse_help("t", "d\n@root\n@writer");
+        let h = parse_help_ok("t", "d\n@root\n@writer");
         assert!(h.writer && h.root);
     }
 
     #[test]
     fn root_is_a_required_first_parameter() {
-        let h = parse_help("t", "Edits a file.\n@param text The text.\n@writer\n@root\n@in");
+        let h = parse_help_ok("t", "Edits a file.\n@param text The text.\n@writer\n@root");
         assert!(h.root && h.writer);
         let tool = TreeTool::new("t", h);
         assert_eq!(tool.args[0].name, ROOT);
@@ -1980,49 +2055,62 @@ mod tests {
 
     #[test]
     fn request_id_is_an_optional_parameter_offered_once() {
-        let h = parse_help("t", "Talks to GitHub.\n@param path The path.\n@request-id");
+        let h = parse_help_ok("t", "Talks to GitHub.\n@param path The path.\n@request-id");
         assert!(h.request_id);
         let tool = TreeTool::new("t", h);
         let offered: Vec<_> = tool.args.iter().filter(|a| a.name == REQUEST_ID).collect();
         assert_eq!(offered.len(), 1);
         assert!(!offered[0].required);
         // A tool that already declared it by hand is not offered it twice.
-        let h = parse_help("t", "d\n@param [request-id] Its own words.\n@request-id");
+        let h = parse_help_ok("t", "d\n@param [request-id] Its own words.\n@request-id");
         let tool = TreeTool::new("t", h);
         assert_eq!(tool.args.len(), 1);
         assert_eq!(tool.args[0].doc, "Its own words.");
-        assert!(!parse_help("t", "d\n@param path The path.").request_id);
+        assert!(!parse_help_ok("t", "d\n@param path The path.").request_id);
     }
 
     #[test]
     fn a_tag_this_parser_cannot_act_on_is_never_absorbed() {
         // A misspelled `@writer` must not leave a writer silently read-only:
         // the proposal would be discarded as a value and the edit would just
-        // not happen. It is reported (stderr) and kept OUT of the description,
-        // which is where an unknown tag would otherwise land.
-        let h = parse_help("t", "A tool.\n@wrter\n@param x The x.");
-        assert!(!h.writer);
-        assert_eq!(h.doc, "A tool.");
-        assert_eq!(h.args.len(), 1, "parsing continues past the unknown tag");
+        // not happen. It FAILS the tool, naming the tag, and every other
+        // defect in the same help is named in the same error.
+        let error = parse_help("t", "A tool.\n@wrter\n@param x The x.\n@nope")
+            .err()
+            .expect("a misspelled tag fails the tool");
+        assert!(error.starts_with("t: bad help: "), "{error}");
+        assert!(error.contains("unknown block tag @wrter"), "{error}");
+        assert!(
+            error.contains("unknown block tag @nope"),
+            "all defects: {error}"
+        );
 
         // `@params x` is NOT `@param` with `s x` after it — that once minted an
         // arg named `s` and silently lost the real one.
-        let h = parse_help("t", "d\n@params hash The hash.");
-        assert!(h.args.is_empty(), "got {:?}", h.args.first().map(|a| &a.name));
+        let error = parse_help("t", "d\n@params hash The hash.").err().unwrap();
+        assert!(error.contains("@params"), "{error}");
+
+        // A malformed `@op` is a defect too, not an operation-less tool.
+        assert!(parse_help("t", "d\n@op two words").is_err());
 
         // An `@` inside prose is not a tag. Both of these appear in help and
         // commit text today.
-        let h = parse_help("t", "Mail caos@caos or see github.com@evil.example");
+        let h = parse_help_ok("t", "Mail caos@caos or see github.com@evil.example");
         assert_eq!(h.doc, "Mail caos@caos or see github.com@evil.example");
     }
 
     #[test]
-    fn parse_help_skips_reserved_and_malformed_params() {
-        // `salt` is reserved; `Bad` is not a lowercase name → both skipped, the
-        // good one survives.
-        let h = parse_help("t", "d\n@param salt nope\n@param Bad nope\n@param ok yes");
-        assert_eq!(h.args.len(), 1);
-        assert_eq!(h.args[0].name, "ok");
+    fn parse_help_refuses_reserved_and_malformed_params() {
+        // `salt` is reserved; `Bad` is not a lowercase name → both refused,
+        // in one error, rather than skipped behind the model's back.
+        let error = parse_help("t", "d\n@param salt nope\n@param Bad nope\n@param ok yes")
+            .err()
+            .unwrap();
+        assert!(
+            error.contains("salt nope") && error.contains("Bad nope"),
+            "{error}"
+        );
+        assert!(!error.contains("ok yes"), "{error}");
     }
 
     #[test]
@@ -2049,10 +2137,41 @@ mod tests {
     }
 
     #[test]
+    fn tool_help_is_read_from_the_expression_not_built() {
+        // The help a `tool_help` describes is the expression's own text: a
+        // compiled tool's `run --base:@=DEEP-DEPS/rustc` line is never
+        // dispatched to learn what it takes.
+        let expr = "HELP=<<END\nBuild and greet.\n@param word The word.\n@writer\n@root\nEND\n\
+                    STEP=run --base:@=DEEP-DEPS/rustc --src:@=.\n\
+                    curry --base=$STEP --help=$HELP\n";
+        let tool = tool_from_expr("main/caos-tools/greet", expr)
+            .unwrap()
+            .expect("a literal help is a tool");
+        assert!(tool.writer && tool.root);
+        let text = describe(&tool, "main/caos-tools/greet");
+        assert!(text.contains("Build and greet."), "{text}");
+        assert!(text.contains("word (required)"), "{text}");
+
+        // No literal help: not answerable by reading, so the caller evaluates.
+        assert!(tool_from_expr("x", "curry --base:@=DEEP-DEPS/bash\n")
+            .unwrap()
+            .is_none());
+
+        // A defective help is the answer, not a reason to go build the tool.
+        let error = tool_from_expr(
+            "x",
+            "HELP=<<END\nd\n@wrtier\nEND\ncurry --base:@=b --help=$HELP\n",
+        )
+        .err()
+        .expect("a misspelled tag fails");
+        assert!(error.contains("@wrtier"), "{error}");
+    }
+
+    #[test]
     fn describe_renders_the_help_a_model_reads() {
         let tool = TreeTool::new(
             "hello",
-            parse_help(
+            parse_help_ok(
                 "t",
                 "Say hello from the tree.\n@param word The word to echo.\n\
                  @param [suffix] An optional suffix.",
@@ -2070,12 +2189,12 @@ mod tests {
 
         // No `@param` means the source tree IS the input, and saying so is the
         // whole answer — an empty parameter list reads like a missing one.
-        let bare = TreeTool::new("t", parse_help("t", "Test everything."));
+        let bare = TreeTool::new("t", parse_help_ok("t", "Test everything."));
         let text = describe(&bare, "main/caos-tools/t");
         assert!(text.contains("Parameters: none."));
 
         // A writer says so, in the one place a model is guaranteed to look.
-        let w = TreeTool::new("m", parse_help("t", "Merge a branch.\n@writer"));
+        let w = TreeTool::new("m", parse_help_ok("t", "Merge a branch.\n@writer"));
         let text = describe(&w, "main/caos-tools/m");
         assert!(text.contains("Writes:"));
         assert!(!text.contains("Read-only"));

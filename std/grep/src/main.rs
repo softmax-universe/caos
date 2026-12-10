@@ -12,8 +12,8 @@
 //!   subtrees recurse) and print the lines while they fit the budget, then count what
 //!   is left and say how to narrow.
 //!
-//! A call the model got wrong is a VALUE, never a failed worker: a `report` that
-//! opens `FAILED`, the convention a reader tool answers with.
+//! A call the model got wrong is a VALUE, never a failed worker: `{stdout,
+//! failed}`, the convention a reader tool answers with (design/tool-contract.md).
 
 use std::fs;
 use std::path::Path;

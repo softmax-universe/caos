@@ -19,10 +19,11 @@
 # suite run is meant to be a hit.
 set -euo pipefail
 
-# THE ANSWER STAGE. The daemon answers with a `report` (or a blob); a `@root`
-# tool answers with `{stdout, failed?}` (design/tool-contract.md), so the
-# daemon's answer comes back here to be reshaped. A report that says FAILED
-# marks the call failed, as the harness read it before.
+# THE ANSWER STAGE. The daemon answers with the suite's `{report, failed?,
+# results}` (or a blob); a `@root` tool answers with `{stdout, failed?}`
+# (design/tool-contract.md), so the daemon's answer comes back here to be
+# reshaped. dev/run-tests' `failed` file is the verdict; the report's words are
+# never read for one (SPEC, "CaosTools").
 if [ -e /cas/args/stage ]; then
   caos get /cas/args/result
   res=/tmp/caos-test-answer
@@ -33,8 +34,9 @@ if [ -e /cas/args/stage ]; then
   else
     cp /cas/args/result "$res/stdout"
   fi
-  if grep -q FAILED "$res/stdout"; then
-    printf 'the suite failed\n' > "$res/failed"
+  if [ -d /cas/args/result ] && { [ -e /cas/args/result/failed ] || [ -L /cas/args/result/failed ]; }; then
+    caos get /cas/args/result/failed
+    cp /cas/args/result/failed "$res/failed"
   fi
   caos put "$res" /cas/out
   exit 0
@@ -42,15 +44,19 @@ fi
 
 # `root` is the tree to test (design/tool-contract.md): a source tree's commit
 # resolves to its code tree, which is what the daemon is keyed by.
+# answer [failed] — reply with stdin as `stdout`; `failed` marks a refusal.
 answer() {
   local res=/tmp/caos-test-answer
   rm -rf "$res"; mkdir -p "$res"
   cat > "$res/stdout"
+  if [ "${1:-}" = failed ]; then cp "$res/stdout" "$res/failed"; fi
   caos put "$res" /cas/out
   exit 0
 }
 if [ ! -e /cas/args/root ] && [ ! -L /cas/args/root ]; then
-  echo "caos-test: nothing is at the root path: root is the source tree to test, such as sources/caos/02-layer" | answer
+  echo "caos-test: nothing is at the root path: root is the source tree to test, such as sources/caos/02-layer" | answer failed
+  # answer runs in a pipeline subshell; terminate the router as well.
+  exit 0
 fi
 caos resolve "$(caos hash /cas/args/root)" "" /cas/caos-test-tree
 in=/cas/caos-test-tree
@@ -71,6 +77,7 @@ if [ ! -f "$in/flake.nix" ] || [ ! -e "$in/dev/stack-up" ]; then
     echo "so there is nothing here for it to test."
     echo "caos-test is specific to the caos codebase; run it there."
   } | answer
+  exit 0
 fi
 
 tree=$(caos hash "$in")

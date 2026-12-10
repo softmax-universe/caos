@@ -13,9 +13,9 @@
 #
 # The result is a BLOB, not a tree with a `report`: both readers print a blob
 # verbatim (crates/caos/src/lib.rs's report_conventions, and the harness's
-# tree_tool_result_block), and a `report` would be scanned for a FAILED banner
-# — which a failing test's log says all the time, so the reader would call
-# this tool's own success a failure.
+# tree_tool_result_block). Neither reads a verdict from words any more (only a
+# `failed` file), but a blob also keeps a failing test's log — which says
+# FAILED all the time — from ever being mistaken for this tool's own failure.
 #
 # EVERY OUTCOME IS THE VALUE, including "no such record". A bad hash must come
 # back as text the caller can read and correct, not as a job error: this tool

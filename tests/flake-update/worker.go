@@ -7,7 +7,8 @@
 // a commit and a narHash); pinning one input to a commit through its `original`
 // (the lock then carries exactly that commit, the narHash nix computes for it is
 // the one every flake.lock pinning that commit carries, and the original is
-// still what flake.nix says); and the result being the lock alone, a blob.
+// still what flake.nix says); the result being the lock alone; and a user error
+// (`rev` without `input`) answered as `{stdout, failed}` rather than a crash.
 //
 // Staged: a run cannot be waited on, so each assertion is the `then` of the run
 // it is about.
@@ -100,6 +101,20 @@ func main() {
 			want := map[string]any{"owner": "nix-systems", "repo": "default", "type": "github"}
 			w.True(reflect.DeepEqual(node["original"], want), "original changed: %v", node["original"])
 			w.Step("ok: pinned, narHash agrees, original kept")
+
+			// A user error is ANSWERED, `{stdout, failed}`, not a crashed run:
+			// `rev` without `input` is refused before nix is ever asked.
+			w.Step("a user error is a refusal")
+			update("/cas/args/flake", "refused", "--rev="+pin)
+
+		case "refused":
+			const r = "/cas/args/result"
+			w.Get(r)
+			w.True(w.Check(os.Lstat(r)).IsDir(), "the refusal is not a result tree")
+			w.True(w.Exists(r+"/failed"), "rev without input was not refused: %s", w.Read(r+"/stdout"))
+			why := w.Read(r + "/stdout")
+			w.True(strings.Contains(why, "rev needs input"), "the refusal does not say why: %q", why)
+			w.Step("ok: refused with {stdout, failed}")
 			w.Report("flake-update: ALL PASS\n")
 
 		default:

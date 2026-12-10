@@ -426,12 +426,8 @@ fn a_v6_session_appends_as_v6_and_forks_into_v8() {
     );
 
     // A call the old session ran: its record is only in that session's history.
-    let declare = fixtures::assistant_message(
-        1,
-        "assistant-0",
-        &[("old-call", "read")],
-        "old-talk",
-    );
+    let declare =
+        fixtures::assistant_message(1, "assistant-0", &[("old-call", "read")], "old-talk");
     let applied = apply(&mut store, Some(&head), &declare).unwrap();
     let head = mint(&mut store, &head, &applied, declare.kind(), &signature).unwrap();
     let observation = format!("{}/observation", paths::call_payload_dir("old-call"));

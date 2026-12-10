@@ -35,8 +35,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use worker_common::{
-    arg, caos, caos_curry, entries, file_name, link, own_image, path, read_arg, read_arg_opt,
-    forward, run_then, run_worker, scratch, Arg,
+    arg, caos, caos_curry, entries, file_name, forward, link, own_image, path, read_arg,
+    read_arg_opt, run_then, run_worker, scratch, Arg,
 };
 
 /// An image bound as an arg, in either form a curry can carry: a blob holding

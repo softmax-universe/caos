@@ -250,12 +250,15 @@ struct Runner {
     requires: std::collections::BTreeMap<String, String>,
 }
 
+/// Real uid 0 only: publish trusted server configuration before starting a worker.
 /// `runner --job=<json>` — run the handed-in job through the staged lifecycle,
 /// post its result to the server, then long-poll for more work for this image
 /// (required args `{base: <oid>}`, learned from our own materialization of the
 /// first job's args) until a poll comes back empty (`idle`), the server evicts us
 /// (`exit`), or we never learned the oid.
 pub fn run(job_json: &str) -> Result<(), String> {
+    crate::privilege::require_runner_root()?;
+    crate::privilege::publish_server_url(&crate::server_url()?)?;
     let (tx, rx) = mpsc::channel();
     let mut runner = Runner {
         t: HttpTransport::from_env()?,
@@ -1014,11 +1017,12 @@ pub fn next_client(args: &[String]) -> Result<u8, String> {
         [flag] if flag == "--stream" => (serde_json::json!({"op": "stream"}), true),
         _ => return Err("usage: caos next [--error <text> | --stream]".to_string()),
     };
-    let path = std::env::var(NEXT_SOCKET_ENV).unwrap_or_else(|_| DEFAULT_NEXT_SOCKET.to_string());
+    let path = crate::privilege::next_socket();
     let mut socket = UnixStream::connect(&path).map_err(|e| {
         format!(
-            "connecting to the runner at {path}: {e} \
-             (caos next works only in a worker whose image declares {RESIDENT_ENV}=1)"
+            "connecting to the runner at {}: {e} \
+             (caos next works only in a worker whose image declares {RESIDENT_ENV}=1)",
+            path.display()
         )
     })?;
     writeln!(socket, "{request}").map_err(|e| format!("writing to the runner: {e}"))?;

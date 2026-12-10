@@ -115,6 +115,18 @@ pub fn apply(
     parent_head: Option<&Oid>,
     transition: &Transition,
 ) -> Result<Applied, String> {
+    apply_writing(store, parent_head, transition, paths::Format::V8)
+}
+
+/// What `apply` does, writing a fork in `fork_format`: v8 for a fork made now.
+/// Validation re-applies a fork that an earlier build wrote as v7, and has to
+/// arrive at the tree that build wrote.
+pub(crate) fn apply_writing(
+    store: &mut dyn ObjectStore,
+    parent_head: Option<&Oid>,
+    transition: &Transition,
+    fork_format: paths::Format,
+) -> Result<Applied, String> {
     if matches!(transition, Transition::SessionRoot { .. }) {
         if parent_head.is_some() {
             return Err("session root requires no parent tree".to_string());
@@ -195,11 +207,14 @@ pub fn apply(
             // Forking a v6 session (recorded before the rename) makes a v7
             // one: the history it starts from is re-spelled the v7 way, so
             // nothing written after the fork has to know about v6.
+            if fork_format == paths::Format::V8 {
+                index_fork(&mut builder, &session, parent_head)?;
+            }
             if session.format()? == paths::Format::V6 {
                 builder.put(
                     paths::FORMAT,
                     Mode::Blob,
-                    paths::FORMAT_BYTES.as_bytes().to_vec(),
+                    fork_format_bytes(fork_format).to_vec(),
                 );
                 let len = session.transcript_len()?;
                 for (ordinal, message_id, entry) in session.transcript(0, len)? {
@@ -245,6 +260,7 @@ pub fn apply(
             validate_new_tool_payloads(&session, record, payloads)?;
             put_tool_payloads(&mut events, record, payloads)?;
             put_tool(&mut events, record);
+            index_tool(&mut builder, &session, record)?;
         }
         Transition::ToolComplete {
             record,
@@ -264,6 +280,7 @@ pub fn apply(
                 return Err(format!("async task {} already exists", record.task));
             }
             put_async(&mut events, record);
+            index_async(&mut builder, &session, record)?;
         }
         Transition::AsyncTerminal {
             task,
@@ -280,6 +297,7 @@ pub fn apply(
             record.reason = reason.clone();
             canonical_shape(&record, "async record")?;
             put_async(&mut events, &record);
+            index_async(&mut builder, &session, &record)?;
         }
         Transition::SubagentSpawn {
             tool,
@@ -337,7 +355,9 @@ pub fn apply(
                 );
             }
             put_tool(&mut events, tool);
+            index_tool(&mut builder, &session, tool)?;
             put_child(&mut events, child);
+            index_child(&mut builder, &session, child)?;
         }
         Transition::SubagentTerminal {
             child,
@@ -350,6 +370,7 @@ pub fn apply(
             record.terminal_head = Some(terminal_head.clone());
             canonical_shape(&record, "child record")?;
             put_child(&mut events, &record);
+            index_child(&mut builder, &session, &record)?;
         }
         Transition::PublicationPending { record } => {
             let session = parent(store, parent_head)?;
@@ -375,6 +396,7 @@ pub fn apply(
                 return Err("publication id does not derive from its record".to_string());
             }
             put_publication(&mut events, record);
+            index_publication(&mut builder, &session, record)?;
         }
         Transition::PublicationTerminal {
             publication,
@@ -397,6 +419,7 @@ pub fn apply(
             record.evidence = Some(evidence.clone());
             record.observed = observed.clone();
             put_publication(&mut events, &record);
+            index_publication(&mut builder, &session, &record)?;
         }
         Transition::FilesApply { files } => {
             let session = parent(store, parent_head)?;
@@ -739,6 +762,7 @@ fn validate_tool_completion(
         )?;
     }
     put_tool(events, record);
+    index_tool(builder, session, record)?;
     Ok(())
 }
 
@@ -841,4 +865,129 @@ fn require_child(session: &Session<'_>, child: &str) -> Result<ChildRecord, Stri
     session
         .child(child)?
         .ok_or_else(|| format!("subagent {child:?} does not exist"))
+}
+
+/// The format marker a fork writes: its own format's. A source of the same
+/// format keeps the marker it has.
+fn fork_format_bytes(format: paths::Format) -> &'static [u8] {
+    match format {
+        paths::Format::V8 => paths::FORMAT_BYTES.as_bytes(),
+        _ => paths::V7_FORMAT_BYTES.as_bytes(),
+    }
+}
+
+// A v8 session keeps the latest record of each call, task, subagent and
+// publication in its tree as well as in the commit that made it. The events are
+// the history; these files are its index, so that what a call last was is a
+// path of the newest tree and not a search of every commit. Re-applying a
+// commit's transition writes them again, which is how validation holds them to
+// the events.
+
+fn index_tool(
+    builder: &mut TreeBuilder,
+    session: &Session<'_>,
+    record: &CallRecord,
+) -> Result<(), String> {
+    if session.indexed()? {
+        builder.put(
+            &paths::call_record_path(&record.id),
+            Mode::Blob,
+            record.encode(),
+        );
+    }
+    Ok(())
+}
+
+fn index_async(
+    builder: &mut TreeBuilder,
+    session: &Session<'_>,
+    record: &AsyncRecord,
+) -> Result<(), String> {
+    if session.indexed()? {
+        builder.put(
+            &paths::task_record_path(&record.task),
+            Mode::Blob,
+            record.encode(),
+        );
+    }
+    Ok(())
+}
+
+fn index_child(
+    builder: &mut TreeBuilder,
+    session: &Session<'_>,
+    record: &ChildRecord,
+) -> Result<(), String> {
+    if session.indexed()? {
+        builder.put(
+            &paths::child_record_path(paths::CHILD_RECORDS_DIR, &record.id),
+            Mode::Blob,
+            record.encode(),
+        );
+    }
+    Ok(())
+}
+
+fn index_publication(
+    builder: &mut TreeBuilder,
+    session: &Session<'_>,
+    record: &PublicationRecord,
+) -> Result<(), String> {
+    if session.indexed()? {
+        let path = match session.publication_record_path(&record.id)? {
+            Some(path) => path,
+            None => paths::publication_record_path(session.publication_count()?, &record.id),
+        };
+        builder.put(&path, Mode::Blob, record.encode());
+    }
+    Ok(())
+}
+
+/// What a v8 fork's tree holds of its source's records.
+///
+/// - Calls stay: their results are in the transcript the fork inherits. A
+///   source that kept none in its tree (v6, v7) has them written here, once,
+///   from its history.
+/// - Subagents stay readable by id but are no longer this session's.
+/// - Tasks and publications are the source's own business and go.
+fn index_fork(
+    builder: &mut TreeBuilder,
+    session: &Session<'_>,
+    source: Option<&Oid>,
+) -> Result<(), String> {
+    let source = source.ok_or("a fork has a source")?;
+    if !session.indexed()? {
+        if session.format()? == paths::Format::V7 {
+            builder.put(
+                paths::FORMAT,
+                Mode::Blob,
+                paths::FORMAT_BYTES.as_bytes().to_vec(),
+            );
+        }
+        for record in session.tools()? {
+            builder.put(
+                &paths::call_record_path(&record.id),
+                Mode::Blob,
+                record.encode(),
+            );
+        }
+    }
+    for child in session.all_children()? {
+        builder.put(
+            &paths::child_record_path(paths::INHERITED_CHILD_RECORDS_DIR, &child.id),
+            Mode::Blob,
+            child.encode(),
+        );
+    }
+    for dir in [
+        paths::CHILD_RECORDS_DIR,
+        paths::TASK_RECORDS_DIR,
+        paths::PUBLICATION_RECORDS_DIR,
+    ] {
+        if session.snapshot().exists(dir)? {
+            builder.delete(dir);
+        }
+    }
+    builder.put(paths::FORK_SOURCE, Mode::Blob, source.encode_line());
+    Ok(())
 }

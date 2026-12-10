@@ -436,7 +436,7 @@ fn a_v6_session_appends_as_v6_and_forks_into_v7() {
     let forked = mint(&mut store, &head, &applied, fork.kind(), &signature).unwrap();
     validate_spine(&store, &forked, &mut HashSet::new()).unwrap();
     let view = Session::open(&store, &forked).unwrap();
-    assert_eq!(view.format().unwrap(), paths::Format::V7);
+    assert_eq!(view.format().unwrap(), paths::Format::V8);
     let stored = String::from_utf8(view.snapshot().read(&entry_path).unwrap().unwrap()).unwrap();
     assert!(stored.contains("\"session\":\"old-talk\""), "{stored}");
     assert!(!stored.contains("conversation"), "{stored}");

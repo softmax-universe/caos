@@ -190,6 +190,11 @@ echo "== a phase the worker marked is a timed child of its job ==" >&2
   || fail "status --all failed: $(cat all.err)"
 jq -e '.children[] | select(.name == "getting ready") | has("started") and has("ended")' \
   all.json > /dev/null || fail "no finished phase under the driver: $(cat all.json)"
+# And it ended before the fan-out it preceded began: a phase lasts until the
+# worker's next one, or until the worker ends it, as driver.sh does.
+jq -e '(.children[] | select(.name == "getting ready") | .ended) as $end
+  | [.children[] | select(.name == "first" or .name == "second") | .started] | all(. >= $end)' \
+  all.json > /dev/null || fail "the phase did not end before the map children started: $(cat all.json)"
 echo "  ok: the phase is there, with its start and end:" >&2
 jq -r '"    \(.name)", (.children[] | "      \(.name)  \(.started)ms..\(.ended // "-")ms")' all.json >&2
 

@@ -156,6 +156,23 @@ tested_commit() {
   cat /tmp/tested.commit.hash
 }
 
+# THE TREE IS NOT CHECKED OUT. It used to be: `caos get -r` on the message's
+# `in`, one request per object (6.6 s for 813 files from this runner), then a
+# copy, so that nix, stack-up and the tested client each had a directory. None
+# of them needs one. The host holds a commit of the tree (`tested_commit`), so
+# it arrives as one packed fetch into a bare repo, and nix builds from that
+# commit. The commit has no parent, so the fetch is the commit and its tree and
+# the repo is not shallow. Once per container: a later message finds it there.
+fetch_tree() {
+  local commit
+  commit=$(tested_commit)
+  if git -C "$SRC" cat-file -e "$commit^{commit}" 2>/dev/null; then return 0; fi
+  rm -rf "$SRC"
+  git init -q --bare -b main "$SRC"
+  git -C "$SRC" fetch -q "${CAOS_SERVER_URL%/}" "$commit" || fail "fetching the tree's commit from the host"
+  git -C "$SRC" update-ref refs/heads/main "$commit"
+}
+
 # Bring the dev stack up from the tree under test, once. Everything that stood in
 # std/caos-test/worker.sh above "the suite" is here, unchanged but for being a
 # function: the stack's processes are children of THIS container and outlive the
@@ -163,20 +180,10 @@ tested_commit() {
 ensure_stack() {
   if [ -e "$UP" ]; then return 0; fi
 
-  # THE TREE IS NOT CHECKED OUT. It used to be: `caos get -r` on the message's
-  # `in`, one request per object (6.6 s for 813 files from this runner), then a
-  # copy, so that nix, stack-up and the tested client each had a directory. None
-  # of them needs one. The host holds a commit of the tree (`tested_commit`), so
-  # it arrives as one packed fetch into a bare repo; nix builds from that commit;
-  # and the suite names it by locator. The commit has no parent, so the fetch is
-  # the commit and its tree and the repo is not shallow.
   phase "fetching the tree under test"
   local commit
   commit=$(tested_commit)
-  rm -rf "$SRC"
-  git init -q --bare -b main "$SRC"
-  git -C "$SRC" fetch -q "${CAOS_SERVER_URL%/}" "$commit" || fail "fetching the tree's commit from the host"
-  git -C "$SRC" update-ref refs/heads/main "$commit"
+  fetch_tree
 
   # The wrong tree is a CLEAN RESULT, not an error: caos-test and caos-stack are
   # offered on every session, and run on one that is not caos they have no
@@ -261,14 +268,15 @@ ensure_iroh() {
 # and exits like any other not-running op. The nix store is the persistent volume
 # either way, so a build after `start` or `run-tests` is a lookup.
 op_build() {
-  caos get -r /cas/args/in || fail "materializing the source tree"
-  cd /cas/args/in
+  phase "fetching the tree"
+  fetch_tree
 
-  # `path:`, so nix takes the directory as it stands rather than looking for a git
-  # input in it.
+  # From the tree's commit, as `ensure_stack` builds: nix exports the tree into
+  # its store itself, so nothing is checked out here.
+  phase "building (nix build)"
   local status=0
-  nix build "path:$PWD" > /tmp/build.log 2>&1 || status=$?
-  cd /tmp
+  nix build "git+file://$SRC?rev=$(tested_commit)" --no-link > /tmp/build.log 2>&1 || status=$?
+  phase_end "built"
 
   # A tree whose flake builds something else is not a failed build but the wrong
   # tree: the session root of an ordinary session is exactly this case, since

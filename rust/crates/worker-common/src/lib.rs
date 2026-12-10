@@ -324,7 +324,6 @@ fn str_refs(args: &[String]) -> Vec<&str> {
     args.iter().map(String::as_str).collect()
 }
 
-/// Run `caos`, inheriting stdio; error on failure. Slice form behind [`caos`].
 /// How many `caos` commands this process has run through this crate. Perf
 /// data, as `session_protocol`'s count of its stores' commands is.
 static COMMANDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -339,6 +338,7 @@ pub fn note_command() {
     COMMANDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Run `caos`, inheriting stdio; error on failure. Slice form behind [`caos`].
 pub fn caos_argv(args: &[&str]) -> Result<(), String> {
     note_command();
     let status = Command::new("caos")

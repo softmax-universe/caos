@@ -86,6 +86,7 @@ pub fn child_request(
     parent_system: &str,
 ) -> Result<(Oid, Oid), String> {
     const DROP: &[&str] = &[
+        "affinity",
         "session",
         "head",
         "system",
@@ -116,16 +117,20 @@ pub fn child_request(
     // prompt commit is materialized at a /cas path first, as the client does.
     let head_path = fresh("subagent-head");
     caos(["get-hash", prompt_head.as_str(), &head_path])?;
-    let configuration = caos_recurry(
-        Arg::Hash(&own_args_tree()?),
-        &unbind,
-        &[
-            ("conversation", Arg::Lit(child)),
-            ("head", Arg::Path(&head_path)),
-            ("subagent", Arg::Lit("true")),
-            ("system", Arg::Lit(&child_system)),
-        ],
-    )?;
+    // A parent whose steps are answered by one resident process (`main`) gives
+    // its child a process of its own: the key is the session, and under the
+    // parent's the child's steps would wait in line behind the parent's and
+    // its other children's.
+    let mut bindings = vec![
+        ("conversation", Arg::Lit(child)),
+        ("head", Arg::Path(&head_path)),
+        ("subagent", Arg::Lit("true")),
+        ("system", Arg::Lit(&child_system)),
+    ];
+    if Path::new(&arg("affinity")).exists() {
+        bindings.push(("affinity", Arg::Lit(child)));
+    }
+    let configuration = caos_recurry(Arg::Hash(&own_args_tree()?), &unbind, &bindings)?;
     let request = prepare_request(Arg::Hash(&configuration), &[])?;
     Ok((
         Oid::parse(&configuration, "child configuration")?,

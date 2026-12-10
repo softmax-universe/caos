@@ -2102,7 +2102,14 @@ fn resolve_llm(
         }
     };
     let _ = oid(queued_head, "queued session")?;
-    let mut config = vec![format!("--system={system}"), format!("--session={id}")];
+    // `affinity` is the server's key for a resident worker (design/daemons.md):
+    // every step of this session is handed to one llm-step process, which stays
+    // between them, and not to a new container each time.
+    let mut config = vec![
+        format!("--system={system}"),
+        format!("--session={id}"),
+        format!("--affinity={id}"),
+    ];
     config.push(format!(
         "--model={}",
         options.model.as_deref().unwrap_or(DEFAULT_MODEL)

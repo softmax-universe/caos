@@ -138,9 +138,34 @@ inputs: it lays the user source out as a cargo project linking
 output is `curry(<runtime>, worker1=<built binary>)` — a worker returning a
 worker. The runtime defaults to rustc's bound shared runner, so ordinary callers
 pass only `--src`. A tool that needs a richer userland may pass an
-`--output-runner` ArgTree; `std/llm-step` and `std/run-and-update-ref` use this
+`--output-runner` ArgTree; `std/run-and-update-ref` uses this
 to select the literal-flake `std/git-runner` without changing the shared seeded
 runner or the runtime on which rustc itself executes.
+
+### bake-worker: a compiled worker as a layer
+
+An interpreter-style image runs whatever its caller binds as `worker1`. That is
+wrong for a RESIDENT image (`design/daemons.md`), whose process is handed every
+later job for its key `(base, affinity)`: there the base has to be the code.
+`std/scripted-model` meets that by installing its script from its own flake.
+A compiled worker cannot, because the flake would have to hold the binary, and
+every source edit would then be a new `nix build` and a new image.
+
+`std/bake-worker` does it without a build. An image is a git tree (`base`,
+`config.json`, `layer<NN>` directories) and the server makes a layer of each
+directory when it converts the tree, so bake-worker takes the tree
+flake-builder returned and the binary rustc built, and returns the same tree
+with one more `layer<NN>` holding the binary at `/worker`. The flake's image is
+built once; a new binary costs one small layer; and the binary is part of the
+image's hash, so a different program is a different key.
+
+`std/llm-step` is built this way, on `std/llm-step-runtime` (git, CA
+certificates, `CAOS_RESIDENT=1`, no `/worker`). So the contract above has one
+more way to be met: `/worker` comes from the flake, or from a layer baked onto
+it. It is still never an addition caos makes on its own.
+
+bake-worker reads the binary out of what rustc returns, a curry node
+(`args/worker1`), and ignores the runner that node names.
 
 ## Bootstrap
 

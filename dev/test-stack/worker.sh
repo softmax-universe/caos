@@ -203,10 +203,14 @@ ensure_stack() {
   echo "$inputs" > /tmp/stack.inputs
 
   # What this container RUNS from the tree is stack-up and the scripts under
-  # stack/, so those are the files it has.
+  # stack/, so those are the files it has. `flake.nix` is there because stack-up
+  # checks for it: stack-up is the TREE's, this script is the deployed std's, and
+  # the two are different versions more often than not, so what this hands it
+  # has to satisfy an older one. stack-up commits whatever it finds here; that
+  # commit is not the tree and nothing below uses it.
   rm -rf "$WS"
   mkdir -p "$WS"
-  git -C "$SRC" archive "$commit" dev/stack-up stack | tar -x -C "$WS" \
+  git -C "$SRC" archive "$commit" flake.nix dev/stack-up stack | tar -x -C "$WS" \
     || fail "extracting the stack's scripts"
   cd "$WS"
   phase "starting the dev stack"
@@ -366,19 +370,26 @@ op_start() {
 op_run_tests() {
   ensure_stack
   cd "$WS"
-  phase "naming the tree and granting the mock key"
+  phase "handing the stack the tree and granting the mock key"
 
   # THE SUITE IS DRIVEN OVER HTTP, BY HASH AND BY LOCATOR, and not by the tested
-  # client from this checkout. The client names things by path (`--in:@=.`), so
-  # it needed the tree as a git worktree, the built client added to that tree,
-  # a commit of the result and a push of it to the dev stack: a second copy of a
-  # tree the host already holds. The expression endpoints (spec/http-api.md)
-  # have no `:@=` at all, and a `:@@=` locator is resolved by the server that
-  # receives it, so the dev stack is told where the tree is and fetches it.
+  # client from a checkout. The client names things by path (`--in:@=.`), so it
+  # needed the tree as a git worktree, the built client added to that tree and a
+  # commit of the result. The expression endpoints (spec/http-api.md) have no
+  # `:@=` at all: a `:@@=` locator names the tree by its commit.
   #
+  # THE DEV STACK IS GIVEN THE COMMIT, in one pack from the bare repo, and the
+  # locator's URL is a name nothing fetches from: a server answers a locator
+  # from its own store when it holds the pinned commit. Pointing the locator at
+  # the host instead, for the stack to fetch, works on a server that has this
+  # tree's fix to its grant-history staging repo and fails the mock key on one
+  # that does not (four readers at once race to create it), and the server here
+  # is whatever tree is under test.
   local commit at
   commit=$(tested_commit)
-  at="git+${CAOS_SERVER_URL%/}?rev=$commit"
+  git -C "$SRC" push -q http://127.0.0.1 "$commit:refs/heads/caos-test/$commit" \
+    || fail "pushing the tree's commit to the dev stack"
+  at="git+http://caos.invalid/caos-test?rev=$commit"
 
   # THE TESTED CLIENT IS ITS OWN ARGUMENT, a blob the dev stack is handed
   # directly. It is part of what the suite tests, and as an argument it still

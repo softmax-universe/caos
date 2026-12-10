@@ -1,8 +1,10 @@
 # The cargo toolchain + workspace-deps bake (design/cargo-workers.md,
 # design/flake-images.md finding B). ONE consumer now: the root flake, which
-# calls std/cargo/flake.nix's lib.imageFor with the cleaned workspace as
-# `src` and its own toolchain, so this bake IS cargoArtifacts rather than a
-# second compile of the same crates.
+# imports this file once with the cleaned workspace as `src` and its own
+# toolchain, takes the workspace build's arguments from `commonArgsFor`, and
+# uses `deps` AS its cargoArtifacts and `image` as the cargo worker image --
+# one compile of the dependencies, not two. (std/cargo/flake.nix's
+# lib.imageFor returns the same `image`.)
 #
 # It used to have two — the published std/cargo flake tree built itself from
 # vendored manifests and stubs, and the root built a separate deps-only base
@@ -57,71 +59,50 @@ let
   muslCCEnvName = "CC_${builtins.replaceStrings [ "-" ] [ "_" ] muslTarget}";
   muslCCEnv = "${muslCCEnvName}=${muslCrossCC}/bin/${muslCrossCC.targetPrefix}cc";
 
-  # THE workspace-deps bake: every dependency pre-compiled for (musl, dev)
-  # against crane's dummy workspace sources — keyed on manifests + lockfile
-  # only, so source edits never re-bake. This one bake serves everything:
-  # `build` and `test` both compile with `--target=<musl>` at the default
-  # (dev) profile (caos-tools/build/worker.sh), so a per-edit build recompiles only
-  # the workspace crates, never the dep graph. musl still links static
-  # regardless of profile, so the produced binaries run on any base. There is
-  # deliberately no second (host, release) bake — a second bake gets a
-  # different absolute build dir under the sandbox-off in-caos nix-builder,
-  # and the two can't share the one target/ dir Cargo fingerprints against.
-  deps = craneLib.buildDepsOnly (
+  # DO NOT WRITE THE VENDOR PATHS INTO THE BINARIES (see `vendorRemap` in the
+  # root flake for the full reasoning): rustc writes `/vendor/...` instead of
+  # the vendor dir's store path, so nix records no reference to the ~500
+  # vendored crate sources and crane's blanking pass has nothing to do.
+  #
+  # It lives HERE, in the one definition of the dependency build, because it
+  # is part of every dependency's fingerprint. It used to be set only on the
+  # root's `cargoArtifacts`, which made that and `deps` below two derivations
+  # compiling the same ~176 crates. `env` repeats it for the same reason: an
+  # in-worker cargo without it re-fingerprints every baked dependency.
+  vendorRemap = "--remap-path-prefix=${vendor}=/vendor";
+
+  # THE ARGUMENTS OF THE WORKSPACE BUILD, shared field-for-field by every
+  # build of the workspace: the root flake's `cargoArtifacts`, its
+  # `workspaceBins`, and `deps` below. One attrset, so they cannot drift -- and
+  # the root flake asserts at evaluation that its dependency build IS `deps`
+  # (`cargoBakeParity` there), so a field added on one side fails evaluation
+  # rather than silently compiling everything twice.
+  #
+  # `profile` is the cargo profile: `dev` for the bake, the dev stack and every
+  # local build; `release` for the prod hosts' binaries.
+  commonArgsFor =
+    profile:
     {
       inherit src;
-      # Must match the root flake's commonArgs exactly — pname is part of the
-      # derivation name, so a different one is a different build of the same
-      # crates. This whole attrset is kept field-for-field identical to
-      # commonArgs for that reason.
+      cargoVendorDir = vendor;
+      RUSTFLAGS = vendorRemap;
+      strictDeps = true;
+      # pname is part of the derivation name, so a different one is a
+      # different build of the same crates.
       pname = "caos-workspace";
       version = "0.1.0";
-      strictDeps = true;
-      cargoVendorDir = vendor;
-      CARGO_PROFILE = "dev";
+      cargoExtraArgs = "--locked --workspace";
+      CARGO_BUILD_TARGET = muslTarget;
+      # dev: opt-level 0 for the workspace (Cargo.toml raises dependencies to
+      # 2), no LTO, many codegen units -- the fast-iteration profile.
+      # release: Cargo.toml's [profile.release]; the prod hosts only.
+      CARGO_PROFILE = profile;
       # Smaller debuginfo (file:line in backtraces, no full DWARF). `env`
       # repeats it: a profile-key mismatch is a silent full rebuild.
       CARGO_PROFILE_DEV_DEBUG = "line-tables-only";
-      CARGO_BUILD_TARGET = muslTarget;
-      cargoExtraArgs = "--locked --workspace";
-      # PER-MEMBER FEATURE RESOLUTIONS. `--workspace` unifies features across
-      # every member; `-p <member>` resolves a NARROWER set, so the same
-      # dependency gets different flags, a different fingerprint, and is
-      # recompiled. Without this loop every per-crate job (decompose.rs
-      # `mode=all`) re-checks the whole dep graph.
-      #
-      # One warm per command decompose.rs runs, with its exact flags, because
-      # the flags change the resolution too: `--all-targets` and `test` bring
-      # a member's dev-dependencies in, `build` and plain `check` leave them
-      # out (caos-iroh's `tempfile` adds bitflags/std and rustix, which
-      # re-fingerprints most of iroh's graph). `doc --no-deps -p` reads what
-      # plain `check` warms. To see a miss, run a job's command in the image
-      # with CARGO_LOG=cargo::core::compiler::fingerprint=info: each dirty
-      # dependency names its reason.
-      #
-      # The members are crane's DUMMY sources, and that is the point — their
-      # dependencies are the target; their own artifacts are discarded when the
-      # real build runs.
-      #
-      # jq by store path, NOT nativeBuildInputs: crane sets that attribute
-      # itself, so assigning it here takes the build's own tools out with it.
-      #
-      # No `|| true`: a warm that silently does not warm is the silent full
-      # rebuild this file exists to prevent.
-      postBuild = ''
-        for m in $(cargo metadata --no-deps --format-version 1 --offline \
-                     | ${pkgs.jq}/bin/jq -r '.packages[].name'); do
-          echo "bake: warming -p $m" >&2
-          cargo check --locked -p "$m"
-          cargo check --locked -p "$m" --all-targets
-          cargo clippy --locked -p "$m" --all-targets
-          cargo build --locked -p "$m"
-          cargo test --no-run --locked -p "$m"
-        done
-      '';
       # Record both absolute paths Cargo fingerprints. The worker must use
-      # these exact locations: build-script executables and their OUT_DIRs are
-      # keyed on the target directory too.
+      # these exact locations: build-script executables and their OUT_DIRs
+      # are keyed on the target directory too.
       postInstall = ''
         wsroot=$(pwd -P)
         echo -n "$wsroot" > $out/ws-root
@@ -132,8 +113,51 @@ let
     }
     // {
       ${muslCCEnvName} = "${muslCrossCC}/bin/${muslCrossCC.targetPrefix}cc";
-    }
-  );
+    };
+  commonArgs = commonArgsFor "dev";
+
+  # PER-MEMBER FEATURE RESOLUTIONS. `--workspace` unifies features across
+  # every member; `-p <member>` resolves a NARROWER set, so the same
+  # dependency gets different flags, a different fingerprint, and is
+  # recompiled. Without this loop every per-crate job (decompose.rs
+  # `mode=all`) re-checks the whole dep graph.
+  #
+  # One warm per command decompose.rs runs, with its exact flags, because the
+  # flags change the resolution too: `--all-targets` and `test` bring a
+  # member's dev-dependencies in, `build` and plain `check` leave them out
+  # (caos-iroh's `tempfile` adds bitflags/std and rustix, which
+  # re-fingerprints most of iroh's graph). `doc --no-deps -p` reads what plain
+  # `check` warms. To see a miss, run a job's command in the image with
+  # CARGO_LOG=cargo::core::compiler::fingerprint=info: each dirty dependency
+  # names its reason.
+  #
+  # The members are crane's DUMMY sources, and that is the point -- their
+  # dependencies are the target; their own artifacts are discarded when the
+  # real build runs.
+  #
+  # jq by store path, NOT nativeBuildInputs: crane sets that attribute itself,
+  # so assigning it here takes the build's own tools out with it.
+  #
+  # No `|| true`: a warm that silently does not warm is the silent full
+  # rebuild this file exists to prevent.
+  warmMembers = ''
+    for m in $(cargo metadata --no-deps --format-version 1 --offline \
+                 | ${pkgs.jq}/bin/jq -r '.packages[].name'); do
+      echo "bake: warming -p $m" >&2
+      cargo check --locked -p "$m"
+      cargo check --locked -p "$m" --all-targets
+      cargo clippy --locked -p "$m" --all-targets
+      cargo build --locked -p "$m"
+      cargo test --no-run --locked -p "$m"
+    done
+  '';
+
+  # THE workspace-deps bake: every dependency pre-compiled for (musl, dev)
+  # against crane's dummy workspace sources -- keyed on manifests + lockfile
+  # only, so source edits never re-bake. This one derivation serves both the
+  # cargo worker image (inflated below) and, on Linux, the root flake's
+  # `cargoArtifacts`: ONE compile of the ~176 dependencies for both.
+  deps = craneLib.buildDepsOnly (commonArgs // { postBuild = warmMembers; });
 
   # The image builder may run on a different platform from the Linux worker
   # contents. Use tools for the platform executing fakeRootCommands while
@@ -148,11 +172,16 @@ let
     chmod -R u+w ".$wsroot"
   '';
 in
-{
+# rec: `image` (at the end) is assembled from the attributes above it.
+rec {
   inherit
     muslTarget
     toolchain
     vendor
+    vendorRemap
+    commonArgs
+    commonArgsFor
+    warmMembers
     muslCrossCC
     muslCCEnvName
     muslCCEnv
@@ -183,8 +212,9 @@ in
     # A writable home; the worker copies the vendor config here.
     "CARGO_HOME=/tmp/cargo"
     "CAOS_VENDOR_CONFIG=${vendor}/config.toml"
-    # Must match the bake above.
+    # Both must match the bake above.
     "CARGO_PROFILE_DEV_DEBUG=line-tables-only"
+    "RUSTFLAGS=${vendorRemap}"
     "${muslCCEnv}"
     # The value stdenv gave the bake. blake3's build script reruns when CC
     # changes, and unset is a change: every job that reached iroh rebuilt
@@ -199,4 +229,24 @@ in
   # rewrites target/). Crane archives the CONTENTS of CARGO_TARGET_DIR, so
   # extract at $targetdir, not $wsroot.
   inflate = inflateWith pkgs;
+
+  # The cargo worker IMAGE, minus the dockerTools call: the root flake turns
+  # this into `workerCargoImage`, and std/cargo/flake.nix's `lib.imageFor`
+  # returns it as-is. One definition, so the root needs one import of this
+  # file rather than a second one through the subflake.
+  image = {
+    contents = [ rootEnv ];
+    config = {
+      # runnerd forces the entrypoint anyway; set it so the streamed compose
+      # (which renders config.Entrypoint into a Dockerfile) always has one --
+      # same reason the runner image sets it.
+      Entrypoint = [
+        "/bin/caos"
+        "runner"
+      ];
+      # The /bin on this PATH is the caos the additions layer brings.
+      Env = env;
+    };
+    fakeRootCommands = inflate;
+  };
 }

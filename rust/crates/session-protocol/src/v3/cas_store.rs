@@ -21,6 +21,17 @@ use super::tree::{
 
 static SCRATCH_FILES: AtomicU64 = AtomicU64::new(0);
 
+/// How many `caos` commands the stores of this process have run: an object
+/// read that missed the cache, an object written, a ref read or moved. Each
+/// is a process and a round trip to the server, so this is the cost of a step
+/// that the length of its session must not make grow.
+static COMMANDS: AtomicU64 = AtomicU64::new(0);
+
+/// See [`COMMANDS`]. Perf data: for a report, never for a decision.
+pub fn commands_run() -> u64 {
+    COMMANDS.load(Ordering::Relaxed)
+}
+
 /// Runs `caos` with these arguments. The store's only contact with the outside.
 type Runner = Box<dyn Fn(&[String]) -> std::io::Result<Output>>;
 
@@ -65,11 +76,18 @@ impl CasStore {
         }
     }
 
+    /// Every command goes through here, so that it is counted.
+    fn caos(&self, args: &[String]) -> std::io::Result<Output> {
+        COMMANDS.fetch_add(1, Ordering::Relaxed);
+        let run = &self.run;
+        run(args)
+    }
+
     fn fetch(&self, oid: &Oid) -> Result<(ObjectKind, Vec<u8>), StoreError> {
         if let Some((kind, bytes)) = self.cache.borrow().get(oid) {
             return Ok((*kind, bytes.clone()));
         }
-        let output = (self.run)(&["cat-object".to_string(), oid.to_string()])
+        let output = self.caos(&["cat-object".to_string(), oid.to_string()])
             .map_err(|e| StoreError::Other(format!("running {}: {e}", self.program)))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -109,7 +127,7 @@ impl CasStore {
         ));
         std::fs::write(&file, bytes)
             .map_err(|e| StoreError::Other(format!("writing {}: {e}", file.display())))?;
-        let output = (self.run)(&[
+        let output = self.caos(&[
             "put-object".to_string(),
             kind.as_str().to_string(),
             file.display().to_string(),
@@ -187,7 +205,7 @@ impl CasStore {
             std::process::id(),
             SCRATCH_FILES.fetch_add(1, Ordering::Relaxed)
         );
-        let output = (self.run)(&["ref-get".to_string(), refname.to_string(), at.clone()])
+        let output = self.caos(&["ref-get".to_string(), refname.to_string(), at.clone()])
             .map_err(|e| format!("running {}: {e}", self.program))?;
         match output.status.code() {
             Some(0) => {}
@@ -200,7 +218,7 @@ impl CasStore {
                 ))
             }
         }
-        let output = (self.run)(&["hash".to_string(), at])
+        let output = self.caos(&["hash".to_string(), at])
             .map_err(|e| format!("running {}: {e}", self.program))?;
         if !output.status.success() {
             return Err(format!(
@@ -232,7 +250,7 @@ impl CasStore {
             };
             args.push(format!("--expected={expected}"));
         }
-        let output = (self.run)(&args).map_err(|e| format!("running {}: {e}", self.program))?;
+        let output = self.caos(&args).map_err(|e| format!("running {}: {e}", self.program))?;
         if !output.status.success() {
             return Err(format!(
                 "caos ref-set: {}",

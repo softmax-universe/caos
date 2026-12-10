@@ -68,8 +68,13 @@ const MAX_CONTINUATIONS: u32 = 8;
 /// the session's next step starts a new one.
 fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
+    let mut job = 0u32;
     loop {
+        job += 1;
         timing::start();
+        // Which of this process's jobs this is: what shows, in a step's
+        // timing, that it was answered by a process that had stayed.
+        timing::phase(&format!("job {job}"));
         let outcome = run();
         if let Err(error) = &outcome {
             eprintln!("llm-step: {error}");

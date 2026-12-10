@@ -265,6 +265,12 @@ for shape in builtin by_path; do
 done
 [ -z "$grew" ] || fail "a call's cost grew with its session ($grew): a tool of the step ran $short_builtin commands, then $long_builtin after $PADDING more entries; a tool by path $short_by_path, then $long_by_path. The phase whose count grew is the one reading history."
 
+# One process answered more than one of these steps. Each call's legs, and the
+# calls of one session, are handed to the llm-step that stayed (its `main`), and
+# every leg says which of its process's jobs it was.
+grep -qE $'\tjob ([2-9]|[1-9][0-9]+)$' /tmp/long_by_path.phases \
+  || fail "no leg of the last call was answered by a process that had stayed: $(tr '\t\n' ' :' < /tmp/long_by_path.phases)"
+
 pass llm-tools-only
 ;;
 

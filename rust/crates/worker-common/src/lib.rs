@@ -328,7 +328,7 @@ fn str_refs(args: &[String]) -> Vec<&str> {
 /// data, as `session_protocol`'s count of its stores' commands is.
 static COMMANDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// See [`COMMANDS`].
+/// How many `caos` commands this process has run through this crate.
 pub fn commands_run() -> u64 {
     COMMANDS.load(std::sync::atomic::Ordering::Relaxed)
 }

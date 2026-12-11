@@ -116,7 +116,7 @@ new caosd starts with no claims.
    systemd-run --unit=caos-deploy --collect --setenv=HOME=/root \
      --setenv=PATH=/run/wrappers/bin:/run/current-system/sw/bin \
      --setenv=NIX_CONFIG='experimental-features = nix-command flakes' \
-     nix run "github:Metta-AI/caos/$REV#deploy-caosd-prod" --refresh
+     nix run "github:softmax-universe/caos/$REV#deploy-caosd-prod" --refresh
    ```
 
    About 45 s. If `systemctl is-active caosd` is not `active` afterwards,
@@ -407,7 +407,7 @@ metta, `devops/tf/caos`; caosd-prod's role may write these three.) Then on each
 runner host:
 
 ```sh
-sudo nixos-rebuild switch --refresh --flake github:Metta-AI/caos#runner-prod
+sudo nixos-rebuild switch --refresh --flake github:softmax-universe/caos#runner-prod
 ```
 
 `systemctl status caos-runner` shows the unit; `journalctl -u caos-runner` the

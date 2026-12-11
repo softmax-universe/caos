@@ -10,6 +10,10 @@ pub const SESSION_HEADER: &str = "X-Caos-Session";
 /// session. Clients send both, so a server from before the rename still scopes
 /// grants; a server reads either.
 pub const LEGACY_SESSION_HEADER: &str = "X-Caos-Conversation";
+/// Present when the caller is a synthetic probe (the production watchdog), so
+/// the server's metrics can count its traffic apart from real use. It changes
+/// nothing about how the request is served.
+pub const PROBE_HEADER: &str = "X-Caos-Probe";
 /// The step that runs the tools of an MCP connection (`POST /mcp`): a git
 /// locator, or a bare 40-hex hash. A header because the endpoint is stateless
 /// and every message of a connection must say it.

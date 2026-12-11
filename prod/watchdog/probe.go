@@ -94,6 +94,14 @@ func hello(c conf, ticket string) (bool, string, time.Duration) {
 // watchdog being broken rather than the server. Only a broken probe (no
 // agent to talk to, no AWS credentials) fails the unit.
 func probe(c conf) {
+	// Say that this traffic is a probe, so the server's metrics count it apart
+	// from real use (spec/metrics.md). `CAOS_PROBE` makes caos-cli send
+	// `X-Caos-Probe` on its own requests, and the git config in the environment
+	// makes every git it or we run send it too. Both reach the children below.
+	w.Must(os.Setenv("CAOS_PROBE", "1"))
+	w.Must(os.Setenv("GIT_CONFIG_COUNT", "1"))
+	w.Must(os.Setenv("GIT_CONFIG_KEY_0", "http.extraHeader"))
+	w.Must(os.Setenv("GIT_CONFIG_VALUE_0", "X-Caos-Probe: 1"))
 	// Client reachability, with one retry on a fresh ticket: a stack wipe
 	// re-keys the server, and a stale cached ticket must not read as an outage.
 	t := ticket(c, false)

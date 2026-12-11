@@ -342,6 +342,11 @@ impl Secrets {
             headers.push((caos_world::secrets::SESSION_HEADER, session.clone()));
             headers.push((caos_world::secrets::LEGACY_SESSION_HEADER, session.clone()));
         }
+        // A prober says so (`CAOS_PROBE` in its environment), here because
+        // these are the headers every request for work carries.
+        if std::env::var_os("CAOS_PROBE").is_some() {
+            headers.push((caos_world::secrets::PROBE_HEADER, "1".to_string()));
+        }
         headers
     }
 }

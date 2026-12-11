@@ -431,6 +431,14 @@ esac
 case "$narrowed" in
   *input-marker*) fail "a root inside the source tree still saw all of it" ;;
 esac
+# toolu_14 names nothing and is refused: the tool sitting in `main` does not
+# make `main` its root.
+unnamed=$(jq -r '..|objects|select(.tool_use_id=="toolu_14")|.content[0].text' \
+  /tmp/stub/request-2.json)
+case "$unnamed" in
+  *'needs a "root" argument'*) ;;
+  *) fail "a @root tool called with no root was not refused for it: $unnamed" ;;
+esac
 # And it is DISCOVERABLE: tool_help lists it, so nothing has to be told.
 grep -qF 'root (required)' /tmp/stub/request-2.json \
   || fail "tool_help did not offer root as a required parameter"

@@ -25,8 +25,27 @@ assert_parent_dates() {
   done < <(git log --first-parent --format='%H %ct' "$session_head")
 }
 
-stage "source tree and scripted model"
+# `cmd` is relative to the tree the call names as `root`: the tool sees that
+# tree's top as its working directory rather than the session root.
+R1='[{"signature":"sig-abc","thinking":"I should create the file.","type":"thinking"},{"text":"Creating out.txt.","type":"text"},{"id":"toolu_01","input":{"arguments":{"cmd":"echo hi > out.txt","root":"main"},"path":"main/tools/sh"},"name":"run_tool","type":"tool_use"}]'
+R2='[{"id":"toolu_03","input":{"arguments":{"cmd":"echo boom >&2; exit 3","root":"main"},"path":"main/tools/sh"},"name":"run_tool","type":"tool_use"}]'
+EARLY_INTERJECTION_TEXT="also keep the notes subtree"
+INTERJECTION_TEXT="one more thing before you finish"
+STALE_T2_TEXT="the source tree still holds out.txt"
+T2_TEXT="yes, I also saw your last message"
+SYSTEM="You are a coding agent operating on a git source_tree."
+
+# In stages (worker-common.sh, "Scripted model and staged turns"). Two of them,
+# `race` and `interrupt`, are run BY THE MODEL, before it answers a request
+# (std/scripted-model, `before-N`): that is how this test acts while a turn is
+# waiting on its model, with no container of its own alive to do it.
+LLM_TEST_CARRY="model conv2 source_tree1 admitted2 queued_prompt queued_interrupt"
 llm_test_setup
+
+case "$STAGE" in
+
+start)
+stage "source tree and scripted model"
 
 rm -rf /tmp/ws
 mkdir -p /tmp/ws/notes
@@ -34,21 +53,17 @@ echo "hello notes" > /tmp/ws/notes/todo.txt
 # A TOOL IN THE TREE, because that is the only way a shell is reachable: nothing
 # registers std/bash-tool, so the model runs it as `run_tool main/tools/sh`.
 # Curried by hash rather than mounted through DEPS, so the fixture tree needs no
-# deep-deps of its own and the tool's own help (`@writer`, `@in`) comes along.
+# deep-deps of its own and the tool's own help (`@writer`, `@root`) comes along.
 mkdir -p /tmp/ws/tools/sh
 printf 'curry --base:hash=%s\n' "$(caos hash /cas/args/bash-tool)" \
   > /tmp/ws/tools/sh/.caos-expr
 ws=$(publish_tree /tmp/ws /cas/ws "publishing the source tree")
 
-# `cmd` is relative to the SOURCE TREE the tool's path selected, which is what
-# `@in` buys: the tree is an argument, so the tool sees that tree's root as its
-# working directory rather than the session root.
-R1='[{"signature":"sig-abc","thinking":"I should create the file.","type":"thinking"},{"text":"Creating out.txt.","type":"text"},{"id":"toolu_01","input":{"arguments":{"cmd":"echo hi > out.txt","root":"main"},"path":"main/tools/sh"},"name":"run_tool","type":"tool_use"}]'
-R2='[{"id":"toolu_03","input":{"arguments":{"cmd":"echo boom >&2; exit 3","root":"main"},"path":"main/tools/sh"},"name":"run_tool","type":"tool_use"}]'
-EARLY_INTERJECTION_TEXT="also keep the notes subtree"
-INTERJECTION_TEXT="one more thing before you finish"
-STALE_T2_TEXT="the source tree still holds out.txt"
-T2_TEXT="yes, I also saw your last message"
+# Both session ids, chosen before either session exists: the model's script
+# names the requests that interject into one and interrupt the other.
+LLM_TEST_CONV="$(date +%s%N)-$$-$RANDOM-llm-step"
+conv2="$(date +%s%N)-$$-$RANDOM-llm-interrupt"
+first_ref=$(session_ref_of "$LLM_TEST_CONV")
 
 rm -rf /tmp/stub
 mkdir -p /tmp/stub
@@ -57,26 +72,53 @@ printf '{"content":%s,"stop_reason":"tool_use"}' "$R2" > /tmp/stub/response-2.js
 printf '%s\n' \
   '{"content":[{"text":"done: out.txt contains hi","type":"text"}],"stop_reason":"end_turn"}' \
   > /tmp/stub/response-3.json
-mkfifo /tmp/stub/response-4.json
+# Request 4 is the second turn's first. Before the model answers it, `race`
+# interjects; the answer is then stale and must be thrown away.
+hook_request race --hook-ref="$first_ref" > /tmp/stub/before-4
+printf '{"content":[{"text":"%s","type":"text"}],"stop_reason":"end_turn"}' \
+  "$STALE_T2_TEXT" > /tmp/stub/response-4.json
 printf '{"content":[{"text":"%s","type":"text"}],"stop_reason":"end_turn"}' \
   "$T2_TEXT" > /tmp/stub/response-5.json
+# Request 6 is the second session's only one. Before the model answers it,
+# `interrupt` interrupts that session.
+hook_request interrupt --hook-ref="$(session_ref_of "$conv2")" > /tmp/stub/before-6
+printf '%s\n' \
+  '{"content":[{"text":"I had started this response.","type":"text"},{"id":"toolu_interrupted","input":{"file-path":"interrupted.txt","content":"must not run\n"},"name":"write","type":"tool_use"}],"stop_reason":"tool_use"}' \
+  > /tmp/stub/response-6.json
+scripted_model llm-step /tmp/stub
 
-start_stub /tmp/stub
-new_llm_session llm-step "$STUB_PORT" "$ws" \
-  "You are a coding agent operating on a git source_tree."
+new_llm_session llm-step scripted "$ws" "$SYSTEM"
 
 stage "first turn: pre-dispatch interjection and durable tool records"
 admit_turn "create out.txt containing hi, then confirm"
+[ "$session_ref" = "$first_ref" ] \
+  || fail "the session is on $session_ref, not the $first_ref the script was written for"
 interject_output=$($TOOL interject --repo /tmp/repo --head "$head" \
   --actor racer --text "$EARLY_INTERJECTION_TEXT" --ref "$session_ref") \
   || fail "publishing the pre-dispatch interjection"
 early_head=${interject_output%%$'\n'*}
-early_head=${early_head#head }
-early_message=${interject_output##*$'\n'}
-early_message=${early_message#message }
-head=$early_head
-start_turn
-wait_turn || fail "the first turn never reached a terminal head"
+head=${early_head#head }
+turn_then first
+;;
+
+# Run by the model before it answers request 4.
+race)
+$TOOL interject --repo /tmp/repo \
+  --actor racer --text "$INTERJECTION_TEXT" --ref "$(carried hook-ref)" > /tmp/hook \
+  || fail "publishing the terminal-race interjection"
+caos put /tmp/hook /cas/out
+;;
+
+# Run by the model before it answers request 6.
+interrupt)
+$TOOL interrupt --repo /tmp/repo --ref "$(carried hook-ref)" > /tmp/hook \
+  || fail "publishing the interruption"
+caos put /tmp/hook /cas/out
+;;
+
+first)
+resume_session
+model_requests /tmp/stub
 head1=$head
 
 $TOOL transcript --repo /tmp/repo --head "$head1" > /tmp/transcript1
@@ -107,15 +149,17 @@ assert_parent_dates "$head1"
 stage "second turn: terminal-race interjection"
 admit_turn "and now?"
 admitted2=$head
-start_turn
-wait_for_file /tmp/stub/request-4.json 150 \
-  || fail "second turn never reached the blocked response"
+turn_then second
+;;
 
-interject_output=$($TOOL interject --repo /tmp/repo \
-  --actor racer --text "$INTERJECTION_TEXT" --ref "$session_ref") \
-  || fail "publishing the terminal-race interjection"
-interjection=${interject_output%%$'\n'*}
-interjection=${interjection#head }
+second)
+resume_session
+model_requests /tmp/stub
+head2=$head
+
+# What `race` did, as the model recorded it.
+[ -f /tmp/stub/before-4 ] || fail "the model never ran the interjection before request 4"
+interject_output=$(cat /tmp/stub/before-4)
 interjected_onto=""
 while read -r key value; do
   if [ "$key" = parent ]; then interjected_onto=$value; fi
@@ -126,12 +170,7 @@ done <<<"$interject_output"
   || fail "something was recorded between the prompt and the interjection"
 interjection_message=${interject_output##*$'\n'}
 interjection_message=${interjection_message#message }
-head=$interjection
-printf '{"content":[{"text":"%s","type":"text"}],"stop_reason":"end_turn"}' \
-  "$STALE_T2_TEXT" > /tmp/stub/response-4.json
 
-wait_turn || fail "the second turn never reached a terminal head"
-head2=$head
 [ "$(source_tree_commit "$head2")" = "$source_tree1" ] \
   || fail "toolless second turn changed main"
 $TOOL transcript --repo /tmp/repo --head "$head2" > /tmp/transcript2
@@ -159,32 +198,27 @@ grep -qF "{\"content\":\"$INTERJECTION_TEXT\",\"role\":\"user\"}]" /tmp/stub/req
   || fail "racing interjection was not replayed in the replacement call"
 assert_parent_dates "$head2"
 
-stage "source_tree and blocked model response"
+stage "a second session, interrupted at the model boundary"
 rm -rf /tmp/ws
 mkdir -p /tmp/ws
 echo "hello" > /tmp/ws/greeting.txt
 ws=$(publish_tree /tmp/ws /cas/ws-interrupt "publishing the source tree")
 
-mkfifo /tmp/stub/response-6.json
-new_llm_session llm-interrupt "$STUB_PORT" "$ws" \
-  "You are a coding agent operating on a git source_tree."
+LLM_TEST_CONV=$conv2
+new_llm_session llm-interrupt scripted "$ws" "$SYSTEM"
+admit_turn "this prompt was accidental"
+turn_then third
+;;
 
-stage "interrupt a running turn at the model boundary"
-dispatch_turn "this prompt was accidental"
-wait_for_file /tmp/stub/request-6.json || fail "model request never arrived"
-
-interrupt_output=$($TOOL interrupt --repo /tmp/repo --ref "$session_ref") \
-  || fail "publishing the interruption"
-interrupt_head=${interrupt_output#head }
+third)
+resume_session
+model_requests /tmp/stub
+[ -f /tmp/stub/before-6 ] || fail "the model never ran the interruption before request 6"
+interrupt_head=$(cat /tmp/stub/before-6)
+interrupt_head=${interrupt_head#head }
 assert_oid "$interrupt_head" "the interruption head"
-head=$interrupt_head
-
-printf '%s\n' \
-  '{"content":[{"text":"I had started this response.","type":"text"},{"id":"toolu_interrupted","input":{"file-path":"interrupted.txt","content":"must not run\n"},"name":"write","type":"tool_use"}],"stop_reason":"tool_use"}' \
-  > /tmp/stub/response-6.json
-wait_turn || fail "the interrupted turn never reached a terminal head"
-# Give the step time to see its response land on a moved head and stop.
-sleep 2
+# The turn's request has ended, so the step has seen its response land on a
+# moved head and stopped.
 head1=$(remote_tip "$session_ref") || fail "reading the interrupted session"
 
 stage "the turn stops before the stale response is admitted"
@@ -202,8 +236,7 @@ fi
 [ ! -e /tmp/stub/request-7.json ] || fail "the interruption allowed another model round"
 
 stage "interrupt a turn before it is dispatched"
-new_llm_session llm-interrupt-queued "$STUB_PORT" - \
-  "You are a coding agent operating on a git source_tree." "$base" \
+new_llm_session llm-interrupt-queued scripted - "$SYSTEM" "$base" \
   "currying queued-interrupt llm-step"
 admit_turn "cancel this before dispatch"
 queued_prompt=$head
@@ -212,12 +245,21 @@ interrupt_output=$($TOOL interrupt --repo /tmp/repo --head "$head" --ref "$sessi
 queued_interrupt=${interrupt_output#head }
 assert_oid "$queued_interrupt" "the queued interruption head"
 head=$queued_interrupt
-start_turn
-sleep 0.2
-[ "$(remote_tip "$session_ref")" = "$queued_interrupt" ] \
+turn_then fourth
+;;
+
+fourth)
+restore_session
+model_requests /tmp/stub
+tip=$($TOOL fetch --repo /tmp/repo --ref "$session_ref") || fail "fetching the interrupted session"
+[ "${tip#head }" = "$queued_interrupt" ] \
   || fail "dispatching an interrupted turn appended another event"
 [ "$(git rev-parse "$queued_interrupt^1")" = "$queued_prompt" ] \
   || fail "the interruption did not append directly to the prompt"
 [ ! -e /tmp/stub/request-7.json ] || fail "an interrupted turn called the model"
 
 pass llm-step
+;;
+
+*) fail "unknown stage $STAGE" ;;
+esac

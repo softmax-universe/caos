@@ -170,4 +170,3 @@ while true; do
     *) exit "$rc" ;;
   esac
 done
-done

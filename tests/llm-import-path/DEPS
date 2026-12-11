@@ -1,6 +1,6 @@
 ../../std/import-source import-source
 ../../std/llm-step llm-step
-../../std/llm-stub llm-stub
+../../std/scripted-model scripted-model
 ../../std/llm-test llm-test
 ../../std/llm-test-tool llm-test-tool
 ../../dev/worker-test worker-test

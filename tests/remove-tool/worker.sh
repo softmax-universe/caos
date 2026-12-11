@@ -6,8 +6,14 @@ caos get /cas/args/common || { echo "FAIL: reading worker-common.sh" >&2; exit 1
 # shellcheck disable=SC1090
 source /cas/args/common
 
-stage "source tree and scripted remove turn"
+# In stages (worker-common.sh, "Scripted model and staged turns"): `start` runs
+# the turn, and `check` reads what it did.
 llm_test_setup
+
+case "$STAGE" in
+
+start)
+stage "source tree and scripted remove turn"
 
 mkdir -p /tmp/ws/dir/sub /tmp/ws/solo
 echo "alpha" > /tmp/ws/a.txt
@@ -37,11 +43,16 @@ printf '{"content":%s,"stop_reason":"tool_use"}' \
 printf '%s\n' \
   '{"content":[{"text":"remove done","type":"text"}],"stop_reason":"end_turn"}' \
   > /tmp/stub/response-2.json
-start_stub /tmp/stub
+scripted_model tools-remove /tmp/stub
 
-new_llm_session tools-remove "$STUB_PORT" "$ws"
-dispatch_turn "exercise remove"
-wait_turn || fail "the turn never reached a terminal head"
+new_llm_session tools-remove scripted "$ws"
+admit_turn "exercise remove"
+turn_then check
+;;
+
+check)
+resume_session
+model_requests /tmp/stub
 
 $TOOL tools --repo /tmp/repo --head "$head" > /tmp/tools.jsonl
 jq -s -e '
@@ -106,3 +117,7 @@ if git cat-file -e "$review:a.txt" 2>/dev/null; then fail "remove left review/a.
 [ "$(git show "$source_tree:a.txt")" = alpha ] || fail "remove in review reached main"
 
 pass remove-tool
+;;
+
+*) fail "unknown stage $STAGE" ;;
+esac

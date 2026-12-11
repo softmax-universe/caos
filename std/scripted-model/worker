@@ -3,7 +3,12 @@
 # baked into its image: one process answers every request for its `affinity`,
 # one at a time, so a model round is one job in a warm container.
 #
-#   script     response-N.json, the reply to the Nth distinct request
+#   script     response-N.json, the reply to the Nth distinct request; where
+#              there is none, the first rules/<name>/ (in name order) whose
+#              `contains` lines are all in the request and whose `lacks`
+#              lines are not answers with its response.json
+#   state      on the branch: request-N.json, and `log`, one line per request
+#              saying what answered it
 #   affinity   its name, and the branch its requests are recorded on (as
 #              state/request-N.json): refs/heads/actors/<name>
 #   message    this request: the body llm-step would have sent to the API
@@ -17,6 +22,21 @@ shopt -s nullglob
 
 fail() { echo "scripted-model: $*" >&2; exit 1; }
 same() { [ "$(sha1sum < "$1")" = "$(sha1sum < "$2")" ]; }
+
+# needles <file> all|none: whether all, or none, of the file's lines (blank ones
+# ignored; no file is no needles) occur in the request.
+needles() {
+  local needle
+  [ -f "$1" ] || return 0
+  while IFS= read -r needle; do
+    [ -n "$needle" ] || continue
+    if grep -qF -- "$needle" /cas/args/message; then
+      if [ "$2" = none ]; then return 1; fi
+    else
+      if [ "$2" = all ]; then return 1; fi
+    fi
+  done < "$1"
+}
 
 state=/tmp/model-state
 head=""
@@ -64,9 +84,33 @@ while true; do
       number=${number%.json}
     fi
   done
+  fresh=""
   if [ -z "$number" ]; then
     number=$((count + 1))
+    fresh=yes
+  fi
+
+  # The reply: the numbered response, else the first rule whose `contains`
+  # needles are all in the request and whose `lacks` needles are not.
+  response=/cas/args/script/response-$number.json
+  answered="response-$number"
+  if [ ! -f "$response" ]; then
+    response=""
+    for rule in /cas/args/script/rules/*/; do
+      rule=${rule%/}
+      if needles "$rule/contains" all && needles "$rule/lacks" none; then
+        response=$rule/response.json
+        answered="rule ${rule##*/}"
+        break
+      fi
+    done
+  fi
+  [ -n "$response" ] && [ -f "$response" ] \
+    || fail "request $number is not scripted: $(head -c 2000 /cas/args/message)"
+
+  if [ -n "$fresh" ]; then
     cp /cas/args/message "$state/request-$number.json"
+    echo "round $number: $answered" >> "$state/log"
     rm -rf /tmp/model-root
     mkdir -p /tmp/model-root
     cp -r "$state" /tmp/model-root/state
@@ -81,8 +125,6 @@ while true; do
     head=$new
   fi
 
-  response=/cas/args/script/response-$number.json
-  [ -f "$response" ] || fail "request $number is not scripted: $(head -c 2000 /cas/args/message)"
   # /tmp outlives a job here, and a copy out of /cas is read-only.
   rm -f /tmp/model-reply
   cp "$response" /tmp/model-reply

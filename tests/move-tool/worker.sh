@@ -6,8 +6,14 @@ caos get /cas/args/common || { echo "FAIL: reading worker-common.sh" >&2; exit 1
 # shellcheck disable=SC1090
 source /cas/args/common
 
-stage "source tree and scripted move turn"
+# In stages (worker-common.sh, "Scripted model and staged turns"): `start` runs
+# the turn, and `check` reads what it did.
 llm_test_setup
+
+case "$STAGE" in
+
+start)
+stage "source tree and scripted move turn"
 
 mkdir -p /tmp/ws/dir/sub
 echo "alpha" > /tmp/ws/a.txt
@@ -39,11 +45,16 @@ printf '{"content":%s,"stop_reason":"tool_use"}' \
 printf '%s\n' \
   '{"content":[{"text":"move done","type":"text"}],"stop_reason":"end_turn"}' \
   > /tmp/stub/response-2.json
-start_stub /tmp/stub
+scripted_model tools-move /tmp/stub
 
-new_llm_session tools-move "$STUB_PORT" "$ws"
-dispatch_turn "exercise move"
-wait_turn || fail "the turn never reached a terminal head"
+new_llm_session tools-move scripted "$ws"
+admit_turn "exercise move"
+turn_then check
+;;
+
+check)
+resume_session
+model_requests /tmp/stub
 
 $TOOL tools --repo /tmp/repo --head "$head" > /tmp/tools.jsonl
 jq -s -e '
@@ -110,3 +121,7 @@ git merge-base --is-ancestor "$base" "$review2" || fail "move lost the source tr
   || fail "moving a file out of main changed the earlier copy"
 
 pass move-tool
+;;
+
+*) fail "unknown stage $STAGE" ;;
+esac

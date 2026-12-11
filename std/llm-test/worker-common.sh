@@ -155,6 +155,14 @@ new_llm_session() {
   fi
   head=""
   LLM_TEST_NEW_SESSION=1
+  curry_llm "$suffix" "$stub_port" "$system" "$curry_failure"
+}
+
+# curry_llm <suffix> <stub port | scripted> <system> [failure]: `llm`, the
+# llm-step configuration of session `conv`. `scripted` names the scripted
+# model `model`. A later turn of a session may be admitted with a new one.
+curry_llm() {
+  local suffix=$1 stub_port=$2 system=$3 curry_failure=${4:-currying llm-step}
   printf '%s' "$system" > /tmp/system.txt
   caos put /tmp/system.txt "/cas/system-$suffix" >/dev/null || fail "publishing the system prompt"
   local model_arg="--base-url=http://$stub_host:$stub_port"
@@ -175,6 +183,8 @@ new_llm_session() {
 # stage once the turn has ended. Nothing waits and nothing polls.
 
 STAGE=start
+step=none
+model_ref=none
 if [ -e /cas/args/stage ]; then
   caos get /cas/args/stage || fail "reading --stage"
   STAGE=$(cat /cas/args/stage)
@@ -224,33 +234,73 @@ model_requests() {
   done < <(git ls-tree --name-only "$tip:state")
 }
 
-# run_then <request> <stage> [--name=value ...]: run <request> and continue this
-# test at <stage> when it has ended. The session is carried to that stage, with
-# any extra args and every variable named in LLM_TEST_CARRY that is set.
-run_then() {
-  local run=$1 next=$2 me name arg
-  shift 2
-  # What an earlier stage carried here (and its run's result) is replaced.
+# next_stage <stage> [--name=value ...]: this test as the request for <stage>.
+# The session is carried to that stage, with any extra args and every variable
+# named in LLM_TEST_CARRY that is set.
+next_stage() {
+  local next=$1 name arg
+  shift
+  # What an earlier stage carried here (and what it waited for) is replaced.
   local -a keep
   keep=(--run-started="$(date +%s%3N)" --test-started="${LLM_TEST_STARTED:-$LLM_TEST_T0}")
   for name in stage conv llm session-ref request human step model-ref session-base \
-    result run-started test-started; do
+    result absent run-started test-started; do
     if [ -e "/cas/args/$name" ]; then keep+=(--unbind="$name"); fi
   done
   keep+=(--stage="$next" --conv="$conv" --llm:hash="$llm"
     --session-ref="$session_ref" --request="$request" --human="$human"
-    --step="$run" --model-ref="$model_ref")
+    --step="$step" --model-ref="$model_ref")
   if [ -n "${base:-}" ]; then keep+=(--session-base="$base"); fi
   for name in ${LLM_TEST_CARRY:-}; do
     arg="carry-${name//_/-}"
     if [ -e "/cas/args/$arg" ]; then keep+=(--unbind="$arg"); fi
     if [ -n "${!name:-}" ]; then keep+=("--$arg=${!name}"); fi
   done
-  me=$(caos curry --base:hash="$(caos hash /cas/args)" "${keep[@]}" "$@") \
-    || fail "currying stage $next"
+  caos curry --base:hash="$(caos hash /cas/args)" "${keep[@]}" "$@"
+}
+
+# run_then <request> <stage> [--name=value ...]: run <request> and continue this
+# test at <stage> when it has ended.
+run_then() {
+  local run=$1 next=$2 me
+  shift 2
+  step=$run
+  me=$(next_stage "$next" "$@") || fail "currying stage $next"
   stage "request $run, then $next"
   caos run-request-then "$run" --then:hash="$me" || fail "dispatching $run"
   exit 0
+}
+
+# ref_then <ref> <expected> <stage> [--name=value ...]: continue this test at
+# <stage> once <ref> holds something other than <expected> (a commit, or
+# `absent`). The server waits (design/refs.md, "Waiting"); no container does.
+# The stage finds the ref's new commit at /cas/args/result.
+ref_then() {
+  local ref=$1 expected=$2 next=$3 me
+  shift 3
+  me=$(next_stage "$next" "$@") || fail "currying stage $next"
+  stage "waiting for $ref to leave $expected, then $next"
+  caos ref-then "$ref" --expected="$expected" --then:hash="$me" || fail "waiting on $ref"
+  exit 0
+}
+
+# hook_request <stage> [--name=value ...]: this test at <stage> as a request,
+# for the scripted model to run before it answers (`before-N` in its script).
+# The script is written before the session exists, so such a stage is given
+# only what is known by then: it calls llm_test_setup and nothing resumes it.
+hook_request() {
+  local next=$1
+  shift
+  [ ! -e /cas/args/stage ] || fail "hook_request is for the first stage"
+  caos prepare-request --base:hash="$(caos hash /cas/args)" --stage="$next" "$@" \
+    || fail "preparing the $next request"
+}
+
+# session_ref_of <session id>: the ref a session's head is on.
+session_ref_of() {
+  local out
+  out=$($TOOL ref --id "$1") || fail "forming the session ref of $1"
+  printf '%s\n' "${out#ref }"
 }
 
 # turn_then <stage> [--name=value ...]: run the admitted turn, then <stage>,

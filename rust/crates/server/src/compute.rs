@@ -3273,6 +3273,45 @@ pub(crate) fn list_read(addr: &str, key: &str) -> Result<Vec<String>, String> {
     read_array_reply(&mut BufReader::new(stream))
 }
 
+/// `ZADD key score member…`, then `ZREMRANGEBYSCORE key 0 (expire_below`: mark
+/// each member as seen at `score` and forget the ones last seen before
+/// `expire_below`.
+pub(crate) fn sorted_set_touch(
+    addr: &str,
+    key: &str,
+    score: u64,
+    members: &[String],
+    expire_below: u64,
+) -> Result<(), String> {
+    let score = score.to_string();
+    let mut add = vec!["ZADD", key];
+    for member in members {
+        add.extend([score.as_str(), member.as_str()]);
+    }
+    let mut buf = resp_command(&add);
+    buf.extend_from_slice(&resp_command(&[
+        "ZREMRANGEBYSCORE",
+        key,
+        "0",
+        &format!("({expire_below}"),
+    ]));
+    let mut stream = redis_connect(addr)?;
+    stream.write_all(&buf).map_err(|e| format!("write: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    read_integer_reply(&mut reader)?;
+    read_integer_reply(&mut reader)?;
+    Ok(())
+}
+
+/// `ZCOUNT key min +inf`: the members scored `min` or later.
+pub(crate) fn sorted_set_count(addr: &str, key: &str, min: u64) -> Result<i64, String> {
+    let mut stream = redis_connect(addr)?;
+    stream
+        .write_all(&resp_command(&["ZCOUNT", key, &min.to_string(), "+inf"]))
+        .map_err(|e| format!("write: {e}"))?;
+    read_integer_reply(&mut BufReader::new(stream))
+}
+
 /// Connect to Redis with read/write timeouts so a stuck server can't hang us.
 fn redis_connect(addr: &str) -> Result<TcpStream, String> {
     let stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;

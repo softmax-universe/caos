@@ -180,7 +180,8 @@ in
 
     # Queue depth and traffic: caosd's own GET /metrics. The server publishes
     # :9090 on the host, so the agent scrapes the loopback. Yields the gauges
-    # caos.runner.jobs{phase} and caos.runner.parked_polls, and the counters
+    # caos.runner.jobs{phase}, caos.runner.parked_polls and
+    # caos.secret_reader_keys.active, and the counters
     # caos.git.reads.count, caos.git.writes.count and
     # caos.work.requests.count{level}. The check names a counter without its
     # `_total` and appends `.count`.
@@ -209,6 +210,7 @@ in
             { caos_job_queue_seconds = "job.queue.seconds"; }
             { caos_job_run_seconds = "job.run.seconds"; }
             { caos_eval_seconds = "eval.seconds"; }
+            { caos_secret_reader_keys_active = "secret_reader_keys.active"; }
           ];
           collect_counters_with_distributions = true;
         }

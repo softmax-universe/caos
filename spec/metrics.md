@@ -23,6 +23,7 @@ there is of something, never what: no hashes, names or paths appear in it.
 | `caos_job_queue_seconds` | histogram | none | `caos.job.queue.seconds` |
 | `caos_job_run_seconds` | histogram | none | `caos.job.run.seconds` |
 | `caos_eval_seconds` | histogram | none | `caos.eval.seconds` |
+| `caos_secret_reader_keys_active` | gauge | none | `caos.secret_reader_keys.active` |
 
 A gauge is the state at the moment of the scrape. A counter is a total since
 the server process started, so it returns to zero on a restart; read it as a
@@ -131,6 +132,22 @@ answered from its memo, whether it succeeded or failed.
   long as the build.
 - An evaluation started by another is observed too, and its time is also inside
   the outer one's.
+
+### `caos_secret_reader_keys_active`
+
+Distinct SecretReaderKeys used in the last 24 hours: the daily active keys, as
+a sliding window that ends at the scrape.
+
+- A key is used when a request names it (`X-Caos-Secret-Readers`, on an HTTP
+  request or an MCP call) and it holds secrets. A well-formed key that holds
+  none is not counted, and neither is `secrets-push`, which names the key it
+  replaces and reads nothing.
+- Naming a key is enough: the request need not go on to be granted a secret.
+- The record is in redis (a sorted set of key digests scored by last use), so a
+  server restart does not empty it. It is lost with redis itself, after which
+  the count climbs back over a day.
+- The series is absent from a scrape that cannot reach redis: no value, since
+  zero would be a claim.
 
 ## In Datadog
 

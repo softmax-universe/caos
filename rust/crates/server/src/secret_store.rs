@@ -112,10 +112,15 @@ pub(crate) fn push_endpoint(
     Ok(format!("{tree}\n").into_bytes())
 }
 
-/// The secrets under each SecretReaderKey, merged, with the tree each key
-/// resolved to. A name under two keys is an error; an unknown key holds
-/// nothing.
-pub(crate) fn load(config: &Config, keys: &[String]) -> Result<(Vec<Stored>, Vec<String>), String> {
+/// A SecretReaderKey that holds secrets, and the tree it resolved to.
+pub(crate) struct Held {
+    pub(crate) key: String,
+    pub(crate) tree: String,
+}
+
+/// The secrets under each SecretReaderKey, merged, with each key that holds
+/// any. A name under two keys is an error; an unknown key holds nothing.
+pub(crate) fn load(config: &Config, keys: &[String]) -> Result<(Vec<Stored>, Vec<Held>), String> {
     let dir = &config.secrets_git;
     let mut merged: Vec<Stored> = Vec::new();
     let mut trees = Vec::new();
@@ -135,7 +140,10 @@ pub(crate) fn load(config: &Config, keys: &[String]) -> Result<(Vec<Stored>, Vec
             }
             merged.push(secret);
         }
-        trees.push(tree);
+        trees.push(Held {
+            key: key.clone(),
+            tree,
+        });
     }
     Ok((merged, trees))
 }

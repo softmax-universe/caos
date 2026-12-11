@@ -180,7 +180,8 @@ curry_llm() {
 # A test that scripts the model up front needs no server of its own, so it need
 # not stay alive while its turn runs. It runs as STAGES, each a new container:
 # one starts a turn with `turn_then <stage>` and exits, and the server runs that
-# stage once the turn has ended. Nothing waits and nothing polls.
+# stage once the turn has ended. `ref_then` does the same for a ref that some
+# other job moves. Nothing waits and nothing polls.
 
 STAGE=start
 step=none

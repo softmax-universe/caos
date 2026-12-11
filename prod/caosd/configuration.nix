@@ -185,6 +185,10 @@ in
     # caos.work.requests.count{level}. The check names a counter without its
     # `_total` and appends `.count`.
     #
+    # The three histograms (caos.job.queue.seconds, caos.job.run.seconds,
+    # caos.eval.seconds) are sent as Datadog distributions, which is what lets
+    # a query ask for a percentile, with their `.sum` and `.count` beside them.
+    #
     # openmetrics is a Python check and not in nixpkgs' default set. It goes in
     # extraIntegrations: the module rebuilds the agent's python from that option
     # (`cfg.package.override { pythonPackages = ... }`), so overriding the
@@ -202,7 +206,11 @@ in
             { caos_git_reads = "git.reads"; }
             { caos_git_writes = "git.writes"; }
             { caos_work_requests = "work.requests"; }
+            { caos_job_queue_seconds = "job.queue.seconds"; }
+            { caos_job_run_seconds = "job.run.seconds"; }
+            { caos_eval_seconds = "eval.seconds"; }
           ];
+          collect_counters_with_distributions = true;
         }
       ];
     };

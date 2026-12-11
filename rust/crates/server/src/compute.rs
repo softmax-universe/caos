@@ -32,10 +32,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+use crate::histogram::Histogram;
 use crate::storage::{fetch_blob, fetch_object, fetch_tree, store_git_blob, store_git_tree};
 use crate::{Config, HttpError};
 
@@ -268,9 +269,10 @@ fn evaluate(
     if let Ok(Some(result)) = cache_get(&config.redis_addr, &key) {
         return Ok(result);
     }
+    let began = Instant::now();
     let result = match parent {
-        Some(_) => walk(config, root, path, secrets, parent)?,
-        None if config.trace_root.is_empty() => walk(config, root, path, secrets, None)?,
+        Some(_) => walk(config, root, path, secrets, parent),
+        None if config.trace_root.is_empty() => walk(config, root, path, secrets, None),
         None => {
             // A top-level walk on a stack that reports to a trace root (`Config::trace_root`).
             // It has no ticket, so what it dispatches (a tool's image build, which is where
@@ -290,9 +292,11 @@ fn evaluate(
             );
             let walked = walk(config, root, path, secrets, Some(&node));
             crate::status::ended(config, &node, walked.is_ok());
-            walked?
+            walked
         }
     };
+    EVAL_SECONDS.observe(began.elapsed());
+    let result = result?;
     let _ = cache_set(&config.redis_addr, &key, &result);
     Ok(result)
 }
@@ -719,6 +723,10 @@ fn result_key(config: &Config, arg_tree: &str) -> String {
 static TOP_REQUESTS: AtomicU64 = AtomicU64::new(0);
 static SUB_REQUESTS: AtomicU64 = AtomicU64::new(0);
 
+/// How long each evaluation took that was not answered from its memo: the
+/// walk down to the path, with whatever it had to build or run on the way.
+static EVAL_SECONDS: Histogram = Histogram::new();
+
 /// The compute half of `GET /metrics`, in Prometheus text format.
 pub(crate) fn metrics() -> String {
     format!(
@@ -728,6 +736,9 @@ pub(crate) fn metrics() -> String {
          caos_work_requests_total{{level=\"sub\"}} {}\n",
         TOP_REQUESTS.load(Ordering::Relaxed),
         SUB_REQUESTS.load(Ordering::Relaxed)
+    ) + &EVAL_SECONDS.render(
+        "caos_eval_seconds",
+        "How long an evaluation took that was not answered from its memo.",
     )
 }
 

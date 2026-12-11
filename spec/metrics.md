@@ -20,10 +20,19 @@ there is of something, never what: no hashes, names or paths appear in it.
 | `caos_git_reads_total` | counter | none | `caos.git.reads.count` |
 | `caos_git_writes_total` | counter | none | `caos.git.writes.count` |
 | `caos_work_requests_total` | counter | `level` | `caos.work.requests.count` |
+| `caos_job_queue_seconds` | histogram | none | `caos.job.queue.seconds` |
+| `caos_job_run_seconds` | histogram | none | `caos.job.run.seconds` |
+| `caos_eval_seconds` | histogram | none | `caos.eval.seconds` |
 
 A gauge is the state at the moment of the scrape. A counter is a total since
 the server process started, so it returns to zero on a restart; read it as a
 rate, not as a value.
+
+A histogram records one duration per event, as counters: a `_bucket` series per
+upper bound (`le`, in seconds, cumulative), a `_sum` of the durations and a
+`_count` of the events. The bounds run in 1-2-5 steps from 0.1 to 10000
+seconds, so a percentile read from them is right to within one such step. The
+mean over any period is exact: the change in `_sum` over the change in `_count`.
 
 ### `caos_runner_jobs{phase}`
 
@@ -84,6 +93,45 @@ identical run in flight, and a request that then fails (an ArgTree with no
 above is the part of it that reached a runner. A request rejected before it
 names an ArgTree (a malformed query) is not counted.
 
+### `caos_job_queue_seconds`
+
+How long a job waited for a runner: from when the server dispatched it until a
+runner took it. One observation each time a runner takes a job.
+
+- Only work that reaches a runner is a job. A work request answered from the
+  cache, or one that joins an identical run in flight, waits for nothing here
+  and is not observed.
+- A keyed job waiting for its busy owner is waiting, and that time is included.
+- A job a runner hands back waits again and is observed again when it is next
+  taken, measured from the hand-back.
+- A job that no runner ever takes (it fails with `no runner` when the pending
+  timeout passes) is never observed, so the longest waits of all are missing.
+  Those show as failures, not as long queue times.
+
+### `caos_job_run_seconds`
+
+How long a runner held a job: from taking it until posting its result or its
+failure. One observation per posted result, whichever it was.
+
+- This is the runner's time for that one job: pulling the image, starting the
+  container, and the worker itself. It ends when the worker's own result is
+  posted, so the children a promise leaves behind are not in it; each of those
+  that reaches a runner is a job with its own observation.
+- A job that gets no result is not observed: one handed back, or one whose
+  owner's lease lapsed.
+
+### `caos_eval_seconds`
+
+How long an evaluation took: walking a tree down to a path under `.caos-expr`
+(SPEC "Evaluating a path"). One observation per evaluation that was not
+answered from its memo, whether it succeeded or failed.
+
+- It includes whatever the walk had to build or run on the way, and the time
+  those jobs spent queued. Evaluating a tool whose image must be built takes as
+  long as the build.
+- An evaluation started by another is observed too, and its time is also inside
+  the outer one's.
+
 ## In Datadog
 
 The production host's agent scrapes the endpoint with its openmetrics check
@@ -92,6 +140,11 @@ names a counter without its `_total` and appends `.count`; the value it submits
 is the increase since the previous scrape, so a restart's return to zero is not
 reported as a negative step. Labels arrive as tags: `phase:pending`,
 `level:top`.
+
+The check sends each histogram as a Datadog distribution under its name, built
+from the buckets, with the `_sum` and `_count` as the counters `.sum` and
+`.count` beside it. The distribution answers percentile and maximum queries to
+the precision of the buckets.
 
 Adding a series means adding it to the check's `metrics` list as well. One that
 is served but not listed there is not collected.

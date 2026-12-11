@@ -63,6 +63,7 @@ mod compute;
 mod eval_cache;
 mod git;
 mod grant_history;
+mod histogram;
 mod import;
 mod locator;
 mod loose;

@@ -75,44 +75,35 @@ which is the squashing this design does without.
 
 ## The operation
 
-`stack-publish` is an operation of the step (`@op`, SPEC "CaosTools"), like
-`publish-source`, and for the same reason: a publication is pinned in the
-session before any remote write (agent-publish.md), and only the step
-writes session records. Its entry is `std/stack-publish`, reached as
-`caos-std/stack-publish`; the work is `std/llm-step/src/stack_publish.rs`.
+The [`stack-publish` worker](../std/stack-publish/worker.go) reads the stack
+directory and uses `std/github` for remote operations. Only `std/github`
+needs the GitHub token.
 
 ```text
 run_tool(path="caos-std/stack-publish", arguments={
-  "stack": "sources/repo",           # the stack directory
-  "branch-prefix": "malcolm/",      # optional
-  "repository": "https://...",      # optional: default from 00-base.source.json
-  "trunk": "main",                  # optional: default from 00-base.source.json
-  "force": "true",                  # optional: allow non-fast-forward pushes
-  "link": "false",                  # optional: do not link the PRs as a GitHub stack
-  "draft": "true",                  # optional: open new PRs as drafts
-  "dry-run": "true"})               # optional: report the plan, change nothing
+  "root": "sources/repo",
+  "branch-prefix": "malcolm/",
+  "draft": "true",
+  "dry-run": "true"})
 ```
+
+Check the planned branches and bases, then omit `dry-run` to publish.
+The worker uses the repository and trunk from `00-base.source.json` and
+links the PRs as a GitHub stack by default.
 
 One call does, in order:
 
 1. **Read the stack.** List the directory, pair gitlinks with descriptions,
    parse the descriptions, derive the branch names and check them
-   (`validate_branch`). Every refusal in this step and the next happens before
-   anything is observed or pushed, and names the entry at fault.
+   (`checkBranch`).
 2. **Check ancestry.** Each layer's commit must contain the one below it
-   (`00-base` for the first). A layer that does not is refused with the merge
-   to run: `merge(source-tree=<layer>, theirs=<layer below>)`. This is the
-   check `create-squashed-stack` made at squash time, now made where the
-   stack is published.
-3. **Observe the remote** head of every branch (`ls-remote`, as
-   `publish-source` does), and **pin** one publication record per layer in
-   the session, all in one append with the call's start, so a resumed
-   attempt sends exactly what the first one planned: the same commits against
-   the same leases.
-4. **Push bottom to top** with `caos push-git`, each push leased on its
-   observed head. A rejected or uncertain push stops the loop: the layers
-   above would have been based on a branch that did not move. Each outcome is
-   recorded as the publication's terminal transition as soon as it is known.
+   (`00-base` for the first). If it doesn't, the worker stops before pushing
+   and names the `caos-std/merge` call to run.
+3. **Observe the remote.** Read the branch heads and PRs. If a branch has a
+   merged PR and no open PR, run `stack-sync` before publishing again.
+4. **Push bottom to top.** Each push takes a lease on the observed branch
+   head. A force push requires the heads you reviewed in the dry run as
+   `expected`. A rejected or uncertain push stops the remaining pushes.
 5. **Find or open each PR**, bottom to top, when the repository is on
    GitHub (`api.github.com`, the same `github-token` secret `std/github`
    uses). `GET /pulls?head=<owner>:<branch>&state=open`; none means `POST
@@ -162,13 +153,9 @@ preview and may change; everything about it is in one place, the stack step.
 
 ### Resuming
 
-A started call carries its pin (`stack-publish.json` in the call's payload
-directory: the stack's layers, branches and the publication ids, in order).
-A resumed attempt re-reads the publications: a Pending one is pushed exactly
-as pinned, a terminal one is not sent again. The GitHub steps are repeated
-whole: each is a read before a write, GitHub refuses a duplicate PR, and the
-stack step compares before it changes anything, so a crash between the
-pushes and the report costs a few reads.
+An interrupted call may have pushed some branches. Check the remote heads
+and PRs before retrying. A new call reads the remote again and reuses
+existing PRs and stack membership where they match.
 
 ### What it does not do
 
@@ -190,18 +177,19 @@ branch above it, rebasing each onto the new trunk and retargeting the next PR.
 The session's layers still hold the old history, so the next
 `stack-publish` would be a non-fast-forward at every layer, and forcing it
 would undo GitHub's rebase and show the merged layer's changes again in the PR
-above. Something has to bring the session up to date first. `stack-sync`
-is that, the way `gt sync` is for a Graphite checkout. It is an operation of
-the step too (`std/stack-sync`, `std/llm-step/src/stack_sync.rs`): it reads
-the remote and mints merge commits in the session's store, then moves
-the stack's gitlinks in one append. It pushes nothing.
+above. Run `caos-std/stack-sync` before publishing again. The
+[worker](../std/stack-sync/worker.go) reads the remote, creates any merge
+commits in the session's store and updates the stack's gitlinks in one
+change. It pushes nothing. Use the same branch prefix as `stack-publish`.
 
 ```text
 run_tool(path="caos-std/stack-sync", arguments={
-  "stack": "sources/repo",
-  "branch-prefix": "malcolm/",       # the same value stack-publish is given
-  "dry-run": "true"})               # optional: report, change nothing
+  "root": "sources/repo",
+  "branch-prefix": "malcolm/",
+  "dry-run": "true"})
 ```
+
+Omit `dry-run` to apply the changes to the session.
 
 Bottom to top:
 
@@ -293,19 +281,20 @@ whole stack from the page offers no editor at all, so the repository's
 default is what lands. The repository can be set to use the PR title and
 description (std/GIT.md, "The repository's squash setting"), but a merge
 that sets its own message does not depend on any setting.
-`stack-merge-to-master` is that merge. It is an operation of the step
-(`std/stack-merge-to-master`, `std/llm-step/src/stack_merge_to_master.rs`)
-because llm-step already holds the `github-token` reader and the code that
-reads a stack directory.
+The [`stack-merge-to-master` worker](../std/stack-merge-to-master/worker.go)
+takes each message from the layer's `.pr.md` and calls GitHub through
+`std/github`.
 
 ```text
 run_tool(path="caos-std/stack-merge-to-master", arguments={
-  "stack": "sources/repo",
-  "up-to": "02-tests",              # optional: the top layer; default all
-  "branch-prefix": "malcolm/",      # the value stack-publish was given
-  "force": "true",                  # optional: merge although CI is not green
-  "dry-run": "true"})               # optional: read and report, merge nothing
+  "root": "sources/repo",
+  "up-to": "02-tests",
+  "branch-prefix": "malcolm/",
+  "dry-run": "true"})
 ```
+
+This previews the merge through `02-tests`. Omit `dry-run` only when
+authorized to merge.
 
 1. **Read, refusing before anything merges.** The stack and its
    descriptions as `stack-publish` reads them; the layers selected (every
@@ -425,6 +414,3 @@ layers is one call per layer; stacks are short.
 
 - Merging after review is `stack-merge-to-master`. Deleting the branches of
   merged layers is the next operation in this family.
-- Secret grant: the operation runs in `llm-step`, which already holds the
-  `github-token` reader, so no new grant is needed. A tool that did this
-  work as a separate worker would need its own.

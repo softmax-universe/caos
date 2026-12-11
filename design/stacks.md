@@ -157,14 +157,11 @@ mystack/03-tests    -> B2  parents B, A2
 
 ## Syncing with the remote
 
-`caos-std/stack-sync` does the "Updating the base" moves above against the
-remote in one call, the way `gt sync` does, and more: it reads the trunk's
-head and every published branch, puts the trunk's head at `00-base`, adopts a
-branch GitHub rewrote (merging a stacked PR rebases the branches above it) under
-the layer's local edits, merges in a branch someone else pushed to, restacks
-each layer onto the one below, and reports layers whose PR was merged. It
-pushes nothing; `stack-publish` then fast-forwards every branch
-([stack-publish.md](stack-publish.md), "stack-sync").
+`caos-std/stack-sync` updates `00-base` to the trunk's head and restacks the
+layers from bottom to top. It keeps local edits over branches GitHub rebased
+and merges in changes others pushed. It removes a merged layer only once the
+trunk contains its changes. Syncing pushes nothing. Run
+[`caos-std/stack-publish`](stack-publish.md) to fast-forward the branches.
 
 ## Renaming layers
 
@@ -192,7 +189,7 @@ squash-merges, so the commits inside a branch never reach it, and a republish
 after merging up is a fast-forward.
 
 ```text
-run_tool(path="caos-std/stack-publish", arguments={"stack": "mystack"})
+run_tool(path="caos-std/stack-publish", arguments={"root": "mystack"})
 ```
 
 What follows is the older, by-hand flow. `create-squashed-stack` still exists

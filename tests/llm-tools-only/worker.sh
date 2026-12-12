@@ -265,6 +265,39 @@ for shape in builtin by_path; do
 done
 [ -z "$grew" ] || fail "a call's cost grew with its session ($grew): a tool of the step ran $short_builtin commands, then $long_builtin after $PADDING more entries; a tool by path $short_by_path, then $long_by_path. The phase whose count grew is the one reading history."
 
+# One process answered more than one of these steps. The legs of a call, and
+# the calls of a session, are handed to the llm-step that stayed (its `main`),
+# and every leg says which of its process's jobs it was. Any of the four calls
+# will do: a busy host may evict a process that is between jobs, and the next
+# leg then starts a new one, which is slower and not wrong.
+cat /tmp/short_builtin.phases /tmp/short_by_path.phases /tmp/long_builtin.phases \
+  /tmp/long_by_path.phases > /tmp/all.phases
+grep -qE $'\tjob ([2-9]|[1-9][0-9]+)$' /tmp/all.phases \
+  || fail "no step was answered by a process that had stayed: $(grep -E $'\tjob |^-- ' /tmp/all.phases | tr '\t\n' ' :')"
+
+stage "a job whose affinity is not its session is refused"
+# `affinity` picks the process a job is handed to, and a caller chooses it. The
+# step holds it to the session, so naming another's gets a refusal and not that
+# session's process. `--catch`: the failure is the assertion.
+stranger=$(caos curry --base:hash="$llm" --unbind=affinity --affinity="not-$conv") \
+  || fail "currying a step with another affinity"
+refused=$(caos prepare-request --base:hash="$stranger" --head:commit="$human" \
+  --run="$request" --tools-only=toolu_stranger) \
+  || fail "preparing the step with another affinity"
+keep=(--unbind=stage --stage=after-stranger)
+if [ -e /cas/args/result ]; then keep+=(--unbind=result); fi
+me=$(caos curry --base:hash="$(caos hash /cas/args)" "${keep[@]}") \
+  || fail "currying stage after-stranger"
+caos run-request-then "$refused" --then:hash="$me" --catch || fail "dispatching $refused"
+exit 0
+;;
+
+after-stranger)
+[ -e /cas/args/error ] || fail "a step whose affinity was not its session ran"
+caos get /cas/args/error >/dev/null || fail "reading the refusal"
+grep -qF -- "--affinity is" /cas/args/error \
+  || fail "the step failed, but not for its affinity: $(cat /cas/args/error)"
+
 pass llm-tools-only
 ;;
 

@@ -88,6 +88,18 @@ Where the code differs from, or settles, what the sections below say:
   rebuild. The one new coupling is residency itself: `caos next`, keyed dispatch
   and leases are the HOST's `server`, `runnerd` and `caos`, so a change to those
   needs `nix build && caosd up`. The stack inside still builds them from the tree.
+- **`std/llm-step` is resident.** A session's steps carry the session's id as
+  `affinity` (the client and the test harness add it beside `--session`, and
+  llm-step refuses a job whose `affinity` is not its session), and
+  llm-step ends a step with `caos next` when it has one, so the legs of a tool
+  call and the calls of a session are answered by one process. It keeps the
+  objects it has read, by hash, and nothing else: each job opens the session
+  from its own arguments. A failed step ends the process. A subagent is given
+  its own id as `affinity`, so it does not wait behind its parent. A caller
+  that passes no `affinity` gets a process per step, as before. The binary is
+  baked into the image (`design/flake-images.md`, "image-with-worker"), not bound as
+  `worker1`. One consequence: a session's steps now run one at a time, so a
+  step that arrives while another is calling the model waits for it.
 - **Tests:** `tests/resident` (a resident image under `dev/resident-test`: one
   process for three concurrent messages, serialized, `/cas` content kept; an
   explicit stop; a new container after it; a killed worker fails only its job;

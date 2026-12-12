@@ -1,6 +1,7 @@
 # llm-step's dependencies (format `<path> <name>`, path relative to this dir):
-# the rustc worker factory that compiles it, the opt-in Git runner it executes
-# on, the llm-client and session-protocol crates it links, and THE TOOLS
+# the rustc worker factory that compiles it, the resident image it runs on and
+# the tool that bakes it in (image-with-worker, llm-step-runtime), the
+# llm-client and session-protocol crates it links, and THE TOOLS
 # IT DRIVES — bash-tool, rgrep, merge, the caos
 # build/test tools (caos-build, caos-test — moved out of caos-tools/ so the
 # harness offers them ALWAYS from its own version) and run-and-update-ref. LOCAL
@@ -12,7 +13,8 @@
 # which shell the agent greps with. `.caos-expr` binds them, so resolving
 # llm-step yields a step image with its tools already attached.
 ../../caos-core/rustc rustc
-../git-runner git-runner
+../image-with-worker image-with-worker
+../llm-step-runtime llm-step-runtime
 ../llm-client llm-client
 ../../rust/crates/session-protocol session-protocol
 ../rgrep rgrep

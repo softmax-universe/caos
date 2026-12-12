@@ -17,16 +17,17 @@
 //! Phase names are fixed labels and tool names, never arguments or paths, so
 //! nothing in the data is a secret.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::Instant;
 
-static START: OnceLock<Instant> = OnceLock::new();
+/// When this run began, and the `caos` commands the process had run by then.
+static START: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
 static PHASES: Mutex<Vec<(u128, u64, String)>> = Mutex::new(Vec::new());
 
 /// The file format's first line. A reader can tell the format from it.
 const HEADER: &str = "llm-step timing v2";
 
-/// The `caos` commands this run has made so far: the ones its stores ran
+/// The `caos` commands this process has made so far: the ones its stores ran
 /// (an object read that missed the cache, an object written, a ref read or
 /// moved) and the ones the step ran itself. Each is a process and a round trip
 /// to the server. A count that grows with the session's length is a step that
@@ -35,18 +36,38 @@ fn commands_run() -> u64 {
     session_protocol::v3::cas_store::commands_run() + worker_common::commands_run()
 }
 
+/// Begin a run. A process that stays for its session's next step (`main`) is
+/// many runs, so this forgets the last one: the clock, the count and the
+/// phases all start again.
 pub fn start() {
-    let _ = START.set(Instant::now());
+    if let Ok(mut start) = START.lock() {
+        *start = Some((Instant::now(), commands_run()));
+    }
+    if let Ok(mut phases) = PHASES.lock() {
+        phases.clear();
+    }
+}
+
+/// Milliseconds and `caos` commands since the run began.
+fn so_far() -> (u128, u64) {
+    let now = commands_run();
+    match START.lock() {
+        Ok(mut start) => {
+            let (began, before) = *start.get_or_insert_with(|| (Instant::now(), now));
+            (began.elapsed().as_millis(), now - before)
+        }
+        Err(_) => (0, 0),
+    }
 }
 
 /// Note that `name` just finished, `ms` after the run began.
 pub fn phase(name: &str) {
-    let ms = START.get_or_init(Instant::now).elapsed().as_millis();
+    let (ms, commands) = so_far();
     if std::env::var_os("CAOS_STEP_TIMING").is_some() {
         eprintln!("llm-step timing: {ms}ms {name}");
     }
     if let Ok(mut phases) = PHASES.lock() {
-        phases.push((ms, commands_run(), name.to_string()));
+        phases.push((ms, commands, name.to_string()));
     }
 }
 

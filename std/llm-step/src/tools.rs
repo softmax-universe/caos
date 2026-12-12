@@ -1341,6 +1341,7 @@ fn resolve(root: Option<&str>, ws: &str, comps: &[String]) -> Result<PathBuf, Fa
     };
     let destination = fresh("resolved");
     let relative = comps.join("/");
+    worker_common::note_command();
     let output = std::process::Command::new("caos")
         .args(["resolve", &hash, &relative, &destination])
         .output()

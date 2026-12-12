@@ -1,4 +1,7 @@
-//! Execution history belongs to commits, never to the content tree.
+//! Execution history belongs to commits: each event is in the message of the
+//! commit that made it. A v8 session also keeps the LATEST record of each call,
+//! task, subagent and publication in its tree (`paths::RECORDS_DIR`), written
+//! by the same transition, so that reading one is not a search of the history.
 use super::canonical::{canonical_bytes, parse_canonical};
 use super::{records::*, Kind};
 use serde::{Deserialize, Serialize};

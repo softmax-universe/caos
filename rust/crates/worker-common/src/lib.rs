@@ -324,8 +324,23 @@ fn str_refs(args: &[String]) -> Vec<&str> {
     args.iter().map(String::as_str).collect()
 }
 
+/// How many `caos` commands this process has run through this crate. Perf
+/// data, as `session_protocol`'s count of its stores' commands is.
+static COMMANDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many `caos` commands this process has run through this crate.
+pub fn commands_run() -> u64 {
+    COMMANDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Count a `caos` command the caller runs itself, with its own `Command`.
+pub fn note_command() {
+    COMMANDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Run `caos`, inheriting stdio; error on failure. Slice form behind [`caos`].
 pub fn caos_argv(args: &[&str]) -> Result<(), String> {
+    note_command();
     let status = Command::new("caos")
         .args(args)
         .status()
@@ -340,6 +355,7 @@ pub fn caos_argv(args: &[&str]) -> Result<(), String> {
 /// Run `caos`, capturing its stdout (stderr inherited) and returning it trimmed;
 /// error on failure. For commands whose stdout is a result, e.g. `caos curry`.
 fn caos_capture(args: &[&str]) -> Result<String, String> {
+    note_command();
     let output = Command::new("caos")
         .args(args)
         .stderr(std::process::Stdio::inherit())

@@ -1,7 +1,8 @@
 //! Where one run of the step spent its time.
 //!
 //! Every run records its phases (`state.open`, `tool dispatch run_tool`, a push
-//! and so on, each with the milliseconds since the run began) and, as it
+//! and so on, each with the milliseconds since the run began and the `caos`
+//! commands it had run by then) and, as it
 //! leaves, puts them at `/cas/out-trace`. That is perf data, and it rides
 //! ALONGSIDE the result, never inside it (README.md, "Workers may leave perf
 //! data"): a result is content-addressed and keys everything downstream, so
@@ -20,10 +21,19 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 static START: OnceLock<Instant> = OnceLock::new();
-static PHASES: Mutex<Vec<(u128, String)>> = Mutex::new(Vec::new());
+static PHASES: Mutex<Vec<(u128, u64, String)>> = Mutex::new(Vec::new());
 
 /// The file format's first line. A reader can tell the format from it.
-const HEADER: &str = "llm-step timing v1";
+const HEADER: &str = "llm-step timing v2";
+
+/// The `caos` commands this run has made so far: the ones its stores ran
+/// (an object read that missed the cache, an object written, a ref read or
+/// moved) and the ones the step ran itself. Each is a process and a round trip
+/// to the server. A count that grows with the session's length is a step that
+/// reads history it has no question about; tests/llm-tools-only holds it flat.
+fn commands_run() -> u64 {
+    session_protocol::v3::cas_store::commands_run() + worker_common::commands_run()
+}
 
 pub fn start() {
     let _ = START.set(Instant::now());
@@ -36,18 +46,18 @@ pub fn phase(name: &str) {
         eprintln!("llm-step timing: {ms}ms {name}");
     }
     if let Ok(mut phases) = PHASES.lock() {
-        phases.push((ms, name.to_string()));
+        phases.push((ms, commands_run(), name.to_string()));
     }
 }
 
 /// The recorded phases as the text left at `/cas/out-trace`: the header, then
-/// one `<ms>\t<name>` line per phase.
-fn render(phases: &[(u128, String)]) -> String {
+/// one `<ms>\t<commands>\t<name>` line per phase.
+fn render(phases: &[(u128, u64, String)]) -> String {
     let mut text = format!("{HEADER}\n");
-    for (ms, name) in phases {
+    for (ms, commands, name) in phases {
         // A name is one line: a newline in it would forge a phase.
         let name = name.replace(['\n', '\t'], " ");
-        text.push_str(&format!("{ms}\t{name}\n"));
+        text.push_str(&format!("{ms}\t{commands}\t{name}\n"));
     }
     text
 }
@@ -85,13 +95,13 @@ mod tests {
 
     #[test]
     fn render_is_a_header_and_one_line_per_phase() {
-        let phases = vec![(3, "state.open".to_string()), (40, "exit".to_string())];
-        assert_eq!(render(&phases), "llm-step timing v1\n3\tstate.open\n40\texit\n");
+        let phases = vec![(3, 2, "state.open".to_string()), (40, 9, "exit".to_string())];
+        assert_eq!(render(&phases), "llm-step timing v2\n3\t2\tstate.open\n40\t9\texit\n");
     }
 
     #[test]
     fn a_name_cannot_forge_a_line() {
-        let phases = vec![(1, "a\n99\tforged".to_string())];
-        assert_eq!(render(&phases), "llm-step timing v1\n1\ta 99 forged\n");
+        let phases = vec![(1, 0, "a\n99\tforged".to_string())];
+        assert_eq!(render(&phases), "llm-step timing v2\n1\t0\ta 99 forged\n");
     }
 }

@@ -68,6 +68,7 @@ pub fn result_block(call_id: &str, task: &Oid, status: &str, result: Option<&str
 }
 
 pub fn dispatch(task: &Oid) -> Result<(), String> {
+    worker_common::note_command();
     let output = Command::new("caos")
         .args(["sub-run", task.as_str()])
         .output()

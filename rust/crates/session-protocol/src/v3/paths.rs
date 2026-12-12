@@ -2,7 +2,12 @@ use super::oid::hex_lower;
 
 pub const FORMAT: &str = ".caos/format";
 /// The format this build writes into every new session.
-pub const FORMAT_BYTES: &str = "caos-session-v7\n";
+pub const FORMAT_BYTES: &str = "caos-session-v8\n";
+/// v7 is v8 without the records in the tree: what a call, a task, a subagent
+/// or a publication last was is found only by reading the commit messages of
+/// the session's whole history. A v7 session is read and appended to as v7;
+/// forking one makes a v8 session.
+pub const V7_FORMAT_BYTES: &str = "caos-session-v7\n";
 /// v6 is v7 under the names from before caos called a conversation a session:
 /// `conversation.root`/`conversation.fork` commits and a transcript entry's
 /// `conversation` key. A v6 session is read and appended to as v6; forking one
@@ -13,6 +18,7 @@ pub const V6_FORMAT_BYTES: &str = "caos-conversation-v6\n";
 pub enum Format {
     V6,
     V7,
+    V8,
 }
 pub const IDENTITY: &str = ".caos/identity.json";
 pub const TITLE: &str = ".caos/title";
@@ -33,10 +39,11 @@ pub fn validate_format(bytes: &[u8]) -> Result<(), String> {
 
 pub fn parse_format(bytes: &[u8]) -> Result<Format, String> {
     match bytes {
-        bytes if bytes == FORMAT_BYTES.as_bytes() => Ok(Format::V7),
+        bytes if bytes == FORMAT_BYTES.as_bytes() => Ok(Format::V8),
+        bytes if bytes == V7_FORMAT_BYTES.as_bytes() => Ok(Format::V7),
         bytes if bytes == V6_FORMAT_BYTES.as_bytes() => Ok(Format::V6),
-        b"caos-conversation-v5\n" => Err("unsupported session format v5 (turn records); this build reads v6 and v7, a flat transcript. Open it with an earlier v5 build".into()),
-        b"caos-conversation-v4\n" => Err("unsupported session format v4; this build reads v6 and v7. Open it with the earlier v4 build".into()),
+        b"caos-conversation-v5\n" => Err("unsupported session format v5 (turn records); this build reads v6, v7 and v8, a flat transcript. Open it with an earlier v5 build".into()),
+        b"caos-conversation-v4\n" => Err("unsupported session format v4; this build reads v6, v7 and v8. Open it with the earlier v4 build".into()),
         _ => Err("session format is invalid".into()),
     }
 }
@@ -147,4 +154,50 @@ pub fn parse_transcript_entry_path(path: &str) -> Result<(u64, String), String> 
     }
     let ordinal = ordinal.parse::<u64>().map_err(|_| invalid())?;
     Ok((ordinal, message_id.to_string()))
+}
+
+/// Where a v8 session keeps the latest record of every call, task, subagent
+/// and publication. The events in the commit messages remain the history; this
+/// is its index, so that asking what a call last was reads a path of the
+/// newest tree instead of every commit of the session.
+pub const RECORDS_DIR: &str = ".caos/records";
+pub const CALL_RECORDS_DIR: &str = ".caos/records/tools";
+pub const TASK_RECORDS_DIR: &str = ".caos/records/tasks";
+/// The subagents this session spawned.
+pub const CHILD_RECORDS_DIR: &str = ".caos/records/children";
+/// The subagents of the sessions this one was forked from: readable by id, not
+/// this session's to wait for.
+pub const INHERITED_CHILD_RECORDS_DIR: &str = ".caos/records/inherited-children";
+pub const PUBLICATION_RECORDS_DIR: &str = ".caos/records/publications";
+/// The commit a fork was made from, as a line. Absent in a root.
+pub const FORK_SOURCE: &str = ".caos/records/fork-source";
+
+/// Two levels of sixteen directories, chosen by a hash of the name. A session
+/// makes one call record per call, and a commit that adds an entry to a
+/// directory rewrites that directory's whole listing: in one flat directory
+/// every call would cost the length of the session again, in bytes stored.
+fn shard(name: &str) -> String {
+    let hash = super::oid::object_id(super::oid::ObjectKind::Blob, name.as_bytes());
+    let hash = hash.as_str();
+    format!("{}/{}", &hash[..1], &hash[1..2])
+}
+
+pub fn call_record_path(tool_id: &str) -> String {
+    let name = admit_external_id(tool_id);
+    format!("{CALL_RECORDS_DIR}/{}/{name}.json", shard(&name))
+}
+
+pub fn task_record_path(task: &super::oid::Oid) -> String {
+    format!("{TASK_RECORDS_DIR}/{task}.json")
+}
+
+/// `dir` is [`CHILD_RECORDS_DIR`] or [`INHERITED_CHILD_RECORDS_DIR`].
+pub fn child_record_path(dir: &str, child_id: &str) -> String {
+    format!("{dir}/{}.json", admit_external_id(child_id))
+}
+
+/// `sequence` counts the publications before this one, so the directory lists
+/// them in the order they were made.
+pub fn publication_record_path(sequence: u64, id: &str) -> String {
+    format!("{PUBLICATION_RECORDS_DIR}/{sequence:012}-{id}.json")
 }

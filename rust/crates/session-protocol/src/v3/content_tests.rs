@@ -81,14 +81,18 @@ fn execution_roundtrip_leaves_no_lifecycle_files() {
 }
 
 #[test]
-fn event_only_commits_validate_and_tampered_events_do_not() {
+fn a_start_changes_only_its_record_and_tampered_events_do_not_validate() {
     let mut store = MemoryStore::new();
     let mut cursor = fixtures::golden(&mut store);
     loop {
         let mut info = store.read_commit(&cursor).unwrap();
         let (kind, mut events) = events::decode(&info.message).unwrap();
         if kind == Kind::ToolStart {
-            assert_eq!(info.tree, store.read_commit(&info.parents[0]).unwrap().tree);
+            // A start changes no content: only the call's record in the index.
+            let before = store.read_commit(&info.parents[0]).unwrap().tree;
+            let changed = tree::diff(&store, Some(&before), &info.tree).unwrap();
+            assert_eq!(changed.len(), 1);
+            assert!(changed[0].path.starts_with(paths::CALL_RECORDS_DIR));
             validate_commit(&store, &cursor).unwrap();
             let Some(Event::Tool(record)) = events.last_mut() else {
                 panic!("tool event")
@@ -347,7 +351,7 @@ fn a_root_parents_its_content_commit_and_a_fork_merges_a_newer_one_in() {
 /// commit, transcript entries keyed `conversation` -- still validates, is
 /// appended to as v6, and forks into a v7 session that carries its history.
 #[test]
-fn a_v6_session_appends_as_v6_and_forks_into_v7() {
+fn a_v6_session_appends_as_v6_and_forks_into_v8() {
     let mut store = MemoryStore::new();
     let genesis = super::oid::ensure_genesis(&mut store).unwrap();
     let signature = client_signature("Old", "old@example.com", 1_700_000_000);
@@ -421,6 +425,42 @@ fn a_v6_session_appends_as_v6_and_forks_into_v7() {
         "old-talk"
     );
 
+    // A call the old session ran: its record is only in that session's history.
+    let declare =
+        fixtures::assistant_message(1, "assistant-0", &[("old-call", "read")], "old-talk");
+    let applied = apply(&mut store, Some(&head), &declare).unwrap();
+    let head = mint(&mut store, &head, &applied, declare.kind(), &signature).unwrap();
+    let observation = format!("{}/observation", paths::call_payload_dir("old-call"));
+    let complete = Transition::ToolComplete {
+        record: CallRecord {
+            id: "old-call".to_string(),
+            name: "read".to_string(),
+            declaration_message: "assistant-0".to_string(),
+            source_tree_name: None,
+            input_commit: None,
+            status: CallStatus::Complete,
+            task: None,
+            result: Some(ToolResult::Complete {
+                observation: observation.clone(),
+                proposal: None,
+            }),
+            source_tree_resolution: None,
+            files: Vec::new(),
+            files_outcome: None,
+        },
+        payloads: vec![("observation".to_string(), b"notes".to_vec())],
+        files: Vec::new(),
+    };
+    let applied = apply(&mut store, Some(&head), &complete).unwrap();
+    let head = mint(&mut store, &head, &applied, complete.kind(), &signature).unwrap();
+    validate_spine(&store, &head, &mut HashSet::new()).unwrap();
+    let old_call = {
+        let old = Session::open(&store, &head).unwrap();
+        assert!(!old.indexed().unwrap());
+        assert!(!old.snapshot().exists(paths::RECORDS_DIR).unwrap());
+        old.tool("old-call").unwrap().unwrap()
+    };
+
     let fork = Transition::SessionFork {
         identity: Identity {
             id: "new-talk".to_string(),
@@ -436,7 +476,15 @@ fn a_v6_session_appends_as_v6_and_forks_into_v7() {
     let forked = mint(&mut store, &head, &applied, fork.kind(), &signature).unwrap();
     validate_spine(&store, &forked, &mut HashSet::new()).unwrap();
     let view = Session::open(&store, &forked).unwrap();
-    assert_eq!(view.format().unwrap(), paths::Format::V7);
+    assert_eq!(view.format().unwrap(), paths::Format::V8);
+    // The fork wrote the index once: the old call is a file of the new tree,
+    // and its payload is still found in the history behind the fork.
+    assert!(view
+        .snapshot()
+        .exists(&paths::call_record_path("old-call"))
+        .unwrap());
+    assert_eq!(view.tool("old-call").unwrap(), Some(old_call));
+    assert_eq!(view.payload(&observation).unwrap(), b"notes");
     let stored = String::from_utf8(view.snapshot().read(&entry_path).unwrap().unwrap()).unwrap();
     assert!(stored.contains("\"session\":\"old-talk\""), "{stored}");
     assert!(!stored.contains("conversation"), "{stored}");

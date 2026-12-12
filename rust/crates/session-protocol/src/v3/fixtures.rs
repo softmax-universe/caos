@@ -430,7 +430,7 @@ fn commit(
     applied
 }
 
-fn assistant_message(
+pub(super) fn assistant_message(
     ordinal: u64,
     message_id: &str,
     calls: &[(&str, &str)],

@@ -21,9 +21,64 @@ declare_call() {
 }
 
 
+# What made a small tool take 30 seconds in a long session: every leg of the
+# step read the session's whole history, one `caos` command for each commit
+# and each transcript entry. The step counts the commands it runs and leaves
+# the count beside each phase (std/llm-step/src/timing.rs), so the last stages
+# run the same calls before and after the session is made longer, and they must
+# cost the same.
+
+# The commands one tools-only run cost: "<legs> <commands>", with the phases of
+# every leg left in $2. A leg's last line carries its total.
+step_cost() {
+  local tree=$1 phases=$2 oid legs=0 commands=0 last
+  : > "$phases"
+  curl -fsS "$CAOS_SERVER_URL/status/$tree?all=1" > /tmp/cost-status.json 2>/dev/null || true
+  for oid in $(jq -r '[.. | objects | .out_trace? // empty | .[]?] | unique | .[]' \
+    /tmp/cost-status.json 2>/dev/null || true); do
+    if [ ! -f "/tmp/cost-$oid" ]; then
+      caos get-hash "$oid" "/cas/cost-$oid" 2>/dev/null || continue
+      cp "/cas/cost-$oid" "/tmp/cost-$oid" 2>/dev/null || continue
+    fi
+    [ "$(head -n1 "/tmp/cost-$oid")" = "llm-step timing v2" ] || continue
+    last=$(tail -n1 "/tmp/cost-$oid" | cut -f2)
+    legs=$((legs + 1))
+    commands=$((commands + last))
+    { echo "-- leg $legs"; tail -n +2 "/tmp/cost-$oid"; } >> "$phases"
+  done
+  echo "$legs $commands"
+}
+
+# measure <name> <run> <least legs>: `cost_legs` and `cost_commands` of a run
+# that has ended, with its phases in /tmp/<name>.phases. A leg's out-trace
+# arrives after its job ends, so wait until two looks half a second apart agree.
+measure() {
+  local name=$1 tree=$2 least=$3 attempt cost="" previous=""
+  for ((attempt = 0; attempt < 80; attempt++)); do
+    cost=$(step_cost "$tree" "/tmp/$name.phases")
+    if [ "${cost%% *}" -ge "$least" ] && [ "$cost" = "$previous" ]; then
+      cost_legs=${cost%% *}
+      cost_commands=${cost##* }
+      return 0
+    fi
+    previous=$cost
+    sleep 0.5
+  done
+  fail "the out-traces of $name ($tree) never settled at $least legs or more: $cost"
+}
+
+# Two shapes of call. A tool the step runs itself is one leg. A tool reached by
+# path is several: the step evaluates the path, dispatches the tool, and is
+# called back with its result, and each leg opens the session afresh.
+builtin_input='{"source_tree":"main","file-path":"greeting.txt"}'
+by_path_input='{"arguments":{"root":"main","cmd":"cat out.txt","paths":["out.txt"]},"path":"main/tools/sh"}'
+# Longer by PADDING commits and transcript entries.
+PADDING=30
+
 # In stages (worker-common.sh, "Scripted model and staged turns"): each call's step
 # runs with no test container alive, and the next stage checks it.
-LLM_TEST_CARRY="workspace"
+LLM_TEST_CARRY="workspace run_short_builtin run_short_by_path run_long_builtin"
+
 llm_test_setup
 
 case "$STAGE" in
@@ -88,18 +143,18 @@ for oid in $out_traces; do
     seen="$seen [$oid: get failed: $(cat /tmp/step-timing.err)]"
     continue
   fi
-  if [ "$(head -n1 /tmp/step-timing.txt)" = "llm-step timing v1" ]; then
+  if [ "$(head -n1 /tmp/step-timing.txt)" = "llm-step timing v2" ]; then
     found=1
     break
   fi
   seen="$seen [$oid: $(head -c 200 /tmp/step-timing.txt | tr '\n' '|')]"
 done
 [ "$found" = 1 ] || fail "no out-trace is the step's timing:$seen"
-grep -qP '^[0-9]+\tstate\.open$' /tmp/step-timing.txt \
+grep -qP '^[0-9]+\t[0-9]+\tstate\.open$' /tmp/step-timing.txt \
   || fail "the timing has no state.open phase: $(cat /tmp/step-timing.txt)"
-grep -qP '^[0-9]+\texit$' /tmp/step-timing.txt \
+grep -qP '^[0-9]+\t[0-9]+\texit$' /tmp/step-timing.txt \
   || fail "the timing has no exit phase: $(cat /tmp/step-timing.txt)"
-stage "phases (ms, name): $(tail -n +2 /tmp/step-timing.txt | tr '\t\n' ' :')"
+stage "phases (ms, commands, name): $(tail -n +2 /tmp/step-timing.txt | tr '\t\n' ' :')"
 # The same facts, kept out of the observation the model reads.
 ! grep -qF "llm-step timing" /tmp/read.observation \
   || fail "the timing leaked into the observation"
@@ -145,6 +200,70 @@ roles=$($TOOL transcript --repo /tmp/repo --head "$head" \
   || fail "the transcript is $roles, not the prompt and three declarations"
 assert_spine "$head"
 assert_model_unused "a tools-only run called the model"
+
+stage "a call costs the same however long its session is"
+declare_call toolu_short_builtin read "$builtin_input"
+call_then cost-short-builtin toolu_short_builtin
+;;
+
+cost-short-builtin)
+resume_call toolu_short_builtin complete
+run_short_builtin=$step
+declare_call toolu_short_by_path run_tool "$by_path_input"
+call_then cost-short-by-path toolu_short_by_path
+;;
+
+cost-short-by-path)
+resume_call toolu_short_by_path complete
+run_short_by_path=$step
+# Calls that are declared and never run: the cheapest thing that lengthens both
+# the history and the transcript.
+for ((n = 0; n < PADDING; n++)); do
+  declare_call "toolu_pad_$n" read "$builtin_input"
+done
+declare_call toolu_long_builtin read "$builtin_input"
+call_then cost-long-builtin toolu_long_builtin
+;;
+
+cost-long-builtin)
+resume_call toolu_long_builtin complete
+run_long_builtin=$step
+declare_call toolu_long_by_path run_tool "$by_path_input"
+call_then cost-long-by-path toolu_long_by_path
+;;
+
+cost-long-by-path)
+resume_call toolu_long_by_path complete
+measure short_builtin "$run_short_builtin" 1
+short_builtin_legs=$cost_legs short_builtin=$cost_commands
+measure short_by_path "$run_short_by_path" 2
+short_by_path_legs=$cost_legs short_by_path=$cost_commands
+measure long_builtin "$run_long_builtin" "$short_builtin_legs"
+long_builtin_legs=$cost_legs long_builtin=$cost_commands
+measure long_by_path "$step" "$short_by_path_legs"
+long_by_path_legs=$cost_legs long_by_path=$cost_commands
+
+stage "commands, short then $PADDING entries longer: a tool of the step $short_builtin then $long_builtin ($short_builtin_legs leg); a tool by path $short_by_path then $long_by_path ($short_by_path_legs legs)"
+
+[ "$long_builtin_legs" = "$short_builtin_legs" ] && [ "$long_by_path_legs" = "$short_by_path_legs" ] \
+  || fail "the same calls took $short_builtin_legs and $short_by_path_legs legs, then $long_builtin_legs and $long_by_path_legs"
+
+# A few of slack per leg, for a push that was retried. Nothing like one per
+# entry.
+grew=""
+for shape in builtin by_path; do
+  short=short_$shape long=long_$shape legs=short_${shape}_legs
+  if [ "${!long}" -gt $((${!short} + 3 * ${!legs})) ]; then
+    grew="$grew $shape"
+    {
+      echo "---- $shape, short session: phases (ms, commands so far, name) ----"
+      cat "/tmp/short_$shape.phases"
+      echo "---- $shape, $PADDING entries longer ----"
+      cat "/tmp/long_$shape.phases"
+    } >&2
+  fi
+done
+[ -z "$grew" ] || fail "a call's cost grew with its session ($grew): a tool of the step ran $short_builtin commands, then $long_builtin after $PADDING more entries; a tool by path $short_by_path, then $long_by_path. The phase whose count grew is the one reading history."
 
 pass llm-tools-only
 ;;

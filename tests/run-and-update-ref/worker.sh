@@ -59,8 +59,8 @@ only_status_event() {
   [ "$(git rev-parse "$after^1")" = "$before" ] \
     || fail "the $status event did not append to the prior head"
   changed=$(git diff-tree --no-commit-id --name-only -r "$before" "$after")
-  [ -z "$changed" ] \
-    || fail "the $status event changed content: $changed"
+  [ "$changed" = ".caos/records/tasks/$task.json" ] \
+    || fail "the $status event changed more than its task record: $changed"
   record=$($TOOL async --repo /tmp/repo --head "$after" --task "$task") \
     || fail "reading terminal async record"
   [ "$(jq -r .status <<<"$record")" = "$status" ] \

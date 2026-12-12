@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use super::apply::{apply, is_session_commit, Transition};
+use super::apply::{apply_writing, is_session_commit, Transition};
 use super::canonical::parse_canonical;
 use super::events::Event;
 use super::kinds::Kind;
@@ -187,10 +187,16 @@ fn validate_commit_inner(store: &dyn ObjectStore, commit: &Oid) -> Result<Valida
         None
     };
     let transition = reconstruct(kind, parent_view.as_ref(), &child, &changes, fork_content)?;
-    let applied = apply(
+    // A fork is re-applied in the format it was written in: its own.
+    let fork_format = match kind {
+        Kind::SessionFork => child.format()?,
+        _ => paths::Format::V8,
+    };
+    let applied = apply_writing(
         &mut dry_run,
         (kind != Kind::SessionRoot).then_some(&parent),
         &transition,
+        fork_format,
     )
     .map_err(|error| format!("{}: {error}", kind.as_str()))?;
     if applied.events != child.current_events()? {
@@ -214,11 +220,14 @@ fn validate_root_shape(store: &dyn ObjectStore, tree: &Oid) -> Result<(), String
         Some(bytes) => paths::validate_format(&bytes)?,
         None => return Err("session format is missing".to_string()),
     }
+    // The records are a v8 session's (`paths::RECORDS_DIR`).
+    let indexed = Session::open_tree(store, tree)?.indexed()?;
     for entry in snapshot.list(".caos")? {
         if !matches!(
             entry.name.as_str(),
             "format" | "identity.json" | "title" | "transcript"
-        ) {
+        ) && !(indexed && entry.name == "records")
+        {
             return Err(format!("unknown session metadata .caos/{}", entry.name));
         }
     }

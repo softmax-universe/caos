@@ -85,8 +85,8 @@ done
 [ "$(git rev-parse "$completion_head^1")" = "$head1" ] \
   || fail "completion did not append to the idle head"
 changed=$(git diff-tree --no-commit-id --name-only -r "$head1" "$completion_head")
-[ -z "$changed" ] \
-  || fail "event-only completion changed content: $changed"
+[ "$changed" = ".caos/records/tasks/$task.json" ] \
+  || fail "completion changed more than its task record: $changed"
 [ "$(source_tree_commit "$completion_head")" = "$source_tree1" ] \
   || fail "completion changed main"
 $TOOL async --repo /tmp/repo --head "$completion_head" --task "$task" > /tmp/async.complete

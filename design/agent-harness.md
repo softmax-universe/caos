@@ -291,7 +291,8 @@ is what `caos mcp` does. The declaration's message id is `declared-call-<call
 id>`, and a transcript entry's file name carries its message id, so the step
 learns whether the call is already declared (a retry), which entry declares
 it, and which entries are not the prompt, from the NAMES in the transcript
-directory. It reads no entry to find out, so a call costs the same however
+directory. It reads back only as far as the newest prompt, skipping the
+declarations by name, so a call costs the same however
 many came before it. (`tests/llm-tools-only` counts the commands.) A harness
 that declares for itself is free to use the same id.
 

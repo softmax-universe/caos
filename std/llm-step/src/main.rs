@@ -1114,13 +1114,26 @@ fn model_transition_by(
     })
 }
 
+/// Whether the step has declared `call`, or the call has started (which needs
+/// a declaration). Two lookups: a record, and a name in the transcript's
+/// listing. The usual answer is no, and it must not cost a read of every
+/// entry to give it.
+///
+/// It does not look for a declaration under any other id. A call that a step
+/// from before `declaration_id` declared and did not start, retried by this
+/// one, is declared a second time; the newer declaration is the one worked on.
+fn call_declared(view: &Session<'_>, call: &str) -> Result<bool, String> {
+    Ok(view.tool(call)?.is_some() || view.transcript_ordinal(&declaration_id(call)?)?.is_some())
+}
+
 /// Declare `call` -- an assistant message carrying its `tool_use` -- unless a
 /// message already has.
 ///
 /// This is the half of a tool call a harness that drives the model itself
 /// cannot record for itself: the model's `tool_use`, which the call's result
 /// answers. It is authored by the newest prompt's actor, as the harness's own
-/// declaration was, and names no model: the harness does not say which.
+/// declaration was, and names no model: the harness does not say which. Its
+/// message id is `declaration_id`, so a retry finds it by name.
 fn declare_requested_call(
     state: &mut progress::State,
     call: &str,
@@ -1129,7 +1142,7 @@ fn declare_requested_call(
 ) -> Result<(), String> {
     loop {
         let view = state.session()?;
-        if declaration_of(&view, call)?.is_some() {
+        if call_declared(&view, call)? {
             return Ok(());
         }
         let actor = newest_user_actor(&view)?;
@@ -1143,6 +1156,7 @@ fn declare_requested_call(
             state,
             &blocks,
             &calls,
+            Some(declaration_id(call)?),
         )?;
         let expected = state.head().clone();
         match state.try_append_at(&expected, transition)? {

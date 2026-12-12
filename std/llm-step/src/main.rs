@@ -696,14 +696,57 @@ fn working_declaration(
     .transpose()
 }
 
+/// The id of the message with which the step itself declares `call`
+/// (`declare_requested_call`): made from the call's id, so whether a call is
+/// declared, and where, is a question about a NAME in the transcript's listing
+/// and not a search of its entries. Every such id starts with `DECLARED_CALL`.
+const DECLARED_CALL: &str = "declared-call-";
+
+fn declaration_id(call: &str) -> Result<String, String> {
+    let plain = format!("{DECLARED_CALL}{}", paths::admit_external_id(call));
+    if paths::validate_protocol_id_component(&plain).is_ok() {
+        return Ok(plain);
+    }
+    // Too long to be a name as it is.
+    let hashed = ids::protocol_id("declared-call", &json!({ "call": call }))?;
+    Ok(format!("{DECLARED_CALL}{hashed}"))
+}
+
+/// The message that declares call `id`, if one does.
+///
+/// Looked up, not searched for, wherever that is possible: a call that has
+/// started names its declaration in its record, and one the step declared is
+/// under `declaration_id`. Only a call some other writer declared and that has
+/// not started is searched for, newest first; it was declared a moment ago, so
+/// it is near the end. Reading every entry to learn that a call is NOT
+/// declared is what made a tool call cost more the longer its session was.
+fn declaring_entry(view: &Session<'_>, id: &str) -> Result<Option<TranscriptEntry>, String> {
+    let declares = |entry: &TranscriptEntry| {
+        entry.role == Role::Assistant && entry.tool_uses().any(|(call, _, _)| call == id)
+    };
+    let mut named = Vec::new();
+    if let Some(record) = view.tool(id)? {
+        named.push(record.declaration_message);
+    }
+    named.push(declaration_id(id)?);
+    for message_id in named {
+        let Some(ordinal) = view.transcript_ordinal(&message_id)? else {
+            continue;
+        };
+        if let Some((_, entry)) = view.transcript_entry(ordinal)? {
+            if declares(&entry) {
+                return Ok(Some(entry));
+            }
+        }
+    }
+    last_matching(view, |_, entry| declares(&entry).then_some(entry))
+}
+
 /// The declaration that carries call `id`, if a message declared it.
 fn declaration_of(view: &Session<'_>, id: &str) -> Result<Option<Declaration>, String> {
-    last_matching(view, |_, entry| {
-        (entry.role == Role::Assistant && entry.tool_uses().any(|(call, _, _)| call == id))
-            .then_some(entry)
-    })?
-    .map(|entry| declaration(view, entry))
-    .transpose()
+    declaring_entry(view, id)?
+        .map(|entry| declaration(view, entry))
+        .transpose()
 }
 
 fn declaration_message(view: &Session<'_>, id: &str) -> Result<String, String> {
@@ -2910,24 +2953,36 @@ fn mint_detached(
     )
 }
 
+/// The actor of the newest prompt.
+///
+/// A harness that drives the model itself leaves one prompt and then a
+/// declaration per call, so the newest prompt can be hundreds of entries back.
+/// The step's own declarations are told by their names (`DECLARED_CALL`) and
+/// are passed over unread.
 fn newest_user_actor(view: &Session<'_>) -> Result<String, String> {
-    last_matching(view, |_, entry| {
-        (entry.role == Role::User).then_some(entry.actor)
-    })?
-    .ok_or_else(|| "request has no user actor in the transcript".to_string())
+    for (ordinal, message_id) in view.transcript_ids()?.into_iter().rev() {
+        if message_id.starts_with(DECLARED_CALL) {
+            continue;
+        }
+        let (_, entry) = view
+            .transcript_entry(ordinal)?
+            .ok_or_else(|| format!("missing transcript ordinal {ordinal}"))?;
+        if entry.role == Role::User {
+            return Ok(entry.actor);
+        }
+    }
+    Err("request has no user actor in the transcript".to_string())
 }
 
 fn tool_arguments_path(view: &Session<'_>, tool: &str) -> Result<String, String> {
-    last_matching(view, |_, entry| {
-        if entry.role != Role::Assistant {
-            return None;
-        }
-        entry
-            .tool_uses()
-            .find(|(id, _, _)| *id == tool)
-            .map(|(_, _, arguments)| arguments.to_string())
-    })?
-    .ok_or_else(|| format!("declared call {tool} has no argument payload"))
+    declaring_entry(view, tool)?
+        .and_then(|entry| {
+            entry
+                .tool_uses()
+                .find(|(id, _, _)| *id == tool)
+                .map(|(_, _, arguments)| arguments.to_string())
+        })
+        .ok_or_else(|| format!("declared call {tool} has no argument payload"))
 }
 
 fn wait_agent_call(state: &mut progress::State, site: &CallSite<'_>) -> Result<bool, String> {

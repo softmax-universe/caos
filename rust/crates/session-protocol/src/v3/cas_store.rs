@@ -196,9 +196,15 @@ impl CasStore {
 
     /// Whether `ancestor` is `descendant` or on its spine, the chain of FIRST
     /// parents: the session's own history, without the content commit a fork
-    /// carries as a second parent. Walks at most `limit` commits and reads each
-    /// once; `None` when the budget ran out before the walk settled it, which
-    /// the caller answers some other way (a `GitStore`). Needs no git.
+    /// carries as a second parent. `None` when the budget ran out before the
+    /// walk settled it, which the caller answers some other way (a
+    /// `GitStore`). Needs no git.
+    ///
+    /// The budget is commits FETCHED, not commits walked: `limit` and one
+    /// more. A commit already in the cache costs nothing, so a store that has
+    /// walked this spine before (a worker that stays for its session's next
+    /// step) pays only for what was added since, however far back the answer
+    /// is.
     pub fn on_spine_within(
         &self,
         ancestor: &Oid,
@@ -206,16 +212,22 @@ impl CasStore {
         limit: usize,
     ) -> Result<Option<bool>, StoreError> {
         let mut current = descendant.clone();
-        for _ in 0..=limit {
+        let mut fetched = 0;
+        loop {
             if &current == ancestor {
                 return Ok(Some(true));
+            }
+            if !self.cache.borrow().objects.contains_key(&current) {
+                if fetched > limit {
+                    return Ok(None);
+                }
+                fetched += 1;
             }
             match self.read_commit(&current)?.parents.first() {
                 Some(parent) => current = parent.clone(),
                 None => return Ok(Some(false)),
             }
         }
-        Ok(None)
     }
 
     /// What the ref holds, or `None` if it does not exist. A session ref that

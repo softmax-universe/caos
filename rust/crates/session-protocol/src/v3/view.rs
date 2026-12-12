@@ -372,6 +372,30 @@ impl<'s> Session<'s> {
             .transpose()
     }
 
+    /// The transcript by name alone: each entry's ordinal and the id of its
+    /// message, oldest first. An entry's file is named for both, so this is
+    /// one listing and reads no entry. A caller that asks which message is
+    /// where, or whether one exists, has no reason to read them all.
+    pub fn transcript_ids(&self) -> Result<Vec<(u64, String)>, String> {
+        let index = self.transcript_index(
+            paths::TRANSCRIPT_DIR,
+            &self.list_optional(paths::TRANSCRIPT_DIR)?,
+        )?;
+        Ok(index
+            .into_iter()
+            .map(|(ordinal, (message_id, _))| (ordinal, message_id))
+            .collect())
+    }
+
+    /// Where the message `message_id` is in the transcript, by name alone.
+    pub fn transcript_ordinal(&self, message_id: &str) -> Result<Option<u64>, String> {
+        Ok(self
+            .transcript_ids()?
+            .into_iter()
+            .find(|(_, id)| id == message_id)
+            .map(|(ordinal, _)| ordinal))
+    }
+
     fn transcript_index(
         &self,
         dir: &str,

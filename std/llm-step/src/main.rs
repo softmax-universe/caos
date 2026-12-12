@@ -3121,16 +3121,9 @@ fn harvest_agent_call(state: &mut progress::State, site: &CallSite<'_>) -> Resul
     )
 }
 
+/// Where the message `message_id` is, by name: no entry is read.
 fn message_ordinal(view: &Session<'_>, message_id: &str) -> Result<Option<u64>, String> {
-    for ordinal in 0..view.transcript_len()? {
-        if view
-            .transcript_entry(ordinal)?
-            .is_some_and(|(_, entry)| entry.message_id == message_id)
-        {
-            return Ok(Some(ordinal));
-        }
-    }
-    Ok(None)
+    view.transcript_ordinal(message_id)
 }
 
 fn run_async_call(
@@ -3311,10 +3304,12 @@ fn pending_task_notices(
     if tasks.is_empty() {
         return Ok(Vec::new());
     }
+    // Which notices are already there is a question about names, and a
+    // notice's id is in its entry's name.
     let existing: HashSet<String> = view
-        .transcript(0, view.transcript_len()?)?
+        .transcript_ids()?
         .into_iter()
-        .map(|(_, _, entry)| entry.message_id)
+        .map(|(_, message_id)| message_id)
         .collect();
     let mut notices = Vec::new();
     for task in tasks {

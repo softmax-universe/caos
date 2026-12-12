@@ -1047,6 +1047,7 @@ fn model_transition(
         state,
         blocks,
         calls,
+        None,
     )
 }
 
@@ -1061,14 +1062,14 @@ fn model_transition_by(
     state: &progress::State,
     blocks: &[Value],
     calls: &[Value],
-    calls: &[Value],
     message_id: Option<String>,
-    let message_id = client_key()?;
+) -> Result<Transition, String> {
     // A caller that must find the message again by name gives its id.
     let message_id = match message_id {
         Some(message_id) => message_id,
         None => client_key()?,
     };
+    let ordinal = state.session()?.transcript_len()?;
     let dir = paths::transcript_payload_dir(ordinal, &message_id);
     let mut payloads = vec![(
         "response.json".to_string(),

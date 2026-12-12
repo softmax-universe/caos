@@ -571,7 +571,14 @@ mod tests {
         let parent = session.parent().unwrap().clone();
         assert_eq!(reader.on_spine_within(&parent, &head, 100), Ok(Some(true)));
         assert_eq!(reader.on_spine_within(&head, &parent, 100), Ok(Some(false)));
-        assert_eq!(reader.on_spine_within(&parent, &head, 0), Ok(None));
+        // The budget is commits fetched. What this store has already read
+        // costs nothing, however small the budget; a store that has read
+        // nothing gives up after one more than the budget.
+        assert_eq!(reader.on_spine_within(&parent, &head, 0), Ok(Some(true)));
+        let cold = CasStore::with_runner("caos", fake_caos(&server));
+        let absent = Oid::parse(&"0".repeat(40), "oid").unwrap();
+        assert_eq!(cold.on_spine_within(&absent, &head, 0), Ok(None));
+        assert_eq!(cold.on_spine_within(&absent, &head, 100), Ok(Some(false)));
 
         // An object nobody stored is Missing, not an error of the program.
         let nothing = Oid::parse(&"0".repeat(40), "oid").unwrap();

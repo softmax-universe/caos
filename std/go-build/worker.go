@@ -5,7 +5,8 @@
 //	      own metadata (.caos-expr, DEPS, DEEP-DEPS), so an entry can pass
 //	      itself as `--src:@=.`.
 //
-// The result is a blob: the executable, statically linked and stripped. It is
+// The result is a blob: the executable, statically linked and stripped. A bare
+// blob carries no mode, so whoever installs it sets the exec bit. It is
 // what std/image-with-worker takes as `--worker`, which is how a Go worker
 // gets to be RESIDENT (design/flake-images.md, "image-with-worker"): a
 // script on std/go is bound by its caller as `worker1`, and a resident image

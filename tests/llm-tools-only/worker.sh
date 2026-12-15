@@ -89,6 +89,21 @@ step_call_then() {
   run_then "$step" "$next"
 }
 
+# A PROCESS ANSWERING ITS FIRST JOB costs more than one that stayed: it fetches
+# what the other already holds. That is a handful of commands (4 and 8 were
+# seen) whatever the session's length, and a busy host may evict the step
+# between any two calls, so a comparison allows COLD commands for each leg the
+# later run had answered by a new process (`job 1`) beyond those the earlier
+# run had. Far less than one per padding entry, which is what is looked for.
+COLD=10
+cold_legs() { grep -cE $'\tjob 1$' "$1" || true; }
+# cold_allowance <earlier phases> <later phases>
+cold_allowance() {
+  local more=$(($(cold_legs "$2") - $(cold_legs "$1")))
+  if [ "$more" -lt 0 ]; then more=0; fi
+  echo $((COLD * more))
+}
+
 # In stages (worker-common.sh, "Scripted model and staged turns"): each call's step
 # runs with no test container alive, and the next stage checks it.
 LLM_TEST_CARRY="workspace run_short_builtin run_short_by_path run_long_builtin run_step_first"
@@ -262,12 +277,13 @@ stage "commands, short then $PADDING entries longer: a tool of the step $short_b
 [ "$long_builtin_legs" = "$short_builtin_legs" ] && [ "$long_by_path_legs" = "$short_by_path_legs" ] \
   || fail "the same calls took $short_builtin_legs and $short_by_path_legs legs, then $long_builtin_legs and $long_by_path_legs"
 
-# A few of slack per leg, for a push that was retried. Nothing like one per
-# entry.
+# A few of slack per leg, for a push that was retried, and COLD for a leg a new
+# process answered. Nothing like one per entry.
 grew=""
 for shape in builtin by_path; do
   short=short_$shape long=long_$shape legs=short_${shape}_legs
-  if [ "${!long}" -gt $((${!short} + 3 * ${!legs})) ]; then
+  cold=$(cold_allowance "/tmp/short_$shape.phases" "/tmp/long_$shape.phases")
+  if [ "${!long}" -gt $((${!short} + 3 * ${!legs} + cold)) ]; then
     grew="$grew $shape"
     {
       echo "---- $shape, short session: phases (ms, commands so far, name) ----"
@@ -314,7 +330,8 @@ measure step_later "$step" "$step_first_legs"
 stage "commands for a call the step declares: $step_first, then $cost_commands after $PADDING more entries ($step_first_legs leg)"
 [ "$cost_legs" = "$step_first_legs" ] \
   || fail "a step-declared call took $step_first_legs legs, then $cost_legs"
-if [ "$cost_commands" -gt $((step_first + 3 * step_first_legs)) ]; then
+cold=$(cold_allowance /tmp/step_first.phases /tmp/step_later.phases)
+if [ "$cost_commands" -gt $((step_first + 3 * step_first_legs + cold)) ]; then
   {
     echo "---- step-declared, first: phases (ms, commands so far, name) ----"
     cat /tmp/step_first.phases

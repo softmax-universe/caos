@@ -1,4 +1,4 @@
-# std/scripted-model: a scripted model for session tests, as an ACTOR
+# std/model-scripted: a scripted model for session tests, as an ACTOR
 # (std/actor) whose inner is worker.go. This evaluates to the actor wrapper with
 # the inner's image riding along as `impl`, so that one binding gives a test
 # both: it curries `impl` with its script into the `inner`, and the wrapper

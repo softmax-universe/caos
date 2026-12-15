@@ -1,0 +1,2 @@
+# Not a dependency list anyone reads: caos' metadata in a source directory,
+# which go-build must leave out of the program.

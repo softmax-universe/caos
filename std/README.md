@@ -125,7 +125,7 @@ expression names them (`--base:@=DEEP-DEPS/<name>`), and `caos-build` or the
 test suite exercises them.
 
 Workers have the network. Every worker container runs on the compute network:
-it reaches the caos server over HTTP, `llm-client` posts to
+it reaches the caos server over HTTP, `model-http` and `llm-call` post to
 `api.anthropic.com`, `flake-builder` fetches flake inputs and pushes to the
 registry, and `go` ships a CA bundle so a script's own HTTPS request verifies.
 Where a worker is offline, that is the build's choice (`cargo` below), never a
@@ -141,9 +141,9 @@ property of the container. A tool that has to fetch something can.
 | `git-runtime` | The image a compiled worker that needs git is baked onto (`image-with-worker`): git, CA certificates, no worker of its own. It declares itself resident, so a worker baked onto it may stay for a key, as `llm-step` does for a session. Used by `llm-step`, `model-http`, `run-and-update-ref`, `merge`, `log`, `show` and `diff`. |
 | `go-build` | Compile a Go worker (one file, or a directory) inside the `go` prelude module and return the static binary alone, for `image-with-worker`. What rustc's `--output=binary` is for Rust. |
 | `image-with-worker` | Put a compiled worker into an image, as a layer of it, where a worker must not be an argument. |
-| `llm-step` | The agent harness: one turn of a session, and the registry of tools it offers a model. |
-| `model-http` | The model as a worker: takes a Messages API request body as `message`, posts it and returns the response. Resident, keyed by its `affinity`. `llm-step` does not use it yet. |
-| `llm-client` | The Anthropic API client `llm-step` posts through. |
+| `llm-step` | The agent harness: one turn of a session, and the registry of tools it offers a model. It calls no model itself: every round is a request to a model worker, `model-http` unless its caller binds `model-request`. |
+| `model-http` | The model as a worker: takes a Messages API request body as `message`, posts it and returns the response. Resident, keyed by the session, and the image the `anthropic-api-key` secret is granted to. |
+| `llm-client` | The Anthropic API transport crate (retry, TLS) that `model-http` and `llm-call` link. |
 | `llm-call` | A single model call as an entry, for an expression that wants one without a session. |
 | `model-anthropic` | A model for `llm-step`'s `model-request`: calls the Anthropic Messages API with a Claude subscription's OAuth token (the `anthropic-oauth-token` secret), shaped as Claude Code's requests are, so usage is charged to the subscription. A Go program on `std/go`. |
 | `model-openai` | A model for `llm-step`'s `model-request`: calls the Codex backend with a ChatGPT subscription's access token (the `openai-oauth-token` secret), translating the Messages request to a Responses one and back. Does not refresh the token. A Go program on `std/go`. |

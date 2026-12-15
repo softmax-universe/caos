@@ -1,7 +1,8 @@
 # llm-step's dependencies (format `<path> <name>`, path relative to this dir):
 # the rustc worker factory that compiles it, the resident image it runs on and
 # the tool that bakes it in (image-with-worker, git-runtime), the
-# llm-client and session-protocol crates it links, and THE TOOLS
+# session-protocol crates it links, THE MODEL IT RUNS (model-http, the worker
+# that calls the Messages API) and THE TOOLS
 # IT DRIVES — bash-tool, rgrep, merge, the caos
 # build/test tools (caos-build, caos-test — moved out of caos-tools/ so the
 # harness offers them ALWAYS from its own version) and run-and-update-ref. LOCAL
@@ -15,7 +16,7 @@
 ../../caos-core/rustc rustc
 ../image-with-worker image-with-worker
 ../git-runtime git-runtime
-../llm-client llm-client
+../model-http model-http
 ../../rust/crates/session-protocol session-protocol
 ../rgrep rgrep
 ../run-and-update-ref run-and-update-ref

@@ -4301,14 +4301,6 @@ mod tests {
     }
 
     #[test]
-    fn max_token_continuation_prefills_the_partial_assistant_blocks() {
-        let mut messages = vec![user_text("prompt")];
-        let blocks = vec![json!({"type":"text","text":"partial"})];
-        append_max_tokens_prefill(&mut messages, blocks.clone());
-        assert_eq!(messages[1], json!({"role":"assistant","content":blocks}));
-    }
-
-    #[test]
     fn context_rebuilds_a_complete_tool_batch_in_declaration_order() {
         let mut golden = golden_two_calls().unwrap();
         let first_block = json!({

@@ -42,7 +42,7 @@ use serde_json::{json, Value};
 use worker_common::{
     arg, caos, caos_curry, caos_recurry, cas_hash, cas_kind, eval_then_catching, link,
     own_args_tree, path, prepare_request, read_arg, read_arg_opt, run_request_then_catching,
-    scratch, secret, Arg,
+    scratch, Arg,
 };
 
 const MAX_TOKENS: u64 = 64000;

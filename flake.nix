@@ -1904,7 +1904,7 @@ sandbox = false''
             src = ./.;
             modRoot = "prod/watchdog";
             meta.mainProgram = "caos-watchdog";
-            vendorHash = "sha256-hpilWVREkwmhu9LczVyfYMPZuaZRtm1iNJk62n+aRO4=";
+            vendorHash = "sha256-3gWy1ovZNpl9VHQtrhh29KHVnA0TNfkFHThlsAU2jIQ=";
           };
 
           # `nix build` (no attr) yields the PINNED host tools: caos-cli,

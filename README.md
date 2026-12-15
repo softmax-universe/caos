@@ -201,8 +201,8 @@ Only a few images are nix-built here: the `flake-builder`
 (`caos-worker-flake-builder-docker`), the shared `runner`
 (`caos-worker-runner-docker`) and the `cargo` worker
 (`caos-worker-cargo-docker`) — each host-built and streamed. Every other std
-worker is a flake-built worker image (`std/bash`, `std/merge` — complete flakes
-in `std/`, imaged on demand by the flake-builder) or a
+worker is a flake-built worker image (`std/bash` — a complete flake
+in `std/`, imaged on demand by the flake-builder), a compiled worker baked onto a flake image (`std/merge` on `std/git-runtime`, by `std/image-with-worker`) or a
 `curry(caos-core/runner, worker1=<binary>)` over the runner —
 see `design/flake-images.md`.
 

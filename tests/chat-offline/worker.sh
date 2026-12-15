@@ -144,7 +144,7 @@ rm "$STORE/unrelated-key"
 printf '%s\n' \
   'value=test-key' \
   'entropy=0123456789abcdef0123456789abcdef' \
-  "reader:@@=$step_at" > "$STORE/anthropic-api-key"
+  "reader:@@=$model_at" > "$STORE/anthropic-api-key"
 push || fail "secrets-push failed"
 
 echo "== a session-shaped base is refused ==" >&2

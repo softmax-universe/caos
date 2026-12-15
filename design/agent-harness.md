@@ -449,9 +449,19 @@ knows its tools. A caller says what the TURN is.
 
 `llm-call` is the smaller sibling of `llm-step`: it accepts a system prompt
 and messages array and returns response text as a blob, with no tools, commits,
-or refs. Both share the HTTP/retry library, but llm-step does not invoke
-llm-call as a nested job; doing so would add a dispatch and container boundary
-to every model round.
+or refs. It links the HTTP/retry library (`std/llm-client`) directly.
+
+**The model is a worker.** `llm-step` does not call the API: for every round
+it runs a request that takes the request body as `message` (and a `request-id`,
+the head the reply will be appended to) and returns the API's response JSON,
+with itself as the callback. That request is `std/llm-http` unless the caller
+binds `model-request` (a test binds `std/scripted-model`). `std/llm-http`
+links the same library, owns the retry and the `max_tokens` continuation, and
+is the only image of a session granted the model key. A round therefore costs
+a dispatch and a second leg of the step, which is why both are resident
+(design/daemons.md): the step and its model worker are each one process per
+session, keyed by the session's id as `affinity`, so a round starts no
+container after the first.
 
 Implementation notes (what the workers assume): the human commit is an
 ordinary git commit (any author *except* `caos-agent` — enforced) whose

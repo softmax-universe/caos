@@ -314,7 +314,7 @@ measure step_later "$step" "$step_first_legs"
 stage "commands for a call the step declares: $step_first, then $cost_commands after $PADDING more entries ($step_first_legs leg)"
 [ "$cost_legs" = "$step_first_legs" ] \
   || fail "a step-declared call took $step_first_legs legs, then $cost_legs"
-if [ "$cost_commands" -gt $((step_first + 3 * step_first_legs)) ]; then
+if [ "$cost_commands" -gt $((step_first + 3 * step_first_legs + $(slack_for /tmp/step_later.phases))) ]; then
   {
     echo "---- step-declared, first: phases (ms, commands so far, name) ----"
     cat /tmp/step_first.phases

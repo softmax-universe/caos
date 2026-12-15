@@ -14,8 +14,13 @@ reads the branch with `caos ref-get` and moves it with `caos ref-set
 --expected=<observed head>`, a compare-and-swap the server checks under the
 ref's lock, so it pushes nothing and fetches no history (see the question and
 [design/refs.md](../../design/refs.md)). It first did this by speaking
-receive-pack directly, which `tests/actor-ref` still covers. Daemons are deliberately set aside; see
+receive-pack directly, which `tests/actor-ref` still covers. The wrapper is a
+resident worker (see [Resident](#resident)), compiled and baked into its image,
+with no git in it. Daemons are deliberately set aside; see
 [Deferred: daemons](#deferred-daemons).
+
+The sections from [Design](#design) on describe the design as first written,
+where the wrapper read the head with git; `worker.go` says how it is done now.
 
 Builds on [client-owned session refs](../../design/client-owned-session-refs.md)
 (the Git protocol workers already use for session heads) and follows the
@@ -57,6 +62,42 @@ caos never materializes a whole Git tree, and actors follow that. The state
 reaches the inner worker as a **tree oid** that it reads lazily
 (`caos get /cas/args/state/foo`), and the new state leaves as an oid it staged
 with `caos put`. Neither the wrapper nor the inner ever checks the state out.
+
+## Resident
+
+The wrapper is a resident worker (`design/daemons.md`). A request that carries
+`affinity`, with the same text as its `state-ref`, is answered by one process
+per actor that stays between jobs: a message's start, its finish and the next
+message's start are jobs of that process, so the wrapper costs no container
+start and no compile per message (measured in `tests/actor`: 40 to 100 ms a
+job). A request with no `affinity` is answered by a process of its own, as
+before, and both kinds may be sent to one actor. An `affinity` that is not the
+`state-ref` is refused.
+
+```
+caos prepare-request --base:@=<std/actor> --state-ref=refs/heads/actors/<name> \
+  --affinity=refs/heads/actors/<name> --inner:hash=<inner> --request-id=<id> --message:@=<message>
+```
+
+- **The image is the program.** `std/go-build` compiles `worker.go` and
+  `std/image-with-worker` bakes it onto `std/resident-runtime`, because a
+  resident key is (image, affinity) and the image must not run a program its
+  caller binds. The loop is `w.Serve` in the Go prelude.
+- **Whether the inner is resident is the caller's choice**, made in the `inner`
+  template: an `affinity` curried onto a resident image, or neither. The wrapper
+  passes it through and does not care.
+- **What the process keeps** is which state each head commit holds, which
+  cannot go stale. It reads the head from the server on every start: the branch
+  is the truth, and a writer that goes round the wrapper may move it.
+- **The compare-and-swap stays, and so does the lost race.** The server's
+  mailbox orders JOBS, and a message is two of them, so another message's start
+  can run between this one's start and its finish. Both then read the same head
+  and the second to finish loses, exactly as before; the caller retries. A
+  failed job does not end the process.
+
+Not done: serializing whole messages, so that concurrent writers queue instead
+of racing. That needs the wrapper to hold a message back while another is
+between its start and its finish, and a job cannot wait.
 
 ## Design
 

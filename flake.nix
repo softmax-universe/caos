@@ -1888,7 +1888,7 @@ sandbox = false''
             # NOTE: the vendor tree includes caos/w through the `replace`, so this
             # hash moves whenever std/go/prelude changes, not only go.mod. The
             # cache workflow builds this on every push and is what notices.
-            vendorHash = "sha256-D2Tg239wTsZ1zz7Nkj7ZidEeQ5/hRv7fRg7Qc4r09SA=";
+            vendorHash = "sha256-9o/RfpfUqi6wCw3fZT/ysWjHD8nMnS5lyyFUGuu3GLw=";
           };
 
           # The watchdog-prod host's program (prod/watchdog): probes, the
@@ -1904,7 +1904,7 @@ sandbox = false''
             src = ./.;
             modRoot = "prod/watchdog";
             meta.mainProgram = "caos-watchdog";
-            vendorHash = "sha256-hpilWVREkwmhu9LczVyfYMPZuaZRtm1iNJk62n+aRO4=";
+            vendorHash = "sha256-3gWy1ovZNpl9VHQtrhh29KHVnA0TNfkFHThlsAU2jIQ=";
           };
 
           # `nix build` (no attr) yields the PINNED host tools: caos-cli,

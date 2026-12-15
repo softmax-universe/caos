@@ -2,10 +2,11 @@
 
 **Status:** Parts 1 and 2 are implemented; Part 3 is still a sketch. The design
 below is the plan this was built from, and "As built" says where the code differs.
-Not done: converting the actor wrapper (`std/actor`) to a resident worker, which
-the "Actors" paragraph under Keyed dispatch anticipated. Its start and finish are
-two jobs per message, so the mailbox would not serialize a whole message and the
-compare-and-swap would stay; that is worth redesigning, not just rewiring.
+The actor wrapper (`std/actor`) is a resident worker, one process per actor
+(`std/actor/README.md`, "Resident"), which the "Actors" paragraph under Keyed
+dispatch anticipated. Not done: its start and finish are two jobs per message,
+so the mailbox does not serialize a whole message and the compare-and-swap
+stays; that is worth redesigning, not just rewiring.
 
 ## As built
 

@@ -2821,6 +2821,26 @@ fn spawn_agent_call(
             return Ok(true);
         }
     };
+    // A tools-only step answers no model, so `Config::read` took neither its
+    // system prompt nor its model. The child does answer one, and inherits
+    // both from this step's arguments. A step that binds no model has none to
+    // give (`caos mcp` on a bare step: the session's model is the harness's
+    // own), and saying so here beats a child that fails on its first step
+    // where nobody is looking.
+    let (parent_system, parent_model) = match cfg.tools_only {
+        None => (cfg.system.clone(), cfg.model.clone()),
+        Some(_) => (
+            read_arg_opt("system")?.unwrap_or_default(),
+            read_arg_opt("model")?.unwrap_or_default(),
+        ),
+    };
+    if parent_model.trim().is_empty() {
+        site.fail(
+            state,
+            "agent-spawn needs a model for the child to answer, and this session's step binds none (`--model`). A session whose model is an outside harness (Claude Code through `caos mcp`) runs tools only, so there is no model for a child to inherit.",
+        )?;
+        return Ok(true);
+    }
     let run_and_update_ref_image = cfg
         .run_and_update_ref_image
         .as_deref()

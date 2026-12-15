@@ -158,7 +158,7 @@ func respond(number int, body string) (path, answered string) {
 	if len(shown) > 2000 {
 		shown = shown[:2000]
 	}
-	w.True(false, "scripted-model: request %d is not scripted: %s", number, shown)
+	w.True(false, "model-scripted: request %d is not scripted: %s", number, shown)
 	return "", ""
 }
 

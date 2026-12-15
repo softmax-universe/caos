@@ -198,33 +198,23 @@ carried() {
 
 # scripted_model <suffix> <dir>: the model whose Nth reply is
 # <dir>/response-N.json, as the request template `model` for llm-step's
-<<<<<<< f925f5f7bfb84866b69a8f3e324dc974474d83da
 # `model-request` (pass `scripted` as new_llm_session's stub port). It is an
-# actor (std/actor) whose inner is std/scripted-model's program with this
+# actor (std/actor) whose inner is std/model-scripted's program with this
 # script, and whose state is the branch `model_ref`: that is where each request
 # it answers is recorded. Both the wrapper and the inner are resident, keyed by
 # that branch, so a model round starts no container.
-=======
-# `model-request` (pass `scripted` as new_llm_session's stub port). It is the
-# resident worker std/model-scripted, named by the branch `model_ref`, which
-# is also where it records each request it answers.
->>>>>>> 82f3ff0c4c12d94c2665e39d63a76fc11319f33b
 scripted_model() {
   local suffix=$1 dir=$2 inner
   caos put "$dir" "/cas/script-$suffix" >/dev/null || fail "publishing the model script"
   model_ref="refs/heads/actors/llm-test-$(date +%s%N)-$$-$RANDOM-$suffix"
-<<<<<<< f925f5f7bfb84866b69a8f3e324dc974474d83da
-  # --scripted-model is the actor wrapper, curried with the inner's image as
+  # --model-scripted is the actor wrapper, curried with the inner's image as
   # `impl`; a curried template keeps what it binds under args/.
-  caos get /cas/args/scripted-model >/dev/null || fail "reading --scripted-model"
-  caos get /cas/args/scripted-model/args >/dev/null || fail "reading --scripted-model's bindings"
-  inner=$(caos curry --base:@=/cas/args/scripted-model/args/impl \
-=======
-  model=$(caos curry --base:@=/cas/args/model-scripted \
->>>>>>> 82f3ff0c4c12d94c2665e39d63a76fc11319f33b
+  caos get /cas/args/model-scripted >/dev/null || fail "reading --model-scripted"
+  caos get /cas/args/model-scripted/args >/dev/null || fail "reading --model-scripted's bindings"
+  inner=$(caos curry --base:@=/cas/args/model-scripted/args/impl \
     --script:@="/cas/script-$suffix" --affinity="$model_ref") \
     || fail "currying the scripted model's inner"
-  model=$(caos curry --base:@=/cas/args/scripted-model \
+  model=$(caos curry --base:@=/cas/args/model-scripted \
     --state-ref="$model_ref" --affinity="$model_ref" --inner:hash="$inner") \
     || fail "currying the scripted model"
 }

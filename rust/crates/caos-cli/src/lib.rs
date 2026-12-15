@@ -52,8 +52,8 @@ pub const LLM_STEP_ARG: &str = "llm-step";
 pub const LLM_CALL_ARG: &str = "llm-call";
 /// The worker a step runs for each model round, and the name of its directory
 /// beside the step's (`std/llm-http`). It is not named on the command line:
-/// the step's own expression binds it, as [`MODEL_IMAGE_ARG`]. It is what the
-/// model key is granted to.
+/// the step's own expression binds it, as its `model-image` argument. It is
+/// what the model key is granted to.
 pub const LLM_MODEL_WORKER: &str = "llm-http";
 /// The argument a step's expression binds its model worker as.
 const MODEL_IMAGE_ARG: &str = "model-image";

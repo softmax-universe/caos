@@ -137,12 +137,28 @@ func main() {
 		if w.Exists("/cas/args/result") {
 			finish(stateRef)
 		} else {
-			start(stateRef)
+			// Q itself is the origin every callback of this message is built on.
+			start(stateRef, w.Hash("/cas/args"), 1)
 		}
 	})
 }
 
-func start(stateRef string) {
+// attempts is how many times one message may be applied before a lost race
+// fails the request: --attempts, or defaultAttempts.
+func attempts() int {
+	if !w.Exists("/cas/args/attempts") {
+		return defaultAttempts
+	}
+	text := readArg("attempts")
+	n, err := strconv.Atoi(text)
+	w.True(err == nil && n >= 1, "--attempts is %q, not a count of at least 1", text)
+	return n
+}
+
+// start applies the message to the branch's head as it is now. origin is the
+// hash of the request as the caller sent it and attempt counts from 1; a
+// second attempt is started by finish, after a lost race.
+func start(stateRef, origin string, attempt int) {
 	head := readRef(stateRef, at("head"))
 	statePath, stateOid := "", ""
 	if head != "" {

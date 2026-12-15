@@ -4,9 +4,10 @@
 # A WORKER TEST. Durable event recording, ordered tool replay, source tree
 # mutation, interjections on both sides of dispatch, and running or queued
 # request interruption are all llm-step's, and all observable on the
-# session ref. worker-common.sh curries the turns and polls.
+# session ref. worker-common.sh curries the turns and runs the test in stages;
+# the two that act while a turn waits on its model are run by the model.
 #
-# `admit_turn`/`start_turn` rather than `dispatch_turn` for the first turn: the
-# pre-start interjection has to land between the admission and the dispatch,
-# which is the case being tested.
-curry --base:@=DEEP-DEPS/worker-test --worker1:@=worker.sh --llm-step:@=DEEP-DEPS/llm-step --bash-tool:@=DEEP-DEPS/bash-tool --stub:@=DEEP-DEPS/llm-stub --tool:@=DEEP-DEPS/llm-test-tool --common:@=DEEP-DEPS/llm-test/worker-common.sh
+# `admit_turn` and then `turn_then`, with the interjection between them, for
+# the first turn: the pre-start interjection has to land between the admission
+# and the dispatch, which is the case being tested.
+curry --base:@=DEEP-DEPS/worker-test --worker1:@=worker.sh --llm-step:@=DEEP-DEPS/llm-step --bash-tool:@=DEEP-DEPS/bash-tool --scripted-model:@=DEEP-DEPS/scripted-model --tool:@=DEEP-DEPS/llm-test-tool --common:@=DEEP-DEPS/llm-test/worker-common.sh

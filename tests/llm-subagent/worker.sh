@@ -5,82 +5,147 @@ set -euo pipefail
 caos get /cas/args/common || { echo "FAIL: reading worker-common.sh" >&2; exit 1; }
 source /cas/args/common
 
-stage "source tree and scripted parent/child model"
+SYSTEM="You are a coding agent operating on a git source_tree."
+SUBAGENT_PROMPT="write child-output.txt with the delegated result"
+TERMINAL_TEXT="subagent test round complete"
+LLM_TEST_USERNAME=Alice
+
+# The child's terminal checkpoint on the parent, then the harvest turn. Run at
+# the end of `spawned`, and again as stage `relay` for as long as the checkpoint
+# has not been appended yet.
+check_relay() {
+  local tip
+  stage "relay terminal checkpoint"
+  tip=$($TOOL fetch --repo /tmp/repo --ref "$session_ref") || fail "fetching the parent session"
+  head1=${tip#head }
+  terminal_record=$($TOOL children --repo /tmp/repo --head "$head1" \
+    | jq -c --arg child "$child" 'select(.id == $child and .status != "running")')
+  if [ -z "$terminal_record" ]; then
+    # Not appended yet: the server waits for the parent's next commit.
+    ref_then "$session_ref" "$head1" relay
+  fi
+  [ "$(jq -r '.status' <<<"$terminal_record")" = completed ] \
+    || fail "child terminal status is not completed"
+  terminal_head=$(jq -r '.terminal_head' <<<"$terminal_record")
+  assert_oid "$terminal_head" "child terminal head"
+  child_ref=$(session_ref_of "$child")
+  child_tip_output=$($TOOL fetch --repo /tmp/repo --ref "$child_ref") \
+    || fail "fetching terminal child ref"
+  [ "${child_tip_output#head }" = "$terminal_head" ] \
+    || fail "parent terminal checkpoint is not the child ref head"
+  child_main=$(source_tree_commit "$terminal_head")
+  assert_oid "$child_main" "terminal child main"
+  terminal_count=$($TOOL parents --repo /tmp/repo --head "$head1" \
+    | while read -r _ kind; do if [ "$kind" = subagent.terminal ]; then echo x; fi; done \
+    | wc -l | tr -d ' ')
+  [ "$terminal_count" -eq 1 ] || fail "parent has $terminal_count subagent.terminal commits"
+  fetch_code "$child_main" "fetching terminal child source_tree"
+  [ "$(git show "$child_main:child-output.txt")" = "written by child" ] \
+    || fail "child did not write child-output.txt"
+
+  stage "next parent turn harvests child code"
+  head=$head1
+  # The harvest turn's calls name the child's commit, which did not exist when
+  # the first model was scripted. So this turn is answered by a second model.
+  #
+  # Promotion mounts a NEW source tree beside the existing one, so its shell has
+  # to run over the SESSION tree: the tool's path lies outside every source
+  # tree, which is what selects that scope. `write` stages the tool first -- a
+  # directory whose `.caos-expr` names std/bash-tool's image, which nothing
+  # registers.
+  rm -rf /tmp/harvest
+  mkdir -p /tmp/harvest
+  printf '{"content":[{"id":"toolu_tool","input":{"content":"curry --base:hash=%s\\n","file-path":"tools/sh/.caos-expr"},"name":"write","type":"tool_use"},{"id":"toolu_promote","input":{"arguments":{"root":".","cmd":"caos get-hash %s /cas/promoted && ln -s /cas/promoted review"},"path":"tools/sh"},"name":"run_tool","type":"tool_use"},{"id":"toolu_harvest","input":{"child":"%s"},"name":"harvest_agent","type":"tool_use"}],"stop_reason":"tool_use"}\n' \
+    "$(caos hash /cas/args/bash-tool)" "$child_main" "$child" > /tmp/harvest/response-1.json
+  printf '{"content":[{"text":"%s","type":"text"}],"stop_reason":"end_turn"}\n' \
+    "$TERMINAL_TEXT" > /tmp/harvest/response-2.json
+  scripted_model llm-subagent-harvest /tmp/harvest
+  curry_llm llm-subagent-harvest scripted "$SYSTEM"
+  admit_turn "apply the child result"
+  turn_then harvested
+}
+
+# In stages (worker-common.sh, "Scripted model and staged turns").
+LLM_TEST_CARRY="child pre_spawn parent_main terminal_head child_main"
 llm_test_setup
+
+case "$STAGE" in
+
+start)
+stage "source tree and scripted parent/child model"
 
 rm -rf /tmp/ws
 mkdir -p /tmp/ws/notes
 echo "hello notes" > /tmp/ws/notes/todo.txt
 ws=$(publish_tree /tmp/ws /cas/ws "publishing the source tree")
 
-SUBAGENT_PROMPT="write child-output.txt with the delegated result"
-TERMINAL_TEXT="subagent test round complete"
+# The session id, chosen before the session exists: the parent's wait call
+# names the child, whose id is derived from the durable spawn call (the parent
+# session and the call id), so it is known here, before the child exists.
+LLM_TEST_CONV="$(date +%s%N)-$$-$RANDOM-llm-subagent"
+child=$($TOOL child-id --parent "$LLM_TEST_CONV" --tool toolu_spawn) || fail "deriving the child id"
+child=${child#child }
+[ -n "$child" ] || fail "the child id is empty"
+
 rm -rf /tmp/stub
 mkdir -p /tmp/stub
 printf '{"content":[{"id":"toolu_spawn","input":{"prompt":"%s"},"name":"spawn_agent","type":"tool_use"}],"stop_reason":"tool_use"}' \
   "$SUBAGENT_PROMPT" > /tmp/stub/response-1.json
-mkfifo /tmp/stub/response-2.json /tmp/stub/response-3.json \
-  /tmp/stub/response-4.json /tmp/stub/response-5.json
-start_stub /tmp/stub
 
-new_llm_session llm-subagent "$STUB_PORT" "$ws" \
-  "You are a coding agent operating on a git source_tree."
+# After the spawn the parent and the child share one model and race for its
+# next reply, so no reply can be tied to a request NUMBER. Each is tied to what
+# the request SAYS instead (std/scripted-model, "rules"), all written before
+# the turn starts, so the order the two arrive in does not matter.
+#
+# rule NAME RESPONSE [NEEDLE | !NEEDLE]...: answer a request whose body has every
+# NEEDLE and none of the !NEEDLEs. Rules are tried in name order.
+rule() {
+  local name=$1 response=$2 needle
+  shift 2
+  mkdir -p "/tmp/stub/rules/$name"
+  printf '%s\n' "$response" > "/tmp/stub/rules/$name/response.json"
+  : > "/tmp/stub/rules/$name/contains"
+  : > "/tmp/stub/rules/$name/lacks"
+  for needle in "$@"; do
+    case "$needle" in
+      '!'*) printf '%s\n' "${needle#!}" >> "/tmp/stub/rules/$name/lacks" ;;
+      *) printf '%s\n' "$needle" >> "/tmp/stub/rules/$name/contains" ;;
+    esac
+  done
+}
+CHILD_SYSTEM='You are a focused subagent'
+TERMINAL=$(printf '{"content":[{"text":"%s","type":"text"}],"stop_reason":"end_turn"}' "$TERMINAL_TEXT")
+# The child (the only session with that system prompt): after its writes,
+# report; before them, write.
+rule 01-child-reports "$TERMINAL" "$CHILD_SYSTEM" '"tool_use_id":"toolu_child_write"'
+rule 02-child-writes \
+  '{"content":[{"id":"toolu_child_write","input":{"content":"written by child\n","file-path":"main/child-output.txt"},"name":"write","type":"tool_use"},{"id":"toolu_child_note","input":{"content":"remember this\n","file-path":"memories/child.md"},"name":"write","type":"tool_use"}],"stop_reason":"tool_use"}' \
+  "$CHILD_SYSTEM"
+# The parent: after its wait, report; otherwise (after the spawn) wait.
+rule 03-parent-reports "$TERMINAL" '"tool_use_id":"toolu_wait"'
+rule 04-parent-waits \
+  "$(printf '{"content":[{"id":"toolu_wait","input":{"child":"%s"},"name":"wait_agent","type":"tool_use"}],"stop_reason":"tool_use"}' "$child")"
+scripted_model llm-subagent /tmp/stub
+
+new_llm_session llm-subagent scripted "$ws" "$SYSTEM"
 
 stage "atomic spawn and independent child work"
-LLM_TEST_USERNAME=Alice
 admit_turn "delegate a focused edit"
-request1=$request
-start_turn
+turn_then spawned
+;;
 
-# The parent and child race for the next model slot. The stub is sequential, so
-# inspect each blocked request and release its FIFO with the response belonging
-# to that session. Both sessions receive identical terminal text.
-child_write_sent=0
-parent_wait_sent=0
-parent_terminal_sent=0
-child_terminal_sent=0
-for request_number in 2 3 4 5; do
-  if ! wait_for_file "/tmp/stub/request-$request_number.json"; then
-    dump_session "$session_ref" "$request1"
-    fail "parent/child API request $request_number never arrived"
-  fi
-  if jq -e '.system | contains("You are a focused subagent")' \
-    "/tmp/stub/request-$request_number.json" >/dev/null; then
-    if [ "$child_write_sent" -eq 0 ]; then
-      printf '%s\n' \
-        '{"content":[{"id":"toolu_child_write","input":{"content":"written by child\n","file-path":"main/child-output.txt"},"name":"write","type":"tool_use"},{"id":"toolu_child_note","input":{"content":"remember this\n","file-path":"memories/child.md"},"name":"write","type":"tool_use"}],"stop_reason":"tool_use"}' \
-        > "/tmp/stub/response-$request_number.json"
-      child_write_sent=1
-    else
-      printf '{"content":[{"text":"%s","type":"text"}],"stop_reason":"end_turn"}\n' \
-        "$TERMINAL_TEXT" > "/tmp/stub/response-$request_number.json"
-      child_terminal_sent=1
-    fi
-  else
-    if grep -qF '"tool_use_id":"toolu_wait"' "/tmp/stub/request-$request_number.json"; then
-      printf '{"content":[{"text":"%s","type":"text"}],"stop_reason":"end_turn"}\n' \
-        "$TERMINAL_TEXT" > "/tmp/stub/response-$request_number.json"
-      parent_terminal_sent=1
-    else
-      wait_head=$(remote_tip "$session_ref") \
-        || fail "parent wait response could not read the session head"
-      wait_child=$($TOOL children --repo /tmp/repo --head "$wait_head" \
-        | jq -r '.id')
-      wait_child=${wait_child%%$'\n'*}
-      [ -n "$wait_child" ] || fail "parent wait response could not find the child"
-      printf '{"content":[{"id":"toolu_wait","input":{"child":"%s"},"name":"wait_agent","type":"tool_use"}],"stop_reason":"tool_use"}\n' \
-        "$wait_child" > "/tmp/stub/response-$request_number.json"
-      parent_wait_sent=1
-    fi
-  fi
-done
-[ "$child_write_sent" -eq 1 ] || fail "the child never received its write call"
-[ "$child_terminal_sent" -eq 1 ] || fail "the child never received its terminal response"
-[ "$parent_wait_sent" -eq 1 ] || fail "the parent never joined the child relay"
-[ "$parent_terminal_sent" -eq 1 ] || fail "the parent never received its terminal response"
-
-wait_turn || fail "the parent spawn turn never reached a terminal event"
+spawned)
+resume_session
+model_requests /tmp/stub
 head1=$head
+
+# A rule may answer more than one request (a reply that loses the race to
+# append is thrown away by design), so what must hold is that each was used.
+for name in 01-child-reports 02-child-writes 03-parent-reports 04-parent-waits; do
+  used=$(grep -cF "rule $name" /tmp/stub/log || true)
+  [ "$used" -ge 1 ] || fail "rule $name answered no request"
+done
+
 $TOOL tools --repo /tmp/repo --head "$head1" > /tmp/parent-tools.jsonl
 spawn_record=$(jq -c 'select(.id == "toolu_spawn")' /tmp/parent-tools.jsonl)
 [ -n "$spawn_record" ] || fail "spawn_agent has no tool record"
@@ -89,17 +154,14 @@ spawn_record=$(jq -c 'select(.id == "toolu_spawn")' /tmp/parent-tools.jsonl)
 [ "$(jq -r '.status' <<<"$spawn_record")" = complete ] \
   || fail "spawn tool record is not complete"
 
-
 $TOOL tool-observation --repo /tmp/repo --head "$head1" --id toolu_spawn > /tmp/spawn-observation.json
-child=$(jq -r '.child // empty' /tmp/spawn-observation.json)
-child_hex=${child#subagent-}
-if [ "$child" = "$child_hex" ] || [ "${#child_hex}" -ne 64 ]; then
-  fail "spawn returned invalid child id: $child"
+spawned_child=$(jq -r '.child // empty' /tmp/spawn-observation.json)
+child_hex=${spawned_child#subagent-}
+if [ "$spawned_child" = "$child_hex" ] || [ "${#child_hex}" -ne 64 ]; then
+  fail "spawn returned invalid child id: $spawned_child"
 fi
-case "$child_hex" in *[!0-9a-f]*) fail "spawn returned invalid child id: $child" ;; esac
-expected_child=$($TOOL child-id --parent "$conv" --tool toolu_spawn) || fail "recomputing child id"
-expected_child=${expected_child#child }
-[ "$child" = "$expected_child" ] || fail "child id is not derived from the durable call"
+case "$child_hex" in *[!0-9a-f]*) fail "spawn returned invalid child id: $spawned_child" ;; esac
+[ "$spawned_child" = "$child" ] || fail "child id is not derived from the durable call"
 
 $TOOL children --repo /tmp/repo --head "$head1" > /tmp/children.initial.jsonl
 child_record=$(jq -c --arg child "$child" 'select(.id == $child)' /tmp/children.initial.jsonl)
@@ -123,8 +185,6 @@ $TOOL tool-observation --repo /tmp/repo --head "$head1" --id toolu_wait > /tmp/w
   || fail "wait_agent observation names the wrong child"
 [ "$(jq -r '.status' /tmp/wait-observation.json)" = completed ] \
   || fail "wait_agent observation is not completed"
-[ "$(jq -r '.child' /tmp/spawn-observation.json)" = "$child" ] \
-  || fail "spawn observation child disagrees"
 [ "$(jq -r '.initial_head' /tmp/spawn-observation.json)" = "$initial_head" ] \
   || fail "spawn observation initial head disagrees"
 [ "$(jq -r '.request' /tmp/spawn-observation.json)" = "$child_request" ] \
@@ -138,8 +198,7 @@ pre_spawn=$(git rev-parse "$spawn_commit^1")
 parent_main=$(source_tree_commit "$pre_spawn")
 assert_oid "$(jq -r '.spawn_intent.content' <<<"$child_record")" "child content seed"
 
-child_ref=$($TOOL ref --id "$child") || fail "forming child ref"
-child_ref=${child_ref#ref }
+child_ref=$(session_ref_of "$child")
 child_tip_output=$($TOOL fetch --repo /tmp/repo --ref "$child_ref") \
   || fail "child has no canonical ref"
 child_tip=${child_tip_output#head }
@@ -166,58 +225,16 @@ membership=$(git ls-remote --refs caos \
   || fail "checking child membership refs"
 [ -z "$membership" ] || fail "child unexpectedly has a user membership ref"
 
-stage "relay terminal checkpoint"
-terminal_record=""
-seen=""
-# A queue, not a latency (AGENTS.md, "A salted suite queues").
-for _ in $(seq 1 1500); do
-  if remote=$(remote_tip "$session_ref") && [ "$remote" != "$seen" ]; then
-    seen=$remote
-    candidate=$remote
-    terminal_record=$($TOOL children --repo /tmp/repo --head "$candidate" \
-      | jq -c --arg child "$child" 'select(.id == $child and .status != "running")')
-    if [ -n "$terminal_record" ]; then
-      head1=$candidate
-      break
-    fi
-  fi
-  sleep 0.2
-done
-[ -n "$terminal_record" ] || fail "child terminal checkpoint never reached the parent"
-[ "$(jq -r '.status' <<<"$terminal_record")" = completed ] \
-  || fail "child terminal status is not completed"
-terminal_head=$(jq -r '.terminal_head' <<<"$terminal_record")
-assert_oid "$terminal_head" "child terminal head"
-child_tip_output=$($TOOL fetch --repo /tmp/repo --ref "$child_ref") \
-  || fail "fetching terminal child ref"
-[ "${child_tip_output#head }" = "$terminal_head" ] \
-  || fail "parent terminal checkpoint is not the child ref head"
-child_main=$(source_tree_commit "$terminal_head")
-assert_oid "$child_main" "terminal child main"
-terminal_count=$($TOOL parents --repo /tmp/repo --head "$head1" \
-  | while read -r _ kind; do if [ "$kind" = subagent.terminal ]; then echo x; fi; done \
-  | wc -l | tr -d ' ')
-[ "$terminal_count" -eq 1 ] || fail "parent has $terminal_count subagent.terminal commits"
-fetch_code "$child_main" "fetching terminal child source_tree"
-[ "$(git show "$child_main:child-output.txt")" = "written by child" ] \
-  || fail "child did not write child-output.txt"
+check_relay
+;;
 
-stage "next parent turn harvests child code"
-head=$head1
-mkfifo /tmp/stub/response-6.json
-printf '{"content":[{"text":"%s","type":"text"}],"stop_reason":"end_turn"}\n' \
-  "$TERMINAL_TEXT" > /tmp/stub/response-7.json
-admit_turn "apply the child result"
-start_turn
-wait_for_file /tmp/stub/request-6.json || fail "harvest model request never arrived"
-# Promotion mounts a NEW source tree beside the existing one, so its shell has
-# to run over the SESSION tree: the tool's path lies outside every source
-# tree, which is what selects that scope. `write` stages the tool first -- a
-# directory whose `.caos-expr` names std/bash-tool's image, which nothing
-# registers.
-printf '{"content":[{"id":"toolu_tool","input":{"content":"curry --base:hash=%s\\n","file-path":"tools/sh/.caos-expr"},"name":"write","type":"tool_use"},{"id":"toolu_promote","input":{"arguments":{"root":".","cmd":"caos get-hash %s /cas/promoted && ln -s /cas/promoted review"},"path":"tools/sh"},"name":"run_tool","type":"tool_use"},{"id":"toolu_harvest","input":{"child":"%s"},"name":"harvest_agent","type":"tool_use"}],"stop_reason":"tool_use"}\n' \
-  "$(caos hash /cas/args/bash-tool)" "$child_main" "$child" > /tmp/stub/response-6.json
-wait_turn || fail "the harvest turn never reached a terminal event"
+relay)
+restore_session
+check_relay
+;;
+
+harvested)
+resume_session
 head2=$head
 [ "$(source_tree_commit "$head2" review)" = "$child_main" ] || fail "promotion did not retain the completed child's snapshot"
 parent_after=$(source_tree_commit "$head2")
@@ -233,6 +250,8 @@ $TOOL tools --repo /tmp/repo --head "$head2" \
 
 stage "spines and parent-only cost"
 assert_spine "$head2"
+$TOOL fetch --repo /tmp/repo --ref "$(session_ref_of "$child")" >/dev/null \
+  || fail "fetching the child session"
 assert_spine "$terminal_head"
 spawn_count=0
 terminal_count=0
@@ -261,3 +280,7 @@ done < <($TOOL parents --repo /tmp/repo --head "$head2" \
   || fail "parent has $harvest_complete_count harvest completion commits"
 
 pass llm-subagent
+;;
+
+*) fail "unknown stage $STAGE" ;;
+esac

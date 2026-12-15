@@ -7,8 +7,11 @@
 #              there is none, the first rules/<name>/ (in name order) whose
 #              `contains` lines are all in the request and whose `lacks`
 #              lines are not answers with its response.json
-#   state      on the branch: request-N.json, and `log`, one line per request
-#              saying what answered it
+#              before-N, optional: the hash of a request to run before the Nth
+#              request is answered, so a test can act while a turn is waiting
+#              on its model (interject, interrupt) without anything polling
+#   state      on the branch: request-N.json; before-N, what that request
+#              returned; and `log`, one line per request saying what answered it
 #   affinity   its name, and the branch its requests are recorded on (as
 #              state/request-N.json): refs/heads/actors/<name>
 #   message    this request: the body llm-step would have sent to the API
@@ -41,6 +44,22 @@ needles() {
 state=/tmp/model-state
 head=""
 job=0
+
+# Record $state as the next commit on the branch.
+commit_state() {
+  rm -rf /tmp/model-root
+  mkdir -p /tmp/model-root
+  cp -r "$state" /tmp/model-root/state
+  caos put /tmp/model-root "/cas/model-root-$job" >/dev/null || fail "publishing the state"
+  { printf 'tree %s\n' "$(caos hash "/cas/model-root-$job")"
+    if [ "$head" != absent ]; then printf 'parent %s\n' "$head"; fi
+    printf 'author model <model@caos> 0 +0000\ncommitter model <model@caos> 0 +0000\n\nmodel state\n'
+  } > /tmp/model-commit
+  new=$(caos put-commit /tmp/model-commit "/cas/model-commit-$job") || fail "minting the state commit"
+  caos ref-set "$ref" --new:@="/cas/model-commit-$job" --expected="$head" \
+    || fail "moving $ref"
+  head=$new
+}
 
 while true; do
   job=$((job + 1))
@@ -111,24 +130,36 @@ while true; do
   if [ -n "$fresh" ]; then
     cp /cas/args/message "$state/request-$number.json"
     echo "round $number: $answered" >> "$state/log"
-    rm -rf /tmp/model-root
-    mkdir -p /tmp/model-root
-    cp -r "$state" /tmp/model-root/state
-    caos put /tmp/model-root "/cas/model-root-$job" >/dev/null || fail "publishing the state"
-    { printf 'tree %s\n' "$(caos hash "/cas/model-root-$job")"
-      if [ "$head" != absent ]; then printf 'parent %s\n' "$head"; fi
-      printf 'author model <model@caos> 0 +0000\ncommitter model <model@caos> 0 +0000\n\nmodel state\n'
-    } > /tmp/model-commit
-    new=$(caos put-commit /tmp/model-commit "/cas/model-commit-$job") || fail "minting the state commit"
-    caos ref-set "$ref" --new:@="/cas/model-commit-$job" --expected="$head" \
-      || fail "moving $ref"
-    head=$new
+    commit_state
   fi
 
-  # /tmp outlives a job here, and a copy out of /cas is read-only.
-  rm -f /tmp/model-reply
-  cp "$response" /tmp/model-reply
-  caos put /tmp/model-reply /cas/out >/dev/null || fail "publishing the reply"
+  # `before-N`: a request to run before the Nth request is answered. This job
+  # ends as a tail call of it, with this same job as its callback, so nothing
+  # here waits: the callback is a second job for this model, carrying what the
+  # request returned as `result`, and it is the one that answers.
+  held=""
+  before=/cas/args/script/before-$number
+  if [ -e /cas/args/result ]; then
+    caos get /cas/args/result >/dev/null || fail "reading what before-$number returned"
+    [ -f /cas/args/result ] || fail "before-$number did not return a blob"
+    rm -f "$state/before-$number"
+    cp /cas/args/result "$state/before-$number"
+    echo "round $number: before-$number ran" >> "$state/log"
+    commit_state
+  elif [ -n "$fresh" ] && [ -f "$before" ]; then
+    me=$(caos curry --base:hash="$(caos hash /cas/args)" --after-before="$number") \
+      || fail "currying the callback of before-$number"
+    caos run-request-then "$(cat "$before")" --then:hash="$me" \
+      || fail "running before-$number"
+    held=yes
+  fi
+
+  if [ -z "$held" ]; then
+    # /tmp outlives a job here, and a copy out of /cas is read-only.
+    rm -f /tmp/model-reply
+    cp "$response" /tmp/model-reply
+    caos put /tmp/model-reply /cas/out >/dev/null || fail "publishing the reply"
+  fi
 
   # 0: the next request's args are at /cas/args. 10: leave.
   rc=0

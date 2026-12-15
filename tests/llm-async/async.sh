@@ -1,21 +1,17 @@
 #!/usr/bin/env bash
-# An independently dispatched worker with a deterministic release barrier.
-# The second llm-stub records this request, then blocks reading its response
-# FIFO until the outer test has proved the primary session is idle.
+# An independently dispatched worker with a deterministic release barrier: it
+# answers only once the ref `gate` is set, which the outer test does after it
+# has proved the primary session is idle. The wait is the server's
+# (`caos ref-then`): this job ends, and runs again with the gate's commit as
+# `result`.
 set -euo pipefail
 
-caos get /cas/args/gate-host
-caos get /cas/args/gate-port
-gate_host=$(</cas/args/gate-host)
-gate_port=$(</cas/args/gate-port)
+if [ -e /cas/args/result ]; then
+  printf 'independent work finished\n' >/tmp/async-result
+  caos put /tmp/async-result /cas/out
+  exit 0
+fi
 
-exec 3<>"/dev/tcp/$gate_host/$gate_port"
-printf 'POST /v1/messages HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}' \
-  "$gate_host" >&3
-while IFS= read -r _line <&3; do
-  :
-done
-exec 3>&-
-
-printf 'independent work finished\n' >/tmp/async-result
-caos put /tmp/async-result /cas/out
+caos get /cas/args/gate
+me=$(caos curry --base:hash="$(caos hash /cas/args)" --gate-opened=yes)
+caos ref-then "$(</cas/args/gate)" --then:hash="$me"

@@ -12,7 +12,7 @@
   # is not rebuilt when a worker baked onto it changes.
   #
   # A worker that needs more around it (git, nix) has an image of its own, as
-  # std/llm-step has std/llm-step-runtime.
+  # std/llm-step has std/git-runtime.
   description = "caos std/resident-runtime — a minimal resident image for a compiled worker to be baked onto";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

@@ -4,4 +4,4 @@
 # A WORKER TEST. `go-build` and `image-with-worker` resolve to the built tools;
 # `runtime` is an image with no /worker and no Go toolchain, for the built
 # binary to be baked onto; `greeter` and `multi` are the programs to build.
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --go-build:@=DEEP-DEPS/go-build --image-with-worker:@=DEEP-DEPS/image-with-worker --runtime:@=DEEP-DEPS/llm-step-runtime --greeter:@=greeter.go --multi:@=multi
+curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --go-build:@=DEEP-DEPS/go-build --image-with-worker:@=DEEP-DEPS/image-with-worker --runtime:@=DEEP-DEPS/git-runtime --greeter:@=greeter.go --multi:@=multi

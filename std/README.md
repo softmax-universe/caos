@@ -148,7 +148,8 @@ property of the container. A tool that has to fetch something can.
 | `tree-map` | Runs a worker (its `run` arg) over every directory of a tree and returns a sparse tree of the results, same shape as the input, one cached job per directory. Other args are forwarded to the worker. `rgrep` is built on it. |
 | `rgrep` | The search worker behind the step's `grep` tool: `tree-map` over a Go grep of one directory (`rgrep/level`). |
 | `run-and-update-ref` | The async worker: one binary, two stages, behind `run_async` and the subagent tools. |
-| `actor` | The actor wrapper: runs an inner `(state, message) -> (state', reply)` request against state on a Git branch, publishing by moving the branch with a compare-and-swap ([`actor/README.md`](actor/README.md)); a Go program on `std/go`. |
+| `actor` | The actor wrapper: runs an inner `(state, message) -> (state', reply)` request against state on a Git branch, publishing by moving the branch with a compare-and-swap ([`actor/README.md`](actor/README.md)). A resident worker: a compiled Go program baked onto `resident-runtime`, one process per actor for requests that name it as `affinity`. |
+| `resident-runtime` | A minimal image that declares itself resident and has no `/worker`: what a compiled worker is baked onto (`image-with-worker`) to be resident. |
 | `hello` | The smallest possible entry, used by `tests/hello` and by hand when something is deeply broken. |
 | `llm-stub` | A scripted stand-in for the model, so `tests/llm-*` run with no API key and never call the API. |
 | `llm-test` / `llm-test-tool` | Fixtures the llm tests drive: a test harness entry and a tool for it to call. |

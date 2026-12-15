@@ -142,9 +142,15 @@ property of the container. A tool that has to fetch something can.
 | `llm-step-runtime` | The resident image `llm-step` runs on: git and CA certificates, and no worker of its own. |
 | `go-build` | Compile a Go worker (one file, or a directory) inside the `go` prelude module and return the static binary alone, for `image-with-worker`. What rustc's `--output=binary` is for Rust. |
 | `image-with-worker` | Put a compiled worker into an image, as a layer of it, where a worker must not be an argument. |
+<<<<<<< dcb97f2d8d4e9153a567630eb878a304f0deceb6
 | `llm-step` | The agent harness: one turn of a session, and the registry of tools it offers a model. It calls no model itself: every round is a request to a model worker, `model-http` unless its caller binds `model-request`. |
 | `model-http` | The model as a worker: takes a Messages API request body as `message`, posts it and returns the response. Resident, keyed by the session, and the image the `anthropic-api-key` secret is granted to. |
 | `llm-client` | The Anthropic API transport crate (retry, TLS) that `model-http` and `llm-call` link. |
+=======
+| `llm-step` | The agent harness: one turn of a session, and the registry of tools it offers a model. |
+| `model-http` | The model as a worker: takes a Messages API request body as `message`, posts it and returns the response. Resident, keyed by its `affinity`. `llm-step` does not use it yet. |
+| `llm-client` | The Anthropic API client `llm-step` posts through. |
+>>>>>>> f202b0c4bf091e54f8724ba67db28db98e2ff501
 | `llm-call` | A single model call as an entry, for an expression that wants one without a session. |
 | `tree-map` | Runs a worker (its `run` arg) over every directory of a tree and returns a sparse tree of the results, same shape as the input, one cached job per directory. Other args are forwarded to the worker. `rgrep` is built on it. |
 | `rgrep` | The search worker behind the step's `grep` tool: `tree-map` over a Go grep of one directory (`rgrep/level`). |

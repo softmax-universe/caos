@@ -2,6 +2,9 @@
 # design/caos-expr.md.
 ../../std/bash-tool bash-tool
 ../../std/llm-step llm-step
+# The model worker the step runs, staged beside it so the test can name it as
+# the reader of the model key (worker.sh, `model_at`).
+../../std/llm-http llm-http
 ../../std/rgrep rgrep
 ../../caos-core/cargo cargo
 ../../std/bash bash

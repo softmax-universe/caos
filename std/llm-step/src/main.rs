@@ -928,23 +928,25 @@ fn llm_round(
 /// named this: a tool name has no space in it.
 const MODEL_ROUND: &str = "model round";
 
-/// Ask for the next message by RUNNING A REQUEST instead of calling the API
-/// from this process: `template` with the request body bound as `message`, and
-/// this step as its callback. The step then exits, as it does for a tool call,
-/// and [`model_callback`] appends the reply.
+/// Ask for the next message by RUNNING A REQUEST: the model's template with
+/// the request body bound as `message`, and this step as its callback. The
+/// step then exits, as it does for a tool call, and [`model_callback`] appends
+/// the reply. This is the only way the step reaches a model: it holds no API
+/// key and opens no connection to one.
 ///
-/// `template` is any caos request template that takes `{message, request-id}`
+/// The template is any caos request template that takes `{message, request-id}`
 /// and returns the API's response JSON as a blob, the contract of an actor
-/// (std/actor/README.md), so a test can put a scripted model with its state on
-/// a branch there, and nothing has to stay alive to serve it. The model job owns
-/// a reply that hits the token cap: this step does not continue one.
+/// (std/actor/README.md). std/llm-http meets it by calling the API; a test can
+/// put a scripted model with its state on a branch there, and nothing has to
+/// stay alive to serve it. The model job owns a reply that hits the token cap:
+/// this step does not continue one.
 ///
 /// `request-id` is the head the message will be appended to. It makes the
 /// request unique to this point in this session, so the answer to one round is
 /// never the cached answer to another, and a retry of the same round names the
 /// same request.
 fn dispatch_model_round(
-    template: &str,
+    model: &ModelRequest,
     request: &Oid,
     body: &Value,
     previous: &Oid,
@@ -955,13 +957,28 @@ fn dispatch_model_round(
         .map_err(|error| format!("staging the model message: {error}"))?;
     let message = fresh("model-message");
     caos(["put", path(&file), &message])?;
-    let model = prepare_request(
-        Arg::Hash(template),
-        &[
-            ("message", Arg::Path(&message)),
-            ("request-id", Arg::Lit(previous.as_str())),
-        ],
-    )?;
+    let mut bindings = vec![
+        ("message", Arg::Path(&message)),
+        ("request-id", Arg::Lit(previous.as_str())),
+    ];
+    // What the step adds for the model it binds itself. A resident process is
+    // keyed by `affinity`, and the step passes on its own, which is its session
+    // (`run` refuses any other): a step that has none gets a model process per
+    // round, as it gets a step process per step.
+    let affinity = read_arg_opt("affinity")?;
+    let template = match model {
+        ModelRequest::Given(template) => template,
+        ModelRequest::Http { image, base_url } => {
+            if let Some(base_url) = base_url {
+                bindings.push(("base-url", Arg::Lit(base_url)));
+            }
+            if let Some(affinity) = &affinity {
+                bindings.push(("affinity", Arg::Lit(affinity)));
+            }
+            image
+        }
+    };
+    let model = prepare_request(Arg::Hash(template), &bindings)?;
     let me = self_curry(
         None,
         request,

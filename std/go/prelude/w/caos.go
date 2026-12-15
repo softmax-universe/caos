@@ -67,17 +67,26 @@ func Hash(path string) string { return Caos("hash", path) }
 // program its caller binds.
 func Serve(job func(n int)) {
 	for n := 1; ; n++ {
+		// Whether this job is one of a process that stays. Read now: `caos
+		// next` replaces /cas/args with the next job's.
+		stays := os.Getenv("CAOS_RESIDENT") == "1" && Exists("/cas/args/affinity")
+		if stays {
+			// Which of this process's jobs this is, as a node of the job's
+			// trace: what shows that a job was answered by a process that had
+			// stayed. Best effort, like every trace write.
+			_ = exec.Command("caos", "trace-phase", fmt.Sprintf("job %d", n)).Run()
+		}
 		msg, ok := attempt(func() { job(n) })
 		if !ok {
 			fmt.Fprintln(os.Stderr, "FAIL: "+msg)
 		}
-		// Read before `caos next` replaces /cas/args with the next job's.
-		if os.Getenv("CAOS_RESIDENT") != "1" || !Exists("/cas/args/affinity") {
+		if !stays {
 			if !ok {
 				os.Exit(1)
 			}
 			return
 		}
+		_ = exec.Command("caos", "trace-phase").Run()
 		args := []string{"next"}
 		if !ok {
 			args = append(args, "--error", msg)

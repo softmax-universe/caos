@@ -46,7 +46,6 @@ use worker_common::{
 };
 
 const MAX_TOKENS: u64 = 64000;
-const MAX_CONTINUATIONS: u32 = 8;
 
 /// One step, or every step of one session.
 ///

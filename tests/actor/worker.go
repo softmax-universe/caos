@@ -250,6 +250,19 @@ func main() {
 			w.True(git("rev-parse", head+"^1") == winner, "the retry is not on top of the winner")
 			w.True(stateFile(head, "x") == "0", "the winner's entry was lost")
 			w.True(stateFile(head, "a") == "1", "state/a missing after the retry")
+			// The same forced race with no --attempts: the wrapper applies the
+			// message again itself, and the one request succeeds.
+			stateRef = freshRef("absorb")
+			call("put a 1", "n5b", probeInner("--race-ref="+stateRef), "absorbed", false)
+
+		case "absorbed":
+			head := remoteHead(stateRef)
+			w.True(head != "", "no branch after the absorbed race")
+			fetch(head)
+			w.True(git("rev-list", "--count", head) == "2", "expected the competing commit and one on top of it")
+			w.True(stateFile(head, "x") == "0", "the competing writer's entry was lost")
+			w.True(stateFile(head, "a") == "1", "the message that lost the race was not applied again")
+			w.True(readArg("result") == "ok", "the absorbed request replied '%s'", readArg("result"))
 			// Concurrent writers, each retrying a lost race, must converge with
 			// no lost update. FOUR, not twelve: one writer wins each round and
 			// the rest retry, so the rounds are sequential and twelve writers

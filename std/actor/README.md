@@ -14,8 +14,13 @@ reads the branch with `caos ref-get` and moves it with `caos ref-set
 --expected=<observed head>`, a compare-and-swap the server checks under the
 ref's lock, so it pushes nothing and fetches no history (see the question and
 [design/refs.md](../../design/refs.md)). It first did this by speaking
-receive-pack directly, which `tests/actor-ref` still covers. Daemons are deliberately set aside; see
+receive-pack directly, which `tests/actor-ref` still covers. The wrapper is a
+resident worker (see [Resident](#resident)), compiled and baked into its image,
+with no git in it. Daemons are deliberately set aside; see
 [Deferred: daemons](#deferred-daemons).
+
+The sections from [Design](#design) on describe the design as first written,
+where the wrapper read the head with git; `worker.go` says how it is done now.
 
 Builds on [client-owned session refs](../../design/client-owned-session-refs.md)
 (the Git protocol workers already use for session heads) and follows the
@@ -58,6 +63,57 @@ reaches the inner worker as a **tree oid** that it reads lazily
 (`caos get /cas/args/state/foo`), and the new state leaves as an oid it staged
 with `caos put`. Neither the wrapper nor the inner ever checks the state out.
 
+## Resident
+
+The wrapper is a resident worker (`design/daemons.md`). A request that carries
+`affinity`, with the same text as its `state-ref`, is answered by one process
+per actor that stays between jobs: a message's start, its finish and the next
+message's start are jobs of that process, so the wrapper costs no container
+start and no compile per message (measured in `tests/actor`: 40 to 100 ms a
+job). A request with no `affinity` is answered by a process of its own, as
+before, and both kinds may be sent to one actor. An `affinity` that is not the
+`state-ref` is refused.
+
+```
+caos prepare-request --base:@=<std/actor> --state-ref=refs/heads/actors/<name> \
+  --affinity=refs/heads/actors/<name> --inner:hash=<inner> --request-id=<id> --message:@=<message>
+```
+
+- **The image is the program.** `std/go-build` compiles `worker.go` and
+  `std/image-with-worker` bakes it onto `std/resident-runtime`, because a
+  resident key is (image, affinity) and the image must not run a program its
+  caller binds. The loop is `w.Serve` in the Go prelude.
+- **Whether the inner is resident is the caller's choice**, made in the `inner`
+  template: an `affinity` curried onto a resident image, or neither. The wrapper
+  passes it through and does not care.
+- **What the process keeps** is which state each head commit holds, which
+  cannot go stale. It reads the head from the server on every start: the branch
+  is the truth, and a writer that goes round the wrapper may move it.
+- **The compare-and-swap stays, and so does the lost race.** The server's
+  mailbox orders JOBS, and a message is two of them, so another message's start
+  can run between this one's start and its finish. Both then read the same head
+  and the second to finish loses. A failed job does not end the process.
+
+## A lost race is applied again by the wrapper
+
+Rule 3 below says a lost race fails the request and the caller retries. The
+wrapper now does that retry itself: when the compare-and-swap loses, finish
+starts the message again on the head as it is now, as another attempt of the
+same request. Messages are idempotent (rule 4), so this is the retry the
+caller would have made, without the caller. The inner runs again, on the new
+state; an attempt that finds the state already as the message leaves it
+publishes nothing.
+
+`--attempts=<n>` bounds it (8 unless given). A message that loses n times fails
+the request, uncached, as before, and the caller may still retry. `--attempts=1`
+is the old behaviour: the first lost race fails the request.
+
+Concurrent writers therefore converge without any of them retrying, but they
+are still not serialized: each one that loses runs its inner again. Queueing
+whole messages, so that a second writer waits instead of running and losing,
+needs the wrapper to hold a message back while another is between its start
+and its finish, and a job cannot wait. Not done.
+
 ## Design
 
 ### Request contract
@@ -70,6 +126,8 @@ An actor request is a call to the `actor` wrapper tool with these args:
 | `inner` | the inner actor: any caos worker request template, in any image |
 | `request-id` | any value that makes this ArgTree unique, so the outer request is never answered from the cache |
 | `message` | the message: a blob or a tree, opaque to the wrapper and passed to the inner unchanged |
+| `affinity` | optional: the `state-ref` again, to be answered by the actor's resident process ([Resident](#resident)) |
+| `attempts` | optional: how many times the message may be applied before a lost race fails the request (8 unless given) |
 
 `message` is one entry so that a message field can never collide with `state`
 or with the wrapper's own args, and so the inner's input and output are
@@ -161,7 +219,7 @@ with the inner's run time, and the compare-and-swap makes it safe.
 
 | event | what happens |
 |---|---|
-| lost race | finish fails; not cached; caller retries; retry reads the new head |
+| lost race | finish starts the message again on the new head, up to `attempts` times; after that it fails, not cached, and the caller retries |
 | inner fails | the request fails; not cached |
 | crash after the push, before the reply is posted | the job fails; a retry re-applies the message, which is idempotent |
 | inner succeeds, finish fails | the inner's result stays cached; a retry on an unchanged head reuses it |

@@ -8,14 +8,22 @@
 //	                                   This is also the crash-after-push case: a retry
 //	                                   re-applies the message and reaches the same head.
 //	after-idem  put b=2             -> a second commit whose parent is the first
-//	after-b     fresh branch, impure inner pushes a competing commit mid-request
+//	after-b     fresh branch, impure inner pushes a competing commit mid-request;
+//	            the request allows itself one attempt (--attempts=1)
 //	raced       the request FAILED (lost race, not cached); the competing head stands;
 //	            send the identical request again
-//	retried     the retry succeeded on top of the winner: state has x (winner) and a
+//	retried     the retry succeeded on top of the winner: state has x (winner) and a;
+//	            the same forced race again, with no --attempts
+//	absorbed    the one request succeeded: the wrapper applied the message again
 //	after-conc  4 concurrent puts (map-then, retried on a lost race) all landed
 //	after-lazy  a read touched one entry and the inner saw the others unmaterialized
 //	after-hit1/after-hit2
 //	            the same read twice with different request-ids ran the inner once
+//	after-unkeyed   a put with no `affinity` published too (a process per job)
+//	after-stranger  a request naming another actor's `affinity` was refused
+//
+// Every request up to after-hit2 names its actor as `affinity`, so the wrapper
+// answers each actor's jobs from one resident process (std/actor/worker.go).
 package main
 
 import (
@@ -35,6 +43,18 @@ var (
 	stateRef string
 	url      string
 )
+
+// own is the affinity a request carries unless a stage says otherwise: the
+// actor's own state-ref, so the wrapper's one resident process for that actor
+// answers it (std/actor/worker.go). "" sends none, and the wrapper then runs
+// as a process per job; anything else is sent as it is.
+const own = "own"
+
+var affinity = own
+
+// attempts is the request's --attempts, or "" to send none: the wrapper then
+// applies a message that lost the race again itself, up to its default.
+var attempts = ""
 
 // try runs a command, returning its trimmed stdout and whether it succeeded.
 func try(dir, name string, args ...string) (string, bool) {
@@ -117,8 +137,19 @@ func actorRequest(message, requestID, inner string) string {
 	w.Must(os.WriteFile("/tmp/msg", []byte(message+"\n"), 0o644))
 	_ = os.Remove("/cas/msg")
 	caos("put", "/tmp/msg", "/cas/msg")
-	return caos("prepare-request", "--base:@=/cas/args/actor", "--state-ref="+stateRef,
-		"--inner:hash="+inner, "--request-id="+requestID+"-"+salt, "--message:@=/cas/msg")
+	args := []string{"prepare-request", "--base:@=/cas/args/actor", "--state-ref=" + stateRef,
+		"--inner:hash=" + inner, "--request-id=" + requestID + "-" + salt, "--message:@=/cas/msg"}
+	if attempts != "" {
+		args = append(args, "--attempts="+attempts)
+	}
+	switch affinity {
+	case "":
+	case own:
+		args = append(args, "--affinity="+stateRef)
+	default:
+		args = append(args, "--affinity="+affinity)
+	}
+	return caos(args...)
 }
 
 // call sends message and continues at nextStage. With catch, a failed request
@@ -195,8 +226,10 @@ func main() {
 			w.True(stateFile(h2, "b") == "2", "state/b missing")
 			// A forced lost race: on a fresh branch the impure inner pushes a
 			// competing commit while the request is in flight, so the wrapper's
-			// lease (no head) fails.
+			// lease (no head) fails. With one attempt allowed, that fails the
+			// request.
 			stateRef = freshRef("race")
+			attempts = "1"
 			call("put a 1", "n5", probeInner("--race-ref="+stateRef), "raced", true)
 
 		case "raced":
@@ -208,6 +241,7 @@ func main() {
 			w.True(!has, "the lost request published anyway")
 			// The identical request again (same request-id): a cached failure would
 			// replay the failure; instead it re-runs against the new head.
+			attempts = "1"
 			call("put a 1", "n5", probeInner("--race-ref="+stateRef), "retried", false, "--winner="+winner)
 
 		case "retried":
@@ -219,6 +253,19 @@ func main() {
 			w.True(git("rev-parse", head+"^1") == winner, "the retry is not on top of the winner")
 			w.True(stateFile(head, "x") == "0", "the winner's entry was lost")
 			w.True(stateFile(head, "a") == "1", "state/a missing after the retry")
+			// The same forced race with no --attempts: the wrapper applies the
+			// message again itself, and the one request succeeds.
+			stateRef = freshRef("absorb")
+			call("put a 1", "n5b", probeInner("--race-ref="+stateRef), "absorbed", false)
+
+		case "absorbed":
+			head := remoteHead(stateRef)
+			w.True(head != "", "no branch after the absorbed race")
+			fetch(head)
+			w.True(git("rev-list", "--count", head) == "2", "expected the competing commit and one on top of it")
+			w.True(stateFile(head, "x") == "0", "the competing writer's entry was lost")
+			w.True(stateFile(head, "a") == "1", "the message that lost the race was not applied again")
+			w.True(readArg("result") == "ok", "the absorbed request replied '%s'", readArg("result"))
 			// Concurrent writers, each retrying a lost race, must converge with
 			// no lost update. FOUR, not twelve: one writer wins each round and
 			// the rest retry, so the rounds are sequential and twelve writers
@@ -267,6 +314,26 @@ func main() {
 			fetch(last)
 			runs := git("rev-list", "--count", last)
 			w.True(runs == "1", "the inner ran %s times; the repeat should hit the cache", runs)
+			// Every request so far named its actor as `affinity`. One that names
+			// none is answered by a process of its own, against the same branch.
+			affinity = ""
+			call("put d 4", "n9", kvInner(), "after-unkeyed", false)
+
+		case "after-unkeyed":
+			head := remoteHead(stateRef)
+			w.True(head != "", "branch vanished")
+			w.True(stateFile(head, "d") == "4", "the request with no affinity did not publish")
+			w.True(stateFile(head, "c4") == "v4", "the request with no affinity lost the state")
+			// A request may not name another actor's affinity: it would queue
+			// behind that actor's messages and be answered by its process.
+			affinity = stateRef + "-someone-else"
+			call("put e 5", "n10", kvInner(), "after-stranger", true, "--h="+head)
+
+		case "after-stranger":
+			w.True(exists("/cas/args/error"), "a request naming another actor's affinity was answered")
+			complaint := readArg("error")
+			w.True(strings.Contains(complaint, "--affinity is"), "the wrong refusal: %s", complaint)
+			w.True(remoteHead(stateRef) == readArg("h"), "the refused request moved the branch")
 			w.Report("actor: ALL PASS\n")
 
 		default:

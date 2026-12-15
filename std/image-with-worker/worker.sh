@@ -13,7 +13,7 @@
 # new program costs one small layer.
 #
 # WHY NOT `worker1`. An image whose /worker reads its program from an argument
-# (std/runner, std/bash, std/git-runner) runs whatever its caller binds. That
+# (std/runner, std/bash) runs whatever its caller binds. That
 # is fine for a job that ends with its process. It is not for a RESIDENT image
 # (design/daemons.md), whose process is handed every later job for its key
 # (base, affinity): there the base has to be the code. Baked, the program is

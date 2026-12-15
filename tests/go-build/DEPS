@@ -1,0 +1,5 @@
+# What this test reaches for (format `<path> <name>`).
+../../std/go go
+../../std/go-build go-build
+../../std/image-with-worker image-with-worker
+../../std/git-runtime git-runtime

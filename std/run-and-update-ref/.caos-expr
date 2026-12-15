@@ -1,5 +1,6 @@
 # Build this worker from its Rust project. Its two stages share one binary:
 # start exact-request-tail-calls `subreq`; finish appends task status to the
-# target session ref and passes the result through. It selects git-runner
-# because the finish stage updates that ref with ordinary Git.
-run --base:@=DEEP-DEPS/rustc --src:@=. --dep0:@=DEEP-DEPS/session-protocol --dep1:@=DEEP-DEPS/git-locator --output-runner:@=DEEP-DEPS/git-runner
+# target session ref and passes the result through. It is baked onto git-runtime
+# (std/image-with-worker) because the finish stage updates that ref with ordinary Git.
+BUILT=run --base:@=DEEP-DEPS/rustc --src:@=. --dep0:@=DEEP-DEPS/session-protocol --dep1:@=DEEP-DEPS/git-locator --output=binary
+run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/git-runtime --worker=$BUILT

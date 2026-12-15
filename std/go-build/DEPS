@@ -1,0 +1,3 @@
+# go-build's dependency (format `<path> <name>`, path relative to this dir): the
+# Go script worker it runs on, which is also the toolchain it builds with.
+../go go

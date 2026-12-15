@@ -55,7 +55,7 @@ Edit `mystack/01-feature`, progressing it to A2, then merge each layer into the 
 merge(source_tree="mystack/02-tests", theirs="<full commit hash of mystack/01-feature>")
 ```
 
-`std/merge/worker` will choose `A` as the base for the merge (it looks for the highest common ancestor). After resolving conflicts, the result will look like:
+`std/merge` will choose `A` as the base for the merge (it looks for the highest common ancestor). After resolving conflicts, the result will look like:
 
 ```text
 mystack/01-feature  -> A2  parent A

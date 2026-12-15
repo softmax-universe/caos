@@ -47,7 +47,7 @@ LLM_TEST_CONV="$(date +%s%N)-$$-$RANDOM-llm-subagent-path"
 conv=$LLM_TEST_CONV
 
 # The parent and the child share one model and race for its next reply, so no reply can
-# be tied to a request NUMBER. Each is tied to what the request SAYS instead (std/scripted-model,
+# be tied to a request NUMBER. Each is tied to what the request SAYS instead (std/model-scripted,
 # "rules"), and all of them are written before the turn starts. The test then only waits
 # for the turn: nothing polls for a request, and the order the two agents arrive in does
 # not matter.

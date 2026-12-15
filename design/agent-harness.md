@@ -98,10 +98,14 @@ already contains one.
 own image):
 
 - `head:commit=` — the human-turn commit to answer (the session head);
-- secret: `anthropic-api-key`, injected at `/secret/anthropic-api-key`;
+- no secret of its own for the model: the step calls no API. Each round is a
+  request to a model worker (below), and the `anthropic-api-key` secret is
+  granted to that worker, `std/model-http`, at `/secret/anthropic-api-key`;
 - curried config: `system` (the system prompt), `bash-image` (the
-  tool registry — just bash for now, an image ref), `model`, `base-url` (default
-  `https://api.anthropic.com`; tests point it at a stub), `session`
+  tool registry — just bash for now, an image ref), `model`, `model-image`
+  (the model worker, bound by the step's own expression), `base-url` (passed on
+  to that worker; default `https://api.anthropic.com`; tests point it at a
+  stub), `model-request` (a caller's own model, run in its place), `session`
   (names the progress ref);
 - continuation state, curried by the worker itself between tool calls:
   `step:commit=` (the newest step commit), `pending` / `results` (JSON arrays
@@ -313,8 +317,9 @@ commit). Hand-rolled retry on 429/5xx honoring `retry-after`. Top-level
 an identical prefix, so steps after the first read the prompt cache.
 
 Secrets: a turn's requests present the user's SecretReaderKeys and the
-session (SPEC.md, "Secrets"). `llm-step` reads `anthropic-api-key` from
-`/secret/anthropic-api-key`; the value never enters its args or CAS. The server
+session (SPEC.md, "Secrets"). `std/model-http`, the model worker `llm-step`
+runs, reads `anthropic-api-key` from `/secret/anthropic-api-key`; the value
+never enters its args or CAS, and the step never holds it. The server
 grants it where evaluation reaches a granted image, marks that image with
 `secret-hash` for its per-secret cache identity, and injects it into tool
 sub-runs built from granted images.
@@ -444,9 +449,19 @@ knows its tools. A caller says what the TURN is.
 
 `llm-call` is the smaller sibling of `llm-step`: it accepts a system prompt
 and messages array and returns response text as a blob, with no tools, commits,
-or refs. Both share the HTTP/retry library, but llm-step does not invoke
-llm-call as a nested job; doing so would add a dispatch and container boundary
-to every model round.
+or refs. It links the HTTP/retry library (`std/llm-client`) directly.
+
+**The model is a worker.** `llm-step` does not call the API: for every round
+it runs a request that takes the request body as `message` (and a `request-id`,
+the head the reply will be appended to) and returns the API's response JSON,
+with itself as the callback. That request is `std/model-http` unless the caller
+binds `model-request` (a test binds `std/model-scripted`). `std/model-http`
+links the same library, owns the retry and the `max_tokens` continuation, and
+is the only image of a session granted the model key. A round therefore costs
+a dispatch and a second leg of the step, which is why both are resident
+(design/daemons.md): the step and its model worker are each one process per
+session, keyed by the session's id as `affinity`, so a round starts no
+container after the first.
 
 Implementation notes (what the workers assume): the human commit is an
 ordinary git commit (any author *except* `caos-agent` — enforced) whose

@@ -201,8 +201,8 @@ Only a few images are nix-built here: the `flake-builder`
 (`caos-worker-flake-builder-docker`), the shared `runner`
 (`caos-worker-runner-docker`) and the `cargo` worker
 (`caos-worker-cargo-docker`) — each host-built and streamed. Every other std
-worker is a flake-built worker image (`std/bash`, `std/merge` — complete flakes
-in `std/`, imaged on demand by the flake-builder) or a
+worker is a flake-built worker image (`std/bash` — a complete flake
+in `std/`, imaged on demand by the flake-builder), a compiled worker baked onto a flake image (`std/merge` on `std/git-runtime`, by `std/image-with-worker`) or a
 `curry(caos-core/runner, worker1=<binary>)` over the runner —
 see `design/flake-images.md`.
 
@@ -586,9 +586,14 @@ file in the directory is one secret:
 ```text
 # <d>/anthropic-api-key
 value=<the key>
-reader:@@=git+https://github.com/softmax-universe/caos?ref=refs/heads/main&dir=std/llm-step
+reader:@@=git+https://github.com/softmax-universe/caos?ref=refs/heads/main&dir=std/model-http
 reader:@@=git+https://github.com/softmax-universe/caos?ref=refs/heads/main&dir=std/llm-call
 ```
+
+`std/model-http` is the worker that calls the model for a session: `llm-step`
+runs it for every round and holds no key itself, so a store that grants the key
+to `std/llm-step` only (as this example used to) needs the `std/model-http`
+reader added and another push.
 
 A reader names the image a secret is granted to: a path in a repository, at a
 commit (`rev=<sha>`) or a branch (`ref=`), back to an optional `since=<sha>`;

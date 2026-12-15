@@ -2,10 +2,11 @@
 
 **Status:** Parts 1 and 2 are implemented; Part 3 is still a sketch. The design
 below is the plan this was built from, and "As built" says where the code differs.
-Not done: converting the actor wrapper (`std/actor`) to a resident worker, which
-the "Actors" paragraph under Keyed dispatch anticipated. Its start and finish are
-two jobs per message, so the mailbox would not serialize a whole message and the
-compare-and-swap would stay; that is worth redesigning, not just rewiring.
+The actor wrapper (`std/actor`) is a resident worker, one process per actor
+(`std/actor/README.md`, "Resident"), which the "Actors" paragraph under Keyed
+dispatch anticipated. Not done: its start and finish are two jobs per message,
+so the mailbox does not serialize a whole message and the compare-and-swap
+stays; that is worth redesigning, not just rewiring.
 
 ## As built
 
@@ -100,6 +101,17 @@ Where the code differs from, or settles, what the sections below say:
   baked into the image (`design/flake-images.md`, "image-with-worker"), not bound as
   `worker1`. One consequence: a session's steps now run one at a time, so a
   step that arrives while another is calling the model waits for it.
+- **`std/model-http` is resident.** It is the model worker `llm-step` runs for
+  each round (design/agent-harness.md, "The model is a worker"). The step
+  passes its own `affinity`, the session, so one process answers every round
+  of a session and a round starts no container after the first. It shares
+  `std/git-runtime` with the step and has its binary baked in the same
+  way; the baked program makes it a different `base`, so the two are
+  different keys. It keeps nothing between jobs: each reads its own arguments
+  and its own secret. A session that is talking to its model therefore holds
+  two resident containers, the step's and the model's, until they are
+  evicted. A caller's own `model-request` is run as given, with no `affinity`
+  added.
 - **Tests:** `tests/resident` (a resident image under `dev/resident-test`: one
   process for three concurrent messages, serialized, `/cas` content kept; an
   explicit stop; a new container after it; a killed worker fails only its job;

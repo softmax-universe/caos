@@ -125,7 +125,7 @@ expression names them (`--base:@=DEEP-DEPS/<name>`), and `caos-build` or the
 test suite exercises them.
 
 Workers have the network. Every worker container runs on the compute network:
-it reaches the caos server over HTTP, `llm-client` posts to
+it reaches the caos server over HTTP, `model-http` and `llm-call` post to
 `api.anthropic.com`, `flake-builder` fetches flake inputs and pushes to the
 registry, and `go` ships a CA bundle so a script's own HTTPS request verifies.
 Where a worker is offline, that is the build's choice (`cargo` below), never a
@@ -134,20 +134,25 @@ property of the container. A tool that has to fetch something can.
 | entry | one line |
 |---|---|
 | `bash` | The script worker: shell plus coreutils, `/worker` runs the `worker1` script curried onto it. Not the default for a new worker: that is `go`, below. Bash remains for the interpreters' own `/worker` scripts and for glue that only sequences other programs. |
-| `go` | The Go script worker: `/worker` `go run`s `worker1` against a primed build cache. A script imports `caos/w`: an error policy (`Main`, `Check`, `Must`, `True`) and the worker CLI (`Caos`, `Get`, `Read`, `Put`, `Hash`, `Exists`), so a script does not define its own. |
+| `go` | The Go script worker: `/worker` `go run`s `worker1` against a primed build cache. A script imports `caos/w`: an error policy (`Main`, `Check`, `Must`, `True`; `Serve` for a compiled worker that is resident) and the worker CLI (`Caos`, `Get`, `Read`, `Put`, `Hash`, `Exists`), so a script does not define its own. |
 | `cargo` | The flake that defines the cargo worker: pinned toolchain, baked dependencies, vendored registry. It builds `--offline` by choice, so a missing dep fails instead of being fetched; the container has the network. Built by the root expression and reached as `caos-core/cargo`. |
 | `flake-builder` | The flake that defines the flake-builder image (builds a flake directory into a runnable image). Only its flake lives here: the image itself is built from it by the repo's root expression and reached as `caos-core/flake-builder`. |
 | `flake-input-loader` | Splices a flake input's tree into the consumer's own, so a repo reaches caos' `std/` by path; with `--output-path=.` it replaces the consumer's tree, for an expression kept in a directory of its own. |
-| `git-runner` | An opt-in git runtime for compiled workers, for the one thing caos has no verb for. |
-| `llm-step-runtime` | The resident image `llm-step` runs on: git and CA certificates, and no worker of its own. |
+| `git-runtime` | The image a compiled worker that needs git is baked onto (`image-with-worker`): git, CA certificates, no worker of its own. It declares itself resident, so a worker baked onto it may stay for a key, as `llm-step` does for a session. Used by `llm-step`, `model-http`, `run-and-update-ref`, `merge`, `log`, `show` and `diff`. |
+| `go-build` | Compile a Go worker (one file, or a directory) inside the `go` prelude module and return the static binary alone, for `image-with-worker`. What rustc's `--output=binary` is for Rust. |
 | `image-with-worker` | Put a compiled worker into an image, as a layer of it, where a worker must not be an argument. |
-| `llm-step` | The agent harness: one turn of a session, and the registry of tools it offers a model. |
-| `llm-client` | The Anthropic API client `llm-step` posts through. |
+| `llm-step` | The agent harness: one turn of a session, and the registry of tools it offers a model. It calls no model itself: every round is a request to a model worker, `model-http` unless its caller binds `model-request`. |
+| `model-http` | The model as a worker: takes a Messages API request body as `message`, posts it and returns the response. Resident, keyed by the session, and the image the `anthropic-api-key` secret is granted to. |
+| `llm-client` | The Anthropic API transport crate (retry, TLS) that `model-http` and `llm-call` link. |
 | `llm-call` | A single model call as an entry, for an expression that wants one without a session. |
+| `model-anthropic` | A model for `llm-step`'s `model-request`: calls the Anthropic Messages API with a Claude subscription's OAuth token (the `anthropic-oauth-token` secret), shaped as Claude Code's requests are, so usage is charged to the subscription. A Go program on `std/go`. |
+| `model-openai` | A model for `llm-step`'s `model-request`: calls the Codex backend with a ChatGPT subscription's access token (the `openai-oauth-token` secret), translating the Messages request to a Responses one and back. Does not refresh the token. A Go program on `std/go`. |
 | `tree-map` | Runs a worker (its `run` arg) over every directory of a tree and returns a sparse tree of the results, same shape as the input, one cached job per directory. Other args are forwarded to the worker. `rgrep` is built on it. |
 | `rgrep` | The search worker behind the step's `grep` tool: `tree-map` over a Go grep of one directory (`rgrep/level`). |
 | `run-and-update-ref` | The async worker: one binary, two stages, behind `run_async` and the subagent tools. |
-| `actor` | The actor wrapper: runs an inner `(state, message) -> (state', reply)` request against state on a Git branch, publishing by moving the branch with a compare-and-swap ([`actor/README.md`](actor/README.md)); a Go program on `std/go`. |
+| `actor` | The actor wrapper: runs an inner `(state, message) -> (state', reply)` request against state on a Git branch, publishing by moving the branch with a compare-and-swap ([`actor/README.md`](actor/README.md)). A resident worker: a compiled Go program baked onto `resident-runtime`, one process per actor for requests that name it as `affinity`. |
+| `resident-runtime` | A minimal image that declares itself resident and has no `/worker`: what a compiled worker is baked onto (`image-with-worker`) to be resident. |
 | `hello` | The smallest possible entry, used by `tests/hello` and by hand when something is deeply broken. |
+| `model-scripted` | A scripted model for session tests, as an actor: `actor` with a compiled Go inner that answers the Nth request from a script and records each request in the actor's state. Both are resident, so a model round starts no container. |
 | `llm-stub` | A scripted stand-in for the model, so `tests/llm-*` run with no API key and never call the API. |
 | `llm-test` / `llm-test-tool` | Fixtures the llm tests drive: a test harness entry and a tool for it to call. |

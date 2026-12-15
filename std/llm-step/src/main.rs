@@ -38,21 +38,19 @@ use session_protocol::v3::{
     FilesOutcome, Identity, IdentityKind, Mode, ObjectStore, Oid, Owner, Role,
     SourceTreeResolution, SpawnIntent, TaskStatus, ToolResult, TranscriptEntry,
 };
-use llm_client::{post_messages, DEFAULT_BASE_URL};
 use serde_json::{json, Value};
 use worker_common::{
     arg, caos, caos_curry, caos_recurry, cas_hash, cas_kind, eval_then_catching, link,
     own_args_tree, path, prepare_request, read_arg, read_arg_opt, run_request_then_catching,
-    scratch, secret, Arg,
+    scratch, Arg,
 };
 
 const MAX_TOKENS: u64 = 64000;
-const MAX_CONTINUATIONS: u32 = 8;
 
 /// One step, or every step of one session.
 ///
 /// A job that names an `affinity` (its caller passes the session) on an image
-/// that declares itself resident (std/llm-step-runtime) is answered by a
+/// that declares itself resident (std/git-runtime, the image this binary is baked onto) is answered by a
 /// process that STAYS: it finishes with `caos next`, and the server hands the
 /// session's next step to it rather than to a new container
 /// (design/daemons.md). A tool call is three steps, so that is three starts
@@ -114,7 +112,6 @@ fn stays() -> bool {
 
 #[derive(Clone)]
 struct Config {
-    api_key: String,
     system: String,
     grep_image: Option<String>,
     run_and_update_ref_image: Option<String>,
@@ -151,12 +148,30 @@ struct Config {
     list_tools: bool,
     merge_refs: Option<String>,
     model: String,
-    base_url: String,
-    /// The model, as a caos request template to run for each round instead of
-    /// calling the API at `base_url` from this process. See
+    /// The model: what this step runs for each round. It calls no API itself.
+    /// `None` only for a run that answers no model. See
     /// [`dispatch_model_round`].
-    model_request: Option<String>,
+    model_request: Option<ModelRequest>,
     session: String,
+}
+
+/// The request a model round runs: a template that takes `{message,
+/// request-id}` and returns the API's response JSON as a blob.
+#[derive(Clone)]
+enum ModelRequest {
+    /// `model-request`: a template its caller built, run exactly as given. A
+    /// test binds a scripted model here (std/model-scripted), with whatever
+    /// arguments of its own that takes.
+    Given(String),
+    /// `model-image`: the worker this step's own expression binds, std/model-http,
+    /// a client of the Messages API over HTTP. The step completes the template:
+    /// `base-url` when its caller names another API (a test's stub), and its own
+    /// `affinity`, so one resident process answers every round of a session as
+    /// one answers every step of it (`main`).
+    Http {
+        image: String,
+        base_url: Option<String>,
+    },
 }
 
 fn image_arg(name: &str) -> Result<Option<String>, String> {
@@ -205,14 +220,34 @@ impl Config {
         // tools for a session whose model is Claude Code's own, and requiring
         // an Anthropic key of it would refuse a turn over a call nothing makes.
         let answers_model = tools_only.is_none() && !list_tools && record.is_none();
-        // A step whose model is a request (see `dispatch_model_round`) calls no
-        // API itself, so it needs no key: the model request holds its own.
-        let model_request = image_arg("model-request")?;
+        // The model is a request (see `dispatch_model_round`): the one a caller
+        // gives, else the worker this step's expression binds. The step calls
+        // no API itself, so it reads no key: the model request holds its own.
+        let model_request = match (image_arg("model-request")?, image_arg("model-image")?) {
+            (Some(template), _) => {
+                if read_arg_opt("base-url")?.is_some() {
+                    return Err(
+                        "--base-url is for the model this step binds (std/model-http); \
+                         a --model-request takes its own arguments"
+                            .to_string(),
+                    );
+                }
+                Some(ModelRequest::Given(template))
+            }
+            (None, Some(image)) => Some(ModelRequest::Http {
+                image,
+                base_url: read_arg_opt("base-url")?,
+            }),
+            (None, None) if answers_model => {
+                return Err(
+                    "llm-step has no model to run: neither --model-request nor the \
+                     --model-image its expression binds (std/llm-step/.caos-expr)"
+                        .to_string(),
+                )
+            }
+            (None, None) => None,
+        };
         Ok(Self {
-            api_key: match answers_model && model_request.is_none() {
-                true => secret("anthropic-api-key")?,
-                false => secret("anthropic-api-key").unwrap_or_default(),
-            },
             system: match answers_model {
                 true => read_arg("system")?,
                 false => String::new(),
@@ -229,7 +264,6 @@ impl Config {
                 true => read_arg("model")?,
                 false => String::new(),
             },
-            base_url: read_arg_opt("base-url")?.unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
             model_request,
             // A listing describes tools, which no session owns.
             session: match (read_arg_opt("session")?.or(read_arg_opt("conversation")?), list_tools) {
@@ -471,12 +505,11 @@ fn resume(cfg: &Config, state: &mut progress::State, turn: &Turn) -> Result<(), 
         let messages = context_messages(&state.session()?)?;
         let source_trees = source_tree_paths(state)?;
         let previous = state.head().clone();
-        // Appended or not -- the transcript may have moved under the model, a
-        // prompt or an interruption arriving -- the next look decides.
-        if !llm_round(cfg, state, messages, &source_trees, &previous, turn)? {
-            // Dispatched as a request; `model_callback` carries on from its reply.
-            return Ok(());
-        }
+        // The model is another worker: the round is dispatched as a request,
+        // and `model_callback` carries on from its reply. Appended or not --
+        // the transcript may have moved under the model, a prompt or an
+        // interruption arriving -- its next look decides.
+        return llm_round(cfg, state, messages, &source_trees, &previous, turn);
     }
 }
 
@@ -863,9 +896,9 @@ fn render_tool_observation(
     ))
 }
 
-/// Ask the model for the next message and append it on top of `previous`. A
-/// message that lands on a moved head is not appended: the transcript changed
-/// under the model, and the caller looks again.
+/// Ask the model for the next message, to be appended on top of `previous`.
+/// The model is another worker, so this only starts the round: the step exits,
+/// and [`model_callback`] appends the reply and carries on.
 fn llm_round(
     cfg: &Config,
     state: &mut progress::State,
@@ -873,7 +906,7 @@ fn llm_round(
     source_trees: &[String],
     previous: &Oid,
     turn: &Turn,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let body = json!({
         "model": cfg.model,
         "max_tokens": MAX_TOKENS,
@@ -883,72 +916,36 @@ fn llm_round(
         "tools": registry(cfg)?,
         "messages": messages,
     });
-    if let Some(template) = &cfg.model_request {
-        dispatch_model_round(template, &turn.request, &body, previous)?;
-        return Ok(false);
-    }
-    let status = |text: &str| eprintln!("llm-step: {text}");
-    let mut messages = messages;
-    let mut blocks = Vec::new();
-    let mut continuation = 0u32;
-    let stop = loop {
-        if continuation == 0 {
-            status(&format!("calling {}…", cfg.model));
-        } else {
-            status(&format!(
-                "{} hit the {MAX_TOKENS}-token cap; continuing ({continuation}/{MAX_CONTINUATIONS})…",
-                cfg.model
-            ));
-        }
-        let mut request_body = body.clone();
-        request_body["messages"] = Value::Array(messages.clone());
-        let started = std::time::Instant::now();
-        let response = post_messages(&cfg.base_url, &cfg.api_key, &request_body, &status);
-        timing::phase(&format!("model call {}", cfg.model));
-        let response = response?;
-        status(&format!(
-            "{} answered in {:.1}s",
-            cfg.model,
-            started.elapsed().as_secs_f64()
-        ));
-        let stop = response["stop_reason"].as_str().unwrap_or("").to_string();
-        let round_blocks = response["content"]
-            .as_array()
-            .cloned()
-            .ok_or("API response has no content array")?;
-        blocks.extend(round_blocks.iter().cloned());
-        if stop == "max_tokens" && continuation < MAX_CONTINUATIONS {
-            append_max_tokens_prefill(&mut messages, round_blocks);
-            continuation += 1;
-        } else {
-            break stop;
-        }
-    };
-    append_model_response(cfg, state, &blocks, &stop, previous)?;
-    Ok(true)
+    let model = cfg
+        .model_request
+        .as_ref()
+        .ok_or("a step that answers the model needs a model request")?;
+    dispatch_model_round(model, &turn.request, &body, previous)
 }
 
 /// The id a model round's callback carries as `current-tool`. No tool can be
 /// named this: a tool name has no space in it.
 const MODEL_ROUND: &str = "model round";
 
-/// Ask for the next message by RUNNING A REQUEST instead of calling the API
-/// from this process: `template` with the request body bound as `message`, and
-/// this step as its callback. The step then exits, as it does for a tool call,
-/// and [`model_callback`] appends the reply.
+/// Ask for the next message by RUNNING A REQUEST: the model's template with
+/// the request body bound as `message`, and this step as its callback. The
+/// step then exits, as it does for a tool call, and [`model_callback`] appends
+/// the reply. This is the only way the step reaches a model: it holds no API
+/// key and opens no connection to one.
 ///
-/// `template` is any caos request template that takes `{message, request-id}`
+/// The template is any caos request template that takes `{message, request-id}`
 /// and returns the API's response JSON as a blob, the contract of an actor
-/// (std/actor/README.md), so a test can put a scripted model with its state on
-/// a branch there, and nothing has to stay alive to serve it. The model job owns
-/// a reply that hits the token cap: this step does not continue one.
+/// (std/actor/README.md). std/model-http meets it by calling the API; a test can
+/// put a scripted model with its state on a branch there, and nothing has to
+/// stay alive to serve it. The model job owns a reply that hits the token cap:
+/// this step does not continue one.
 ///
 /// `request-id` is the head the message will be appended to. It makes the
 /// request unique to this point in this session, so the answer to one round is
 /// never the cached answer to another, and a retry of the same round names the
 /// same request.
 fn dispatch_model_round(
-    template: &str,
+    model: &ModelRequest,
     request: &Oid,
     body: &Value,
     previous: &Oid,
@@ -959,13 +956,28 @@ fn dispatch_model_round(
         .map_err(|error| format!("staging the model message: {error}"))?;
     let message = fresh("model-message");
     caos(["put", path(&file), &message])?;
-    let model = prepare_request(
-        Arg::Hash(template),
-        &[
-            ("message", Arg::Path(&message)),
-            ("request-id", Arg::Lit(previous.as_str())),
-        ],
-    )?;
+    let mut bindings = vec![
+        ("message", Arg::Path(&message)),
+        ("request-id", Arg::Lit(previous.as_str())),
+    ];
+    // What the step adds for the model it binds itself. A resident process is
+    // keyed by `affinity`, and the step passes on its own, which is its session
+    // (`run` refuses any other): a step that has none gets a model process per
+    // round, as it gets a step process per step.
+    let affinity = read_arg_opt("affinity")?;
+    let template = match model {
+        ModelRequest::Given(template) => template,
+        ModelRequest::Http { image, base_url } => {
+            if let Some(base_url) = base_url {
+                bindings.push(("base-url", Arg::Lit(base_url)));
+            }
+            if let Some(affinity) = &affinity {
+                bindings.push(("affinity", Arg::Lit(affinity)));
+            }
+            image
+        }
+    };
+    let model = prepare_request(Arg::Hash(template), &bindings)?;
     let me = self_curry(
         None,
         request,
@@ -1017,7 +1029,7 @@ fn append_model_response(
     let durable = validated_tool_calls(stop, &tool_uses)?;
     if stop == "max_tokens" {
         return Err(format!(
-            "LLM round still hit stop_reason \"max_tokens\" after {MAX_CONTINUATIONS} continuation(s); the response would not converge and the turn fails here"
+            "LLM round still hit stop_reason \"max_tokens\" after the model request's continuations; the response would not converge and the turn fails here"
         ));
     }
     if !matches!(stop, "end_turn" | "tool_use") {
@@ -1028,10 +1040,6 @@ fn append_model_response(
     let transition = model_transition(cfg, state, blocks, durable.as_deref().unwrap_or(&[]))?;
     let _ = state.try_append_at(previous, transition)?;
     Ok(())
-}
-
-fn append_max_tokens_prefill(messages: &mut Vec<Value>, blocks: Vec<Value>) {
-    messages.push(message("assistant", Value::Array(blocks)));
 }
 
 fn model_transition(
@@ -4309,14 +4317,6 @@ mod tests {
             validated_tool_calls("tool_use", &[call]).unwrap().unwrap()[0]["id"],
             "call"
         );
-    }
-
-    #[test]
-    fn max_token_continuation_prefills_the_partial_assistant_blocks() {
-        let mut messages = vec![user_text("prompt")];
-        let blocks = vec![json!({"type":"text","text":"partial"})];
-        append_max_tokens_prefill(&mut messages, blocks.clone());
-        assert_eq!(messages[1], json!({"role":"assistant","content":blocks}));
     }
 
     #[test]

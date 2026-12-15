@@ -44,8 +44,17 @@ use worker_common::{arg, caos, path, read_arg, read_arg_opt, scratch, secret};
 const MAX_CONTINUATIONS: u32 = 8;
 
 fn main() -> ExitCode {
+    let mut job = 0u32;
     loop {
-        if let Err(error) = run() {
+        job += 1;
+        let timing = Timing::start();
+        // Which of this process's jobs this is: what shows, in a round's
+        // timing, that it was answered by a process that had stayed.
+        timing.phase(&format!("job {job}"));
+        let outcome = run(&timing);
+        timing.phase("exit");
+        timing.leave();
+        if let Err(error) = outcome {
             // A failed round ends the process: the job fails, and the next
             // round starts a new one.
             eprintln!("llm-http: {error}");

@@ -148,12 +148,30 @@ struct Config {
     list_tools: bool,
     merge_refs: Option<String>,
     model: String,
-    base_url: String,
-    /// The model, as a caos request template to run for each round instead of
-    /// calling the API at `base_url` from this process. See
+    /// The model: what this step runs for each round. It calls no API itself.
+    /// `None` only for a run that answers no model. See
     /// [`dispatch_model_round`].
-    model_request: Option<String>,
+    model_request: Option<ModelRequest>,
     session: String,
+}
+
+/// The request a model round runs: a template that takes `{message,
+/// request-id}` and returns the API's response JSON as a blob.
+#[derive(Clone)]
+enum ModelRequest {
+    /// `model-request`: a template its caller built, run exactly as given. A
+    /// test binds a scripted model here (std/scripted-model), with whatever
+    /// arguments of its own that takes.
+    Given(String),
+    /// `model-image`: the worker this step's own expression binds, std/llm-http,
+    /// a client of the Messages API over HTTP. The step completes the template:
+    /// `base-url` when its caller names another API (a test's stub), and its own
+    /// `affinity`, so one resident process answers every round of a session as
+    /// one answers every step of it (`main`).
+    Http {
+        image: String,
+        base_url: Option<String>,
+    },
 }
 
 fn image_arg(name: &str) -> Result<Option<String>, String> {

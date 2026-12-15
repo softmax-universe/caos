@@ -283,6 +283,26 @@ func main() {
 			fetch(last)
 			runs := git("rev-list", "--count", last)
 			w.True(runs == "1", "the inner ran %s times; the repeat should hit the cache", runs)
+			// Every request so far named its actor as `affinity`. One that names
+			// none is answered by a process of its own, against the same branch.
+			affinity = ""
+			call("put d 4", "n9", kvInner(), "after-unkeyed", false)
+
+		case "after-unkeyed":
+			head := remoteHead(stateRef)
+			w.True(head != "", "branch vanished")
+			w.True(stateFile(head, "d") == "4", "the request with no affinity did not publish")
+			w.True(stateFile(head, "c4") == "v4", "the request with no affinity lost the state")
+			// A request may not name another actor's affinity: it would queue
+			// behind that actor's messages and be answered by its process.
+			affinity = stateRef + "-someone-else"
+			call("put e 5", "n10", kvInner(), "after-stranger", true, "--h="+head)
+
+		case "after-stranger":
+			w.True(exists("/cas/args/error"), "a request naming another actor's affinity was answered")
+			complaint := readArg("error")
+			w.True(strings.Contains(complaint, "--affinity is"), "the wrong refusal: %s", complaint)
+			w.True(remoteHead(stateRef) == readArg("h"), "the refused request moved the branch")
 			w.Report("actor: ALL PASS\n")
 
 		default:

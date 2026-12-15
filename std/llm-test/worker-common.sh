@@ -207,9 +207,11 @@ scripted_model() {
   local suffix=$1 dir=$2 inner
   caos put "$dir" "/cas/script-$suffix" >/dev/null || fail "publishing the model script"
   model_ref="refs/heads/actors/llm-test-$(date +%s%N)-$$-$RANDOM-$suffix"
-  # --scripted-model is the actor wrapper, carrying the inner's image as `impl`.
+  # --scripted-model is the actor wrapper, curried with the inner's image as
+  # `impl`; a curried template keeps what it binds under args/.
   caos get /cas/args/scripted-model >/dev/null || fail "reading --scripted-model"
-  inner=$(caos curry --base:@=/cas/args/scripted-model/impl \
+  caos get /cas/args/scripted-model/args >/dev/null || fail "reading --scripted-model's bindings"
+  inner=$(caos curry --base:@=/cas/args/scripted-model/args/impl \
     --script:@="/cas/script-$suffix" --affinity="$model_ref") \
     || fail "currying the scripted model's inner"
   model=$(caos curry --base:@=/cas/args/scripted-model \

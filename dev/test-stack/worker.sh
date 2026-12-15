@@ -422,7 +422,7 @@ op_run_tests() {
     local key
     key=$("$CLI" secrets-init --dir="$store") || fail "creating the test store"
     printf '%s' "$key" > /tmp/secret-readers.key
-    local readers=(std/llm-call std/llm-step dev/worker-test std/go) reader
+    local readers=(std/llm-call std/llm-http dev/worker-test std/go) reader
     {
       printf 'name=anthropic-api-key\n'
       printf 'value=mock-key-for-the-llm-call-stub\n'

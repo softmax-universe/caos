@@ -126,6 +126,8 @@ An actor request is a call to the `actor` wrapper tool with these args:
 | `inner` | the inner actor: any caos worker request template, in any image |
 | `request-id` | any value that makes this ArgTree unique, so the outer request is never answered from the cache |
 | `message` | the message: a blob or a tree, opaque to the wrapper and passed to the inner unchanged |
+| `affinity` | optional: the `state-ref` again, to be answered by the actor's resident process ([Resident](#resident)) |
+| `attempts` | optional: how many times the message may be applied before a lost race fails the request (8 unless given) |
 
 `message` is one entry so that a message field can never collide with `state`
 or with the wrapper's own args, and so the inner's input and output are

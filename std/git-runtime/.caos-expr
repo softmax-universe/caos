@@ -1,0 +1,4 @@
+# std/git-runtime: the image a compiled worker that needs git is baked onto
+# (std/image-with-worker). This directory is a flake, so its image is the
+# flake-builder applied to the directory itself. It has no /worker of its own.
+run --base:@=DEEP-DEPS/flake-builder --in:@=. --lock:@=DEEP-DEPS/flake.lock

@@ -139,7 +139,7 @@ CAOS; administrator-owned hooks are left untouched.
 - No production client or worker calls `/ref/read`, `/ref/append`, or
   `/ref/transaction`.
 - No session path reads `refs/caos/res/*`.
-- Only `llm-step` and `run-and-update-ref` execute in `git-runner`; the ordinary
+- Only the entries listed above execute on `git-runtime`; the ordinary
   shared runner does not contain Git.
 - The server exposes no `/ref/*` routes and contains no session-aware hook,
   ref validation, or repair policy.

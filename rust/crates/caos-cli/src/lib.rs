@@ -657,7 +657,7 @@ fn prepare_queued_request_detail(
         let reader = options
             .llm_step
             .as_deref()
-            .map(|image| match model {
+            .map(|image| match &model {
                 Some(_) => model_worker_reader(image, id),
                 None => image_arg_reader(image, id),
             })

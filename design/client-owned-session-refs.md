@@ -50,17 +50,22 @@ result API.
 ## Runtime shape
 
 Git is opt-in. The existing shared, seeded `runner` image remains unchanged for
-ordinary Rust workers. A separate literal-flake `git-runner` contains a small
-interpreter plus `gitMinimal`; the ordinary flake-builder builds it lazily, so it
-does not widen the irreducible seeded core. Only these std entries ask `rustc`
-to wrap their compiled binary with it:
+ordinary Rust workers. A separate literal-flake `git-runtime` contains
+`gitMinimal` and no worker; the ordinary flake-builder builds it lazily, so it
+does not widen the irreducible seeded core. A std entry that needs git asks
+`rustc` for its binary alone (`--output=binary`) and bakes it onto that image
+with `std/image-with-worker`:
 
 - `llm-step`
 - `run-and-update-ref`
+- the history tools (`log`, `show`, `diff`)
+
+(It was first `git-runner`, an interpreter image that ran the binary its caller
+bound as `worker1`, selected with rustc's `--output-runner`; both are gone.)
 
 The Rust binaries invoke `git` directly. Small process and repository helpers
 may live in `worker-common`; they are library code and do not add Git to any
-image. Selecting `git-runner` is explicit in each consumer's `.caos-expr`, so it
+image. Selecting `git-runtime` is explicit in each consumer's `.caos-expr`, so it
 is visible in the ArgTree and therefore in the computation key.
 
 ## Session Git protocol

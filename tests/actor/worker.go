@@ -238,6 +238,7 @@ func main() {
 			w.True(!has, "the lost request published anyway")
 			// The identical request again (same request-id): a cached failure would
 			// replay the failure; instead it re-runs against the new head.
+			attempts = "1"
 			call("put a 1", "n5", probeInner("--race-ref="+stateRef), "retried", false, "--winner="+winner)
 
 		case "retried":

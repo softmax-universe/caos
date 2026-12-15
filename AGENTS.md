@@ -72,7 +72,11 @@ Every script here runs with it, and two constructs quietly break under it.
   be something else because of what it carries (nix, in `std/flake-builder` and
   `std/flake-update`), the flake COMPILES the Go worker into it as a program of
   `std/go/prelude` (`std/flake-update/flake.nix`) rather than falling back to a
-  shell script.
+  shell script. When the image only has to be something else because the
+  worker must be PART of it (a resident worker), or because of what it carries
+  beside the worker, compile the worker with `std/go-build` and add it to the
+  image with `std/image-with-worker` (`tests/go-build`): the flake then has no
+  `/worker` and is not rebuilt when the worker changes.
 - **A worker script only has what its image's flake lists.** `std/bash` is
   bash, coreutils, diffutils, gnugrep, findutils and jq — there is **no
   `sed`**, and no awk. `sed 's/^/  /'` in `std/caos-test/worker.sh` passed two

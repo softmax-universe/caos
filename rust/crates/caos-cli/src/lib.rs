@@ -2187,9 +2187,9 @@ pub fn model_worker_reader(argument: &str, session: &str) -> String {
         Some(stem) if stem.ends_with('/') || stem.ends_with('=') => {
             image_arg_reader(&format!("{stem}{LLM_MODEL_WORKER}"), session)
         }
-        _ => format!(
-            "a reader for the {LLM_MODEL_WORKER} directory beside the one {argument} names"
-        ),
+        _ => {
+            format!("a reader for the {LLM_MODEL_WORKER} directory beside the one {argument} names")
+        }
     }
 }
 

@@ -32,6 +32,7 @@
 //! program is baked into the image (std/image-with-worker), so the key
 //! `(base, affinity)` names this code and no other.
 
+use std::cell::RefCell;
 use std::fs;
 use std::process::ExitCode;
 

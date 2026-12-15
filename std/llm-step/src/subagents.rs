@@ -122,7 +122,10 @@ pub fn child_request(
         .copied()
         .filter(|name| Path::new(&arg(name)).exists())
         .collect::<Vec<_>>();
-    let child_system = format!("{parent_system}\n\n{FOCUSED_SYSTEM}");
+    let child_system = match parent_system.trim().is_empty() {
+        true => FOCUSED_SYSTEM.to_string(),
+        false => format!("{parent_system}\n\n{FOCUSED_SYSTEM}"),
+    };
     // `head` must be a commit-kinded arg (the worker reads it with `cas_hash`
     // and the server refuses a bare hash that is not a tree or blob), so the
     // prompt commit is materialized at a /cas path first, as the client does.

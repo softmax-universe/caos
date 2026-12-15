@@ -119,8 +119,8 @@ not read that ref and do not depend on its naming or timing.
 
 ## Delivery stack
 
-1. **Opt-in Git runtime — landed.** The flake-built `git-runner` is bound only
-   from `llm-step` and `run-and-update-ref`; shared Git command helpers do not
+1. **Opt-in Git runtime — landed.** The flake-built `git-runtime` is used only
+   by the entries listed above; shared Git command helpers do not
    add Git to the ordinary runner image.
 2. **Client-owned session operations — landed.** Production session
    ref operations use Git fetch/push, and terminal async events carry result

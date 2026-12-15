@@ -917,49 +917,11 @@ fn llm_round(
         "tools": registry(cfg)?,
         "messages": messages,
     });
-    if let Some(template) = &cfg.model_request {
-        dispatch_model_round(template, &turn.request, &body, previous)?;
-        return Ok(false);
-    }
-    let status = |text: &str| eprintln!("llm-step: {text}");
-    let mut messages = messages;
-    let mut blocks = Vec::new();
-    let mut continuation = 0u32;
-    let stop = loop {
-        if continuation == 0 {
-            status(&format!("calling {}…", cfg.model));
-        } else {
-            status(&format!(
-                "{} hit the {MAX_TOKENS}-token cap; continuing ({continuation}/{MAX_CONTINUATIONS})…",
-                cfg.model
-            ));
-        }
-        let mut request_body = body.clone();
-        request_body["messages"] = Value::Array(messages.clone());
-        let started = std::time::Instant::now();
-        let response = post_messages(&cfg.base_url, &cfg.api_key, &request_body, &status);
-        timing::phase(&format!("model call {}", cfg.model));
-        let response = response?;
-        status(&format!(
-            "{} answered in {:.1}s",
-            cfg.model,
-            started.elapsed().as_secs_f64()
-        ));
-        let stop = response["stop_reason"].as_str().unwrap_or("").to_string();
-        let round_blocks = response["content"]
-            .as_array()
-            .cloned()
-            .ok_or("API response has no content array")?;
-        blocks.extend(round_blocks.iter().cloned());
-        if stop == "max_tokens" && continuation < MAX_CONTINUATIONS {
-            append_max_tokens_prefill(&mut messages, round_blocks);
-            continuation += 1;
-        } else {
-            break stop;
-        }
-    };
-    append_model_response(cfg, state, &blocks, &stop, previous)?;
-    Ok(true)
+    let model = cfg
+        .model_request
+        .as_ref()
+        .ok_or("a step that answers the model needs a model request")?;
+    dispatch_model_round(model, &turn.request, &body, previous)
 }
 
 /// The id a model round's callback carries as `current-tool`. No tool can be

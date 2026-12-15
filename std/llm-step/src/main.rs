@@ -2917,7 +2917,7 @@ fn spawn_agent_call(
     let prompt_head = mint_detached(state, &root, &prompt_transition, &signature)?;
     state.push_code(&prompt_head)?;
     let (configuration, child_request) =
-        subagents::child_request(&child_id, &prompt_head, &cfg.system)?;
+        subagents::child_request(&child_id, &prompt_head, &parent_system)?;
 
     // The child's first commit is its prompt: the request it runs answers it.
     let initial_head = prompt_head.clone();

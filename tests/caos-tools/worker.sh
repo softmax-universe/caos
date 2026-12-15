@@ -30,24 +30,12 @@
 # runs when the turn has ended instead of the second.
 set -euo pipefail
 
-# DISABLED: its fixtures are stale, not its waiting. It used to time out under
-# load; it now runs in stages and the turn takes about 20s with nothing waiting on
-# a clock. But four fixture tools (writer, whichtree, generated, and whichtree
-# with an `in` argument) declare `@in`, which tools no longer have: a tool that
-# reads a tree declares `@root` (design/tool-contract.md). Those calls fail, so the
-# turn reports 11 is_error results where 7 are expected. Port the fixtures and
-# their calls to `@root`, then delete this block. See tests/README.md, "Disabling
-# a test".
-echo "caos-tools: SKIPPED (disabled)" > /tmp/report
-caos put /tmp/report /cas/out
-exit 0
-
 caos get /cas/args/common || { echo "FAIL: reading worker-common.sh" >&2; exit 1; }
 # shellcheck disable=SC1090
 source /cas/args/common
 
 # In stages (worker-common.sh, "Scripted model and staged turns"): `start` runs
-# the turn, and `check` reads what it did. The turn makes about 19 tool calls,
+# the turn, and `check` reads what it did. The turn makes about 20 tool calls,
 # each its own sub-run; no container waits on them.
 llm_test_setup
 
@@ -104,26 +92,27 @@ set -euo pipefail
 echo "boom: this tool never writes /cas/out" >&2
 exit 1
 EOF
-# A DECLARED WRITER: `@writer` in its help, a `{prop, out, message}` result,
-# and `prop` a TREE so the harness mints the commit — the shape almost every
-# writer wants, where the tool never has to know what a commit is.
+# A DECLARED WRITER: `@writer` in its help, a `{stdout, root, commit-message}`
+# result, and `root` a TREE so the harness mints the commit — the shape almost
+# every writer wants, where the tool never has to know what a commit is.
 tool writer 'Add WRITER.md to the source tree.
 @writer
-@in' <<'EOF'
+@root' <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-# `/cas/args/in`, not `/cas/in`: a bound arg lands under /cas/args (SPEC,
-# "CaosTools" -- Receiving args).
-caos get -r /cas/args/in
+# `/cas/args/root` is the object at the path the call named: for a source tree,
+# its commit, which `resolve` turns into the code tree.
+caos resolve "$(caos hash /cas/args/root)" "" /cas/code
+caos get -r /cas/code
 rm -rf /tmp/w && mkdir -p /tmp/w
-cp -RL /cas/args/in/. /tmp/w/
+cp -RL /cas/code/. /tmp/w/
 chmod -R u+w /tmp/w
 printf 'written by the writer tool\n' > /tmp/w/WRITER.md
-caos put /tmp/w /cas/prop
+caos put /tmp/w /cas/newroot
 rm -rf /tmp/wres && mkdir -p /tmp/wres
-printf 'added WRITER.md\n' > /tmp/wres/out
-printf 'writer: add WRITER.md\n' > /tmp/wres/message
-ln -s /cas/prop /tmp/wres/prop
+printf 'added WRITER.md\n' > /tmp/wres/stdout
+printf 'writer: add WRITER.md\n' > /tmp/wres/commit-message
+ln -s /cas/newroot /tmp/wres/root
 caos put /tmp/wres /cas/out
 EOF
 # A writer that returns a COMMIT unrelated to the one it was given. `reconcile`
@@ -152,8 +141,8 @@ EOF
 # every agent-supplied arg was a literal, so a tool like this worked when run
 # by hand and silently got an empty blob when an agent called it.
 #
-# It declares no `@in`: the tree it reads is the ARGUMENT, so binding the tree
-# it was run on as well would only bloat its key.
+# It declares no `@root`: the tree it reads is the ARGUMENT, so binding the
+# session's tree as well would only bloat its key.
 tool countdir 'Count the files in a tree.
 @param {tree} src The tree to count.' <<'EOF'
 #!/usr/bin/env bash
@@ -163,16 +152,20 @@ n=$(find /cas/args/src -type f | wc -l)
 printf 'files=%s\n' "$n" > /tmp/o
 caos put /tmp/o /cas/out
 EOF
-# `@in` makes the input a PARAMETER, so a caller can run a tool over a tree
-# other than the one the tool sits in. Reports its input's top-level names.
+# `@root` makes the input a PARAMETER, and a required one: the caller names the
+# tree, and where the tool sits decides nothing. Reports its root's top-level
+# names. `resolve` gives a tree either way: a source tree's root is its commit,
+# a directory's is already a tree.
 tool whichtree 'List the top level of the tree this runs over.
-@in' <<'EOF'
+@root' <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-caos get /cas/args/in
-names=$(cd /cas/args/in && ls -A | sort | tr '\n' ' ')
-printf 'saw: %s\n' "$names" > /tmp/o
-caos put /tmp/o /cas/out
+caos resolve "$(caos hash /cas/args/root)" "" /cas/code
+caos get /cas/code
+names=$(cd /cas/code && ls -A | sort | tr '\n' ' ')
+mkdir -p /tmp/res
+printf 'saw: %s\n' "$names" > /tmp/res/stdout
+caos put /tmp/res /cas/out
 EOF
 # A directory that is NOT a tool: its expression binds no `--help`. `tool_help`
 # has to say so distinctly from "no such path", because the two have different
@@ -183,7 +176,7 @@ printf 'curry --base:hash=%s --worker1:@=worker.sh\n' "$bash_img" \
   > /tmp/ws/caos-tools/undocumented/.caos-expr
 
 # THE SHELL, as a tool of the tree. std/bash-tool declares its own help
-# (`@writer`, `@in`), so re-currying its image is the whole definition: a
+# (`@writer`, `@root`), so re-currying its image is the whole definition: a
 # repository that wants a shell puts this one line somewhere and the model
 # reaches it by path.
 mkdir -p /tmp/ws/caos-tools/sh
@@ -195,15 +188,19 @@ printf 'curry --base:hash=%s\n' "$bash_tool_img" \
 printf 'original-source' > /tmp/ws/input-marker
 tool generated 'Generated tool.
 @param word The supplied word.
-@in' <<'EOF'
+@root' <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-caos get /cas/args/in
-caos get /cas/args/in/input-marker
+# A source tree's root is its COMMIT; `resolve` gives the code tree of it.
+caos resolve "$(caos hash /cas/args/root)" "" /cas/code
+caos get /cas/code
+caos get /cas/code/input-marker
 caos get /cas/args/word
 printf 'generated word=%s input=%s' "$(cat /cas/args/word)" \
-  "$(cat /cas/args/in/input-marker)" > /tmp/o
-caos put /tmp/o /cas/out
+  "$(cat /cas/code/input-marker)" > /tmp/o
+mkdir -p /tmp/res
+cp /tmp/o /tmp/res/stdout
+caos put /tmp/res /cas/out
 EOF
 mkdir -p /tmp/ws/generator/templates
 mv /tmp/ws/caos-tools/generated /tmp/ws/generator/templates/hello
@@ -227,7 +224,7 @@ stage "script the stub LLM (describe; edit; bad call; dead sub-run; good; write)
 # describe the path, then run it. The missing arg must be answered in place, and
 # the dead sub-run must preserve the bash-edited source tree, so the final valid
 # hello call can still run the v2 script.
-R1='[{"id":"generated-help","input":{"path":"main/generator/tools/hello"},"name":"tool_help","type":"tool_use"},{"id":"generated-run","input":{"path":"main/generator/tools/hello","arguments":{"word":"supplied"}},"name":"run_tool","type":"tool_use"},{"id":"generated-missing","input":{"path":"main/generator/tools/missing"},"name":"tool_help","type":"tool_use"},{"id":"toolu_00","input":{"path":"main/caos-tools/hello"},"name":"tool_help","type":"tool_use"},{"id":"toolu_00b","input":{"path":"main/caos-tools/undocumented"},"name":"tool_help","type":"tool_use"},{"id":"toolu_00c","input":{"path":"main/caos-tools/nope"},"name":"tool_help","type":"tool_use"},{"id":"toolu_01","input":{"arguments":{"root":"main","cmd":"sed -i s/v1/v2/ caos-tools/hello/worker.sh","paths":["caos-tools/hello/worker.sh"]},"path":"main/caos-tools/sh"},"name":"run_tool","type":"tool_use"},{"id":"toolu_02","input":{"path":"main/caos-tools/hello"},"name":"run_tool","type":"tool_use"},{"id":"toolu_03","input":{"path":"main/caos-tools/boom"},"name":"run_tool","type":"tool_use"},{"id":"toolu_04","input":{"path":"main/caos-tools/hello","arguments":{"word":"banana","suffix":"-split"}},"name":"run_tool","type":"tool_use"},{"id":"toolu_05","input":{"path":"main/caos-tools/writer"},"name":"tool_help","type":"tool_use"},{"id":"toolu_06","input":{"path":"main/caos-tools/writer"},"name":"run_tool","type":"tool_use"},{"id":"toolu_07","input":{"path":"main/caos-tools/orphan"},"name":"run_tool","type":"tool_use"},{"id":"toolu_08","input":{"path":"main/caos-tools/hello","arguments":{"word":"banana","suffix":"-split"}},"name":"run_tool","type":"tool_use"},{"id":"toolu_09","input":{"path":"main/caos-tools/countdir","arguments":{"src":"main/caos-tools/hello"}},"name":"run_tool","type":"tool_use"},{"id":"toolu_10","input":{"path":"main/caos-tools/countdir","arguments":{"src":"main/nope"}},"name":"run_tool","type":"tool_use"},{"id":"toolu_11","input":{"path":"main/caos-tools/whichtree"},"name":"run_tool","type":"tool_use"},{"id":"toolu_12","input":{"path":"main/caos-tools/whichtree","arguments":{"in":"main/caos-tools/hello"}},"name":"run_tool","type":"tool_use"},{"id":"toolu_13","input":{"path":"main/caos-tools/whichtree"},"name":"tool_help","type":"tool_use"}]'
+R1='[{"id":"generated-help","input":{"path":"main/generator/tools/hello"},"name":"tool_help","type":"tool_use"},{"id":"generated-run","input":{"path":"main/generator/tools/hello","arguments":{"root":"main","word":"supplied"}},"name":"run_tool","type":"tool_use"},{"id":"generated-missing","input":{"path":"main/generator/tools/missing"},"name":"tool_help","type":"tool_use"},{"id":"toolu_00","input":{"path":"main/caos-tools/hello"},"name":"tool_help","type":"tool_use"},{"id":"toolu_00b","input":{"path":"main/caos-tools/undocumented"},"name":"tool_help","type":"tool_use"},{"id":"toolu_00c","input":{"path":"main/caos-tools/nope"},"name":"tool_help","type":"tool_use"},{"id":"toolu_01","input":{"arguments":{"root":"main","cmd":"sed -i s/v1/v2/ caos-tools/hello/worker.sh","paths":["caos-tools/hello/worker.sh"]},"path":"main/caos-tools/sh"},"name":"run_tool","type":"tool_use"},{"id":"toolu_02","input":{"path":"main/caos-tools/hello"},"name":"run_tool","type":"tool_use"},{"id":"toolu_03","input":{"path":"main/caos-tools/boom"},"name":"run_tool","type":"tool_use"},{"id":"toolu_04","input":{"path":"main/caos-tools/hello","arguments":{"word":"banana","suffix":"-split"}},"name":"run_tool","type":"tool_use"},{"id":"toolu_05","input":{"path":"main/caos-tools/writer"},"name":"tool_help","type":"tool_use"},{"id":"toolu_06","input":{"path":"main/caos-tools/writer","arguments":{"root":"main"}},"name":"run_tool","type":"tool_use"},{"id":"toolu_07","input":{"path":"main/caos-tools/orphan"},"name":"run_tool","type":"tool_use"},{"id":"toolu_08","input":{"path":"main/caos-tools/hello","arguments":{"word":"banana","suffix":"-split"}},"name":"run_tool","type":"tool_use"},{"id":"toolu_09","input":{"path":"main/caos-tools/countdir","arguments":{"src":"main/caos-tools/hello"}},"name":"run_tool","type":"tool_use"},{"id":"toolu_10","input":{"path":"main/caos-tools/countdir","arguments":{"src":"main/nope"}},"name":"run_tool","type":"tool_use"},{"id":"toolu_11","input":{"path":"main/caos-tools/whichtree","arguments":{"root":"main"}},"name":"run_tool","type":"tool_use"},{"id":"toolu_12","input":{"path":"main/caos-tools/whichtree","arguments":{"root":"main/caos-tools/hello"}},"name":"run_tool","type":"tool_use"},{"id":"toolu_13","input":{"path":"main/caos-tools/whichtree"},"name":"tool_help","type":"tool_use"},{"id":"toolu_14","input":{"path":"main/caos-tools/whichtree"},"name":"run_tool","type":"tool_use"}]'
 mkdir -p /tmp/stub
 printf '{"content":%s,"stop_reason":"tool_use"}' "$R1" > /tmp/stub/response-1.json
 printf '{"content":[{"text":"tools done","type":"text"}],"stop_reason":"end_turn"}' \
@@ -314,16 +311,17 @@ stage "a tool whose SUB-RUN dies is an is_error result, not a dead turn"
   || fail "the turn died on the failing tool instead of continuing"
 grep -qF 'the `run_tool` tool failed to run' /tmp/stub/request-2.json \
   || fail "the sub-run failure was not reported back to the model"
-# Seven: the two bad `tool_help` paths, the missing required arg, the dead
-# sub-run, the writer whose commit does not descend from its input, and the
-# `{tree}` argument naming a path that is not there. Every
+# Eight: the two bad `tool_help` paths, the missing required arg, the dead
+# sub-run, the writer whose commit does not descend from its input, the
+# `{tree}` argument naming a path that is not there, and the `@root` tool
+# called with no root. Every
 # one is a value the model can read, not a dead turn.
 #
 # On a mismatch this DUMPS EVERY tool_result, because the count alone says only
 # that something changed -- not which call, and not why.
 errors=$(grep -oF '"is_error":true' /tmp/stub/request-2.json | wc -l)
-if [ "$errors" != 7 ]; then
-  echo "--- $errors is_error blocks, expected 7. Every tool_result:" >&2
+if [ "$errors" != 8 ]; then
+  echo "--- $errors is_error blocks, expected 8. Every tool_result:" >&2
   jq -r '..|objects|select(.type=="tool_result")
          | "  \(.tool_use_id) is_error=\(.is_error // false): \((.content[0].text // "")[0:300])"' \
     /tmp/stub/request-2.json >&2 || true
@@ -335,23 +333,22 @@ fi
 grep -qF 'hello-from-tree-v2 word=banana-split' /tmp/stub/request-2.json \
   || fail "the queued tool lost its args or the edited source_tree"
 $TOOL tools --repo /tmp/repo --head "$head" > /tmp/caos-tools.records
-# toolu_04 (the good `hello`) and toolu_06 (the writer) must have run on THE
-# SAME source commit: hello is read-only, so nothing moved the pointer between
-# them. That is the queue continuing on one tree, which is what this ever meant.
+# toolu_04 (the good `hello`) ran on the source commit the bash edit left, and
+# the writer (toolu_06) built its commit DIRECTLY on that one: hello is
+# read-only, so nothing moved the tree between them. That is the queue
+# continuing on one tree, which is what this ever meant.
 #
-# NOT "the source tree at the end of the turn", which it used to compare
-# against: those matched only while toolu_04 was the last call to move the
-# tree, and a writer after it makes the final tree a commit that did not exist
-# when toolu_04 ran.
+# By ancestry, not by comparing the two calls' input commits: a `@root` tool's
+# input is the session it was started from, hello's is the source tree its
+# path selected, so the two are never the same object.
 hello_input=$(jq -r 'select(.id == "toolu_04") | .input_commit' /tmp/caos-tools.records)
-writer_input=$(jq -r 'select(.id == "toolu_06") | .input_commit' /tmp/caos-tools.records)
 assert_oid "$hello_input" "the source commit the queued hello call ran on"
-[ "$hello_input" = "$writer_input" ] \
-  || fail "queued calls did not share one source commit: $hello_input vs $writer_input"
 jq -e 'select(.id == "toolu_04") | .task != null' /tmp/caos-tools.records >/dev/null \
   || fail "the queued hello call was never dispatched"
 final_source_tree=$(source_tree_commit "$head")
 fetch_code "$final_source_tree" "fetching final source_tree"
+[ "$(git rev-parse "$final_source_tree^")" = "$hello_input" ] \
+  || fail "the writer did not build on the commit the queued hello ran on: $(git rev-parse "$final_source_tree^") vs $hello_input"
 case "$(git show "$final_source_tree:caos-tools/hello/worker.sh")" in
   *hello-from-tree-v2*) ;;
   *) fail "the failed sub-run lost the earlier source_tree edit" ;;
@@ -381,10 +378,10 @@ esac
   || fail "the writer's message did not become the commit message: $(git log -1 --format=%s "$final_source_tree")"
 echo "  ok: WRITER.md applied over the edit, with the tool's commit message" >&2
 
-stage "a tool that declares no @in does not key on the tree"
+stage "a tool that declares no @root does not key on the tree"
 # toolu_04 and toolu_08 are the SAME hello call with the SAME arguments, and
-# the writer moved the source tree between them. hello declares no `@in`, so
-# the tree is not in its ArgTree and both calls form one identical task --
+# the writer moved the source tree between them. hello declares no `@root`, so
+# no tree is in its ArgTree and both calls form one identical task --
 # which is the whole point: `caos-test-result`, whose input is a hash, used to
 # carry the entire source tree and so could never hit the memo twice.
 first=$(jq -r 'select(.id == "toolu_04") | .task' /tmp/caos-tools.records)
@@ -396,8 +393,8 @@ assert_oid "$first" "the first hello task"
 [ "$(jq -r 'select(.id == "toolu_04") | .input_commit' /tmp/caos-tools.records)" \
   != "$(jq -r 'select(.id == "toolu_08") | .input_commit' /tmp/caos-tools.records)" ] \
   || fail "the writer did not move the tree, so this proves nothing"
-# The writer, which DOES declare `@in`, keys on the tree by construction: its
-# task carries one and hello's does not.
+# The writer, which declares `@root`, keys on the object at its root by
+# construction: its task carries one and hello's does not.
 echo "  ok: one task for both calls, across a real tree change" >&2
 
 stage "a {tree} argument arrives as a tree, named by a session path"
@@ -410,34 +407,42 @@ grep -qF 'no such path: main/nope' /tmp/stub/request-2.json \
   || fail "a bad {tree} path was not reported to the model"
 echo "  ok: a path became a tree; a bad path became a value" >&2
 
-stage "the caller can run a tool over a tree other than the tool's own"
+stage "a @root tool runs over the tree the caller names, never the one it sits in"
 # Asserted by CONTENT, not by the exact listing: `input-marker` sits only at
 # the source tree's root and `worker.sh` only inside a tool directory, so each
 # names its tree unambiguously however the rest of the tree drifts.
 #
-# toolu_11 takes the default: the source tree the tool's path selected.
-default=$(jq -r '..|objects|select(.tool_use_id=="toolu_11")|.content[0].text' \
+# toolu_11 names the source tree the tool happens to sit in.
+whole=$(jq -r '..|objects|select(.tool_use_id=="toolu_11")|.content[0].text' \
   /tmp/stub/request-2.json)
-case "$default" in
+case "$whole" in
   *input-marker*) ;;
-  *) fail "the default input was not the tool's own source tree: $default" ;;
+  *) fail "root=main was not the source tree: $whole" ;;
 esac
 # toolu_12 names another tree, and that is the one the script reads. This is
 # what a session-generated caos-build needs: a tool sitting in one place,
 # run over a source tree somewhere else entirely.
-redirected=$(jq -r '..|objects|select(.tool_use_id=="toolu_12")|.content[0].text' \
+narrowed=$(jq -r '..|objects|select(.tool_use_id=="toolu_12")|.content[0].text' \
   /tmp/stub/request-2.json)
-case "$redirected" in
+case "$narrowed" in
   *worker.sh*) ;;
-  *) fail "a supplied in argument did not redirect the tool's input: $redirected" ;;
+  *) fail "the root argument did not choose the tool's input: $narrowed" ;;
 esac
-case "$redirected" in
-  *input-marker*) fail "the redirected input still saw the whole source tree" ;;
+case "$narrowed" in
+  *input-marker*) fail "a root inside the source tree still saw all of it" ;;
+esac
+# toolu_14 names nothing and is refused: the tool sitting in `main` does not
+# make `main` its root.
+unnamed=$(jq -r '..|objects|select(.tool_use_id=="toolu_14")|.content[0].text' \
+  /tmp/stub/request-2.json)
+case "$unnamed" in
+  *'needs a "root" argument'*) ;;
+  *) fail "a @root tool called with no root was not refused for it: $unnamed" ;;
 esac
 # And it is DISCOVERABLE: tool_help lists it, so nothing has to be told.
-grep -qF 'in (optional)' /tmp/stub/request-2.json \
-  || fail "tool_help did not offer in as a parameter"
-echo "  ok: default input, redirected input, and in listed" >&2
+grep -qF 'root (required)' /tmp/stub/request-2.json \
+  || fail "tool_help did not offer root as a required parameter"
+echo "  ok: the named tree, a tree inside it, and root listed" >&2
 
 stage "a writer's commit must descend from the one it was given"
 grep -qF 'does not descend from the commit it was given' /tmp/stub/request-2.json \

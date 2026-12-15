@@ -36,6 +36,14 @@ var (
 	url      string
 )
 
+// own is the affinity a request carries unless a stage says otherwise: the
+// actor's own state-ref, so the wrapper's one resident process for that actor
+// answers it (std/actor/worker.go). "" sends none, and the wrapper then runs
+// as a process per job; anything else is sent as it is.
+const own = "own"
+
+var affinity = own
+
 // try runs a command, returning its trimmed stdout and whether it succeeded.
 func try(dir, name string, args ...string) (string, bool) {
 	cmd := exec.Command(name, args...)

@@ -175,14 +175,15 @@ func start(stateRef, origin string, attempt int) {
 	request := w.Caos("prepare-request", "--base:@=/cas/args/inner",
 		"--state:@="+statePath, "--message:@=/cas/args/message")
 
-	// The callback is this same Q, carrying what finish needs to publish. It
-	// keeps Q's `affinity`, so finish is a job of the process that ran start.
-	q := w.Hash("/cas/args")
+	// The callback is the caller's Q, carrying what finish needs to publish,
+	// and Q itself so that finish can start the message again. It keeps Q's
+	// `affinity`, so finish is a job of the process that ran start.
 	headText := head
 	if headText == "" {
 		headText = noHead
 	}
-	callback := w.Caos("curry", "--base:hash="+q, "--head="+headText, "--old-state="+stateOid)
+	callback := w.Caos("curry", "--base:hash="+origin, "--origin:hash="+origin,
+		"--head="+headText, "--old-state="+stateOid, "--attempt="+strconv.Itoa(attempt))
 	w.Caos("run-request-then", request, "--then:hash="+callback)
 }
 

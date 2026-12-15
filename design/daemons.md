@@ -105,7 +105,7 @@ Where the code differs from, or settles, what the sections below say:
   each round (design/agent-harness.md, "The model is a worker"). The step
   passes its own `affinity`, the session, so one process answers every round
   of a session and a round starts no container after the first. It shares
-  `std/llm-step-runtime` with the step and has its binary baked in the same
+  `std/git-runtime` with the step and has its binary baked in the same
   way; the baked program makes it a different `base`, so the two are
   different keys. It keeps nothing between jobs: each reads its own arguments
   and its own secret. A session that is talking to its model therefore holds

@@ -108,9 +108,17 @@ git push -q caos "HEAD:refs/heads/${test_id}-chat-offline" || fail "pushing the 
 key=$("$CAOS_CLI" secrets-init --dir="$STORE") || fail "secrets-init failed"
 git config caos.secret-readers "$key"
 step_at="git+http://caos.invalid/chat-offline?rev=$(git rev-parse HEAD)&dir=DEEP-DEPS/llm-step"
+# THE MODEL KEY'S READER IS THE MODEL WORKER, std/llm-http, which the step
+# runs for every round and which is the only image that reads the key. The
+# step reaches it as its own DEEP-DEPS mount; DEPS stages the same directory
+# beside the step, and equal trees are equal programs (SPEC, "Readers"), so a
+# grant on this path is a grant on the copy the step binds.
+model_at="${step_at%dir=*}dir=DEEP-DEPS/llm-http"
 push() { "$CAOS_CLI" secrets-push --dir="$STORE" --server="$CAOS_SERVER_URL" >/dev/null; }
 echo "== stale and mismatched model readers fail before admission ==" >&2
-for dir in std/removed-llm-step DEEP-DEPS/llm-test-tool; do
+# The last of these is the step itself: a key granted to the step and not to
+# its model worker reaches nothing that calls the model.
+for dir in std/removed-llm-step DEEP-DEPS/llm-test-tool DEEP-DEPS/llm-step; do
   printf '%s\n' \
     'value=test-key' \
     'entropy=0123456789abcdef0123456789abcdef' \

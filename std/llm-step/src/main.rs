@@ -38,7 +38,6 @@ use session_protocol::v3::{
     FilesOutcome, Identity, IdentityKind, Mode, ObjectStore, Oid, Owner, Role,
     SourceTreeResolution, SpawnIntent, TaskStatus, ToolResult, TranscriptEntry,
 };
-use llm_client::{post_messages, DEFAULT_BASE_URL};
 use serde_json::{json, Value};
 use worker_common::{
     arg, caos, caos_curry, caos_recurry, cas_hash, cas_kind, eval_then_catching, link,

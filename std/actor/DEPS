@@ -1,2 +1,5 @@
-# The image this worker runs on (format `<path> <name>`).
-../go go
+# What builds this worker (format `<path> <name>`): the Go compiler worker, the
+# resident image the binary is baked onto, and the tool that bakes it.
+../go-build go-build
+../image-with-worker image-with-worker
+../resident-runtime resident-runtime

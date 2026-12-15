@@ -137,10 +137,11 @@ inputs: it lays the user source out as a cargo project linking
 `worker-common`, `run-then`s the compile into the `cargo` ref, and its
 output is `curry(<runtime>, worker1=<built binary>)` — a worker returning a
 worker. The runtime defaults to rustc's bound shared runner, so ordinary callers
-pass only `--src`. A tool that needs a richer userland may pass an
-`--output-runner` ArgTree; `std/run-and-update-ref` uses this
-to select the literal-flake `std/git-runner` without changing the shared seeded
-runner or the runtime on which rustc itself executes.
+pass only `--src`. A tool that needs a richer userland asks for the binary
+alone (`--output=binary`) and bakes it onto an image that has it, as the next
+section describes; `std/run-and-update-ref` does this with `std/git-runtime`,
+without changing the shared seeded runner or the runtime on which rustc itself
+executes.
 
 ### image-with-worker: a compiled worker as a layer of an image
 

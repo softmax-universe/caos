@@ -2157,7 +2157,7 @@ pub fn model_secret_manual_setup() -> String {
         "run `{cli} secrets-init --dir=<d>` once, choosing a directory you back up, \
          and `git config caos.secret-readers <the key it prints>` in this checkout. Then \
          create `<d>/{MODEL_API_SECRET}` with:\n\nvalue=<your key>\n\
-         reader:@@=<caos locator>&dir=std/{LLM_STEP_ARG}\n\
+         reader:@@=<caos locator>&dir=std/{LLM_MODEL_WORKER}\n\
          reader:@@=<caos locator>&dir=std/{LLM_CALL_ARG}\n\nand run `{cli} secrets-push \
          --dir=<d>`. The locator names caos' repository with `rev=<sha>` or `ref=<branch>`. \
          See SPEC.md, \"Secrets\"."

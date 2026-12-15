@@ -262,12 +262,12 @@ stage "commands, short then $PADDING entries longer: a tool of the step $short_b
 [ "$long_builtin_legs" = "$short_builtin_legs" ] && [ "$long_by_path_legs" = "$short_by_path_legs" ] \
   || fail "the same calls took $short_builtin_legs and $short_by_path_legs legs, then $long_builtin_legs and $long_by_path_legs"
 
-# A few of slack per leg, for a push that was retried. Nothing like one per
-# entry.
+# A few of slack per leg, for a push that was retried, and `slack_for` more
+# for a leg a new process answered. Nothing like one per entry.
 grew=""
 for shape in builtin by_path; do
   short=short_$shape long=long_$shape legs=short_${shape}_legs
-  if [ "${!long}" -gt $((${!short} + 3 * ${!legs})) ]; then
+  if [ "${!long}" -gt $((${!short} + 3 * ${!legs} + $(slack_for "/tmp/long_$shape.phases"))) ]; then
     grew="$grew $shape"
     {
       echo "---- $shape, short session: phases (ms, commands so far, name) ----"

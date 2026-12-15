@@ -1,0 +1,9 @@
+# tests/llm-http, as an ENTRY (design/caos-expr.md, Phase 3): evaluating this
+# directory yields the test's ARG TREE, which dev/run-test then runs.
+#
+# A WORKER TEST. The subject is std/llm-http, the model worker llm-step runs
+# for every round: that a turn's rounds reach the API through it, and that one
+# process answers the rounds of a session. The API is a stub this test hosts,
+# so it stays alive for its turns; worker-common.sh curries each turn and polls
+# the session ref.
+curry --base:@=DEEP-DEPS/worker-test --worker1:@=worker.sh --llm-step:@=DEEP-DEPS/llm-step --stub:@=DEEP-DEPS/llm-stub --tool:@=DEEP-DEPS/llm-test-tool --common:@=DEEP-DEPS/llm-test/worker-common.sh

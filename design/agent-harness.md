@@ -317,8 +317,9 @@ commit). Hand-rolled retry on 429/5xx honoring `retry-after`. Top-level
 an identical prefix, so steps after the first read the prompt cache.
 
 Secrets: a turn's requests present the user's SecretReaderKeys and the
-session (SPEC.md, "Secrets"). `llm-step` reads `anthropic-api-key` from
-`/secret/anthropic-api-key`; the value never enters its args or CAS. The server
+session (SPEC.md, "Secrets"). `std/llm-http`, the model worker `llm-step`
+runs, reads `anthropic-api-key` from `/secret/anthropic-api-key`; the value
+never enters its args or CAS, and the step never holds it. The server
 grants it where evaluation reaches a granted image, marks that image with
 `secret-hash` for its per-secret cache identity, and injects it into tool
 sub-runs built from granted images.

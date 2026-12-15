@@ -204,6 +204,10 @@ type operation struct {
 	Force        bool   `json:"force"`
 	AllowIgnored bool   `json:"allow_ignored"`
 	Revision     string `json:"revision"`
+
+	// checks
+	References []string `json:"references"`
+	Until      int64    `json:"until"`
 }
 
 // result is one operation's answer.
@@ -245,8 +249,10 @@ func perform(op operation, t string) result {
 		err = push(op, t, r)
 	case "import":
 		err = importRevision(op, t, r)
+	case "checks":
+		err = readChecks(op, t, r)
 	default:
-		err = fmt.Errorf("op must be api, head, push or import, not %q", op.Op)
+		err = fmt.Errorf("op must be api, head, push, import or checks, not %q", op.Op)
 	}
 	if err != nil {
 		r["ok"] = false
@@ -289,6 +295,225 @@ func callAPI(op operation, t string, r result) error {
 		r["body"] = string(data)
 	}
 	r["ok"] = resp.StatusCode/100 == 2 || slices.Contains(op.OKStatus, resp.StatusCode)
+	return nil
+}
+
+// checksOp is the `checks` operation: the check runs and combined status of
+// each commit in references, read again (in this one job) until CI settles —
+// a check failed, or none is pending — or `until` (Unix seconds) passes.
+//
+// Waiting here rather than in the caller is the point. A caller that polls
+// with a run per read pays two containers every interval (the read here, and
+// its own stage that judges it): a 40-minute wait at 15 seconds was ~160
+// runs. Here it is one run, one HTTP client, and conditional requests: a read
+// GitHub answers 304 Not Modified to reuses the last body and is not counted
+// against the rate limit. The interval starts at firstInterval and grows by
+// half each read up to maxInterval, since CI that has not moved in a minute is
+// rarely about to.
+type checksOp struct {
+	owner, repo string
+	references  []string
+	until       time.Time
+}
+
+const (
+	firstInterval = 10 * time.Second
+	maxInterval   = 60 * time.Second
+)
+
+// A reference is a branch name or commit hash, placed into an API path: no
+// query, no traversal, no control characters.
+func checkReference(reference string) error {
+	if reference == "" || strings.HasPrefix(reference, "-") || strings.Contains(reference, "..") ||
+		strings.ContainsFunc(reference, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_./-", r))
+		}) {
+		return fmt.Errorf("reference must be a branch name or commit hash, not %q", reference)
+	}
+	return nil
+}
+
+func parseChecks(op operation) (checksOp, error) {
+	host, path, err := remote(op.Repository)
+	if err != nil {
+		return checksOp{}, err
+	}
+	parts := strings.Split(strings.TrimSuffix(path, ".git"), "/")
+	if !isGitHub(host) || len(parts) != 2 {
+		return checksOp{}, fmt.Errorf("checks reads a github.com repository such as https://github.com/owner/repo, not %q", op.Repository)
+	}
+	if len(op.References) == 0 || len(op.References) > maxOperations {
+		return checksOp{}, fmt.Errorf("checks takes 1 to %d references, not %d", maxOperations, len(op.References))
+	}
+	for _, reference := range op.References {
+		if err := checkReference(reference); err != nil {
+			return checksOp{}, err
+		}
+	}
+	return checksOp{parts[0], parts[1], op.References, time.Unix(op.Until, 0)}, nil
+}
+
+// standing of one check: passing, pending or failing. Neutral and skipped
+// runs pass; a run not yet completed is pending.
+func runStanding(run map[string]any) string {
+	if status, _ := run["status"].(string); status != "completed" {
+		return "pending"
+	}
+	switch conclusion, _ := run["conclusion"].(string); conclusion {
+	case "success", "neutral", "skipped":
+		return "passing"
+	}
+	return "failing"
+}
+
+func statusStanding(state string) string {
+	switch state {
+	case "success":
+		return "passing"
+	case "pending":
+		return "pending"
+	}
+	return "failing"
+}
+
+// commitChecks is what one read found for one reference.
+type commitChecks struct {
+	Reference string         `json:"reference"`
+	CheckRuns []any          `json:"check_runs"`
+	Status    map[string]any `json:"status"`
+}
+
+// verdict of one commit: failing, pending, or passing (also with no checks).
+func (c commitChecks) verdict() string {
+	v := "passing"
+	consider := func(s string) {
+		if s == "failing" || (s == "pending" && v == "passing") {
+			v = s
+		}
+	}
+	for _, raw := range c.CheckRuns {
+		run, _ := raw.(map[string]any)
+		consider(runStanding(run))
+	}
+	statuses, _ := c.Status["statuses"].([]any)
+	for _, raw := range statuses {
+		s, _ := raw.(map[string]any)
+		state, _ := s["state"].(string)
+		consider(statusStanding(state))
+	}
+	return v
+}
+
+// getter reads one API path as JSON, or errs.
+type getter func(path string) (any, error)
+
+// settle reads every reference, then re-reads the pending ones until CI
+// settles or the time is up. sleep and now are parameters so a test can run
+// a whole wait in no time.
+func settle(c checksOp, get getter, sleep func(time.Duration), now func() time.Time) (commits []commitChecks, settled bool, reads int, err error) {
+	commits = make([]commitChecks, len(c.references))
+	for i, reference := range c.references {
+		commits[i].Reference = reference
+	}
+	interval := firstInterval
+	for {
+		for i := range commits {
+			if reads > 0 && commits[i].verdict() != "pending" {
+				continue
+			}
+			base := fmt.Sprintf("/repos/%s/%s/commits/%s", c.owner, c.repo, commits[i].Reference)
+			runs, err := get(base + "/check-runs?per_page=100")
+			if err != nil {
+				return nil, false, reads, err
+			}
+			status, err := get(base + "/status")
+			if err != nil {
+				return nil, false, reads, err
+			}
+			body, _ := runs.(map[string]any)
+			commits[i].CheckRuns, _ = body["check_runs"].([]any)
+			if commits[i].CheckRuns == nil {
+				commits[i].CheckRuns = []any{}
+			}
+			commits[i].Status, _ = status.(map[string]any)
+		}
+		reads++
+		failing, pending := false, false
+		for _, commit := range commits {
+			switch commit.verdict() {
+			case "failing":
+				failing = true
+			case "pending":
+				pending = true
+			}
+		}
+		if failing || !pending {
+			return commits, true, reads, nil
+		}
+		left := c.until.Sub(now())
+		if left <= 0 {
+			return commits, false, reads, nil
+		}
+		sleep(min(interval, left))
+		interval = min(interval*3/2, maxInterval)
+	}
+}
+
+// conditionalGetter is a getter over the API that sends each path's last
+// ETag, and reuses the last body when GitHub answers 304.
+func conditionalGetter(t string) getter {
+	type seen struct {
+		etag string
+		body any
+	}
+	cache := map[string]seen{}
+	return func(path string) (any, error) {
+		req, err := apiRequest("GET", path, "", t)
+		if err != nil {
+			return nil, err
+		}
+		last, known := cache[path]
+		if known && last.etag != "" {
+			req.Header.Set("If-None-Match", last.etag)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, errors.New(noResponse(req, err))
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNotModified && known {
+			return last.body, nil
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxBatchBody+1))
+		if err != nil {
+			return nil, fmt.Errorf("reading the response to GET %s: %v", path, err)
+		}
+		if len(data) > maxBatchBody {
+			return nil, fmt.Errorf("the response to GET %s is longer than %d bytes", path, maxBatchBody)
+		}
+		if resp.StatusCode/100 != 2 {
+			return nil, fmt.Errorf("GitHub answered %s to GET %s: %s", resp.Status, path, bytes.TrimSpace(data))
+		}
+		var body any
+		if err := json.Unmarshal(data, &body); err != nil {
+			return nil, fmt.Errorf("the response to GET %s is not JSON: %v", path, err)
+		}
+		cache[path] = seen{resp.Header.Get("ETag"), body}
+		return body, nil
+	}
+}
+
+func readChecks(op operation, t string, r result) error {
+	c, err := parseChecks(op)
+	if err != nil {
+		return err
+	}
+	commits, settled, reads, err := settle(c, conditionalGetter(t), time.Sleep, time.Now)
+	r["reads"] = reads
+	if err != nil {
+		return err
+	}
+	r["commits"], r["settled"], r["ok"] = commits, settled, true
 	return nil
 }
 

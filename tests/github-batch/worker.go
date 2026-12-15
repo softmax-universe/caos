@@ -95,7 +95,7 @@ var cases = []testCase{
 	{
 		name:   "an unknown op",
 		batch:  `[{"op":"merge"}]`,
-		expect: []expectation{{error: "op must be api, head, push or import"}},
+		expect: []expectation{{error: "op must be api, head, push, import or checks"}},
 	},
 	{
 		name:   "an api call that is not well-formed",

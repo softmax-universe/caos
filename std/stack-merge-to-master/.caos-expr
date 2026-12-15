@@ -9,7 +9,7 @@ Merge the pull requests of the published stack `root` (such as sources/repo; std
 @param [repository] HTTPS repository URL, without credentials. Default: the repository 00-base was imported from.
 @param [trunk] The branch the stack merges into. Default: the branch 00-base was imported from, or the remote's default branch.
 @param [force] true to merge although CI is failing or has not finished on some layer.
-@param [wait-for-ci-min] Minutes to wait for CI on the layers' heads to settle before deciding, reading every 15 seconds. Default 0, read once.
+@param [wait-for-ci-min] Minutes to wait for CI on the layers' heads to settle before deciding, in one run that reads again every 10 seconds growing to a minute. Default 0, read once.
 @param [dry-run] true to read the pull requests and their checks and report what would be merged, merging nothing.
 @root
 @request-id

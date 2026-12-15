@@ -4,13 +4,14 @@
 // What CI says about a branch on GitHub (design/stack-publish.md,
 // "ci-status"), as an ordinary worker (design/tool-contract.md): it holds no
 // token, and reads GitHub through its neighbour `DEEP-DEPS/github`, which the
-// token is granted to. Each read is one batch there, the check runs and the
-// combined status of the reference, and the verdict is worked out in the
-// `then` this worker names for it. A wait (`wait-min`) is a chain of such
-// reads, each with its own request-id, until CI settles or the time is up.
+// token is granted to. The read is ONE `checks` operation there, which also
+// does any wait (`wait-min`): std/github reads again inside that one run until
+// CI settles or the time is up, and the verdict is worked out in the `then`
+// this worker names for it. So a wait costs two runs however long it is; it
+// used to be a chain of two runs per 15-second read, ~160 for 40 minutes.
 //
 // Stages, by --stage: none (resolve the call and read), and `check` (read
-// GitHub's answer, then answer or read again).
+// GitHub's answer, then answer).
 package main
 
 import (
@@ -26,9 +27,6 @@ import (
 
 	"caos/w"
 )
-
-// How often a wait reads CI again. CI moves in minutes; each read is a run.
-const poll = 15 * time.Second
 
 type refusal struct{ msg string }
 
@@ -110,22 +108,17 @@ func ownerRepo(repository string) (string, string) {
 }
 
 // read asks GitHub, through std/github, for the reference's check runs and
-// combined status, and names the `check` stage to read the answer.
-func read(repository, reference string, deadline int64, n int) {
-	owner, repo := ownerRepo(repository)
-	base := fmt.Sprintf("/repos/%s/%s/commits/%s", owner, repo, reference)
-	batch := w.Check(json.Marshal([]map[string]any{
-		{"op": "api", "method": "GET", "path": base + "/check-runs?per_page=100"},
-		{"op": "api", "method": "GET", "path": base + "/status"},
-	}))
+// combined status, waiting there until deadline for CI to settle, and names
+// the `check` stage to read the answer.
+func read(repository, reference string, deadline int64) {
+	batch := w.Check(json.Marshal([]map[string]any{{"op": "checks", "repository": repository,
+		"references": []string{reference}, "until": deadline}}))
 	id := arg("request-id")
 	request := w.Caos("prepare-request", "--base:@=/cas/args/github", "--batch="+string(batch),
-		fmt.Sprintf("--request-id=%s-read-%d", id, n))
+		"--request-id="+id+"-read")
 	then := w.Caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
 		"--github:@=/cas/args/github", "--stage=check", "--request-id="+id,
-		"--repository="+repository, "--reference="+reference,
-		"--deadline="+strconv.FormatInt(deadline, 10), "--read="+strconv.Itoa(n),
-		"--wait-min="+arg("wait-min"))
+		"--repository="+repository, "--reference="+reference, "--wait-min="+arg("wait-min"))
 	w.Caos("run-request-then", request, "--then:hash="+then)
 }
 
@@ -164,26 +157,28 @@ func statusStanding(state string) string {
 	return "failing"
 }
 
-// checkStage reads GitHub's answer: an error, or the checks, and then either
-// the verdict or another read.
+// checkStage reads GitHub's answer, an error or the checks, and answers.
 func checkStage() {
 	var results []map[string]any
 	text := w.Read("/cas/args/result")
-	if json.Unmarshal([]byte(text), &results) != nil || len(results) != 2 {
-		refuse("GitHub's answer was not two results: %s", text)
+	if json.Unmarshal([]byte(text), &results) != nil || len(results) != 1 {
+		refuse("GitHub's answer was not one result: %s", text)
 	}
-	for _, r := range results {
-		if r["ok"] != true {
-			if message := str(r["error"]); message != "" {
-				refuse("%s", message)
-			}
-			refuse("GitHub answered %v to %s: %v", r["status"], str(r["path"]), r["body"])
+	r := results[0]
+	if r["ok"] != true {
+		if message := str(r["error"]); message != "" {
+			refuse("%s", message)
 		}
+		refuse("GitHub could not read the checks: %v", r)
 	}
-	runs, _ := results[0]["body"].(map[string]any)
-	status, _ := results[1]["body"].(map[string]any)
+	commits := asList(r["commits"])
+	if len(commits) != 1 {
+		refuse("GitHub's answer holds %d commits, not 1", len(commits))
+	}
+	commit, _ := commits[0].(map[string]any)
+	status, _ := commit["status"].(map[string]any)
 	var checks []check
-	for _, raw := range asList(runs["check_runs"]) {
+	for _, raw := range asList(commit["check_runs"]) {
 		run, _ := raw.(map[string]any)
 		conclusion := str(run["conclusion"])
 		state := conclusion
@@ -205,13 +200,6 @@ func checkStage() {
 		named[c.standing] = append(named[c.standing], c.name)
 	}
 	settled := len(named["failing"]) > 0 || len(named["pending"]) == 0
-	deadline := w.Check(strconv.ParseInt(arg("deadline"), 10, 64))
-	if !settled && time.Now().Unix() < deadline {
-		time.Sleep(min(poll, time.Until(time.Unix(deadline, 0))))
-		n := w.Check(strconv.Atoi(arg("read")))
-		read(arg("repository"), arg("reference"), deadline, n+1)
-		return
-	}
 
 	var summary string
 	switch {
@@ -242,7 +230,7 @@ func checkStage() {
 		}
 		out.WriteString("\n")
 	}
-	if !settled {
+	if !settled && arg("wait-min") != "0" && arg("wait-min") != "" {
 		fmt.Fprintf(&out, "still pending after waiting %s min; run ci-status again to wait longer\n", arg("wait-min"))
 	}
 	answer(out.String(), false)
@@ -274,6 +262,10 @@ func main() {
 		}
 		repository, reference := resolve()
 		ownerRepo(repository)
-		read(repository, reference, time.Now().Add(time.Duration(minutes)*time.Minute).Unix(), 0)
+		deadline := int64(0) // read once
+		if minutes > 0 {
+			deadline = time.Now().Add(time.Duration(minutes) * time.Minute).Unix()
+		}
+		read(repository, reference, deadline)
 	})
 }

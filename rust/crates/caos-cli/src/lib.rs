@@ -2178,6 +2178,21 @@ pub fn image_arg_reader(argument: &str, session: &str) -> String {
     }
 }
 
+/// The reader line that grants the model worker of the step an `--llm-step`
+/// argument names. The worker is the step's dependency and has no argument of
+/// its own, so it is named by where it lives: the directory beside the step's
+/// (`std/llm-http` beside `std/llm-step`, in caos or wherever caos is mounted).
+pub fn model_worker_reader(argument: &str, session: &str) -> String {
+    match argument.strip_suffix(LLM_STEP_ARG) {
+        Some(stem) if stem.ends_with('/') || stem.ends_with('=') => {
+            image_arg_reader(&format!("{stem}{LLM_MODEL_WORKER}"), session)
+        }
+        _ => format!(
+            "a reader for the {LLM_MODEL_WORKER} directory beside the one {argument} names"
+        ),
+    }
+}
+
 /// Whether this process presents no SecretReaderKey at all, so no
 /// session could be granted a model key.
 pub fn model_secret_missing() -> Result<bool, String> {

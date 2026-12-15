@@ -202,7 +202,7 @@ carried() {
 # actor (std/actor) whose inner is std/model-scripted's program with this
 # script, and whose state is the branch `model_ref`: that is where each request
 # it answers is recorded. Both the wrapper and the inner are resident, keyed by
-# that branch, so a model round starts no container.
+# that branch, so a model round after the first starts no container.
 scripted_model() {
   local suffix=$1 dir=$2 inner
   caos put "$dir" "/cas/script-$suffix" >/dev/null || fail "publishing the model script"

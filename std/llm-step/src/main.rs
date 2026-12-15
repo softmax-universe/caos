@@ -2845,7 +2845,7 @@ fn spawn_agent_call(
     if parent_model.trim().is_empty() {
         site.fail(
             state,
-            "agent-spawn needs a model for the child to answer, and this session's step binds none (`--model`). A session whose model is an outside harness (Claude Code through `caos mcp`) runs tools only, so there is no model for a child to inherit.",
+            "agent-spawn needs a model name for the child to ask its model worker for, and this session's step binds none (`--model`). A session whose model is an outside harness (Claude Code through `caos mcp`) runs tools only, so there is no model name for a child to inherit.",
         )?;
         return Ok(true);
     }

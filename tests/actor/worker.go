@@ -136,6 +136,9 @@ func actorRequest(message, requestID, inner string) string {
 	caos("put", "/tmp/msg", "/cas/msg")
 	args := []string{"prepare-request", "--base:@=/cas/args/actor", "--state-ref=" + stateRef,
 		"--inner:hash=" + inner, "--request-id=" + requestID + "-" + salt, "--message:@=/cas/msg"}
+	if attempts != "" {
+		args = append(args, "--attempts="+attempts)
+	}
 	switch affinity {
 	case "":
 	case own:

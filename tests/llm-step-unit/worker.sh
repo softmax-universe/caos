@@ -26,7 +26,7 @@ tgt="$(uname -m)-unknown-linux-musl"
 mkdir ws
 cp DEEP-DEPS/llm-step/Cargo.toml ws/
 cp -rL DEEP-DEPS/llm-step/src ws/src
-for crate in llm-client session-protocol git-locator worker-common; do
+for crate in session-protocol git-locator worker-common; do
   mkdir "ws/$crate"
   cp DEEP-DEPS/"$crate"/Cargo.toml "ws/$crate/"
   cp -rL DEEP-DEPS/"$crate"/src "ws/$crate/src"

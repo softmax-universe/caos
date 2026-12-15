@@ -361,10 +361,10 @@ the request ended `interrupted` — before it could be forked; that step is gone
   own `Agent` call records nothing. (`agent-spawn` and `run-async` are a
   different thing and ARE reachable, as `caos-std/agent-spawn` and the like.
   `tests/llm-subagent-mcp` runs spawn, wait and harvest the way the MCP
-  endpoint does. But a child needs a model to answer, and the bare step a
-  Claude Code session names binds none, so there `agent-spawn` refuses and
-  says so: which model, and whose key, a Claude Code session's child runs on
-  is not decided.)
+  endpoint does. But a child needs a model name (`--model`) to ask its model
+  worker for, and the bare step a Claude Code session names binds none, so
+  there `agent-spawn` refuses and says so: which model, and whose key, a
+  Claude Code session's child runs on is not decided.)
 - **Model attribution.** The `Stop` payload carries no model name, so assistant
   entries say `claude-code` rather than naming a model. Better than a
   plausible-looking string nothing verified.

@@ -3,17 +3,10 @@
 #
 # `--src:@=.` hands rustc the tool (Cargo.toml + src/);
 # rustc skips the caos metadata — .caos-expr, DEPS,
-<<<<<<< 10261cb624dacdea63ed604dce9b9a96be06e075
-# DEEP-DEPS/. `--dep0:@=…` and `--dep1:@=…` hand it the llm-client and shared
-# session-protocol crates. `--output=binary` asks rustc for the binary alone,
-# not bound to a runner as `worker1`; std/image-with-worker adds it to
-# std/git-runtime as a layer, so the step's image IS its program. That
-=======
 # DEEP-DEPS/. `--dep0:@=…` and `--dep1:@=…` hand it the shared
 # session-protocol and git-locator crates. `--output=binary` asks rustc for the
 # binary alone, not bound to a runner as `worker1`; std/image-with-worker adds it to
-# std/llm-step-runtime as a layer, so the step's image IS its program. That
->>>>>>> 7cbe0e503b53eec88455abf350f6fc5b930fd45f
+# std/git-runtime as a layer, so the step's image IS its program. That
 # image is resident (std/llm-step/src/main.rs, `main`), and a resident image
 # must not run a program its caller binds (design/flake-images.md,
 # "image-with-worker").
@@ -36,13 +29,7 @@
 GREP=curry --base:@=DEEP-DEPS/rgrep
 
 ASYNC_WORKER=curry --base:@=DEEP-DEPS/run-and-update-ref
-<<<<<<< 10261cb624dacdea63ed604dce9b9a96be06e075
-BUILT=run --base:@=DEEP-DEPS/rustc --src:@=. --dep0:@=DEEP-DEPS/llm-client --dep1:@=DEEP-DEPS/session-protocol --dep2:@=DEEP-DEPS/git-locator --output=binary
-STEP=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/git-runtime --worker=$BUILT
-curry --base=$STEP --grep-image=$GREP --run-and-update-ref-image=$ASYNC_WORKER
-=======
 MODEL=curry --base:@=DEEP-DEPS/model-http
 BUILT=run --base:@=DEEP-DEPS/rustc --src:@=. --dep0:@=DEEP-DEPS/session-protocol --dep1:@=DEEP-DEPS/git-locator --output=binary
-STEP=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/llm-step-runtime --worker=$BUILT
+STEP=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/git-runtime --worker=$BUILT
 curry --base=$STEP --grep-image=$GREP --run-and-update-ref-image=$ASYNC_WORKER --model-image=$MODEL
->>>>>>> 7cbe0e503b53eec88455abf350f6fc5b930fd45f

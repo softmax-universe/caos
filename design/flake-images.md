@@ -160,16 +160,12 @@ with one more `layer<NN>` holding the binary at `/worker`. The flake's image is
 built once; a new binary costs one small layer; and the binary is part of the
 image's hash, so a different program is a different key.
 
-<<<<<<< 10261cb624dacdea63ed604dce9b9a96be06e075
 `std/llm-step` is built this way, on `std/git-runtime` (git, CA
-certificates, `CAOS_RESIDENT=1`, no `/worker`), and so is every other compiled
-worker that needs git: `std/run-and-update-ref` and the history tools. So the contract above has one
-=======
-`std/llm-step` is built this way, on `std/llm-step-runtime` (git, CA
 certificates, `CAOS_RESIDENT=1`, no `/worker`), and so is `std/model-http`, the
 model worker it runs, on the same image: two programs baked onto one flake
-image are two images, and so two resident keys. So the contract above has one
->>>>>>> 7cbe0e503b53eec88455abf350f6fc5b930fd45f
+image are two images, and so two resident keys. So is every other compiled
+worker that needs git: `std/run-and-update-ref` and the history tools. So the
+contract above has one
 more way to be met: `/worker` comes from the flake, or from a layer baked onto
 it. It is still never an addition caos makes on its own.
 

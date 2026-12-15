@@ -71,7 +71,7 @@ func main() {
 
 		case "built":
 			binary := built()
-			w.Step("ok: an executable blob")
+			w.Step("ok: an ELF blob")
 
 			w.Step("bake it onto an image with no /worker")
 			then("baked", w.Caos("prepare-request", "--base:@=/cas/args/image-with-worker",

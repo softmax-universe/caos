@@ -9,6 +9,9 @@
 // that names no layer or an undescribed one, a stack with no descriptions, no
 // such directory, an unknown argument) must come before that. The selection,
 // the commit title and the CI verdict are tested by tests/stack-merge-stages.
+//
+// The stub model is reached through std/model-http, with the mock key the test
+// stack grants it (tests/mock-key-readers).
 package main
 
 import (

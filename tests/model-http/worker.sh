@@ -1,6 +1,9 @@
 #!/bin/bash
 # shellcheck disable=SC1091,SC2034,SC2154
 #
+# The stub model is reached through std/model-http, with the mock key the test
+# stack grants it (tests/mock-key-readers).
+#
 # tests/model-http: the model worker llm-step runs when its caller names no model
 # of its own (std/model-http), seen from outside.
 #

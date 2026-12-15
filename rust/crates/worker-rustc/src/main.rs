@@ -179,9 +179,6 @@ fn start() -> Result<(), String> {
     if output == Output::Binary {
         kvs.push(("output", Arg::Lit("binary")));
     }
-    if Path::new(&output_runner).exists() {
-        kvs.push(("output-runner", Arg::Path(&output_runner)));
-    }
     if Path::new(&bin).exists() {
         kvs.insert(0, ("worker1", Arg::Path(&bin)));
     }

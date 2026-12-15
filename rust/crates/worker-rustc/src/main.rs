@@ -222,8 +222,7 @@ enum Output {
     /// The binary alone, a blob. For a caller that puts it somewhere a runner
     /// does not: std/image-with-worker makes it a layer of an image, which is
     /// how a worker gets to be RESIDENT (design/flake-images.md,
-    /// "image-with-worker"). No runner is involved, so `output-runner` is not
-    /// read.
+    /// "image-with-worker"). No runner is involved.
     Binary,
 }
 

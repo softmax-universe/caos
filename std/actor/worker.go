@@ -47,6 +47,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"caos/w"
@@ -56,6 +57,10 @@ const (
 	stateEntry = "state"
 	noHead     = "none"
 	absent     = "absent"
+	// defaultAttempts bounds a message that keeps losing. Each lost race means
+	// another writer published, so eight is seven other updates overtaking
+	// one message between its start and its finish.
+	defaultAttempts = 8
 )
 
 // states is the `state/` subtree oid of each head commit this process has

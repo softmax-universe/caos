@@ -85,9 +85,20 @@ pub fn child_request(
     prompt_head: &Oid,
     parent_system: &str,
 ) -> Result<(Oid, Oid), String> {
+    // The parent's session is bound under either name (`Config::read`): a
+    // client binds `session`, the server's MCP endpoint `conversation`. Both
+    // go, or the child's own binding below is a rebind curry refuses. And a
+    // parent that ran this spawn as a tools-only call (`caos mcp`) must not
+    // hand that mode down: the child answers a model, it does not replay the
+    // parent's call.
     const DROP: &[&str] = &[
         "affinity",
         "session",
+        "conversation",
+        "tools-only",
+        "tool",
+        "arguments",
+        "max-result-chars",
         "head",
         "system",
         "subagent",

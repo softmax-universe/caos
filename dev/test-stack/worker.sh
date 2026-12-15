@@ -408,8 +408,9 @@ op_run_tests() {
   # only place that can bound it.
   if have max-parallel; then fields+=("max-parallel=$(arg max-parallel)"); fi
 
-  # A MOCK KEY for std/llm-call, std/model-http (the model worker llm-step runs,
-  # which is what holds the key), dev/worker-test and std/go — not a
+  # A MOCK KEY for the tools the tree names (tests/mock-key-readers: std/llm-call,
+  # std/model-http, the model worker llm-step runs and what holds the key,
+  # dev/worker-test and std/go, as this is written) — not a
   # secret: the value is a constant, and the only thing that ever sees it is a
   # stub HTTP server a test starts in its own container. Granted by locator to
   # paths in the commit above, so it is pushed ONCE: the store is a function of
@@ -422,7 +423,24 @@ op_run_tests() {
     local key
     key=$("$CLI" secrets-init --dir="$store") || fail "creating the test store"
     printf '%s' "$key" > /tmp/secret-readers.key
-    local readers=(std/llm-call std/model-http dev/worker-test std/go) reader
+    # WHO IS GRANTED IT IS THE TREE'S TO SAY: tests/mock-key-readers at the
+    # commit, one path a line. This script comes from the std the tool was run
+    # from, which is older than the tree more often than not, and which tool
+    # holds the key changes with the tree (it moved from std/llm-step to
+    # std/model-http). A list kept here granted the old holder on a tree with
+    # the new one, and every test that calls the stub failed for want of a key.
+    # A tree from before that file gets the list this script had.
+    local readers=() reader line
+    if git -C "$SRC" cat-file -e "$commit:tests/mock-key-readers" 2>/dev/null; then
+      while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%%#*}
+        line=${line//[[:space:]]/}
+        if [ -n "$line" ]; then readers+=("$line"); fi
+      done < <(git -C "$SRC" show "$commit:tests/mock-key-readers")
+      [ "${#readers[@]}" -gt 0 ] || fail "tests/mock-key-readers names no reader"
+    else
+      readers=(std/llm-call std/model-http dev/worker-test std/go)
+    fi
     {
       printf 'name=anthropic-api-key\n'
       printf 'value=mock-key-for-the-llm-call-stub\n'
@@ -438,7 +456,7 @@ op_run_tests() {
     # core is the usual reason) only WARNS and "approves nothing": the push still
     # succeeds, holding a key nobody is granted. That is right for a user's
     # store, which covers old commits, and wrong for this one, which names one
-    # commit and four tools that must all exist. It used to be recorded as done
+    # commit and the tools it lists, which must all exist. It used to be recorded as done
     # regardless, and then surfaced a suite later as one test's guess ("the stub
     # received no request at all", "a missing secret grant fails here") with the
     # reason already discarded to /dev/null.

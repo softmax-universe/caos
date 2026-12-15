@@ -1,0 +1,14 @@
+# Who the test stack grants its mock API key (dev/test-stack/worker.sh, "A MOCK
+# KEY"): one path in this tree a line, each a tool whose tests reach the stub
+# model with the key. A `#` starts a comment.
+#
+# It is here, in the tree under test, because the script that reads it is not:
+# `caos-test` runs the test stack of the std it was run from (the deployed
+# one, in CI and in a session), on a tree that may be newer. Which tool holds
+# the key is a fact about the tree. When it was a list in that script, moving
+# the key from std/llm-step to std/model-http failed every test that calls the
+# stub, on every tree with the move, until the deployed std caught up.
+std/llm-call
+std/model-http
+dev/worker-test
+std/go

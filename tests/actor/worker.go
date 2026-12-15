@@ -16,6 +16,11 @@
 //	after-lazy  a read touched one entry and the inner saw the others unmaterialized
 //	after-hit1/after-hit2
 //	            the same read twice with different request-ids ran the inner once
+//	after-unkeyed   a put with no `affinity` published too (a process per job)
+//	after-stranger  a request naming another actor's `affinity` was refused
+//
+// Every request up to after-hit2 names its actor as `affinity`, so the wrapper
+// answers each actor's jobs from one resident process (std/actor/worker.go).
 package main
 
 import (

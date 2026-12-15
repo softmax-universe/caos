@@ -3,7 +3,7 @@
 # rustc, session-protocol and git-locator ride as numbered code deps (--dep0,
 # --dep1), and its crates.io deps (serde_json, minreq, regex) are precompiled by
 # the std/cargo bake (anchored by crates/bake-anchor). It links no model client:
-# the model is a worker it runs (std/llm-http).
+# the model is a worker it runs (std/model-http).
 [package]
 name = "llm-step"
 version = "0.0.0"

@@ -100,7 +100,7 @@ Where the code differs from, or settles, what the sections below say:
   baked into the image (`design/flake-images.md`, "image-with-worker"), not bound as
   `worker1`. One consequence: a session's steps now run one at a time, so a
   step that arrives while another is calling the model waits for it.
-- **`std/llm-http` is resident.** It is the model worker `llm-step` runs for
+- **`std/model-http` is resident.** It is the model worker `llm-step` runs for
   each round (design/agent-harness.md, "The model is a worker"). The step
   passes its own `affinity`, the session, so one process answers every round
   of a session and a round starts no container after the first. It shares

@@ -1,10 +1,10 @@
-# std/llm-http — the model as a worker: a client of the Anthropic Messages API
+# std/model-http — the model as a worker: a client of the Anthropic Messages API
 # over HTTP, which std/llm-step runs for every model round (src/main.rs). Built
 # by rustc; worker-common is spliced by rustc, llm-client rides as a numbered
 # code dep (--dep0), and serde_json is a crates.io dep the std/cargo bake
 # precompiles (anchored by crates/bake-anchor).
 [package]
-name = "llm-http"
+name = "model-http"
 version = "0.0.0"
 edition = "2021"
 

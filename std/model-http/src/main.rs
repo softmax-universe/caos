@@ -1,4 +1,4 @@
-//! llm-http: the model, as a client of the Anthropic Messages API over HTTP.
+//! model-http: the model, as a client of the Anthropic Messages API over HTTP.
 //!
 //! `llm-step` never calls a model itself. It runs a request for every round
 //! (`dispatch_model_round` there) and this worker is the one it runs unless
@@ -58,7 +58,7 @@ fn main() -> ExitCode {
         if let Err(error) = outcome {
             // A failed round ends the process: the job fails, and the next
             // round starts a new one.
-            eprintln!("llm-http: {error}");
+            eprintln!("model-http: {error}");
             return ExitCode::FAILURE;
         }
         if !stays() {
@@ -70,11 +70,11 @@ fn main() -> ExitCode {
             Ok(status) if status.success() => {}
             Ok(status) if status.code() == Some(10) => return ExitCode::SUCCESS,
             Ok(status) => {
-                eprintln!("llm-http: caos next: {status}");
+                eprintln!("model-http: caos next: {status}");
                 return ExitCode::FAILURE;
             }
             Err(error) => {
-                eprintln!("llm-http: running caos next: {error}");
+                eprintln!("model-http: running caos next: {error}");
                 return ExitCode::FAILURE;
             }
         }
@@ -102,7 +102,7 @@ struct Timing {
     phases: RefCell<Vec<(u128, String)>>,
 }
 
-const TIMING_HEADER: &str = "llm-http timing v1";
+const TIMING_HEADER: &str = "model-http timing v1";
 
 impl Timing {
     fn start() -> Self {
@@ -132,14 +132,14 @@ impl Timing {
     /// Best effort: perf data never fails a round, so a refusal is reported on
     /// stderr and nothing more.
     fn leave(&self) {
-        let left = scratch("llm-http-timing").and_then(|dir| {
+        let left = scratch("model-http-timing").and_then(|dir| {
             let file = dir.join("phases");
             fs::write(&file, self.render())
                 .map_err(|error| format!("writing {}: {error}", file.display()))?;
             caos(["put", path(&file), "/cas/out-trace"])
         });
         if let Err(error) = left {
-            eprintln!("llm-http: timing not left: {error}");
+            eprintln!("model-http: timing not left: {error}");
         }
     }
 }
@@ -149,13 +149,13 @@ fn run(timing: &Timing) -> Result<(), String> {
     let base_url = read_arg_opt("base-url")?.unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
     let body: Value = serde_json::from_str(&read_arg("message")?)
         .map_err(|error| format!("message is not JSON: {error}"))?;
-    let status = |text: &str| eprintln!("llm-http: {text}");
+    let status = |text: &str| eprintln!("model-http: {text}");
     let reply = converse(&body, &status, &|request| {
         let response = post_messages(&base_url, &api_key, request, &status);
         timing.phase("model call");
         response
     })?;
-    let out = scratch("llm-http")?.join("response");
+    let out = scratch("model-http")?.join("response");
     fs::write(&out, reply.to_string()).map_err(|error| format!("writing the reply: {error}"))?;
     caos(["put", path(&out), "/cas/out"])
 }

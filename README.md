@@ -586,13 +586,13 @@ file in the directory is one secret:
 ```text
 # <d>/anthropic-api-key
 value=<the key>
-reader:@@=git+https://github.com/softmax-universe/caos?ref=refs/heads/main&dir=std/llm-http
+reader:@@=git+https://github.com/softmax-universe/caos?ref=refs/heads/main&dir=std/model-http
 reader:@@=git+https://github.com/softmax-universe/caos?ref=refs/heads/main&dir=std/llm-call
 ```
 
-`std/llm-http` is the worker that calls the model for a session: `llm-step`
+`std/model-http` is the worker that calls the model for a session: `llm-step`
 runs it for every round and holds no key itself, so a store that grants the key
-to `std/llm-step` only (as this example used to) needs the `std/llm-http`
+to `std/llm-step` only (as this example used to) needs the `std/model-http`
 reader added and another push.
 
 A reader names the image a secret is granted to: a path in a repository, at a

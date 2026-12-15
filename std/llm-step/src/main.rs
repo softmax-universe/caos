@@ -160,10 +160,10 @@ struct Config {
 #[derive(Clone)]
 enum ModelRequest {
     /// `model-request`: a template its caller built, run exactly as given. A
-    /// test binds a scripted model here (std/scripted-model), with whatever
+    /// test binds a scripted model here (std/model-scripted), with whatever
     /// arguments of its own that takes.
     Given(String),
-    /// `model-image`: the worker this step's own expression binds, std/llm-http,
+    /// `model-image`: the worker this step's own expression binds, std/model-http,
     /// a client of the Messages API over HTTP. The step completes the template:
     /// `base-url` when its caller names another API (a test's stub), and its own
     /// `affinity`, so one resident process answers every round of a session as
@@ -227,7 +227,7 @@ impl Config {
             (Some(template), _) => {
                 if read_arg_opt("base-url")?.is_some() {
                     return Err(
-                        "--base-url is for the model this step binds (std/llm-http); \
+                        "--base-url is for the model this step binds (std/model-http); \
                          a --model-request takes its own arguments"
                             .to_string(),
                     );
@@ -935,7 +935,7 @@ const MODEL_ROUND: &str = "model round";
 ///
 /// The template is any caos request template that takes `{message, request-id}`
 /// and returns the API's response JSON as a blob, the contract of an actor
-/// (std/actor/README.md). std/llm-http meets it by calling the API; a test can
+/// (std/actor/README.md). std/model-http meets it by calling the API; a test can
 /// put a scripted model with its state on a branch there, and nothing has to
 /// stay alive to serve it. The model job owns a reply that hits the token cap:
 /// this step does not continue one.

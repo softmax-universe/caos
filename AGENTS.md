@@ -129,7 +129,7 @@ Every script here runs with it, and two constructs quietly break under it.
 - **Workers are NOT network-free.** This gets asserted over and over and it is
   wrong. A worker container is launched with `--network caos-net`
   (`rust/crates/runnerd/src/main.rs`) and has to be — it reaches the server over
-  HTTP. Beyond that, `std/llm-http` and `std/llm-call` post to
+  HTTP. Beyond that, `std/model-http` and `std/llm-call` post to
   `https://api.anthropic.com` (through the `std/llm-client` crate), and
   `std/flake-builder`'s worker runs `nix build` (fetching flake inputs from the
   internet) and `skopeo copy` to the registry. A worker that wants the network
@@ -294,7 +294,7 @@ are the kind of thing that is invisible until 29 clients arrive at once.
   tree that reaches it is a hit.
 - **A fresh dev stack's first run can lose its mock API key to a cold core.**
   `dev/test-stack/worker.sh` grants the mock key by evaluating `std/llm-call`,
-  `llm-http`, `dev/worker-test` and `std/go` at the tree's commit, and records
+  `model-http`, `dev/worker-test` and `std/go` at the tree's commit, and records
   the grant as done even when that evaluation timed out behind the build above.
   Every test that needs the key then fails the same way (`the stub received no
   request at all`, or a turn that never finishes), and nothing retries. If a

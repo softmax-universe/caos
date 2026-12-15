@@ -5,7 +5,7 @@ session integration tests. This source-only std entry has no
 `.caos-expr`; deepening mounts the files themselves rather than producing a
 runnable image.
 
-A test that scripts the model's replies up front uses `std/scripted-model` as
+A test that scripts the model's replies up front uses `std/model-scripted` as
 its model and runs in stages (`scripted_model`, `turn_then`, `call_then`,
 `ref_then`, `resume_session`, `resume_call`): a stage starts a turn or a tool
 call, or names a ref to wait on, and exits; the next stage runs when that has

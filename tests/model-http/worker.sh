@@ -1,8 +1,8 @@
 #!/bin/bash
 # shellcheck disable=SC1091,SC2034,SC2154
 #
-# tests/llm-http: the model worker llm-step runs when its caller names no model
-# of its own (std/llm-http), seen from outside.
+# tests/model-http: the model worker llm-step runs when its caller names no model
+# of its own (std/model-http), seen from outside.
 #
 #   - A turn's round reaches the API named by `base-url`, through that worker:
 #     the step holds no key and calls nothing (std/llm-step/src/main.rs,
@@ -35,7 +35,7 @@ for ((turn = 1; turn <= TURNS; turn++)); do
 done
 start_stub /tmp/stub
 
-new_llm_session llm-http "$STUB_PORT" "$ws" \
+new_llm_session model-http "$STUB_PORT" "$ws" \
   "You are a coding agent operating on a git source_tree."
 
 # Which of its process's jobs the model worker said each round of one turn was
@@ -51,7 +51,7 @@ model_jobs() {
       caos get-hash "$oid" "/cas/trace-$oid" 2>/dev/null || continue
       cp "/cas/trace-$oid" "/tmp/trace-$oid" 2>/dev/null || continue
     fi
-    [ "$(head -n1 "/tmp/trace-$oid")" = "llm-http timing v1" ] || continue
+    [ "$(head -n1 "/tmp/trace-$oid")" = "model-http timing v1" ] || continue
     grep -E $'\tjob [0-9]+$' "/tmp/trace-$oid" | cut -f2 | cut -d' ' -f2 || true
   done
 }
@@ -104,4 +104,4 @@ done
 [ -n "$stayed" ] \
   || fail "no round was answered by a model worker that had stayed (per turn:$jobs)"
 
-pass llm-http
+pass model-http

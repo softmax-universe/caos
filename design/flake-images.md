@@ -147,7 +147,7 @@ runner or the runtime on which rustc itself executes.
 An interpreter-style image runs whatever its caller binds as `worker1`. That is
 wrong for a RESIDENT image (`design/daemons.md`), whose process is handed every
 later job for its key `(base, affinity)`: there the base has to be the code.
-`std/scripted-model` meets that by installing its script from its own flake.
+`std/model-scripted` meets that by installing its script from its own flake.
 A compiled worker cannot, because the flake would have to hold the binary, and
 every source edit would then be a new `nix build` and a new image.
 
@@ -160,7 +160,7 @@ built once; a new binary costs one small layer; and the binary is part of the
 image's hash, so a different program is a different key.
 
 `std/llm-step` is built this way, on `std/llm-step-runtime` (git, CA
-certificates, `CAOS_RESIDENT=1`, no `/worker`), and so is `std/llm-http`, the
+certificates, `CAOS_RESIDENT=1`, no `/worker`), and so is `std/model-http`, the
 model worker it runs, on the same image: two programs baked onto one flake
 image are two images, and so two resident keys. So the contract above has one
 more way to be met: `/worker` comes from the flake, or from a layer baked onto

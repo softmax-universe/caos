@@ -3,7 +3,7 @@
 ../../std/bash bash
 ../../std/bash-tool bash-tool
 ../../std/llm-step llm-step
-../../std/scripted-model scripted-model
+../../std/model-scripted model-scripted
 # The image this client test runs in, with the client-repo setup as its
 # /worker: a dependency, not a harness.
 ../../std/llm-test llm-test

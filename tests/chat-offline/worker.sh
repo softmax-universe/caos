@@ -108,12 +108,12 @@ git push -q caos "HEAD:refs/heads/${test_id}-chat-offline" || fail "pushing the 
 key=$("$CAOS_CLI" secrets-init --dir="$STORE") || fail "secrets-init failed"
 git config caos.secret-readers "$key"
 step_at="git+http://caos.invalid/chat-offline?rev=$(git rev-parse HEAD)&dir=DEEP-DEPS/llm-step"
-# THE MODEL KEY'S READER IS THE MODEL WORKER, std/llm-http, which the step
+# THE MODEL KEY'S READER IS THE MODEL WORKER, std/model-http, which the step
 # runs for every round and which is the only image that reads the key. The
 # step reaches it as its own DEEP-DEPS mount; DEPS stages the same directory
 # beside the step, and equal trees are equal programs (SPEC, "Readers"), so a
 # grant on this path is a grant on the copy the step binds.
-model_at="${step_at%dir=*}dir=DEEP-DEPS/llm-http"
+model_at="${step_at%dir=*}dir=DEEP-DEPS/model-http"
 push() { "$CAOS_CLI" secrets-push --dir="$STORE" --server="$CAOS_SERVER_URL" >/dev/null; }
 echo "== stale and mismatched model readers fail before admission ==" >&2
 # The last of these is the step itself: a key granted to the step and not to
@@ -134,7 +134,7 @@ for dir in std/removed-llm-step DEEP-DEPS/llm-test-tool DEEP-DEPS/llm-step; do
     fail "chat admitted a model key granted to $dir"
   fi
   grep -qF 'is not granted to this session' reader.err || fail "reader error is unclear"
-  grep -qF 'reader:@=DEEP-DEPS/llm-http' reader.err || fail "reader error omits the model worker to grant"
+  grep -qF 'reader:@=DEEP-DEPS/model-http' reader.err || fail "reader error omits the model worker to grant"
   if remote_tip "$queued_ref" >/dev/null; then
     fail "reader failure partially admitted a session"
   fi
@@ -269,7 +269,7 @@ if grep -qx 'api-key' <<<"$request_args"; then
   fail "session request still contains a curried API key"
 fi
 # THE KEY IS THE MODEL WORKER'S, NOT THE STEP'S. The step calls no API: it runs
-# the worker its expression binds as `model-image` (std/llm-http), and that
+# the worker its expression binds as `model-image` (std/model-http), and that
 # image is what the grant marked. So the step's own ArgTree carries no
 # `secret-hash`, and is still isolated by the secret, because it names the
 # marked image by hash. A curry node keeps its bindings under `args/`.

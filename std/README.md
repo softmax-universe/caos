@@ -125,7 +125,7 @@ expression names them (`--base:@=DEEP-DEPS/<name>`), and `caos-build` or the
 test suite exercises them.
 
 Workers have the network. Every worker container runs on the compute network:
-it reaches the caos server over HTTP, `llm-http` and `llm-call` post to
+it reaches the caos server over HTTP, `model-http` and `llm-call` post to
 `api.anthropic.com`, `flake-builder` fetches flake inputs and pushes to the
 registry, and `go` ships a CA bundle so a script's own HTTPS request verifies.
 Where a worker is offline, that is the build's choice (`cargo` below), never a
@@ -141,9 +141,9 @@ property of the container. A tool that has to fetch something can.
 | `git-runner` | An opt-in git runtime for compiled workers, for the one thing caos has no verb for. |
 | `llm-step-runtime` | The resident image `llm-step` runs on: git and CA certificates, and no worker of its own. |
 | `image-with-worker` | Put a compiled worker into an image, as a layer of it, where a worker must not be an argument. |
-| `llm-step` | The agent harness: one turn of a session, and the registry of tools it offers a model. It calls no model itself: every round is a request to a model worker, `llm-http` unless its caller binds `model-request`. |
-| `llm-http` | The model as a worker: takes a Messages API request body as `message`, posts it and returns the response. Resident, keyed by the session, and the image the `anthropic-api-key` secret is granted to. |
-| `llm-client` | The Anthropic API transport crate (retry, TLS) that `llm-http` and `llm-call` link. |
+| `llm-step` | The agent harness: one turn of a session, and the registry of tools it offers a model. It calls no model itself: every round is a request to a model worker, `model-http` unless its caller binds `model-request`. |
+| `model-http` | The model as a worker: takes a Messages API request body as `message`, posts it and returns the response. Resident, keyed by the session, and the image the `anthropic-api-key` secret is granted to. |
+| `llm-client` | The Anthropic API transport crate (retry, TLS) that `model-http` and `llm-call` link. |
 | `llm-call` | A single model call as an entry, for an expression that wants one without a session. |
 | `tree-map` | Runs a worker (its `run` arg) over every directory of a tree and returns a sparse tree of the results, same shape as the input, one cached job per directory. Other args are forwarded to the worker. `rgrep` is built on it. |
 | `rgrep` | The search worker behind the step's `grep` tool: `tree-map` over a Go grep of one directory (`rgrep/level`). |

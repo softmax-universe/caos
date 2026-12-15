@@ -100,7 +100,7 @@ own image):
 - `head:commit=` — the human-turn commit to answer (the session head);
 - no secret of its own for the model: the step calls no API. Each round is a
   request to a model worker (below), and the `anthropic-api-key` secret is
-  granted to that worker, `std/llm-http`, at `/secret/anthropic-api-key`;
+  granted to that worker, `std/model-http`, at `/secret/anthropic-api-key`;
 - curried config: `system` (the system prompt), `bash-image` (the
   tool registry — just bash for now, an image ref), `model`, `model-image`
   (the model worker, bound by the step's own expression), `base-url` (passed on
@@ -317,7 +317,7 @@ commit). Hand-rolled retry on 429/5xx honoring `retry-after`. Top-level
 an identical prefix, so steps after the first read the prompt cache.
 
 Secrets: a turn's requests present the user's SecretReaderKeys and the
-session (SPEC.md, "Secrets"). `std/llm-http`, the model worker `llm-step`
+session (SPEC.md, "Secrets"). `std/model-http`, the model worker `llm-step`
 runs, reads `anthropic-api-key` from `/secret/anthropic-api-key`; the value
 never enters its args or CAS, and the step never holds it. The server
 grants it where evaluation reaches a granted image, marks that image with
@@ -454,8 +454,8 @@ or refs. It links the HTTP/retry library (`std/llm-client`) directly.
 **The model is a worker.** `llm-step` does not call the API: for every round
 it runs a request that takes the request body as `message` (and a `request-id`,
 the head the reply will be appended to) and returns the API's response JSON,
-with itself as the callback. That request is `std/llm-http` unless the caller
-binds `model-request` (a test binds `std/scripted-model`). `std/llm-http`
+with itself as the callback. That request is `std/model-http` unless the caller
+binds `model-request` (a test binds `std/model-scripted`). `std/model-http`
 links the same library, owns the retry and the `max_tokens` continuation, and
 is the only image of a session granted the model key. A round therefore costs
 a dispatch and a second leg of the step, which is why both are resident

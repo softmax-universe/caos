@@ -1,4 +1,4 @@
-# std/llm-http's image: the model as a worker, a client of the Messages API
+# std/model-http's image: the model as a worker, a client of the Messages API
 # over HTTP (src/main.rs). std/llm-step binds it as the model it runs a round
 # on, and it is what the `anthropic-api-key` secret is granted to.
 #

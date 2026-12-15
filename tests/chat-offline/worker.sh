@@ -134,7 +134,7 @@ for dir in std/removed-llm-step DEEP-DEPS/llm-test-tool DEEP-DEPS/llm-step; do
     fail "chat admitted a model key granted to $dir"
   fi
   grep -qF 'is not granted to this session' reader.err || fail "reader error is unclear"
-  grep -qF 'reader:@=DEEP-DEPS/llm-step' reader.err || fail "reader error omits the selected image"
+  grep -qF 'reader:@=DEEP-DEPS/llm-http' reader.err || fail "reader error omits the model worker to grant"
   if remote_tip "$queued_ref" >/dev/null; then
     fail "reader failure partially admitted a session"
   fi

@@ -257,11 +257,33 @@ curl -fsS "$CAOS_SERVER_URL/object/$request" \
   | git hash-object -w -t tree --stdin >/dev/null \
   || fail "reading the request's ArgTree from the server"
 request_args=$(git ls-tree --name-only "$request")
-grep -qx 'secret-hash' <<<"$request_args" \
-  || fail "session request is not isolated by its model secret"
 if grep -qx 'api-key' <<<"$request_args"; then
   fail "session request still contains a curried API key"
 fi
+# THE KEY IS THE MODEL WORKER'S, NOT THE STEP'S. The step calls no API: it runs
+# the worker its expression binds as `model-image` (std/llm-http), and that
+# image is what the grant marked. So the step's own ArgTree carries no
+# `secret-hash`, and is still isolated by the secret, because it names the
+# marked image by hash. A curry node keeps its bindings under `args/`.
+if grep -qx 'secret-hash' <<<"$request_args"; then
+  fail "the step itself was granted a secret; the model key belongs to its model worker"
+fi
+server_tree() {
+  curl -fsS "$CAOS_SERVER_URL/object/$1" \
+    | { IFS= read -r -d '' _header; cat; } \
+    | git hash-object -w -t tree --stdin >/dev/null
+}
+model_image=$(git rev-parse --verify -q "$request:model-image") \
+  || fail "session request names no model worker"
+server_tree "$model_image" || fail "reading the model worker's image from the server"
+model_args=$(git ls-tree --name-only "$model_image")
+if grep -qx 'args' <<<"$model_args"; then
+  server_tree "$(git rev-parse "$model_image:args")" \
+    || fail "reading the model worker's bindings from the server"
+  model_args=$(git ls-tree --name-only "$model_image:args")
+fi
+grep -qx 'secret-hash' <<<"$model_args" \
+  || fail "the session's model worker is not isolated by its model secret"
 
 echo "== a fresh client fetches and replays the session closure ==" >&2
 server_url=$(git remote get-url caos)

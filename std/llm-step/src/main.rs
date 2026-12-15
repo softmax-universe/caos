@@ -2947,7 +2947,7 @@ fn spawn_agent_call(
         spawn_intent: SpawnIntent {
             tool: call.id.clone(),
             prompt: prompt_path,
-            model: cfg.model.clone(),
+            model: parent_model,
             configuration: configuration.to_string(),
             content,
         },

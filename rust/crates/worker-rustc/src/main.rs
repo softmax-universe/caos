@@ -171,7 +171,6 @@ fn start() -> Result<(), String> {
     // `worker-common` deliberately don't ride — finish's cache key is just
     // (bin, runner, result).
     let bin = arg("worker1");
-    let output_runner = arg("output-runner");
     let mut kvs: Vec<(&str, Arg)> =
         vec![("stage", Arg::Lit("finish")), ("runner", runner.as_arg())];
     // `finish` reads `output` too, and it is ours to forward: a curry onto our

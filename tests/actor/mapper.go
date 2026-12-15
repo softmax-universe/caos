@@ -62,7 +62,8 @@ func main() {
 
 		inner := caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/kv")
 		request := caos("prepare-request", "--base:@=/cas/args/actor", "--state-ref="+stateRef,
-			"--inner:hash="+inner, "--request-id="+requestID, "--message:@="+msg)
+			"--inner:hash="+inner, "--request-id="+requestID, "--message:@="+msg,
+			"--affinity="+stateRef)
 		callback := caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
 			"--actor:@=/cas/args/actor", "--kv:@=/cas/args/kv",
 			"--state-ref="+stateRef, "--test-salt:@=/cas/args/test-salt",

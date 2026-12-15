@@ -47,14 +47,13 @@ func build(src, stage string) {
 		"--test-salt:@=/cas/args/test-salt"))
 }
 
-// built is the build's result, which must be an executable: a blob with the
-// exec bit, holding an ELF file.
+// built is the build's result, which must be a blob holding an ELF file. Its
+// mode says nothing: a result that is a bare blob has no tree entry to carry an
+// exec bit, so whoever installs the binary sets it (std/image-with-worker does).
 func built() string {
 	const r = "/cas/args/result"
 	w.Get(r)
-	info := w.Check(os.Lstat(r))
-	w.True(info.Mode().IsRegular(), "the build's result is not a blob")
-	w.True(info.Mode().Perm()&0o111 != 0, "the built binary is not executable")
+	w.True(w.Check(os.Lstat(r)).Mode().IsRegular(), "the build's result is not a blob")
 	w.True(bytes.HasPrefix(w.Check(os.ReadFile(r)), []byte("\x7fELF")), "the build's result is not an ELF file")
 	return r
 }

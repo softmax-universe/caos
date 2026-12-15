@@ -129,7 +129,8 @@ Every script here runs with it, and two constructs quietly break under it.
 - **Workers are NOT network-free.** This gets asserted over and over and it is
   wrong. A worker container is launched with `--network caos-net`
   (`rust/crates/runnerd/src/main.rs`) and has to be — it reaches the server over
-  HTTP. Beyond that, `std/llm-client` posts to `https://api.anthropic.com`, and
+  HTTP. Beyond that, `std/llm-http` and `std/llm-call` post to
+  `https://api.anthropic.com` (through the `std/llm-client` crate), and
   `std/flake-builder`'s worker runs `nix build` (fetching flake inputs from the
   internet) and `skopeo copy` to the registry. A worker that wants the network
   has it.

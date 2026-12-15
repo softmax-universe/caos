@@ -2831,10 +2831,11 @@ fn spawn_agent_call(
     };
     // A tools-only step answers no model, so `Config::read` took neither its
     // system prompt nor its model. The child does answer one, and inherits
-    // both from this step's arguments. A step that binds no model has none to
-    // give (`caos mcp` on a bare step: the session's model is the harness's
-    // own), and saying so here beats a child that fails on its first step
-    // where nobody is looking.
+    // both from this step's arguments. The step's expression binds a model
+    // worker (`model-image`) but not which model to ask it for, and a bare
+    // step has no `--model` to give (`caos mcp`: the session's model is the
+    // harness's own). Saying so here beats a child that fails on its first
+    // step where nobody is looking.
     let (parent_system, parent_model) = match cfg.tools_only {
         None => (cfg.system.clone(), cfg.model.clone()),
         Some(_) => (

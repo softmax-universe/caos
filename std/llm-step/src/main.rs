@@ -1043,10 +1043,6 @@ fn append_model_response(
     Ok(())
 }
 
-fn append_max_tokens_prefill(messages: &mut Vec<Value>, blocks: Vec<Value>) {
-    messages.push(message("assistant", Value::Array(blocks)));
-}
-
 fn model_transition(
     cfg: &Config,
     state: &progress::State,

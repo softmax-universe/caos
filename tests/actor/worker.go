@@ -223,8 +223,10 @@ func main() {
 			w.True(stateFile(h2, "b") == "2", "state/b missing")
 			// A forced lost race: on a fresh branch the impure inner pushes a
 			// competing commit while the request is in flight, so the wrapper's
-			// lease (no head) fails.
+			// lease (no head) fails. With one attempt allowed, that fails the
+			// request.
 			stateRef = freshRef("race")
+			attempts = "1"
 			call("put a 1", "n5", probeInner("--race-ref="+stateRef), "raced", true)
 
 		case "raced":

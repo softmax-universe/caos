@@ -14,9 +14,11 @@
 //! becomes visible when its index appears, all objects at once. Loose objects
 //! appear one file at a time, so every path that brings in many objects at once
 //! goes through [`Staging`]: the objects are written and verified somewhere
-//! private on the same filesystem, synced once, then renamed into place
+//! private on the same filesystem, made durable, then renamed into place
 //! children first. A reader never sees an object whose references are missing,
 //! and a crash part way leaves a closure-complete subset.
+//!
+//! How durability is paid for is [`SyncMode`], set by `CAOS_LOOSE_SYNC`.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -25,6 +27,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 pub(crate) type Kind = gix::object::Kind;
 pub(crate) type Id = gix::ObjectId;
@@ -131,25 +134,116 @@ fn is_stored(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.len() > 0)
 }
 
+/// How the store makes what it writes survive a crash, from the environment
+/// variable `CAOS_LOOSE_SYNC` (read once per process; the `pre-receive` hook
+/// inherits it from the server through `http-backend`):
+///
+/// - `targeted` (the default): fsync exactly what was written. Each object's
+///   data before its rename (`sync_data`), then, after the renames, every
+///   fan-out directory a rename landed in and `objects/` itself (`sync_all`).
+///   On ext4 `data=ordered` (design/loose-object-store.md, section 3) a
+///   directory fsync commits the one metadata journal, which carries every
+///   earlier rename with it, so the guarantee is the one `full` gives: no name
+///   is durable without its data, renames persist in the order issued, and all
+///   of a batch's names are durable before [`Staging::publish`] returns, so
+///   before git updates a ref to them.
+/// - `full`: the original scheme. A batch is flushed with `syncfs` (`sync` off
+///   Linux) of the WHOLE filesystem, once before its renames and once after.
+///   Correct, but every other writer's dirty pages are flushed too, and
+///   concurrent pushes stall one another behind it.
+/// - `none`: no fsync at all. For dev and test stacks whose store is
+///   disposable; a crash can leave zero-length (poisoned) objects behind.
+///
+/// An unrecognised value falls back to `targeted`, with a warning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncMode {
+    Targeted,
+    Full,
+    None,
+}
+
+/// The environment variable that sets [`SyncMode`].
+pub(crate) const SYNC_ENV: &str = "CAOS_LOOSE_SYNC";
+
+impl SyncMode {
+    /// `value` of [`SYNC_ENV`] as a mode; unset or empty is the default.
+    fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim) {
+            None | Some("") => Ok(Self::Targeted),
+            Some(value) => match value.to_ascii_lowercase().as_str() {
+                "targeted" => Ok(Self::Targeted),
+                "full" => Ok(Self::Full),
+                "none" => Ok(Self::None),
+                _ => Err(format!(
+                    "{SYNC_ENV}={value:?} is not one of full, targeted, none"
+                )),
+            },
+        }
+    }
+
+    /// This process's mode, from the environment.
+    pub(crate) fn current() -> Self {
+        static MODE: OnceLock<SyncMode> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            let value = std::env::var(SYNC_ENV).ok();
+            SyncMode::parse(value.as_deref()).unwrap_or_else(|error| {
+                eprintln!("caos: {error}; using targeted");
+                SyncMode::Targeted
+            })
+        })
+    }
+}
+
+/// `fsync` the directory `dir`, so the names in it survive a crash.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+/// Make sure the fan-out directory `dir` exists, and say whether this call
+/// created it (its parent, `objects/`, then needs an fsync for the new name).
+fn ensure_dir(dir: &Path) -> io::Result<bool> {
+    match fs::create_dir(dir) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+            Ok(true)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Store one object durably and return its id: written to a temporary file,
 /// fsynced, renamed into place, and the fan-out directory fsynced so the name
-/// survives a crash too. The caller has already checked that everything the
-/// object references is stored. Writing an object that is already there is a
-/// no-op, and two writers racing on the same object both succeed: the rename
-/// replaces identical content.
+/// survives a crash too (and `objects/` when the fan-out directory is new).
+/// The caller has already checked that everything the object references is
+/// stored. Writing an object that is already there is a no-op, and two writers
+/// racing on the same object both succeed: the rename replaces identical
+/// content. Per object, `full` and `targeted` are the same; `none` skips the
+/// fsyncs ([`SyncMode`]).
 pub(crate) fn write_durable(objects: &Path, kind: Kind, data: &[u8]) -> io::Result<Id> {
+    write_durable_with(objects, kind, data, SyncMode::current())
+}
+
+fn write_durable_with(objects: &Path, kind: Kind, data: &[u8], mode: SyncMode) -> io::Result<Id> {
     let (id, bytes) = encode(kind, data)?;
     let (dir, path) = object_path(objects, &id);
     if is_stored(&path) {
         return Ok(id);
     }
-    fs::create_dir_all(&dir)?;
-    let temp = write_temp(objects, &bytes, true)?;
+    let sync = mode != SyncMode::None;
+    let created = ensure_dir(&dir)?;
+    let temp = write_temp(objects, &bytes, sync)?;
     if let Err(error) = fs::rename(&temp, &path) {
         let _ = fs::remove_file(&temp);
         return Err(error);
     }
-    File::open(&dir)?.sync_all()?;
+    if sync {
+        sync_dir(&dir)?;
+        if created {
+            sync_dir(objects)?;
+        }
+    }
     Ok(id)
 }
 
@@ -192,7 +286,8 @@ fn sweep_temporaries_older_than(objects: &Path, grace: std::time::Duration) -> u
 }
 
 /// Flush every pending write on the filesystem holding `path`: one flush for a
-/// whole batch, instead of one per object.
+/// whole batch, instead of one per object. [`SyncMode::Full`] only: it flushes
+/// every other writer's pages as well, which is what `targeted` avoids.
 fn sync_filesystem(path: &Path) -> io::Result<()> {
     let file = File::open(path)?;
     #[cfg(target_os = "linux")]
@@ -309,8 +404,8 @@ impl Staging {
         })
     }
 
-    /// Stage one object. Not synced: [`Staging::publish`] flushes them all at
-    /// once.
+    /// Stage one object. Not synced: [`Staging::publish`] makes them all
+    /// durable before any is renamed.
     pub(crate) fn add(&mut self, kind: Kind, data: &[u8]) -> io::Result<Id> {
         let (id, bytes) = encode(kind, data)?;
         if self.children.contains_key(&id) {
@@ -331,31 +426,154 @@ impl Staging {
     }
 
     /// Move every staged object into `objects` (the live store, on the same
-    /// filesystem), children first, and return how many. One flush makes the
-    /// staged bytes durable before any name appears in the store, and one more
-    /// makes the names durable before returning. The caller has verified that
-    /// every reference that is not staged is already stored.
+    /// filesystem), children first, and return how many. The staged bytes are
+    /// made durable before any name appears in the store, and the names are
+    /// made durable before returning ([`SyncMode`] says how). The caller has
+    /// verified that every reference that is not staged is already stored.
     pub(crate) fn publish(self, objects: &Path) -> io::Result<usize> {
+        self.publish_with(objects, SyncMode::current())
+    }
+
+    fn publish_with(self, objects: &Path, mode: SyncMode) -> io::Result<usize> {
         if self.children.is_empty() {
             return Ok(0);
         }
-        sync_filesystem(&self.dir)?;
         let order = publication_order(&self.children);
-        let mut made = HashSet::new();
+        // 1. Every staged byte durable before any name appears in the store.
+        match mode {
+            SyncMode::Full => sync_filesystem(&self.dir)?,
+            SyncMode::Targeted => {
+                for id in &order {
+                    let (_, staged) = object_path(&self.dir, id);
+                    File::open(&staged)
+                        .and_then(|file| file.sync_data())
+                        .map_err(|error| other(format!("syncing staged {id}: {error}")))?;
+                }
+            }
+            SyncMode::None => {}
+        }
+        // 2. The fan-out directories, each made once.
+        let dirs = fan_out_dirs(objects, &order);
+        for dir in &dirs {
+            ensure_dir(dir)?;
+        }
+        // 3. Children first.
         for id in &order {
             let (_, staged) = object_path(&self.dir, id);
-            let (dir, path) = object_path(objects, id);
-            if made.insert(dir.clone()) {
-                fs::create_dir_all(&dir)?;
-            }
+            let (_, path) = object_path(objects, id);
             // Replacing an object already stored replaces identical content,
             // and heals a zero-length leftover of a crash.
             fs::rename(&staged, &path)
                 .map_err(|error| other(format!("publishing {id}: {error}")))?;
         }
-        sync_filesystem(objects)?;
+        // 4. Every name durable before returning (and so before git updates a
+        // ref to any of them). `objects/` is synced every time, not only when
+        // this call made a fan-out directory: another publisher may have just
+        // made one this batch renamed into and not yet synced it.
+        match mode {
+            SyncMode::Full => sync_filesystem(objects)?,
+            SyncMode::Targeted => {
+                for dir in &dirs {
+                    sync_dir(dir)?;
+                }
+                sync_dir(objects)?;
+            }
+            SyncMode::None => {}
+        }
         Ok(order.len())
     }
+}
+
+/// The fan-out directories under `objects` that `ids` live in, each once.
+fn fan_out_dirs(objects: &Path, ids: &[Id]) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut dirs = Vec::new();
+    for id in ids {
+        let (dir, _) = object_path(objects, id);
+        if seen.insert(dir.clone()) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// The type of each of `ids`, in order, read through `command` (which names
+/// the repository and `cat-file --batch-check`): one process, metadata only,
+/// so a blob of hundreds of megabytes is never inflated. An id the command
+/// cannot find is an error.
+fn read_kinds(mut command: Command, ids: &[Id]) -> io::Result<Vec<(Id, Kind)>> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let list: String = ids.iter().map(|id| format!("{id}\n")).collect();
+    // Fed from a thread: git answers as it reads, and a full stdout pipe would
+    // otherwise deadlock a long list against an unread reply.
+    let writer = std::thread::spawn(move || stdin.write_all(list.as_bytes()));
+    let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut kinds = Vec::with_capacity(ids.len());
+    let mut result = Ok(());
+    for line in stdout.lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
+        };
+        match parse_batch_check(&line) {
+            Ok(entry) => kinds.push(entry),
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
+        }
+    }
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let written = writer.join();
+    // Always reaped, so no zombie is left whatever went wrong.
+    let output = child.wait_with_output()?;
+    result?;
+    if !output.status.success() {
+        return Err(other(format!(
+            "git cat-file --batch-check failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    match written {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(error),
+        Err(_) => return Err(other("writing to git cat-file panicked")),
+    }
+    if kinds.len() != ids.len() {
+        return Err(other(format!(
+            "git cat-file --batch-check answered {} of {} objects",
+            kinds.len(),
+            ids.len()
+        )));
+    }
+    Ok(kinds)
+}
+
+/// One line of `git cat-file --batch-check`: `<id> <type> <size>`, or
+/// `<id> missing`, which is an error.
+fn parse_batch_check(line: &str) -> io::Result<(Id, Kind)> {
+    let mut fields = line.split(' ');
+    let (Some(id), Some(kind)) = (fields.next(), fields.next()) else {
+        return Err(other(format!("git cat-file printed {line:?}")));
+    };
+    if kind == "missing" {
+        return Err(other(format!("pushed object {id} is missing")));
+    }
+    let id =
+        Id::from_hex(id.as_bytes()).map_err(|_| other(format!("git cat-file printed {line:?}")))?;
+    let kind = Kind::from_bytes(kind.as_bytes())
+        .map_err(|_| other(format!("git cat-file printed {line:?}")))?;
+    Ok((id, kind))
 }
 
 /// Every object `git cat-file --batch` prints, run as `command` (which names
@@ -489,9 +707,12 @@ pub(crate) fn publish_quarantine() -> i32 {
     let git_dir = std::env::var_os("GIT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
     // The hook's environment points git at the quarantine, with the store as
     // its alternate, so this reads exactly the pushed objects.
-    let mut read = Command::new("git");
-    read.args(["cat-file", "--batch"]);
-    match publish_quarantined(Path::new(&quarantine), &git_dir.join("objects"), read) {
+    let git = || {
+        let mut command = Command::new("git");
+        command.envs(crate::git_env());
+        command
+    };
+    match publish_quarantined(Path::new(&quarantine), &git_dir.join("objects"), git) {
         Ok(_) => 0,
         Err(error) => {
             eprintln!("caos: cannot publish the pushed objects: {error}");
@@ -501,8 +722,16 @@ pub(crate) fn publish_quarantine() -> i32 {
 }
 
 /// Publish the loose objects in `quarantine` into `objects`, reading them
-/// through `read` (a `git cat-file --batch` that sees the quarantine).
-fn publish_quarantined(quarantine: &Path, objects: &Path, read: Command) -> io::Result<usize> {
+/// through `git()` (a git that sees the quarantine, to which this adds the
+/// `cat-file` arguments). Only what [`references`] needs is read: every type
+/// through one `cat-file --batch-check`, then the contents of the trees,
+/// commits and tags alone. Blobs reference nothing, and a push of large ones
+/// is never inflated into memory just to be thrown away.
+fn publish_quarantined(
+    quarantine: &Path,
+    objects: &Path,
+    git: impl Fn() -> Command,
+) -> io::Result<usize> {
     let packs = quarantine.join("pack");
     if let Ok(entries) = fs::read_dir(&packs) {
         for entry in entries.filter_map(Result::ok) {
@@ -519,10 +748,34 @@ fn publish_quarantined(quarantine: &Path, objects: &Path, read: Command) -> io::
         dir: quarantine.to_path_buf(),
         children: HashMap::with_capacity(ids.len()),
     };
-    read_objects(read, Some(&ids), |id, kind, data| {
-        staging.children.insert(id, references(kind, &data)?);
-        Ok(())
-    })?;
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut check = git();
+    check.args(["cat-file", "--batch-check"]);
+    let mut containers = Vec::new();
+    for (id, kind) in read_kinds(check, &ids)? {
+        if kind == Kind::Blob {
+            staging.children.insert(id, Vec::new());
+        } else {
+            containers.push(id);
+        }
+    }
+    if !containers.is_empty() {
+        let mut read = git();
+        read.args(["cat-file", "--batch"]);
+        read_objects(read, Some(&containers), |id, kind, data| {
+            staging.children.insert(id, references(kind, &data)?);
+            Ok(())
+        })?;
+    }
+    if staging.children.len() != ids.len() {
+        return Err(other(format!(
+            "read {} of the {} pushed objects",
+            staging.children.len(),
+            ids.len()
+        )));
+    }
     staging.publish(objects)
 }
 
@@ -668,12 +921,7 @@ mod tests {
         tree.extend_from_slice(b"100644 file\0");
         tree.extend_from_slice(blob.as_bytes());
         let tree = pushed.add(Kind::Tree, &tree).unwrap();
-        let mut read = Command::new("git");
-        read.arg("--git-dir")
-            .arg(&dir)
-            .env("GIT_OBJECT_DIRECTORY", &quarantine)
-            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &objects)
-            .args(["cat-file", "--batch"]);
+        let read = quarantine_git(&dir, &quarantine, &objects);
         assert_eq!(publish_quarantined(&quarantine, &objects, read).unwrap(), 2);
         assert!(list_loose(&quarantine).unwrap().is_empty());
         let walk = git(
@@ -694,8 +942,178 @@ mod tests {
         // A push that arrived as a pack is refused rather than left to git.
         fs::create_dir_all(quarantine.join("pack")).unwrap();
         fs::write(quarantine.join("pack/pack-x.pack"), b"").unwrap();
-        let error = publish_quarantined(&quarantine, &objects, Command::new("git")).unwrap_err();
+        let error = publish_quarantined(&quarantine, &objects, || Command::new("git")).unwrap_err();
         assert!(error.to_string().contains("arrived as a pack"), "{error}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A git that sees `quarantine`, with the store `objects` as its
+    /// alternate, as the hook's environment arranges.
+    fn quarantine_git<'a>(
+        dir: &'a Path,
+        quarantine: &'a Path,
+        objects: &'a Path,
+    ) -> impl Fn() -> Command + 'a {
+        move || {
+            let mut command = Command::new("git");
+            command
+                .arg("--git-dir")
+                .arg(dir)
+                .env("GIT_OBJECT_DIRECTORY", quarantine)
+                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects);
+            command
+        }
+    }
+
+    #[test]
+    fn sync_mode_parses() {
+        assert_eq!(SyncMode::parse(None), Ok(SyncMode::Targeted));
+        assert_eq!(SyncMode::parse(Some("")), Ok(SyncMode::Targeted));
+        assert_eq!(SyncMode::parse(Some("targeted")), Ok(SyncMode::Targeted));
+        assert_eq!(SyncMode::parse(Some("full")), Ok(SyncMode::Full));
+        assert_eq!(SyncMode::parse(Some(" None ")), Ok(SyncMode::None));
+        assert_eq!(SyncMode::parse(Some("FULL")), Ok(SyncMode::Full));
+        let error = SyncMode::parse(Some("nnone")).unwrap_err();
+        assert!(
+            error.contains(SYNC_ENV) && error.contains("nnone"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn fan_out_dirs_are_deduplicated_in_order() {
+        let objects = Path::new("/store/objects");
+        let id = |hex: &str| Id::from_hex(hex.repeat(40 / hex.len()).as_bytes()).unwrap();
+        let ids = [id("ab"), id("cd"), id("abcd"), id("ab"), id("cd01")];
+        assert_eq!(
+            fan_out_dirs(objects, &ids),
+            vec![objects.join("ab"), objects.join("cd")]
+        );
+        assert!(fan_out_dirs(objects, &[]).is_empty());
+    }
+
+    #[test]
+    fn every_sync_mode_publishes_and_writes() {
+        for (name, mode) in [
+            ("targeted", SyncMode::Targeted),
+            ("full", SyncMode::Full),
+            ("none", SyncMode::None),
+        ] {
+            let dir = scratch(&format!("mode-{name}"));
+            let objects = dir.join("objects");
+            let mut staging = Staging::new(dir.join("staging")).unwrap();
+            let blob = staging.add(Kind::Blob, name.as_bytes()).unwrap();
+            let mut tree = Vec::new();
+            tree.extend_from_slice(b"100644 file\0");
+            tree.extend_from_slice(blob.as_bytes());
+            let tree = staging.add(Kind::Tree, &tree).unwrap();
+            assert_eq!(staging.publish_with(&objects, mode).unwrap(), 2);
+            let single = write_durable_with(&objects, Kind::Blob, b"single", mode).unwrap();
+            for id in [blob, tree, single] {
+                let shown = git(&dir, &["cat-file", "-e", &id.to_string()]);
+                assert!(shown.status.success(), "{name}: {id} not stored");
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn batch_check_reads_kinds_and_refuses_missing_objects() {
+        let dir = scratch("batch-check");
+        let objects = dir.join("objects");
+        let blob = write_durable(&objects, Kind::Blob, b"present\n").unwrap();
+        let mut tree = Vec::new();
+        tree.extend_from_slice(b"100644 file\0");
+        tree.extend_from_slice(blob.as_bytes());
+        let tree = write_durable(&objects, Kind::Tree, &tree).unwrap();
+        let check = || {
+            let mut command = Command::new("git");
+            command
+                .arg("--git-dir")
+                .arg(&dir)
+                .args(["cat-file", "--batch-check"]);
+            command
+        };
+        assert_eq!(
+            read_kinds(check(), &[tree, blob]).unwrap(),
+            vec![(tree, Kind::Tree), (blob, Kind::Blob)]
+        );
+        let absent = Id::from_hex(b"0123456789012345678901234567890123456789").unwrap();
+        let error = read_kinds(check(), &[blob, absent]).unwrap_err();
+        assert!(
+            error.to_string().contains(&format!("{absent} is missing")),
+            "{error}"
+        );
+        assert!(parse_batch_check("garbage").is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_quarantine_with_a_large_blob_and_a_corrupt_object() {
+        let dir = scratch("quarantine-large");
+        let objects = dir.join("objects");
+        let quarantine = objects.join("incoming-large");
+        let mut pushed = Staging::new(quarantine.clone()).unwrap();
+        // 8 MiB of incompressible-ish bytes, well past any buffer.
+        let mut state = 0x2545_f491_u32;
+        let large: Vec<u8> = (0..8 << 20)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let blob = pushed.add(Kind::Blob, &large).unwrap();
+        let small = pushed.add(Kind::Blob, b"small\n").unwrap();
+        let mut tree = Vec::new();
+        tree.extend_from_slice(b"100644 big\0");
+        tree.extend_from_slice(blob.as_bytes());
+        tree.extend_from_slice(b"100644 small\0");
+        tree.extend_from_slice(small.as_bytes());
+        let tree = pushed.add(Kind::Tree, &tree).unwrap();
+        let commit =
+            format!("tree {tree}\nauthor a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\n\nm\n");
+        let commit = pushed.add(Kind::Commit, commit.as_bytes()).unwrap();
+        let git_for = quarantine_git(&dir, &quarantine, &objects);
+        assert_eq!(
+            publish_quarantined(&quarantine, &objects, git_for).unwrap(),
+            4
+        );
+        assert!(list_loose(&quarantine).unwrap().is_empty());
+        let walk = git(
+            &dir,
+            &[
+                "rev-list",
+                "--objects",
+                "--missing=error",
+                &commit.to_string(),
+            ],
+        );
+        assert!(
+            walk.status.success(),
+            "{}",
+            String::from_utf8_lossy(&walk.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&walk.stdout).lines().count(), 4);
+        let shown = git(&dir, &["cat-file", "blob", &blob.to_string()]);
+        assert!(
+            shown.stdout == large,
+            "large blob differs after publication"
+        );
+
+        // A quarantine naming an object git cannot read is refused, and
+        // nothing is renamed: a tree whose file is missing is not published.
+        let mut broken = Staging::new(quarantine.clone()).unwrap();
+        let orphan = broken.add(Kind::Blob, b"orphan\n").unwrap();
+        let (_, orphan_path) = object_path(&quarantine, &orphan);
+        // Corrupt it so git cannot parse it: an unreadable loose object.
+        fs::remove_file(&orphan_path).unwrap();
+        fs::write(&orphan_path, b"not zlib").unwrap();
+        let git_for = quarantine_git(&dir, &quarantine, &objects);
+        assert!(publish_quarantined(&quarantine, &objects, git_for).is_err());
+        let (_, published) = object_path(&objects, &orphan);
+        assert!(!published.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

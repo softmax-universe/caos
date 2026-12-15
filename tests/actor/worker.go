@@ -49,6 +49,10 @@ const own = "own"
 
 var affinity = own
 
+// attempts is the request's --attempts, or "" to send none: the wrapper then
+// applies a message that lost the race again itself, up to its default.
+var attempts = ""
+
 // try runs a command, returning its trimmed stdout and whether it succeeded.
 func try(dir, name string, args ...string) (string, bool) {
 	cmd := exec.Command(name, args...)

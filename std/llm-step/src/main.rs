@@ -1030,7 +1030,7 @@ fn append_model_response(
     let durable = validated_tool_calls(stop, &tool_uses)?;
     if stop == "max_tokens" {
         return Err(format!(
-            "LLM round still hit stop_reason \"max_tokens\" after {MAX_CONTINUATIONS} continuation(s); the response would not converge and the turn fails here"
+            "LLM round still hit stop_reason \"max_tokens\" after the model request's continuations; the response would not converge and the turn fails here"
         ));
     }
     if !matches!(stop, "end_turn" | "tool_use") {

@@ -98,10 +98,14 @@ already contains one.
 own image):
 
 - `head:commit=` — the human-turn commit to answer (the session head);
-- secret: `anthropic-api-key`, injected at `/secret/anthropic-api-key`;
+- no secret of its own for the model: the step calls no API. Each round is a
+  request to a model worker (below), and the `anthropic-api-key` secret is
+  granted to that worker, `std/llm-http`, at `/secret/anthropic-api-key`;
 - curried config: `system` (the system prompt), `bash-image` (the
-  tool registry — just bash for now, an image ref), `model`, `base-url` (default
-  `https://api.anthropic.com`; tests point it at a stub), `session`
+  tool registry — just bash for now, an image ref), `model`, `model-image`
+  (the model worker, bound by the step's own expression), `base-url` (passed on
+  to that worker; default `https://api.anthropic.com`; tests point it at a
+  stub), `model-request` (a caller's own model, run in its place), `session`
   (names the progress ref);
 - continuation state, curried by the worker itself between tool calls:
   `step:commit=` (the newest step commit), `pending` / `results` (JSON arrays

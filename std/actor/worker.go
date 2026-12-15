@@ -197,13 +197,23 @@ func finish(stateRef string) {
 		if head == noHead {
 			head = ""
 		}
-		publish(stateRef, head, newState)
+		if !publish(stateRef, head, newState) {
+			// Lost the race: another writer moved the branch between this
+			// message's start and now. The message is idempotent, so apply
+			// it again to the head as it is now, as a new attempt.
+			attempt := w.Check(strconv.Atoi(readArg("attempt")))
+			w.True(attempt < attempts(), "lost the race for %s %d times", stateRef, attempt)
+			start(stateRef, w.Hash("/cas/args/origin"), attempt+1)
+			return
+		}
 	}
 	w.Caos("forward", filepath.Join(result, "reply"), "/cas/out")
 }
 
-// publish mints the commit {state: newState} on head and moves the branch.
-func publish(stateRef, head, newState string) {
+// publish mints the commit {state: newState} on head and moves the branch. It
+// reports false if the branch was moved by someone else first (a lost race),
+// and fails the request if the branch could not be moved for another reason.
+func publish(stateRef, head, newState string) bool {
 	// The root tree {state: <newState>}: a symlink to the already-fetched
 	// result entry, which `caos put` resolves to its recorded hash.
 	root := "/tmp/actor-root"

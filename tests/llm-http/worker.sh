@@ -96,8 +96,7 @@ done
 stayed=""
 for found in $jobs; do
   case "$found" in
-    job) ;;
-    1) ;;
+    1 | none) ;;
     *) stayed=yes ;;
   esac
 done

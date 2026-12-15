@@ -14,8 +14,13 @@ reads the branch with `caos ref-get` and moves it with `caos ref-set
 --expected=<observed head>`, a compare-and-swap the server checks under the
 ref's lock, so it pushes nothing and fetches no history (see the question and
 [design/refs.md](../../design/refs.md)). It first did this by speaking
-receive-pack directly, which `tests/actor-ref` still covers. Daemons are deliberately set aside; see
+receive-pack directly, which `tests/actor-ref` still covers. The wrapper is a
+resident worker (see [Resident](#resident)), compiled and baked into its image,
+with no git in it. Daemons are deliberately set aside; see
 [Deferred: daemons](#deferred-daemons).
+
+The sections from [Design](#design) on describe the design as first written,
+where the wrapper read the head with git; `worker.go` says how it is done now.
 
 Builds on [client-owned session refs](../../design/client-owned-session-refs.md)
 (the Git protocol workers already use for session heads) and follows the

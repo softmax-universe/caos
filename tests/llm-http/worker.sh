@@ -51,7 +51,7 @@ model_jobs() {
       cp "/cas/trace-$oid" "/tmp/trace-$oid" 2>/dev/null || continue
     fi
     [ "$(head -n1 "/tmp/trace-$oid")" = "llm-http timing v1" ] || continue
-    grep -E $'\tjob [0-9]+$' "/tmp/trace-$oid" | cut -f2 || true
+    grep -E $'\tjob [0-9]+$' "/tmp/trace-$oid" | cut -f2 | cut -d' ' -f2 || true
   done
 }
 

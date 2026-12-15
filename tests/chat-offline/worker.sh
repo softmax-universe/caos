@@ -123,12 +123,12 @@ for dir in std/removed-llm-step DEEP-DEPS/llm-test-tool DEEP-DEPS/llm-step; do
     'value=test-key' \
     'entropy=0123456789abcdef0123456789abcdef' \
     "reader:@@=${step_at%dir=*}dir=$dir" > "$STORE/anthropic-api-key"
-  # Another credential still marks the selected worker. Its hash must not
+  # Another credential still marks the model worker. Its hash must not
   # disguise the missing grant for the model key.
   printf '%s\n' \
     'value=unrelated-value' \
     'entropy=abcdef0123456789abcdef0123456789' \
-    "reader:@@=$step_at" > "$STORE/unrelated-key"
+    "reader:@@=$model_at" > "$STORE/unrelated-key"
   push || fail "secrets-push failed"
   if "$CAOS_CLI" chat "$queued_conv" -m "hello" --base "$base" "${opts[@]}" 2>reader.err; then
     fail "chat admitted a model key granted to $dir"

@@ -11,11 +11,11 @@
 //! bake) rather than recompiling. The `finish` continuation takes the built
 //! binary and emits at `/cas/out` a ready-to-run worker:
 //! `curry(runner, worker1=<the binary>)` — normally the shared, warm-pooled
-//! runner it DEPENDS on (std/rustc/DEPS). A caller may bind `output-runner` to
-//! select a more capable runtime for the finished binary without changing the
-//! runner on which rustc itself executes. `--output=binary` asks for the binary
-//! alone, a blob, with no runner. Static musl means the binary runs on
-//! any base (the glibc runner today, scratch eventually).
+//! runner it DEPENDS on (std/rustc/DEPS). `--output=binary` asks for the binary
+//! alone, a blob, with no runner: a worker that needs more around it than the
+//! runner has (git, say) is baked onto an image that has it
+//! (std/image-with-worker). Static musl means the binary runs on any base (the
+//! glibc runner today, scratch eventually).
 //!
 //! So building a worker is itself a worker — memoized end to end: this run on
 //! `(src, cargo, runner, worker-common)` — the bound `cargo`, `runner` and

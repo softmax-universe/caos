@@ -89,15 +89,24 @@ step_call_then() {
   run_then "$step" "$next"
 }
 
-# Which of its process's jobs answered the first leg in a phases file (the <n>
-# of its `job <n>` phase), or nothing.
-first_job_of() {
-  { grep -E $'\tjob [0-9]+$' "$1" || true; } | head -n1 | cut -f3 | cut -d' ' -f2
+# A PROCESS ANSWERING ITS FIRST JOB costs more than one that stayed: it fetches
+# what the other already holds. That is a handful of commands (4 and 8 were
+# seen) whatever the session's length, and a busy host may evict the step
+# between any two calls, so a comparison allows COLD commands for each leg the
+# later run had answered by a new process (`job 1`) beyond those the earlier
+# run had. Far less than one per padding entry, which is what is looked for.
+COLD=10
+cold_legs() { grep -cE $'\tjob 1$' "$1" || true; }
+# cold_allowance <earlier phases> <later phases>
+cold_allowance() {
+  local more=$(($(cold_legs "$2") - $(cold_legs "$1")))
+  if [ "$more" -lt 0 ]; then more=0; fi
+  echo $((COLD * more))
 }
 
 # In stages (worker-common.sh, "Scripted model and staged turns"): each call's step
 # runs with no test container alive, and the next stage checks it.
-LLM_TEST_CARRY="workspace run_short_builtin run_short_by_path run_long_builtin run_step_first step_later_tries"
+LLM_TEST_CARRY="workspace run_short_builtin run_short_by_path run_long_builtin run_step_first"
 
 llm_test_setup
 
@@ -268,12 +277,13 @@ stage "commands, short then $PADDING entries longer: a tool of the step $short_b
 [ "$long_builtin_legs" = "$short_builtin_legs" ] && [ "$long_by_path_legs" = "$short_by_path_legs" ] \
   || fail "the same calls took $short_builtin_legs and $short_by_path_legs legs, then $long_builtin_legs and $long_by_path_legs"
 
-# A few of slack per leg, for a push that was retried. Nothing like one per
-# entry.
+# A few of slack per leg, for a push that was retried, and COLD for a leg a new
+# process answered. Nothing like one per entry.
 grew=""
 for shape in builtin by_path; do
   short=short_$shape long=long_$shape legs=short_${shape}_legs
-  if [ "${!long}" -gt $((${!short} + 3 * ${!legs})) ]; then
+  cold=$(cold_allowance "/tmp/short_$shape.phases" "/tmp/long_$shape.phases")
+  if [ "${!long}" -gt $((${!short} + 3 * ${!legs} + cold)) ]; then
     grew="$grew $shape"
     {
       echo "---- $shape, short session: phases (ms, commands so far, name) ----"
@@ -313,40 +323,22 @@ step_call_then cost-step-later toolu_step_later
 ;;
 
 cost-step-later)
-# Read before the session is restored: it names the call this stage resumes.
-step_later_tries=0
-if [ -e /cas/args/carry-step-later-tries ]; then
-  step_later_tries=$(carried carry-step-later-tries)
-fi
-later_call=toolu_step_later
-if [ "$step_later_tries" -gt 0 ]; then later_call="toolu_step_later_$step_later_tries"; fi
-resume_call "$later_call" complete
+resume_call toolu_step_later complete
 measure step_first "$run_step_first" 1
 step_first_legs=$cost_legs step_first=$cost_commands
 measure step_later "$step" "$step_first_legs"
-# Like with like. A process answering its first job fetches what one that
-# stayed already holds, which is a handful of commands and nothing to do with
-# the session's length. So if the first call was answered by a process that
-# had stayed and this one by a new one (a busy host evicted the step while the
-# padding was declared), ask again: the new process is there for the next call.
-first_job=$(first_job_of /tmp/step_first.phases)
-later_job=$(first_job_of /tmp/step_later.phases)
-if [ "$later_job" = 1 ] && [ "$first_job" != 1 ] && [ "$step_later_tries" -lt 5 ]; then
-  step_later_tries=$((step_later_tries + 1))
-  stage "the later call was answered by a new process (the first by job $first_job): asking again, try $step_later_tries"
-  step_call_then cost-step-later "toolu_step_later_$step_later_tries"
-fi
 stage "commands for a call the step declares: $step_first, then $cost_commands after $PADDING more entries ($step_first_legs leg)"
 [ "$cost_legs" = "$step_first_legs" ] \
   || fail "a step-declared call took $step_first_legs legs, then $cost_legs"
-if [ "$cost_commands" -gt $((step_first + 3 * step_first_legs)) ]; then
+cold=$(cold_allowance /tmp/step_first.phases /tmp/step_later.phases)
+if [ "$cost_commands" -gt $((step_first + 3 * step_first_legs + cold)) ]; then
   {
     echo "---- step-declared, first: phases (ms, commands so far, name) ----"
     cat /tmp/step_first.phases
     echo "---- step-declared, $PADDING entries longer ----"
     cat /tmp/step_later.phases
   } >&2
-  fail "a step-declared call's cost grew with its session: $step_first commands (job ${first_job:-?}), then $cost_commands (job ${later_job:-?}) after $PADDING more entries. The phase whose count grew is the one reading the transcript."
+  fail "a step-declared call's cost grew with its session: $step_first commands, then $cost_commands after $PADDING more entries. The phase whose count grew is the one reading the transcript."
 fi
 
 stage "a job whose affinity is not its session is refused"

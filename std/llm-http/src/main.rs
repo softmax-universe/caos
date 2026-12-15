@@ -88,14 +88,71 @@ fn stays() -> bool {
         && std::path::Path::new(&arg("affinity")).exists()
 }
 
-fn run() -> Result<(), String> {
+/// Where one round spent its time, left at `/cas/out-trace` as it ends: perf
+/// data, which rides alongside a result and never inside it (README.md,
+/// "Workers may leave perf data"), read with `caos-std/read-trace` and `perf`.
+/// The first line names the format; each line after it is `<ms>\t<phase>`, the
+/// milliseconds since the job began. The phases are `job <n>` (which of this
+/// process's jobs the round was), one `model call` per POST and `exit`. They
+/// are fixed labels, never a request's content, so nothing in them is a
+/// secret.
+struct Timing {
+    began: std::time::Instant,
+    phases: RefCell<Vec<(u128, String)>>,
+}
+
+const TIMING_HEADER: &str = "llm-http timing v1";
+
+impl Timing {
+    fn start() -> Self {
+        Self {
+            began: std::time::Instant::now(),
+            phases: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Note that `name` just finished.
+    fn phase(&self, name: &str) {
+        // A name is one line: a newline in it would forge a phase.
+        let name = name.replace(['\n', '\t'], " ");
+        self.phases
+            .borrow_mut()
+            .push((self.began.elapsed().as_millis(), name));
+    }
+
+    fn render(&self) -> String {
+        let mut text = format!("{TIMING_HEADER}\n");
+        for (ms, name) in self.phases.borrow().iter() {
+            text.push_str(&format!("{ms}\t{name}\n"));
+        }
+        text
+    }
+
+    /// Best effort: perf data never fails a round, so a refusal is reported on
+    /// stderr and nothing more.
+    fn leave(&self) {
+        let left = scratch("llm-http-timing").and_then(|dir| {
+            let file = dir.join("phases");
+            fs::write(&file, self.render())
+                .map_err(|error| format!("writing {}: {error}", file.display()))?;
+            caos(["put", path(&file), "/cas/out-trace"])
+        });
+        if let Err(error) = left {
+            eprintln!("llm-http: timing not left: {error}");
+        }
+    }
+}
+
+fn run(timing: &Timing) -> Result<(), String> {
     let api_key = secret("anthropic-api-key")?;
     let base_url = read_arg_opt("base-url")?.unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
     let body: Value = serde_json::from_str(&read_arg("message")?)
         .map_err(|error| format!("message is not JSON: {error}"))?;
     let status = |text: &str| eprintln!("llm-http: {text}");
     let reply = converse(&body, &status, &|request| {
-        post_messages(&base_url, &api_key, request, &status)
+        let response = post_messages(&base_url, &api_key, request, &status);
+        timing.phase("model call");
+        response
     })?;
     let out = scratch("llm-http")?.join("response");
     fs::write(&out, reply.to_string()).map_err(|error| format!("writing the reply: {error}"))?;

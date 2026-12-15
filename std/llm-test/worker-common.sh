@@ -199,7 +199,7 @@ carried() {
 # scripted_model <suffix> <dir>: the model whose Nth reply is
 # <dir>/response-N.json, as the request template `model` for llm-step's
 # `model-request` (pass `scripted` as new_llm_session's stub port). It is an
-# actor (std/actor) whose inner is std/scripted-model's program with this
+# actor (std/actor) whose inner is std/model-scripted's program with this
 # script, and whose state is the branch `model_ref`: that is where each request
 # it answers is recorded. Both the wrapper and the inner are resident, keyed by
 # that branch, so a model round starts no container.
@@ -207,14 +207,14 @@ scripted_model() {
   local suffix=$1 dir=$2 inner
   caos put "$dir" "/cas/script-$suffix" >/dev/null || fail "publishing the model script"
   model_ref="refs/heads/actors/llm-test-$(date +%s%N)-$$-$RANDOM-$suffix"
-  # --scripted-model is the actor wrapper, curried with the inner's image as
+  # --model-scripted is the actor wrapper, curried with the inner's image as
   # `impl`; a curried template keeps what it binds under args/.
-  caos get /cas/args/scripted-model >/dev/null || fail "reading --scripted-model"
-  caos get /cas/args/scripted-model/args >/dev/null || fail "reading --scripted-model's bindings"
-  inner=$(caos curry --base:@=/cas/args/scripted-model/args/impl \
+  caos get /cas/args/model-scripted >/dev/null || fail "reading --model-scripted"
+  caos get /cas/args/model-scripted/args >/dev/null || fail "reading --model-scripted's bindings"
+  inner=$(caos curry --base:@=/cas/args/model-scripted/args/impl \
     --script:@="/cas/script-$suffix" --affinity="$model_ref") \
     || fail "currying the scripted model's inner"
-  model=$(caos curry --base:@=/cas/args/scripted-model \
+  model=$(caos curry --base:@=/cas/args/model-scripted \
     --state-ref="$model_ref" --affinity="$model_ref" --inner:hash="$inner") \
     || fail "currying the scripted model"
 }

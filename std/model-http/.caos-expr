@@ -1,0 +1,17 @@
+# std/model-http's image: the model as a worker, a client of the Messages API
+# over HTTP (src/main.rs). std/llm-step binds it as the model it runs a round
+# on, and it is what the `anthropic-api-key` secret is granted to.
+#
+# Built as std/llm-step is, and for the same reason. `--output=binary` asks
+# rustc for the binary alone, not bound to a runner as `worker1`, and
+# std/image-with-worker adds it as a layer of a resident image, so the image IS
+# its program: a resident image must not run a program its caller binds
+# (design/flake-images.md, "image-with-worker").
+#
+# The image is std/git-runtime, shared with the step: what this worker
+# needs of it is the CA certificates and the resident declaration, and a
+# second flake that differed only by lacking git would be a second image to
+# build and keep. The two do not share a process: a resident key is (base,
+# affinity), and the baked program makes each a base of its own.
+BUILT=run --base:@=DEEP-DEPS/rustc --src:@=. --dep0:@=DEEP-DEPS/llm-client --output=binary
+run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/git-runtime --worker=$BUILT

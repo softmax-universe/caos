@@ -94,7 +94,7 @@ printf '{"content":[{"id":"toolu_spawn","input":{"prompt":"%s"},"name":"spawn_ag
 
 # After the spawn the parent and the child share one model and race for its
 # next reply, so no reply can be tied to a request NUMBER. Each is tied to what
-# the request SAYS instead (std/scripted-model, "rules"), all written before
+# the request SAYS instead (std/model-scripted, "rules"), all written before
 # the turn starts, so the order the two arrive in does not matter.
 #
 # rule NAME RESPONSE [NEEDLE | !NEEDLE]...: answer a request whose body has every

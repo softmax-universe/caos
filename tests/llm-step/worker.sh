@@ -37,7 +37,7 @@ SYSTEM="You are a coding agent operating on a git source_tree."
 
 # In stages (worker-common.sh, "Scripted model and staged turns"). Two of them,
 # `race` and `interrupt`, are run BY THE MODEL, before it answers a request
-# (std/scripted-model, `before-N`): that is how this test acts while a turn is
+# (std/model-scripted, `before-N`): that is how this test acts while a turn is
 # waiting on its model, with no container of its own alive to do it.
 LLM_TEST_CARRY="model conv2 source_tree1 admitted2 queued_prompt queued_interrupt"
 llm_test_setup

@@ -2756,6 +2756,28 @@ mod tests {
         assert!(first_skip_warning("skip-warning-test: message two"));
     }
 
+    #[test]
+    fn the_model_key_reader_names_the_worker_beside_the_step() {
+        assert_eq!(
+            model_worker_reader("--llm-step:@=std/llm-step", "s1"),
+            "reader:@=std/llm-http session=s1"
+        );
+        assert_eq!(
+            model_worker_reader(
+                "--llm-step:@@=git+https://example.invalid/caos?rev=abc&dir=caos-std/llm-step",
+                "s1"
+            ),
+            "reader:@@=git+https://example.invalid/caos?rev=abc&dir=caos-std/llm-http"
+        );
+        // A step kept under another name says nothing about where its model
+        // worker is, and a name that only ends like the step's is not it.
+        for argument in ["--llm-step:@=tools/step", "--llm-step:@=std/my-llm-step"] {
+            let reader = model_worker_reader(argument, "s1");
+            assert!(!reader.starts_with("reader:"), "{reader}");
+            assert!(reader.contains("llm-http"), "{reader}");
+        }
+    }
+
     fn git(dir: &std::path::Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .args(args)

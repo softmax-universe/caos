@@ -1,0 +1,3 @@
+# The image this worker runs on, which carries the CA bundle an HTTPS client
+# needs (format `<path> <name>`).
+../go go

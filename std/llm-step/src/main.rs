@@ -505,12 +505,11 @@ fn resume(cfg: &Config, state: &mut progress::State, turn: &Turn) -> Result<(), 
         let messages = context_messages(&state.session()?)?;
         let source_trees = source_tree_paths(state)?;
         let previous = state.head().clone();
-        // Appended or not -- the transcript may have moved under the model, a
-        // prompt or an interruption arriving -- the next look decides.
-        if !llm_round(cfg, state, messages, &source_trees, &previous, turn)? {
-            // Dispatched as a request; `model_callback` carries on from its reply.
-            return Ok(());
-        }
+        // The model is another worker: the round is dispatched as a request,
+        // and `model_callback` carries on from its reply. Appended or not --
+        // the transcript may have moved under the model, a prompt or an
+        // interruption arriving -- its next look decides.
+        return llm_round(cfg, state, messages, &source_trees, &previous, turn);
     }
 }
 

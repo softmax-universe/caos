@@ -16,8 +16,9 @@
 #   - the child must not inherit the tools-only call it was spawned by;
 #   - a tools-only parent reads no system prompt and no model for itself, and
 #     the child still gets both;
-#   - a step that binds NO model (the bare step `caos mcp` names by default)
-#     refuses the spawn, saying why, rather than starting a child that cannot run.
+#   - a step that names NO model (the bare step `caos mcp` names by default: it
+#     binds a model worker, but no `--model` to ask it for) refuses the spawn,
+#     saying why, rather than starting a child that cannot run.
 set -euo pipefail
 
 caos get /cas/args/common || { echo "FAIL: reading worker-common.sh" >&2; exit 1; }

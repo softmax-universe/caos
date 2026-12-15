@@ -36,7 +36,7 @@
         in
         {
           caosImage = pkgs.runCommand "both" { } ''
-            echo ${d.goModules} ${wd.goModules} > $out
+            echo ${d.goModules} > $out
           '';
         };
     in

@@ -285,6 +285,17 @@ call. Each dispatch is a FRESH ArgTree naming the admitted request through
 would be answered from the first's memo. `--tools-only`'s value carries the
 call id for that reason as much as for the check.
 
+Or the step declares it: given `--tool` and `--arguments` beside
+`--tools-only`, it appends that message itself and then runs the call, which
+is what `caos mcp` does. The declaration's message id is `declared-call-<call
+id>`, and a transcript entry's file name carries its message id, so the step
+learns whether the call is already declared (a retry), which entry declares
+it, and which entries are not the prompt, from the NAMES in the transcript
+directory. It reads back only as far as the newest prompt, skipping the
+declarations by name, so a call costs the same however
+many came before it. (`tests/llm-tools-only` counts the commands.) A harness
+that declares for itself is free to use the same id.
+
 The point is that there is exactly one implementation of `edit`. A harness
 that reimplemented the tools client-side would give a model a second
 description and a second behavior for every one of them, and `caos mcp` used

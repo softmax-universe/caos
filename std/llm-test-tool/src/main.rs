@@ -64,6 +64,9 @@ enum ToolCommand {
         tool: String,
         input: String,
         refname: Option<String>,
+        /// The message id of the declaration, where a test needs it to be
+        /// the one a step would give (`declared-call-<id>`). Random if absent.
+        message_id: Option<String>,
     },
     /// Interrupt whatever is driving the session: the system message that
     /// says so.
@@ -247,6 +250,7 @@ fn parse_args(args: Vec<String>) -> Result<ToolCommand, ToolError> {
             tool: args.required("--tool")?,
             input: args.required("--input")?,
             refname: args.take("--ref")?,
+            message_id: args.take("--message-id")?,
         },
         "interrupt" => ToolCommand::Interrupt {
             repo: args.repo()?,
@@ -499,6 +503,7 @@ fn run(command: ToolCommand) -> Result<(), ToolError> {
             tool,
             input,
             refname,
+            message_id,
         } => declare(DeclareInput {
             repo,
             head,
@@ -507,6 +512,7 @@ fn run(command: ToolCommand) -> Result<(), ToolError> {
             tool,
             input,
             refname,
+            message_id,
         })?,
         ToolCommand::Interrupt {
             repo,
@@ -726,6 +732,7 @@ struct DeclareInput {
     tool: String,
     input: String,
     refname: Option<String>,
+    message_id: Option<String>,
 }
 
 /// The session head a command works at: `--head`, or what `--ref` names.
@@ -765,7 +772,10 @@ fn declare(input: DeclareInput) -> Result<(), ToolError> {
     let ordinal = view.transcript_len()?;
     drop(view);
 
-    let message_id = client_key()?;
+    let message_id = match input.message_id {
+        Some(id) => id,
+        None => client_key()?,
+    };
     let dir = paths::transcript_payload_dir(ordinal, &message_id);
     let payload_name = format!("args-{}.json", paths::admit_external_id(&input.id));
     let entry = TranscriptEntry {

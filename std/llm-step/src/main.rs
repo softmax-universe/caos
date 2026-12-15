@@ -696,14 +696,57 @@ fn working_declaration(
     .transpose()
 }
 
+/// The id of the message with which the step itself declares `call`
+/// (`declare_requested_call`): made from the call's id, so whether a call is
+/// declared, and where, is a question about a NAME in the transcript's listing
+/// and not a search of its entries. Every such id starts with `DECLARED_CALL`.
+const DECLARED_CALL: &str = "declared-call-";
+
+fn declaration_id(call: &str) -> Result<String, String> {
+    let plain = format!("{DECLARED_CALL}{}", paths::admit_external_id(call));
+    if paths::validate_protocol_id_component(&plain).is_ok() {
+        return Ok(plain);
+    }
+    // Too long to be a name as it is.
+    let hashed = ids::protocol_id("declared-call", &json!({ "call": call }))?;
+    Ok(format!("{DECLARED_CALL}{hashed}"))
+}
+
+/// The message that declares call `id`, if one does.
+///
+/// Looked up, not searched for, wherever that is possible: a call that has
+/// started names its declaration in its record, and one the step declared is
+/// under `declaration_id`. Only a call some other writer declared and that has
+/// not started is searched for, newest first; it was declared a moment ago, so
+/// it is near the end. Reading every entry to learn that a call is NOT
+/// declared is what made a tool call cost more the longer its session was.
+fn declaring_entry(view: &Session<'_>, id: &str) -> Result<Option<TranscriptEntry>, String> {
+    let declares = |entry: &TranscriptEntry| {
+        entry.role == Role::Assistant && entry.tool_uses().any(|(call, _, _)| call == id)
+    };
+    let mut named = Vec::new();
+    if let Some(record) = view.tool(id)? {
+        named.push(record.declaration_message);
+    }
+    named.push(declaration_id(id)?);
+    for message_id in named {
+        let Some(ordinal) = view.transcript_ordinal(&message_id)? else {
+            continue;
+        };
+        if let Some((_, entry)) = view.transcript_entry(ordinal)? {
+            if declares(&entry) {
+                return Ok(Some(entry));
+            }
+        }
+    }
+    last_matching(view, |_, entry| declares(&entry).then_some(entry))
+}
+
 /// The declaration that carries call `id`, if a message declared it.
 fn declaration_of(view: &Session<'_>, id: &str) -> Result<Option<Declaration>, String> {
-    last_matching(view, |_, entry| {
-        (entry.role == Role::Assistant && entry.tool_uses().any(|(call, _, _)| call == id))
-            .then_some(entry)
-    })?
-    .map(|entry| declaration(view, entry))
-    .transpose()
+    declaring_entry(view, id)?
+        .map(|entry| declaration(view, entry))
+        .transpose()
 }
 
 fn declaration_message(view: &Session<'_>, id: &str) -> Result<String, String> {
@@ -1004,6 +1047,7 @@ fn model_transition(
         state,
         blocks,
         calls,
+        None,
     )
 }
 
@@ -1018,8 +1062,13 @@ fn model_transition_by(
     state: &progress::State,
     blocks: &[Value],
     calls: &[Value],
+    message_id: Option<String>,
 ) -> Result<Transition, String> {
-    let message_id = client_key()?;
+    // A caller that must find the message again by name gives its id.
+    let message_id = match message_id {
+        Some(message_id) => message_id,
+        None => client_key()?,
+    };
     let ordinal = state.session()?.transcript_len()?;
     let dir = paths::transcript_payload_dir(ordinal, &message_id);
     let mut payloads = vec![(
@@ -1065,13 +1114,26 @@ fn model_transition_by(
     })
 }
 
+/// Whether the step has declared `call`, or the call has started (which needs
+/// a declaration). Two lookups: a record, and a name in the transcript's
+/// listing. The usual answer is no, and it must not cost a read of every
+/// entry to give it.
+///
+/// It does not look for a declaration under any other id. A call that a step
+/// from before `declaration_id` declared and did not start, retried by this
+/// one, is declared a second time; the newer declaration is the one worked on.
+fn call_declared(view: &Session<'_>, call: &str) -> Result<bool, String> {
+    Ok(view.tool(call)?.is_some() || view.transcript_ordinal(&declaration_id(call)?)?.is_some())
+}
+
 /// Declare `call` -- an assistant message carrying its `tool_use` -- unless a
 /// message already has.
 ///
 /// This is the half of a tool call a harness that drives the model itself
 /// cannot record for itself: the model's `tool_use`, which the call's result
 /// answers. It is authored by the newest prompt's actor, as the harness's own
-/// declaration was, and names no model: the harness does not say which.
+/// declaration was, and names no model: the harness does not say which. Its
+/// message id is `declaration_id`, so a retry finds it by name.
 fn declare_requested_call(
     state: &mut progress::State,
     call: &str,
@@ -1080,7 +1142,7 @@ fn declare_requested_call(
 ) -> Result<(), String> {
     loop {
         let view = state.session()?;
-        if declaration_of(&view, call)?.is_some() {
+        if call_declared(&view, call)? {
             return Ok(());
         }
         let actor = newest_user_actor(&view)?;
@@ -1094,6 +1156,7 @@ fn declare_requested_call(
             state,
             &blocks,
             &calls,
+            Some(declaration_id(call)?),
         )?;
         let expected = state.head().clone();
         match state.try_append_at(&expected, transition)? {
@@ -2910,24 +2973,36 @@ fn mint_detached(
     )
 }
 
+/// The actor of the newest prompt.
+///
+/// A harness that drives the model itself leaves one prompt and then a
+/// declaration per call, so the newest prompt can be hundreds of entries back.
+/// The step's own declarations are told by their names (`DECLARED_CALL`) and
+/// are passed over unread.
 fn newest_user_actor(view: &Session<'_>) -> Result<String, String> {
-    last_matching(view, |_, entry| {
-        (entry.role == Role::User).then_some(entry.actor)
-    })?
-    .ok_or_else(|| "request has no user actor in the transcript".to_string())
+    for (ordinal, message_id) in view.transcript_ids()?.into_iter().rev() {
+        if message_id.starts_with(DECLARED_CALL) {
+            continue;
+        }
+        let (_, entry) = view
+            .transcript_entry(ordinal)?
+            .ok_or_else(|| format!("missing transcript ordinal {ordinal}"))?;
+        if entry.role == Role::User {
+            return Ok(entry.actor);
+        }
+    }
+    Err("request has no user actor in the transcript".to_string())
 }
 
 fn tool_arguments_path(view: &Session<'_>, tool: &str) -> Result<String, String> {
-    last_matching(view, |_, entry| {
-        if entry.role != Role::Assistant {
-            return None;
-        }
-        entry
-            .tool_uses()
-            .find(|(id, _, _)| *id == tool)
-            .map(|(_, _, arguments)| arguments.to_string())
-    })?
-    .ok_or_else(|| format!("declared call {tool} has no argument payload"))
+    declaring_entry(view, tool)?
+        .and_then(|entry| {
+            entry
+                .tool_uses()
+                .find(|(id, _, _)| *id == tool)
+                .map(|(_, _, arguments)| arguments.to_string())
+        })
+        .ok_or_else(|| format!("declared call {tool} has no argument payload"))
 }
 
 fn wait_agent_call(state: &mut progress::State, site: &CallSite<'_>) -> Result<bool, String> {
@@ -3121,16 +3196,9 @@ fn harvest_agent_call(state: &mut progress::State, site: &CallSite<'_>) -> Resul
     )
 }
 
+/// Where the message `message_id` is, by name: no entry is read.
 fn message_ordinal(view: &Session<'_>, message_id: &str) -> Result<Option<u64>, String> {
-    for ordinal in 0..view.transcript_len()? {
-        if view
-            .transcript_entry(ordinal)?
-            .is_some_and(|(_, entry)| entry.message_id == message_id)
-        {
-            return Ok(Some(ordinal));
-        }
-    }
-    Ok(None)
+    view.transcript_ordinal(message_id)
 }
 
 fn run_async_call(
@@ -3311,10 +3379,12 @@ fn pending_task_notices(
     if tasks.is_empty() {
         return Ok(Vec::new());
     }
+    // Which notices are already there is a question about names, and a
+    // notice's id is in its entry's name.
     let existing: HashSet<String> = view
-        .transcript(0, view.transcript_len()?)?
+        .transcript_ids()?
         .into_iter()
-        .map(|(_, _, entry)| entry.message_id)
+        .map(|(_, message_id)| message_id)
         .collect();
     let mut notices = Vec::new();
     for task in tasks {

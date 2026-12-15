@@ -7,13 +7,16 @@ caos get /cas/args/common || { echo "FAIL: reading worker-common.sh" >&2; exit 1
 source /cas/args/common
 
 # Declare one call the way a harness that drives the model itself does -- an
-# assistant message carrying the tool_use -- and leave it PENDING. `$head`
+# assistant message carrying the tool_use -- and leave it PENDING. A fourth
+# argument is the message id to give the declaration. `$head`
 # follows the declaration.
 declare_call() {
   local call=$1 tool=$2 input=$3 output key value
+  local -a named=()
+  if [ -n "${4:-}" ]; then named=(--message-id "$4"); fi
   output=$($TOOL declare --repo /tmp/repo --head "$head" \
     --actor tester --id "$call" --tool "$tool" --input "$input" \
-    --ref "$session_ref") || fail "declaring $call"
+    --ref "$session_ref" "${named[@]}") || fail "declaring $call"
   while read -r key value; do
     if [ "$key" = head ]; then head=$value; fi
   done <<<"$output"
@@ -75,9 +78,20 @@ by_path_input='{"arguments":{"root":"main","cmd":"cat out.txt","paths":["out.txt
 # Longer by PADDING commits and transcript entries.
 PADDING=30
 
+# step_call_then <stage> <call>: as `call_then`, for a call nobody declared: the
+# step is given the tool and its arguments, declares the call and runs it. What
+# `caos mcp` does for every tool call.
+step_call_then() {
+  local next=$1 call=$2 step
+  step=$(caos prepare-request --base:hash="$llm" --head:commit="$human" \
+    --run="$request" --tools-only="$call" --tool=read --arguments="$builtin_input") \
+    || fail "preparing the step-declared run for $call"
+  run_then "$step" "$next"
+}
+
 # In stages (worker-common.sh, "Scripted model and staged turns"): each call's step
 # runs with no test container alive, and the next stage checks it.
-LLM_TEST_CARRY="workspace run_short_builtin run_short_by_path run_long_builtin"
+LLM_TEST_CARRY="workspace run_short_builtin run_short_by_path run_long_builtin run_step_first"
 
 llm_test_setup
 
@@ -274,6 +288,41 @@ cat /tmp/short_builtin.phases /tmp/short_by_path.phases /tmp/long_builtin.phases
   /tmp/long_by_path.phases > /tmp/all.phases
 grep -qE $'\tjob ([2-9]|[1-9][0-9]+)$' /tmp/all.phases \
   || fail "no step was answered by a process that had stayed: $(grep -E $'\tjob |^-- ' /tmp/all.phases | tr '\t\n' ' :')"
+
+stage "a call the step declares itself costs the same however long its session is"
+# The step must find out whether the call is declared, and who the prompt's
+# author is, without reading the transcript: by the names of its entries.
+step_call_then cost-step-first toolu_step_first
+;;
+
+cost-step-first)
+resume_call toolu_step_first complete
+run_step_first=$step
+# Longer by calls declared as a step declares them (their message id says so),
+# which is what a long turn of such calls leaves behind.
+for ((n = 0; n < PADDING; n++)); do
+  declare_call "toolu_step_pad_$n" read "$builtin_input" "declared-call-toolu_step_pad_$n"
+done
+step_call_then cost-step-later toolu_step_later
+;;
+
+cost-step-later)
+resume_call toolu_step_later complete
+measure step_first "$run_step_first" 1
+step_first_legs=$cost_legs step_first=$cost_commands
+measure step_later "$step" "$step_first_legs"
+stage "commands for a call the step declares: $step_first, then $cost_commands after $PADDING more entries ($step_first_legs leg)"
+[ "$cost_legs" = "$step_first_legs" ] \
+  || fail "a step-declared call took $step_first_legs legs, then $cost_legs"
+if [ "$cost_commands" -gt $((step_first + 3 * step_first_legs)) ]; then
+  {
+    echo "---- step-declared, first: phases (ms, commands so far, name) ----"
+    cat /tmp/step_first.phases
+    echo "---- step-declared, $PADDING entries longer ----"
+    cat /tmp/step_later.phases
+  } >&2
+  fail "a step-declared call's cost grew with its session: $step_first commands, then $cost_commands after $PADDING more entries. The phase whose count grew is the one reading the transcript."
+fi
 
 stage "a job whose affinity is not its session is refused"
 # `affinity` picks the process a job is handed to, and a caller chooses it. The

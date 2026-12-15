@@ -8,10 +8,13 @@
 //	                                   This is also the crash-after-push case: a retry
 //	                                   re-applies the message and reaches the same head.
 //	after-idem  put b=2             -> a second commit whose parent is the first
-//	after-b     fresh branch, impure inner pushes a competing commit mid-request
+//	after-b     fresh branch, impure inner pushes a competing commit mid-request;
+//	            the request allows itself one attempt (--attempts=1)
 //	raced       the request FAILED (lost race, not cached); the competing head stands;
 //	            send the identical request again
-//	retried     the retry succeeded on top of the winner: state has x (winner) and a
+//	retried     the retry succeeded on top of the winner: state has x (winner) and a;
+//	            the same forced race again, with no --attempts
+//	absorbed    the one request succeeded: the wrapper applied the message again
 //	after-conc  4 concurrent puts (map-then, retried on a lost race) all landed
 //	after-lazy  a read touched one entry and the inner saw the others unmaterialized
 //	after-hit1/after-hit2

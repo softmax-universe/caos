@@ -267,6 +267,13 @@ summarize)
       while IFS= read -r line; do printf '  %s\n' "$line"; done <<< "${excerpts[$i]}"
     done
   } > /tmp/rep/report
+  # THE VERDICT IS A FILE, not a word in the report: `failed` is the tool
+  # contract's marker (design/tool-contract.md, "The result"), so a reader
+  # (std/caos-test) tests for it rather than grepping prose (SPEC, "CaosTools":
+  # never sniff a log for an outcome).
+  if [ "$failn" -ne 0 ]; then
+    printf '%s of %s tests failed\n' "$failn" "$((passn + failn))" > /tmp/rep/failed
+  fi
   ln -s /cas/args/children /tmp/rep/results
   caos put /tmp/rep /cas/out
   ;;

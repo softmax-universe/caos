@@ -7,6 +7,10 @@
 # The docs are a HERE-STRING, so they live in the `.caos-expr` — which is
 # STRIPPED from the tree the expression is evaluated against. Editing them
 # re-keys this tool's arg tree and nothing else: no build sees these bytes.
+#
+# `@request-id`: the listing reads live refs, so the same arguments mean a
+# different answer once a session moves. Without a fresh id per call the
+# second listing is the first one, from the cache.
 HELP=<<END
 List the sessions recorded on this caos server — for example Claude Code sessions
 that `caos mcp hook` recorded — NEWEST FIRST, one per line: the UTC time of the last
@@ -27,5 +31,6 @@ is listed last with the reason. Use `filter` (a substring of the id or title) to
 @param [filter] Keep only sessions whose id or title contains this text (case-insensitive).
 @param [limit] Print at most this many sessions (default 50; 0 for all).
 @param [titles] Set to 0 to skip reading each tip's title, which costs one fetch per session (default 1).
+@request-id
 END
 curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --help=$HELP

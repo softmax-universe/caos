@@ -15,8 +15,8 @@
 //! resolved from a snapshot of the session's refs, which a tool run on its
 //! own does not have.
 //!
-//! A call the model got wrong is a VALUE (a `report` that opens `FAILED`), never
-//! a failed worker.
+//! A call the model got wrong is a VALUE (`{stdout, failed}`,
+//! design/tool-contract.md), never a failed worker.
 
 use std::fs;
 use std::path::Path;

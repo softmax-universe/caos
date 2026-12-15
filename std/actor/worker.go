@@ -243,10 +243,11 @@ func publish(stateRef, head, newState string) bool {
 		case observed == head:
 			w.True(false, "moving %s: %v: %s", stateRef, err, complaint)
 		default:
-			w.True(false, "lost the race for %s: %v: %s", stateRef, err, complaint)
+			return false
 		}
 	}
 	states[candidate] = newState
+	return true
 }
 
 // setRef moves ref from old to the commit recorded at the CAS path newPath

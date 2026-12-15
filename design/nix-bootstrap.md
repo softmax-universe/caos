@@ -183,7 +183,8 @@ The same for the other shapes:
 
 # std/llm-step/DEPS: a rustc tool with crate deps
 ../../caos-core/rustc rustc
-../git-runner git-runner
+../image-with-worker image-with-worker
+../git-runtime git-runtime
 ../llm-client llm-client
 ../../rust/crates/session-protocol session-protocol
 …

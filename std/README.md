@@ -143,6 +143,7 @@ property of the container. A tool that has to fetch something can.
 | `go-build` | Compile a Go worker (one file, or a directory) inside the `go` prelude module and return the static binary alone, for `image-with-worker`. What rustc's `--output=binary` is for Rust. |
 | `image-with-worker` | Put a compiled worker into an image, as a layer of it, where a worker must not be an argument. |
 | `llm-step` | The agent harness: one turn of a session, and the registry of tools it offers a model. |
+| `model-http` | The model as a worker: takes a Messages API request body as `message`, posts it and returns the response. Resident, keyed by its `affinity`. `llm-step` does not use it yet. |
 | `llm-client` | The Anthropic API client `llm-step` posts through. |
 | `llm-call` | A single model call as an entry, for an expression that wants one without a session. |
 | `model-anthropic` | A model for `llm-step`'s `model-request`: calls the Anthropic Messages API with a Claude subscription's OAuth token (the `anthropic-oauth-token` secret), shaped as Claude Code's requests are, so usage is charged to the subscription. A Go program on `std/go`. |

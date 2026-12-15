@@ -1,3 +1,4 @@
+<<<<<<< f925f5f7bfb84866b69a8f3e324dc974474d83da:std/scripted-model/.caos-expr
 # std/scripted-model: a scripted model for session tests, as an ACTOR
 # (std/actor) whose inner is worker.go. This evaluates to the actor wrapper with
 # the inner's image riding along as `impl`, so that one binding gives a test
@@ -12,3 +13,9 @@
 BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
 IMPL=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/resident-runtime --worker=$BUILT
 curry --base:@=DEEP-DEPS/actor --impl=$IMPL
+=======
+# std/model-scripted: a resident image with its worker BAKED IN (see worker). This
+# directory is a flake (flake.nix + worker), so
+# its image is the flake-builder applied to the directory itself.
+run --base:@=DEEP-DEPS/flake-builder --in:@=. --lock:@=DEEP-DEPS/flake.lock
+>>>>>>> 82f3ff0c4c12d94c2665e39d63a76fc11319f33b:std/model-scripted/.caos-expr

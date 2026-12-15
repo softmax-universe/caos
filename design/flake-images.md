@@ -147,8 +147,13 @@ runner or the runtime on which rustc itself executes.
 An interpreter-style image runs whatever its caller binds as `worker1`. That is
 wrong for a RESIDENT image (`design/daemons.md`), whose process is handed every
 later job for its key `(base, affinity)`: there the base has to be the code.
+<<<<<<< f925f5f7bfb84866b69a8f3e324dc974474d83da
 A script can meet that by being installed from its image's own flake, as
 `std/scripted-model` first did. A compiled worker cannot, because the flake would have to hold the binary, and
+=======
+`std/model-scripted` meets that by installing its script from its own flake.
+A compiled worker cannot, because the flake would have to hold the binary, and
+>>>>>>> 82f3ff0c4c12d94c2665e39d63a76fc11319f33b
 every source edit would then be a new `nix build` and a new image.
 
 `std/image-with-worker` does it without a build. An image is a git tree (`base`,

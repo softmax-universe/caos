@@ -3,8 +3,7 @@
 // std/go-build compiles a Go worker to a binary, and std/image-with-worker
 // makes that binary an image's /worker. Covers:
 //
-//   - one file (./greeter.go, which imports `caos/w`) builds to an executable
-//     blob;
+//   - one file (./greeter.go, which imports `caos/w`) builds to an ELF blob;
 //   - baked onto an image with no /worker and NO GO TOOLCHAIN
 //     (std/llm-step-runtime), it runs as that image's worker: the binary is
 //     static, and reads its args and writes its result like any worker;

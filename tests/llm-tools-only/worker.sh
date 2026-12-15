@@ -70,6 +70,20 @@ measure() {
   fail "the out-traces of $name ($tree) never settled at $least legs or more: $cost"
 }
 
+# slack_for <phases>: the commands to allow the legs in <phases> that were the
+# FIRST job of their process. The step that stayed has what it last read of the
+# session in hand; a busy host may evict it between jobs, and the process that
+# answers next opens the session from nothing, which costs a fixed handful of
+# commands more (8, measured) however long the session is. That is slower and
+# not wrong, and not the growth these stages look for: PADDING entries read
+# one command each would be PADDING more.
+COLD_START=12
+slack_for() {
+  local cold
+  cold=$(grep -cE $'\tjob 1$' "$1" || true)
+  echo $((cold * COLD_START))
+}
+
 # Two shapes of call. A tool the step runs itself is one leg. A tool reached by
 # path is several: the step evaluates the path, dispatches the tool, and is
 # called back with its result, and each leg opens the session afresh.

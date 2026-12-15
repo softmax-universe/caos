@@ -897,9 +897,9 @@ fn render_tool_observation(
     ))
 }
 
-/// Ask the model for the next message and append it on top of `previous`. A
-/// message that lands on a moved head is not appended: the transcript changed
-/// under the model, and the caller looks again.
+/// Ask the model for the next message, to be appended on top of `previous`.
+/// The model is another worker, so this only starts the round: the step exits,
+/// and [`model_callback`] appends the reply and carries on.
 fn llm_round(
     cfg: &Config,
     state: &mut progress::State,
@@ -907,7 +907,7 @@ fn llm_round(
     source_trees: &[String],
     previous: &Oid,
     turn: &Turn,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let body = json!({
         "model": cfg.model,
         "max_tokens": MAX_TOKENS,

@@ -264,7 +264,6 @@ impl Config {
                 true => read_arg("model")?,
                 false => String::new(),
             },
-            base_url: read_arg_opt("base-url")?.unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
             model_request,
             // A listing describes tools, which no session owns.
             session: match (read_arg_opt("session")?.or(read_arg_opt("conversation")?), list_tools) {

@@ -112,7 +112,6 @@ fn stays() -> bool {
 
 #[derive(Clone)]
 struct Config {
-    api_key: String,
     system: String,
     grep_image: Option<String>,
     run_and_update_ref_image: Option<String>,

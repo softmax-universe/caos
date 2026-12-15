@@ -208,17 +208,9 @@ fn finish() -> Result<(), String> {
     if output_kind()? == Output::Binary {
         return forward(&bin, "/cas/out");
     }
-    // The default runner rides as a hash LITERAL (like `cargo`), while an
-    // explicit output-runner is an already-resolved ArgTree at a CAS path.
-    let output_runner = arg("output-runner");
-    let default_runner;
-    let runtime = if Path::new(&output_runner).exists() {
-        Arg::Path(&output_runner)
-    } else {
-        default_runner = read_image("runner")?;
-        default_runner.as_arg()
-    };
-    let curried = caos_curry(runtime, &[("worker1", Arg::Path(&bin))])?;
+    // The runner rides as a hash LITERAL (like `cargo`).
+    let runner = read_image("runner")?;
+    let curried = caos_curry(runner.as_arg(), &[("worker1", Arg::Path(&bin))])?;
     caos(["get-hash", &curried, "/cas/out"])
 }
 

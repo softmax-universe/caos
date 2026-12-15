@@ -38,9 +38,10 @@ start_stub /tmp/stub
 new_llm_session llm-http "$STUB_PORT" "$ws" \
   "You are a coding agent operating on a git source_tree."
 
-# The `job <n>` lines the model worker left for the rounds of one turn: its
-# request's trace names every out-trace under it, and the worker's are the ones
-# that start with its header. Empty until the round's job has ended.
+# Which of its process's jobs the model worker said each round of one turn was
+# (the <n> of its `job <n>` phase): the turn's trace names every out-trace
+# under it, and the worker's are the ones that start with its header. Empty
+# until the round's job has ended.
 model_jobs() {
   local tree=$1 oid
   curl -fsS "$CAOS_SERVER_URL/status/$tree?all=1" > /tmp/turn-status.json 2>/dev/null || true

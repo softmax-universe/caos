@@ -19,6 +19,8 @@
 //!
 //! The API key is the `anthropic-api-key` secret, granted to THIS image and to
 //! nothing that calls it: the step that asks for a round never holds the key.
+//! A suite's stack grants this image a mock one (dev/test-stack, `readers`),
+//! and it is the stack's own list that counts, not the tested tree's.
 //!
 //! A reply that stops at the token cap is continued here, by sending what the
 //! model has said so far back as an assistant prefill, so the caller gets one

@@ -3,10 +3,17 @@
 #
 # `--src:@=.` hands rustc the tool (Cargo.toml + src/);
 # rustc skips the caos metadata — .caos-expr, DEPS,
+<<<<<<< 10261cb624dacdea63ed604dce9b9a96be06e075
 # DEEP-DEPS/. `--dep0:@=…` and `--dep1:@=…` hand it the llm-client and shared
 # session-protocol crates. `--output=binary` asks rustc for the binary alone,
 # not bound to a runner as `worker1`; std/image-with-worker adds it to
 # std/git-runtime as a layer, so the step's image IS its program. That
+=======
+# DEEP-DEPS/. `--dep0:@=…` and `--dep1:@=…` hand it the shared
+# session-protocol and git-locator crates. `--output=binary` asks rustc for the
+# binary alone, not bound to a runner as `worker1`; std/image-with-worker adds it to
+# std/llm-step-runtime as a layer, so the step's image IS its program. That
+>>>>>>> 7cbe0e503b53eec88455abf350f6fc5b930fd45f
 # image is resident (std/llm-step/src/main.rs, `main`), and a resident image
 # must not run a program its caller binds (design/flake-images.md,
 # "image-with-worker").
@@ -19,9 +26,23 @@
 # run-and-update-ref, which are llm-step's dependencies and not the caller's
 # business. Only what has no path is bound: bash-tool, caos-build, caos-test
 # and the rest of std/ are reached BY PATH (`caos-std/<name>`, std/README.md).
+#
+# THE MODEL IS BOUND HERE TOO, as `model-image`: std/model-http, the worker that
+# calls the Messages API. The step calls no API itself; it runs this for every
+# round (src/main.rs, `dispatch_model_round`). It is the image the
+# `anthropic-api-key` secret is granted to, so a secret store needs a reader
+# for std/model-http, and none for this directory. A caller that wants another
+# model binds `model-request`, which the step runs in its place.
 GREP=curry --base:@=DEEP-DEPS/rgrep
 
 ASYNC_WORKER=curry --base:@=DEEP-DEPS/run-and-update-ref
+<<<<<<< 10261cb624dacdea63ed604dce9b9a96be06e075
 BUILT=run --base:@=DEEP-DEPS/rustc --src:@=. --dep0:@=DEEP-DEPS/llm-client --dep1:@=DEEP-DEPS/session-protocol --dep2:@=DEEP-DEPS/git-locator --output=binary
 STEP=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/git-runtime --worker=$BUILT
 curry --base=$STEP --grep-image=$GREP --run-and-update-ref-image=$ASYNC_WORKER
+=======
+MODEL=curry --base:@=DEEP-DEPS/model-http
+BUILT=run --base:@=DEEP-DEPS/rustc --src:@=. --dep0:@=DEEP-DEPS/session-protocol --dep1:@=DEEP-DEPS/git-locator --output=binary
+STEP=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/llm-step-runtime --worker=$BUILT
+curry --base=$STEP --grep-image=$GREP --run-and-update-ref-image=$ASYNC_WORKER --model-image=$MODEL
+>>>>>>> 7cbe0e503b53eec88455abf350f6fc5b930fd45f

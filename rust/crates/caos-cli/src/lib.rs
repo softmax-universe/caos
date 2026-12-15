@@ -50,6 +50,13 @@ pub const MODEL_API_SECRET_VALUE_FILE: &str = ".anthropic-api-key-value";
 pub const LLM_STEP_ARG: &str = "llm-step";
 /// The one-shot call that titles a session, named the same way.
 pub const LLM_CALL_ARG: &str = "llm-call";
+/// The worker a step runs for each model round, and the name of its directory
+/// beside the step's (`std/model-http`). It is not named on the command line:
+/// the step's own expression binds it, as its `model-image` argument. It is
+/// what the model key is granted to.
+pub const LLM_MODEL_WORKER: &str = "model-http";
+/// The argument a step's expression binds its model worker as.
+const MODEL_IMAGE_ARG: &str = "model-image";
 const AUTO_NAME_PREFIX: &str = "talk-";
 
 pub const DEFAULT_MODEL: &str = "claude-opus-4-8";
@@ -643,14 +650,28 @@ fn prepare_queued_request_detail(
         &[format!("--head:commit={queued_head}")],
         &secrets,
     )?;
+    // The step calls no model itself: it runs the worker its expression binds
+    // as `model-image` (std/model-http), and the key is that worker's, not the
+    // step's. So the question is asked of that image, as a request on it alone.
+    // A step that binds none is one from before the model was a worker of its
+    // own, which holds the key itself.
+    let model = caos::tree_entry(t, &request, MODEL_IMAGE_ARG)?;
+    let granted = match &model {
+        Some(image) => caos::prepare_client_request_granted(t, image, &[], &secrets)?.1,
+        None => granted,
+    };
     if !granted.iter().any(|name| name == MODEL_API_SECRET) {
         let reader = options
             .llm_step
             .as_deref()
-            .map(|image| image_arg_reader(image, id))
+            .map(|image| match &model {
+                Some(_) => model_worker_reader(image, id),
+                None => image_arg_reader(image, id),
+            })
             .unwrap_or_else(|| "a reader for the selected --llm-step image".to_string());
         return Err(format!(
-            "{MODEL_API_SECRET} is not granted to this session's {LLM_STEP_ARG}. \
+            "{MODEL_API_SECRET} is not granted to this session's model, the \
+             {LLM_MODEL_WORKER} worker its {LLM_STEP_ARG} runs. \
              Add `{reader}` to {MODEL_API_SECRET} in your secret store, run \
              `{} secrets-push`, then resend your message.",
             invoked_as()
@@ -2136,7 +2157,7 @@ pub fn model_secret_manual_setup() -> String {
         "run `{cli} secrets-init --dir=<d>` once, choosing a directory you back up, \
          and `git config caos.secret-readers <the key it prints>` in this checkout. Then \
          create `<d>/{MODEL_API_SECRET}` with:\n\nvalue=<your key>\n\
-         reader:@@=<caos locator>&dir=std/{LLM_STEP_ARG}\n\
+         reader:@@=<caos locator>&dir=std/{LLM_MODEL_WORKER}\n\
          reader:@@=<caos locator>&dir=std/{LLM_CALL_ARG}\n\nand run `{cli} secrets-push \
          --dir=<d>`. The locator names caos' repository with `rev=<sha>` or `ref=<branch>`. \
          See SPEC.md, \"Secrets\"."
@@ -2154,6 +2175,21 @@ pub fn image_arg_reader(argument: &str, session: &str) -> String {
         Some(("@@", locator)) => format!("reader:@@={locator}"),
         Some(("@", path)) => format!("reader:@={path} session={session}"),
         _ => format!("a reader for {argument}"),
+    }
+}
+
+/// The reader line that grants the model worker of the step an `--llm-step`
+/// argument names. The worker is the step's dependency and has no argument of
+/// its own, so it is named by where it lives: the directory beside the step's
+/// (`std/model-http` beside `std/llm-step`, in caos or wherever caos is mounted).
+pub fn model_worker_reader(argument: &str, session: &str) -> String {
+    match argument.strip_suffix(LLM_STEP_ARG) {
+        Some(stem) if stem.ends_with('/') || stem.ends_with('=') => {
+            image_arg_reader(&format!("{stem}{LLM_MODEL_WORKER}"), session)
+        }
+        _ => {
+            format!("a reader for the {LLM_MODEL_WORKER} directory beside the one {argument} names")
+        }
     }
 }
 
@@ -2718,6 +2754,28 @@ mod tests {
         assert!(first_skip_warning("skip-warning-test: message one"));
         assert!(!first_skip_warning("skip-warning-test: message one"));
         assert!(first_skip_warning("skip-warning-test: message two"));
+    }
+
+    #[test]
+    fn the_model_key_reader_names_the_worker_beside_the_step() {
+        assert_eq!(
+            model_worker_reader("--llm-step:@=std/llm-step", "s1"),
+            "reader:@=std/model-http session=s1"
+        );
+        assert_eq!(
+            model_worker_reader(
+                "--llm-step:@@=git+https://example.invalid/caos?rev=abc&dir=caos-std/llm-step",
+                "s1"
+            ),
+            "reader:@@=git+https://example.invalid/caos?rev=abc&dir=caos-std/model-http"
+        );
+        // A step kept under another name says nothing about where its model
+        // worker is, and a name that only ends like the step's is not it.
+        for argument in ["--llm-step:@=tools/step", "--llm-step:@=std/my-llm-step"] {
+            let reader = model_worker_reader(argument, "s1");
+            assert!(!reader.starts_with("reader:"), "{reader}");
+            assert!(reader.contains("model-http"), "{reader}");
+        }
     }
 
     fn git(dir: &std::path::Path, args: &[&str]) -> String {

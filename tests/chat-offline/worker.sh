@@ -108,25 +108,33 @@ git push -q caos "HEAD:refs/heads/${test_id}-chat-offline" || fail "pushing the 
 key=$("$CAOS_CLI" secrets-init --dir="$STORE") || fail "secrets-init failed"
 git config caos.secret-readers "$key"
 step_at="git+http://caos.invalid/chat-offline?rev=$(git rev-parse HEAD)&dir=DEEP-DEPS/llm-step"
+# THE MODEL KEY'S READER IS THE MODEL WORKER, std/model-http, which the step
+# runs for every round and which is the only image that reads the key. The
+# step reaches it as its own DEEP-DEPS mount; DEPS stages the same directory
+# beside the step, and equal trees are equal programs (SPEC, "Readers"), so a
+# grant on this path is a grant on the copy the step binds.
+model_at="${step_at%dir=*}dir=DEEP-DEPS/model-http"
 push() { "$CAOS_CLI" secrets-push --dir="$STORE" --server="$CAOS_SERVER_URL" >/dev/null; }
 echo "== stale and mismatched model readers fail before admission ==" >&2
-for dir in std/removed-llm-step DEEP-DEPS/llm-test-tool; do
+# The last of these is the step itself: a key granted to the step and not to
+# its model worker reaches nothing that calls the model.
+for dir in std/removed-llm-step DEEP-DEPS/llm-test-tool DEEP-DEPS/llm-step; do
   printf '%s\n' \
     'value=test-key' \
     'entropy=0123456789abcdef0123456789abcdef' \
     "reader:@@=${step_at%dir=*}dir=$dir" > "$STORE/anthropic-api-key"
-  # Another credential still marks the selected worker. Its hash must not
+  # Another credential still marks the model worker. Its hash must not
   # disguise the missing grant for the model key.
   printf '%s\n' \
     'value=unrelated-value' \
     'entropy=abcdef0123456789abcdef0123456789' \
-    "reader:@@=$step_at" > "$STORE/unrelated-key"
+    "reader:@@=$model_at" > "$STORE/unrelated-key"
   push || fail "secrets-push failed"
   if "$CAOS_CLI" chat "$queued_conv" -m "hello" --base "$base" "${opts[@]}" 2>reader.err; then
     fail "chat admitted a model key granted to $dir"
   fi
   grep -qF 'is not granted to this session' reader.err || fail "reader error is unclear"
-  grep -qF 'reader:@=DEEP-DEPS/llm-step' reader.err || fail "reader error omits the selected image"
+  grep -qF 'reader:@=DEEP-DEPS/model-http' reader.err || fail "reader error omits the model worker to grant"
   if remote_tip "$queued_ref" >/dev/null; then
     fail "reader failure partially admitted a session"
   fi
@@ -136,7 +144,7 @@ rm "$STORE/unrelated-key"
 printf '%s\n' \
   'value=test-key' \
   'entropy=0123456789abcdef0123456789abcdef' \
-  "reader:@@=$step_at" > "$STORE/anthropic-api-key"
+  "reader:@@=$model_at" > "$STORE/anthropic-api-key"
 push || fail "secrets-push failed"
 
 echo "== a session-shaped base is refused ==" >&2
@@ -257,11 +265,33 @@ curl -fsS "$CAOS_SERVER_URL/object/$request" \
   | git hash-object -w -t tree --stdin >/dev/null \
   || fail "reading the request's ArgTree from the server"
 request_args=$(git ls-tree --name-only "$request")
-grep -qx 'secret-hash' <<<"$request_args" \
-  || fail "session request is not isolated by its model secret"
 if grep -qx 'api-key' <<<"$request_args"; then
   fail "session request still contains a curried API key"
 fi
+# THE KEY IS THE MODEL WORKER'S, NOT THE STEP'S. The step calls no API: it runs
+# the worker its expression binds as `model-image` (std/model-http), and that
+# image is what the grant marked. So the step's own ArgTree carries no
+# `secret-hash`, and is still isolated by the secret, because it names the
+# marked image by hash. A curry node keeps its bindings under `args/`.
+if grep -qx 'secret-hash' <<<"$request_args"; then
+  fail "the step itself was granted a secret; the model key belongs to its model worker"
+fi
+server_tree() {
+  curl -fsS "$CAOS_SERVER_URL/object/$1" \
+    | { IFS= read -r -d '' _header; cat; } \
+    | git hash-object -w -t tree --stdin >/dev/null
+}
+model_image=$(git rev-parse --verify -q "$request:model-image") \
+  || fail "session request names no model worker"
+server_tree "$model_image" || fail "reading the model worker's image from the server"
+model_args=$(git ls-tree --name-only "$model_image")
+if grep -qx 'args' <<<"$model_args"; then
+  server_tree "$(git rev-parse "$model_image:args")" \
+    || fail "reading the model worker's bindings from the server"
+  model_args=$(git ls-tree --name-only "$model_image:args")
+fi
+grep -qx 'secret-hash' <<<"$model_args" \
+  || fail "the session's model worker is not isolated by its model secret"
 
 echo "== a fresh client fetches and replays the session closure ==" >&2
 server_url=$(git remote get-url caos)

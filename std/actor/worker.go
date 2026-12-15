@@ -31,7 +31,8 @@
 // head commit holds. The head itself is read from the server on every start,
 // because the branch is the truth and anyone may move it; and the mailbox
 // orders JOBS, not messages (another message's start can run between this
-// one's start and its finish), so the compare-and-swap stays.
+// one's start and its finish), so the compare-and-swap stays. The message
+// that loses is applied again by this wrapper, not by its caller.
 //
 // THE BRANCH IS READ AND MOVED WITH `caos ref-get` AND `caos ref-set`, not with
 // git, and there is no git in this image. `ref-set --expected=<observed head>`

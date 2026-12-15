@@ -25,7 +25,7 @@
 //! reply for one round whatever it took to produce.
 //!
 //! RESIDENT. A round is a job, and a turn is many rounds, so a job that names
-//! an `affinity` on this image (std/llm-step-runtime declares it resident) is
+//! an `affinity` on this image (std/git-runtime declares it resident) is
 //! answered by a process that stays: it finishes with `caos next` and the
 //! server hands it the session's next round. Nothing is kept between jobs but
 //! the process; every job reads its own arguments and its own secret. The

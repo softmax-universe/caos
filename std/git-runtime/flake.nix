@@ -2,6 +2,7 @@
   # std/git-runtime: the image a COMPILED worker that needs git is baked onto
   # (std/image-with-worker): git with its smart-HTTP helpers, CA certificates,
   # a shell and coreutils. One image for every such worker: std/llm-step,
+  # std/model-http,
   # std/run-and-update-ref, the history tools (std/log, std/show, std/diff) and
   # std/merge.
   #

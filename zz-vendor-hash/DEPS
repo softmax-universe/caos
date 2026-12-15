@@ -1,0 +1,5 @@
+../caos-core/flake-builder flake-builder
+../std/go/prelude prelude
+../flake.lock flake.lock
+../prod/caosd/deploy deploy
+../prod/watchdog watchdog

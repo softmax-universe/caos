@@ -220,14 +220,34 @@ impl Config {
         // tools for a session whose model is Claude Code's own, and requiring
         // an Anthropic key of it would refuse a turn over a call nothing makes.
         let answers_model = tools_only.is_none() && !list_tools && record.is_none();
-        // A step whose model is a request (see `dispatch_model_round`) calls no
-        // API itself, so it needs no key: the model request holds its own.
-        let model_request = image_arg("model-request")?;
+        // The model is a request (see `dispatch_model_round`): the one a caller
+        // gives, else the worker this step's expression binds. The step calls
+        // no API itself, so it reads no key: the model request holds its own.
+        let model_request = match (image_arg("model-request")?, image_arg("model-image")?) {
+            (Some(template), _) => {
+                if read_arg_opt("base-url")?.is_some() {
+                    return Err(
+                        "--base-url is for the model this step binds (std/llm-http); \
+                         a --model-request takes its own arguments"
+                            .to_string(),
+                    );
+                }
+                Some(ModelRequest::Given(template))
+            }
+            (None, Some(image)) => Some(ModelRequest::Http {
+                image,
+                base_url: read_arg_opt("base-url")?,
+            }),
+            (None, None) if answers_model => {
+                return Err(
+                    "llm-step has no model to run: neither --model-request nor the \
+                     --model-image its expression binds (std/llm-step/.caos-expr)"
+                        .to_string(),
+                )
+            }
+            (None, None) => None,
+        };
         Ok(Self {
-            api_key: match answers_model && model_request.is_none() {
-                true => secret("anthropic-api-key")?,
-                false => secret("anthropic-api-key").unwrap_or_default(),
-            },
             system: match answers_model {
                 true => read_arg("system")?,
                 false => String::new(),

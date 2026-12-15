@@ -211,7 +211,19 @@ fn converse(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+
+    #[test]
+    fn timing_is_a_header_and_one_line_per_phase_and_a_name_cannot_forge_one() {
+        let timing = Timing::start();
+        timing.phase("job 2");
+        timing.phase("a\n9\tforged");
+        let text = timing.render();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert_eq!(lines[0], TIMING_HEADER);
+        assert!(lines[1].ends_with("\tjob 2"), "{text}");
+        assert!(lines[2].ends_with("\ta 9 forged"), "{text}");
+    }
 
     fn reply(text: &str, stop: &str) -> Value {
         json!({"content": [{"type": "text", "text": text}], "stop_reason": stop})

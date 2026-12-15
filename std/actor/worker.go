@@ -10,8 +10,10 @@
 //   - finish receives the inner's `{state, reply}`. An unchanged state returns
 //     the reply without touching the branch; otherwise it mints
 //     `{state: <new oid>}` as a commit on the observed head with
-//     `caos put-commit` and moves the branch with a compare-and-swap. A lost
-//     race fails the request, which is never cached, so the caller retries.
+//     `caos put-commit` and moves the branch with a compare-and-swap. After
+//     a lost race it starts the message again on the head as it is now (the
+//     message is idempotent), up to `--attempts` times (8 unless given); a
+//     message that loses them all fails the request, which is never cached.
 //
 // Neither position checks the state out: it travels as a tree oid.
 //

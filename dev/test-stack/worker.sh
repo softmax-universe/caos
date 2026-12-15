@@ -408,7 +408,8 @@ op_run_tests() {
   # only place that can bound it.
   if have max-parallel; then fields+=("max-parallel=$(arg max-parallel)"); fi
 
-  # A MOCK KEY for std/llm-call, std/llm-step, dev/worker-test and std/go — not a
+  # A MOCK KEY for std/llm-call, std/llm-http (the model worker llm-step runs,
+  # which is what holds the key), dev/worker-test and std/go — not a
   # secret: the value is a constant, and the only thing that ever sees it is a
   # stub HTTP server a test starts in its own container. Granted by locator to
   # paths in the commit above, so it is pushed ONCE: the store is a function of

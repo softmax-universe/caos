@@ -117,8 +117,16 @@ func actorRequest(message, requestID, inner string) string {
 	w.Must(os.WriteFile("/tmp/msg", []byte(message+"\n"), 0o644))
 	_ = os.Remove("/cas/msg")
 	caos("put", "/tmp/msg", "/cas/msg")
-	return caos("prepare-request", "--base:@=/cas/args/actor", "--state-ref="+stateRef,
-		"--inner:hash="+inner, "--request-id="+requestID+"-"+salt, "--message:@=/cas/msg")
+	args := []string{"prepare-request", "--base:@=/cas/args/actor", "--state-ref=" + stateRef,
+		"--inner:hash=" + inner, "--request-id=" + requestID + "-" + salt, "--message:@=/cas/msg"}
+	switch affinity {
+	case "":
+	case own:
+		args = append(args, "--affinity="+stateRef)
+	default:
+		args = append(args, "--affinity="+affinity)
+	}
+	return caos(args...)
 }
 
 // call sends message and continues at nextStage. With catch, a failed request

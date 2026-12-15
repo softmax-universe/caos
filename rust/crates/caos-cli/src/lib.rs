@@ -643,14 +643,28 @@ fn prepare_queued_request_detail(
         &[format!("--head:commit={queued_head}")],
         &secrets,
     )?;
+    // The step calls no model itself: it runs the worker its expression binds
+    // as `model-image` (std/llm-http), and the key is that worker's, not the
+    // step's. So the question is asked of that image, as a request on it alone.
+    // A step that binds none is one from before the model was a worker of its
+    // own, which holds the key itself.
+    let model = caos::tree_entry(t, &request, MODEL_IMAGE_ARG)?;
+    let granted = match &model {
+        Some(image) => caos::prepare_client_request_granted(t, image, &[], &secrets)?.1,
+        None => granted,
+    };
     if !granted.iter().any(|name| name == MODEL_API_SECRET) {
         let reader = options
             .llm_step
             .as_deref()
-            .map(|image| image_arg_reader(image, id))
+            .map(|image| match model {
+                Some(_) => model_worker_reader(image, id),
+                None => image_arg_reader(image, id),
+            })
             .unwrap_or_else(|| "a reader for the selected --llm-step image".to_string());
         return Err(format!(
-            "{MODEL_API_SECRET} is not granted to this session's {LLM_STEP_ARG}. \
+            "{MODEL_API_SECRET} is not granted to this session's model, the \
+             {LLM_MODEL_WORKER} worker its {LLM_STEP_ARG} runs. \
              Add `{reader}` to {MODEL_API_SECRET} in your secret store, run \
              `{} secrets-push`, then resend your message.",
             invoked_as()

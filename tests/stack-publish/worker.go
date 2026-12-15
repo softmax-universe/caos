@@ -46,7 +46,7 @@ func run(name string, args ...string) string {
 		var exit *exec.ExitError
 		w.True(errors.As(err, &exit), "running %s: %v", name, err)
 	}
-	w.True(err == nil, "%s %s: %s", name, strings.Join(args, " "), strings.TrimSpace(stderr.String()))
+	w.True(err == nil, "%s %s (%v): stdout:\n%s\nstderr:\n%s", name, strings.Join(args, " "), err, strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String()))
 	return strings.TrimRight(stdout.String(), "\n")
 }
 
@@ -278,8 +278,12 @@ func main() {
 			"--secret-hash", caos("hash", "/cas/args/secret-hash"),
 			"--configuration", llm, "--source-tree", "main="+base))
 		caos("sub-run", admitted["request"])
+		// This bounds a queued, cold four-round turn, not one HTTP request.
+		// The original CI turn completed every call and answered "published"
+		// after 261s, so a 240s wait rejected a healthy turn under suite load.
+		// Keep every outcome assertion below; a failed turn still fails at once.
 		done := fields(run(tool, "wait-terminal", "--repo", repo, "--ref", admitted["ref"],
-			"--request", admitted["request"], "--timeout-secs", "240"))
+			"--request", admitted["request"], "--timeout-secs", "600"))
 		w.True(done["status"] == "idle", "the turn ended with status %q", done["status"])
 
 		w.Step("the stacks were built")

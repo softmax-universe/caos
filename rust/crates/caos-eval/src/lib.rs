@@ -1179,91 +1179,121 @@ fn build_curry(
     host.post_tree(entries)
 }
 
-/// Peel curry/args layers off `image` (a resolved ref), returning the underlying
-/// plain image and the args bound into it (outer layers win).
-fn unwrap_curry(host: &dyn EvalHost, image: &str) -> Result<(String, Vec<Entry>), String> {
+// ---- Unwrapping: the ONE implementation ------------------------------------
+//
+// The client (`caos`), the server and this evaluator all decompose an image ref
+// into `(base image, bound args)` before forming an ArgTree or a curry node, and
+// the ArgTree's hash is the cache key — so they must agree bit for bit. They
+// used to carry three copies that had drifted apart (the server's did not peel
+// a flat args tree at all, and swallowed a missing object as "a plain image").
+// Every host now calls [`unwrap_curry`] here, through the narrow
+// [`ObjectReader`] each of them can provide.
+
+/// Read-only access to the object store: all that unwrapping needs. Any
+/// [`EvalHost`] is one; the client and the server wrap their own stores.
+///
+/// The method names differ from [`EvalHost`]'s on purpose — a blanket impl with
+/// the same names would make every `host.get_object(…)` call ambiguous.
+pub trait ObjectReader {
+    /// `(kind, bytes)` of a stored object. An absent object is an ERROR, not a
+    /// `None`: a hash that names nothing is broken input, and treating it as a
+    /// plain image only moves the failure to a runner that cannot fetch it.
+    fn read_object(&self, oid: &str) -> Result<(String, Vec<u8>), String>;
+
+    /// The entries of `oid` if it is a tree, `None` if it is some other kind.
+    fn read_tree(&self, oid: &str) -> Result<Option<Vec<Entry>>, String> {
+        let (kind, bytes) = self.read_object(oid)?;
+        if kind != "tree" {
+            return Ok(None);
+        }
+        let tree = gix::objs::TreeRef::from_bytes(&bytes, gix::hash::Kind::Sha1)
+            .map_err(|e| format!("malformed tree {oid}: {e}"))?;
+        Ok(Some(tree.entries.iter().map(|e| (*e).into()).collect()))
+    }
+}
+
+impl<T: EvalHost + ?Sized> ObjectReader for T {
+    fn read_object(&self, oid: &str) -> Result<(String, Vec<u8>), String> {
+        self.get_object(oid)
+    }
+    fn read_tree(&self, oid: &str) -> Result<Option<Vec<Entry>>, String> {
+        self.fetch_tree_entries(oid)
+    }
+}
+
+/// Peel every curry / args-tree layer off `image` (a resolved ref: `docker://…`
+/// or a git object id), returning the underlying plain image and the args
+/// bound into it. An outer layer's binding wins over an inner one's for the
+/// same name; a caller merges the result *under* its own call args.
+///
+/// Two layer shapes are recognized, in any nesting (a layered
+/// `curry_client_object` node can sit over a flat args tree and vice versa):
+/// - a **curry node** `{base, args/…, .caos-curry}` ([`CURRY_MARKER`]);
+/// - a **flat args tree** `{base, …args}` — a formed ArgTree, what the server
+///   materializes at `/cas/args` — so a whole request can be carried forward
+///   and re-bound, not just a bare image.
+///
+/// Anything else — a `docker://` ref, a git-docker or flake image tree, a
+/// blob, a commit — is the plain image and ends the walk. Only a 40-hex id
+/// (the SHA-1 store's object ids) is looked up; any other string is a ref.
+pub fn unwrap_curry<R: ObjectReader + ?Sized>(
+    store: &R,
+    image: &str,
+) -> Result<(String, Vec<Entry>), String> {
     let mut image = image.to_string();
     let mut bound: Vec<Entry> = Vec::new();
-    while is_hex_hash(&image) {
-        if let Some((inner_image, inner_args)) = curry_node(host, &image)? {
-            bound = merge_entries(inner_args, bound);
-            image = inner_image;
-            continue;
-        }
-        if let Some((inner_image, inner_args)) = args_tree_node(host, &image)? {
-            bound = merge_entries(inner_args, bound);
-            image = inner_image;
-            continue;
-        }
-        break;
+    while is_object_id(&image) {
+        let Some((inner_image, inner_args)) = peel_layer(store, &image)? else {
+            break;
+        };
+        // `bound` holds outer layers, which win over this deeper one.
+        bound = merge_entries(inner_args, bound);
+        image = inner_image;
     }
     Ok((image, bound))
 }
 
-/// If `hash` is a curry node, its base image ref and bound args; else `None`.
-fn curry_node(host: &dyn EvalHost, hash: &str) -> Result<Option<(String, Vec<Entry>)>, String> {
-    let Some(entries) = host.fetch_tree_entries(hash)? else {
-        return Ok(None);
+/// One layer of [`unwrap_curry`]: `Some((inner ref, its bound args))` if
+/// `hash` is a curry node or a flat args tree, `None` if it is a plain image.
+fn peel_layer<R: ObjectReader + ?Sized>(
+    store: &R,
+    hash: &str,
+) -> Result<Option<(String, Vec<Entry>)>, String> {
+    let Some(entries) = store.read_tree(hash)? else {
+        return Ok(None); // a blob or commit: not a layer
     };
-    if !entries
-        .iter()
-        .any(|e| entry_name(e) == CURRY_MARKER.as_bytes())
-    {
+    let find = |name: &[u8]| entries.iter().find(|e| entry_name(e) == name);
+    if find(CURRY_MARKER.as_bytes()).is_some() {
+        // A curry node: `base` is a blob naming the inner ref, `args` a tree.
+        let oid_of = |name: &str| {
+            find(name.as_bytes())
+                .map(|e| e.oid)
+                .ok_or_else(|| format!("curry node {hash} missing {name:?}"))
+        };
+        let base_ref = read_blob_string(store, &oid_of(BASE_ARG)?.to_string())?;
+        let args = store
+            .read_tree(&oid_of("args")?.to_string())?
+            .ok_or_else(|| format!("curry node {hash} 'args' is not a tree"))?;
+        return Ok(Some((base_ref, args)));
+    }
+    // `base` ALONE DOES NOT SAY "args tree": a git-docker image tree carries its
+    // own `base` — the `docker://` ref its `layer<NN>`s are a delta over (SPEC,
+    // "Git-tree image"). Peeling one scatters `config.json`/`layer<NN>` into the
+    // caller's args and sends the run to the raw registry ref. `config.json` is
+    // the discriminator: the converter requires it on every image tree, and it
+    // can never be an arg name (arg names are `[a-z][a-z0-9-]*` — no dot).
+    if find(b"config.json").is_some() {
         return Ok(None);
     }
-    let oid_of = |name: &[u8]| {
-        entries
-            .iter()
-            .find(|e| entry_name(e) == name)
-            .map(|e| e.oid)
-            .ok_or_else(|| {
-                format!(
-                    "curry node {hash} missing {:?}",
-                    String::from_utf8_lossy(name)
-                )
-            })
+    let Some(base) = find(BASE_ARG.as_bytes()) else {
+        return Ok(None); // no reserved `base` entry — a plain image tree
     };
-    let base_ref = fetch_blob_string(host, &oid_of(BASE_ARG.as_bytes())?.to_string())?;
-    let args = host
-        .fetch_tree_entries(&oid_of(b"args")?.to_string())?
-        .ok_or_else(|| format!("curry node {hash} 'args' is not a tree"))?;
-    Ok(Some((base_ref, args)))
-}
-
-/// If `hash` is a flat **args tree** (a tree with the reserved `base` entry but
-/// no `CURRY_MARKER`), its base image ref and remaining args; else `None`.
-///
-/// `base` ALONE DOES NOT SAY "args tree": a git-docker image tree carries its
-/// own `base` — the `docker://` ref its `layer<NN>`s are a delta over. Reading
-/// one as an args tree peels it into its own base and scatters
-/// `config.json`/`layer<NN>` into the caller's args. `config.json` is the
-/// discriminator: the converter requires it on every image tree, and it can
-/// never be an arg name (arg names are `[a-z][a-z0-9-]*` — no dot).
-fn args_tree_node(host: &dyn EvalHost, hash: &str) -> Result<Option<(String, Vec<Entry>)>, String> {
-    let Some(entries) = host.fetch_tree_entries(hash)? else {
-        return Ok(None);
-    };
-    if entries
-        .iter()
-        .any(|e| entry_name(e) == CURRY_MARKER.as_bytes())
-    {
-        return Ok(None); // a curry node — handled by `curry_node`
-    }
-    if entries.iter().any(|e| entry_name(e) == b"config.json") {
-        return Ok(None); // a git-docker image tree, whose `base` is its own
-    }
-    let Some(image) = entries
-        .iter()
-        .find(|e| entry_name(e) == BASE_ARG.as_bytes())
-    else {
-        return Ok(None); // no reserved `base` entry — not an args tree
-    };
-    // A git image rides embedded (the entry IS its tree, so the ref is the oid);
-    // a `docker://` ref rides as a blob naming the registry ref.
-    let base_ref = if image.mode.is_tree() {
-        image.oid.to_string()
+    // A git image rides embedded (the entry IS its tree, so the ref is the
+    // oid); a `docker://` ref rides as a blob naming the registry ref.
+    let base_ref = if base.mode.is_tree() {
+        base.oid.to_string()
     } else {
-        fetch_blob_string(host, &image.oid.to_string())?
+        read_blob_string(store, &base.oid.to_string())?
     };
     let bound = entries
         .into_iter()
@@ -1272,21 +1302,31 @@ fn args_tree_node(host: &dyn EvalHost, hash: &str) -> Result<Option<(String, Vec
     Ok(Some((base_ref, bound)))
 }
 
-fn fetch_blob_string(host: &dyn EvalHost, oid: &str) -> Result<String, String> {
-    let (kind, bytes) = host.get_object(oid)?;
+/// A blob holding a ref, as a string. Trimmed: a ref never carries whitespace,
+/// and a hand-written blob's trailing newline must not change the ref.
+fn read_blob_string<R: ObjectReader + ?Sized>(store: &R, oid: &str) -> Result<String, String> {
+    let (kind, bytes) = store.read_object(oid)?;
     if kind != "blob" {
         return Err(format!("expected a blob at {oid}, got {kind}"));
     }
-    String::from_utf8(bytes).map_err(|e| format!("blob {oid} is not UTF-8: {e}"))
+    let text = String::from_utf8(bytes).map_err(|e| format!("blob {oid} is not UTF-8: {e}"))?;
+    Ok(text.trim().to_string())
 }
 
 /// Merge two entry sets by filename; entries in `high` override those in `low`.
-fn merge_entries(low: Vec<Entry>, high: Vec<Entry>) -> Vec<Entry> {
+/// Order is irrelevant — a tree is sorted before it is encoded.
+pub fn merge_entries(low: Vec<Entry>, high: Vec<Entry>) -> Vec<Entry> {
     let mut by_name = std::collections::BTreeMap::new();
     for e in low.into_iter().chain(high) {
         by_name.insert(e.filename.to_vec(), e);
     }
     by_name.into_values().collect()
+}
+
+/// A git object id in this (SHA-1) store. Unlike [`is_hex_hash`], which also
+/// admits a 64-hex `:hash=` value, this decides what [`unwrap_curry`] looks up.
+fn is_object_id(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 // ---- small helpers ----------------------------------------------------------
@@ -1665,5 +1705,309 @@ mod evaluated_tests {
             let err = eval_in(&host, &[("a", "A")], expr).unwrap_err();
             assert!(err.contains(why), "{expr:?}: {err}");
         }
+    }
+}
+
+/// [`unwrap_curry`] is the one implementation the client, the server and this
+/// evaluator share. Each test pins a behavior on which the three former copies
+/// disagreed (named in the test), or one all three relied on.
+#[cfg(test)]
+mod unwrap_tests {
+    use super::{merge_entries, unwrap_curry, ObjectReader, BASE_ARG, CURRY_MARKER};
+    use gix::objs::tree::{Entry, EntryKind};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    /// A bare object store: only `read_object`, so the trait's default
+    /// `read_tree` is what these tests exercise (the client's and the server's
+    /// readers provide exactly that much).
+    #[derive(Default)]
+    struct Store(RefCell<HashMap<String, (String, Vec<u8>)>>);
+
+    impl ObjectReader for Store {
+        fn read_object(&self, oid: &str) -> Result<(String, Vec<u8>), String> {
+            self.0
+                .borrow()
+                .get(oid)
+                .cloned()
+                .ok_or(format!("no object {oid}"))
+        }
+    }
+
+    impl Store {
+        fn blob(&self, bytes: &[u8]) -> gix::ObjectId {
+            let oid = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, bytes)
+                .unwrap();
+            self.0
+                .borrow_mut()
+                .insert(oid.to_string(), ("blob".into(), bytes.to_vec()));
+            oid
+        }
+        /// A tree of `(name, is_tree, oid)`.
+        fn tree(&self, entries: &[(&str, bool, gix::ObjectId)]) -> gix::ObjectId {
+            use gix::objs::WriteTo;
+            let mut entries: Vec<Entry> = entries
+                .iter()
+                .map(|(name, is_tree, oid)| Entry {
+                    mode: if *is_tree {
+                        EntryKind::Tree
+                    } else {
+                        EntryKind::Blob
+                    }
+                    .into(),
+                    filename: name.as_bytes().to_vec().into(),
+                    oid: *oid,
+                })
+                .collect();
+            entries.sort();
+            let mut bytes = Vec::new();
+            gix::objs::Tree { entries }.write_to(&mut bytes).unwrap();
+            let oid = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Tree, &bytes)
+                .unwrap();
+            self.0
+                .borrow_mut()
+                .insert(oid.to_string(), ("tree".into(), bytes));
+            oid
+        }
+        /// A curry node `{base: <base_ref blob>, args/…, .caos-curry}`.
+        fn curry(&self, base_ref: &str, args: &[(&str, bool, gix::ObjectId)]) -> String {
+            let args = self.tree(args);
+            let base = self.blob(base_ref.as_bytes());
+            let marker = self.blob(b"1");
+            self.tree(&[
+                (BASE_ARG, false, base),
+                ("args", true, args),
+                (CURRY_MARKER, false, marker),
+            ])
+            .to_string()
+        }
+    }
+
+    /// `(name, content)` of each bound arg, for blobs the test made.
+    fn named(store: &Store, bound: &[Entry]) -> Vec<(String, String)> {
+        bound
+            .iter()
+            .map(|e| {
+                let (_, bytes) = store.read_object(&e.oid.to_string()).unwrap();
+                (
+                    String::from_utf8_lossy(&e.filename).into_owned(),
+                    String::from_utf8(bytes).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    const DOCKER: &str = "docker://img@sha256:00";
+
+    #[test]
+    fn a_plain_ref_is_its_own_image() {
+        let store = Store::default();
+        assert_eq!(
+            unwrap_curry(&store, DOCKER).unwrap(),
+            (DOCKER.into(), vec![])
+        );
+    }
+
+    #[test]
+    fn nested_curry_nodes_flatten_with_the_outer_binding_winning() {
+        let store = Store::default();
+        let (a1, b1, b2) = (store.blob(b"a1"), store.blob(b"b1"), store.blob(b"b2"));
+        let inner = store.curry(DOCKER, &[("a", false, a1), ("b", false, b1)]);
+        let outer = store.curry(&inner, &[("b", false, b2)]);
+        let (image, bound) = unwrap_curry(&store, &outer).unwrap();
+        assert_eq!(image, DOCKER);
+        assert_eq!(named(&store, &bound), pairs(&[("a", "a1"), ("b", "b2")]));
+    }
+
+    /// The server's copy peeled curry nodes only, so a formed ArgTree named as
+    /// a base became the IMAGE there and was peeled on the client: the same
+    /// expression formed two different requests.
+    #[test]
+    fn a_flat_args_tree_is_peeled_with_an_embedded_git_image() {
+        let store = Store::default();
+        let image = store.tree(&[("worker", false, store.blob(b"#!/bin/sh"))]);
+        let x = store.blob(b"x");
+        let argtree = store.tree(&[(BASE_ARG, true, image), ("x", false, x)]);
+        let (base, bound) = unwrap_curry(&store, &argtree.to_string()).unwrap();
+        assert_eq!(base, image.to_string());
+        assert_eq!(named(&store, &bound), pairs(&[("x", "x")]));
+    }
+
+    #[test]
+    fn a_flat_args_tree_is_peeled_with_a_docker_ref_blob() {
+        let store = Store::default();
+        let argtree = store.tree(&[
+            (BASE_ARG, false, store.blob(DOCKER.as_bytes())),
+            ("x", false, store.blob(b"x")),
+        ]);
+        let (base, bound) = unwrap_curry(&store, &argtree.to_string()).unwrap();
+        assert_eq!(base, DOCKER);
+        assert_eq!(named(&store, &bound), pairs(&[("x", "x")]));
+    }
+
+    /// A git-docker image carries its own `base`; `config.json` says it is an
+    /// image, never an args tree.
+    #[test]
+    fn a_git_docker_image_is_not_an_args_tree() {
+        let store = Store::default();
+        let image = store
+            .tree(&[
+                (BASE_ARG, false, store.blob(DOCKER.as_bytes())),
+                ("config.json", false, store.blob(b"{}")),
+                ("layer00", false, store.blob(b"tar")),
+            ])
+            .to_string();
+        assert_eq!(unwrap_curry(&store, &image).unwrap(), (image, vec![]));
+    }
+
+    /// `curry_client_object` LAYERS a node over a base the server formed, so a
+    /// curry node over a flat args tree must peel through both — which the
+    /// server's copy could not.
+    #[test]
+    fn layers_of_both_shapes_peel_through_each_other() {
+        let store = Store::default();
+        let image = store.tree(&[("worker", false, store.blob(b"#!/bin/sh"))]);
+        let inner = store.curry(DOCKER, &[("a", false, store.blob(b"a0"))]);
+        let flat = store.tree(&[
+            (BASE_ARG, false, store.blob(inner.as_bytes())),
+            ("a", false, store.blob(b"a1")),
+        ]);
+        let outer = store.curry(&flat.to_string(), &[("c", false, store.blob(b"c"))]);
+        let (base, bound) = unwrap_curry(&store, &outer).unwrap();
+        assert_eq!(base, DOCKER);
+        assert_eq!(named(&store, &bound), pairs(&[("a", "a1"), ("c", "c")]));
+
+        let over_git = store.curry(&image.to_string(), &[]);
+        let flat = store.tree(&[(BASE_ARG, false, store.blob(over_git.as_bytes()))]);
+        let (base, bound) = unwrap_curry(&store, &flat.to_string()).unwrap();
+        assert_eq!((base, bound), (image.to_string(), vec![]));
+    }
+
+    /// A blob or commit named as the image is a plain image, not an error.
+    #[test]
+    fn a_non_tree_object_is_a_plain_image() {
+        let store = Store::default();
+        let blob = store.blob(b"not a tree").to_string();
+        assert_eq!(unwrap_curry(&store, &blob).unwrap(), (blob, vec![]));
+    }
+
+    /// The server's copy treated an object it could not read as a plain image,
+    /// deferring the failure to a runner that cannot fetch it either.
+    #[test]
+    fn a_missing_object_is_an_error() {
+        let store = Store::default();
+        let absent = "0123456789abcdef0123456789abcdef01234567";
+        let err = unwrap_curry(&store, absent).unwrap_err();
+        assert!(err.contains(absent), "{err}");
+    }
+
+    /// The evaluator's copy did not trim a `base` blob; the client's and the
+    /// server's did, so a hand-written ref with a newline differed by host.
+    #[test]
+    fn a_base_ref_blob_is_trimmed() {
+        let store = Store::default();
+        let node = store.curry(&format!("{DOCKER}\n"), &[]);
+        assert_eq!(unwrap_curry(&store, &node).unwrap().0, DOCKER);
+    }
+
+    /// The evaluator's copy looked up 64-hex refs too; this store is SHA-1, so
+    /// such a ref is never an object here and passes through as the client and
+    /// server treated it.
+    #[test]
+    fn only_a_sha1_object_id_is_looked_up() {
+        let store = Store::default();
+        let wide = "ab".repeat(32);
+        assert_eq!(unwrap_curry(&store, &wide).unwrap(), (wide, vec![]));
+    }
+
+    #[test]
+    fn a_curry_node_without_args_is_an_error() {
+        let store = Store::default();
+        let node = store
+            .tree(&[
+                (BASE_ARG, false, store.blob(DOCKER.as_bytes())),
+                (CURRY_MARKER, false, store.blob(b"1")),
+            ])
+            .to_string();
+        let err = unwrap_curry(&store, &node).unwrap_err();
+        assert!(err.contains("missing \"args\""), "{err}");
+    }
+
+    #[test]
+    fn malformed_curry_fields_are_errors() {
+        let store = Store::default();
+        let marker = store.blob(b"1");
+        let args = store.tree(&[]);
+        let without_base = store.tree(&[(CURRY_MARKER, false, marker), ("args", true, args)]);
+        assert!(unwrap_curry(&store, &without_base.to_string())
+            .unwrap_err()
+            .contains("missing \"base\""));
+
+        let non_tree_args = store.tree(&[
+            (CURRY_MARKER, false, marker),
+            (BASE_ARG, false, store.blob(DOCKER.as_bytes())),
+            ("args", false, marker),
+        ]);
+        assert!(unwrap_curry(&store, &non_tree_args.to_string())
+            .unwrap_err()
+            .contains("'args' is not a tree"));
+
+        let non_blob_base = store.tree(&[
+            (CURRY_MARKER, false, marker),
+            (BASE_ARG, true, args),
+            ("args", true, args),
+        ]);
+        assert!(unwrap_curry(&store, &non_blob_base.to_string())
+            .unwrap_err()
+            .contains("expected a blob"));
+
+        let invalid_utf8 = store.tree(&[(BASE_ARG, false, store.blob(&[0xff]))]);
+        assert!(unwrap_curry(&store, &invalid_utf8.to_string())
+            .unwrap_err()
+            .contains("not UTF-8"));
+    }
+
+    #[test]
+    fn call_args_override_bound_args_without_changing_entry_modes() {
+        let store = Store::default();
+        let subtree = store.tree(&[("file", false, store.blob(b"contents"))]);
+        let node = store.curry(
+            DOCKER,
+            &[("input", true, subtree), ("x", false, store.blob(b"bound"))],
+        );
+        let (_, bound) = unwrap_curry(&store, &node).unwrap();
+        let replacement = Entry {
+            mode: EntryKind::BlobExecutable.into(),
+            filename: b"x".to_vec().into(),
+            oid: store.blob(b"call"),
+        };
+        let merged = merge_entries(bound, vec![replacement.clone()]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].filename.as_slice(), b"input");
+        assert_eq!(merged[0].mode, EntryKind::Tree.into());
+        assert_eq!(merged[0].oid, subtree);
+        assert_eq!(merged[1], replacement);
+    }
+
+    #[test]
+    fn merge_lets_high_win() {
+        let store = Store::default();
+        let (lo, hi) = (store.blob(b"lo"), store.blob(b"hi"));
+        let e = |name: &str, oid| Entry {
+            mode: EntryKind::Blob.into(),
+            filename: name.as_bytes().to_vec().into(),
+            oid,
+        };
+        let merged = merge_entries(vec![e("k", lo), e("only-lo", lo)], vec![e("k", hi)]);
+        assert_eq!(
+            named(&store, &merged),
+            pairs(&[("k", "hi"), ("only-lo", "lo")])
+        );
     }
 }

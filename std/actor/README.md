@@ -219,7 +219,7 @@ with the inner's run time, and the compare-and-swap makes it safe.
 
 | event | what happens |
 |---|---|
-| lost race | finish fails; not cached; caller retries; retry reads the new head |
+| lost race | finish starts the message again on the new head, up to `attempts` times; after that it fails, not cached, and the caller retries |
 | inner fails | the request fails; not cached |
 | crash after the push, before the reply is posted | the job fails; a retry re-applies the message, which is idempotent |
 | inner succeeds, finish fails | the inner's result stays cached; a retry on an unchanged head reuses it |

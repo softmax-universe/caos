@@ -70,7 +70,7 @@ child=${child#child }
 [ -n "$child" ] || fail "the child id is empty"
 
 # Only the CHILD asks the model anything: the parent is the harness. Each reply is
-# tied to what the request says (std/scripted-model, "rules").
+# tied to what the request says (std/model-scripted, "rules").
 rule() {
   local name=$1 response=$2 needle
   shift 2

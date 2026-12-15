@@ -26,6 +26,10 @@ use std::path::PathBuf;
 /// be set in advance would have been set after the fact. One line per phase
 /// costs nothing.
 fn journal() -> Option<PathBuf> {
+    // Neither a caller-selected path nor a shared /tmp symlink is a root log.
+    if crate::privilege::is_setuid() {
+        return None;
+    }
     match std::env::var("CAOS_TIMING_LOG") {
         Ok(value) if value.is_empty() => None,
         Ok(value) => Some(PathBuf::from(value)),

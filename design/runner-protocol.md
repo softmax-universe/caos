@@ -243,6 +243,45 @@ the scratch directories and every process stay. Its output is relayed line by
 line as it is written, masked, with a bounded tail kept to explain a failure.
 `caos next` exits 0 with the next job's args at `/cas/args`, or 10 to say leave.
 
+## Setuid worker-client boundary
+
+`/bin/caos` remains setuid-root for CAS materialization, not a general root
+command interface. `runner` requires **real** uid 0 (also checked by the library
+entrypoint); a worker cannot start another runner or select its worker uid.
+At startup PID 1 writes its server URL to `/run/caos/server-url`, root-owned
+0644 in a checked root-owned, non-group/other-writable directory, before starting
+`/worker`. Setuid clients read only that file (missing/empty is an error), pin
+CAS to `/cas` and the next socket to `/run/caos/next.sock`, and discard the caller's
+environment before doing any work. Real-root/non-setuid processes retain the
+existing environment-based configuration for host tools and tests. A root
+runner's custom next-socket override is therefore only usable by non-setuid
+clients; normal worker images use the fixed socket.
+
+`put` snapshots its entire source walk with effective uid dropped to the real
+uid, then regains root for upload and CAS writes. `put-commit` and the shared
+`import-git`/`push-git` token-file reader likewise read source bytes as the caller.
+Uploads never reopen snapshotted source paths as root; this trades memory for
+removing a source-path TOCTOU privilege boundary. Staging symlinks into CAS reuse
+only immutable CAS metadata (including unreadable placeholders); other symlinks
+remain links, not privileged reads of their targets. Existing target/descendant
+validation confines `get-hash`, `get`, `resolve`, `forward`, hash/kind and argument
+references to the pinned CAS. Timing journals are disabled for setuid clients
+so neither environment paths nor shared-temp symlinks cause root writes.
+
+Worker import/push use HTTP rather than spawning Git. The shared Git subprocess
+helpers additionally refuse setuid calls: sanitizing environment alone would not
+neutralize caller-controlled repository config/hooks. Regression tests cover
+config selection/no fallback, runner admission, injected uid-switch ordering and
+failure paths, full-directory snapshots uploaded after the source is deleted,
+and CAS vs non-CAS staging symlinks. The injected switch tests run without root;
+they do not claim an actual setuid-kernel integration test.
+
+Follow-up: replace the setuid client with a root-owned Unix-socket protocol to
+PID 1 (as `next` already uses), keeping authority and root filesystem operations
+in the runner. Rebuilding caos re-keys worker images through the result-cache
+namespace; no manual cache reset is required. Existing containers need replacement
+to acquire the hardened binary and runner config file.
+
 ## Fly (sequenced last)
 
 The docker agent is exec-style — it hands the job to the container it starts.

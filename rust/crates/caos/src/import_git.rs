@@ -51,10 +51,12 @@ pub(crate) fn send(
 type Headers = Vec<(&'static str, String)>;
 
 pub(crate) fn prepare(source: &str, token_file: Option<&str>) -> Result<(String, Headers), String> {
-    let server = std::env::var(crate::SERVER_ENV).map_err(|_| "CAOS_SERVER_URL not set")?;
+    let server = crate::server_url()?;
     let mut headers = vec![("Content-Type", "application/json".to_string())];
     if let Some(path) = token_file {
-        let token = std::fs::read_to_string(path).map_err(|_| "reading Git token file")?;
+        let token = crate::privilege::as_caller(|| {
+            std::fs::read_to_string(path).map_err(|_| "reading Git token file".to_string())
+        })?;
         let token = token.trim_end_matches(['\r', '\n']);
         git_locator::import::git(source, Some(token))?;
         headers.push((git_locator::import::TOKEN_HEADER, token.to_string()));

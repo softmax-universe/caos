@@ -10,7 +10,9 @@
 //! server resolves after the worker's job finishes; `sub-run` starts detached
 //! work while retaining the current server-side run context. The
 //! shared command logic lives in the `caos` library; this binary is the worker's
-//! CLI surface plus the privileged runner.
+//! CLI surface plus the privileged runner. Setuid invocations pin root-controlled
+//! configuration and read caller sources with euid dropped; `runner` requires
+//! real uid 0. The setuid client never spawns subprocesses.
 //!
 //! Subcommands: `get-hash`, `get`, `put`, `put-commit`, `hash`, `forward`, `map-then`,
 //! `run-then`, `run-request-then`, `sub-run`, `ref-get`, `ref-set`, `ref-then`,
@@ -22,6 +24,7 @@ use std::process::ExitCode;
 use caos::{prog_name, HttpTransport};
 
 fn main() -> ExitCode {
+    caos::privilege::initialize_worker();
     let args: Vec<String> = std::env::args().collect();
     // This is the worker-side binary, so the job context a resident runner
     // writes under /cas is for it to read (see `caos::runner::job_nonce`).
@@ -59,6 +62,9 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
+    if args.get(1).map(String::as_str) == Some("runner") {
+        caos::privilege::require_runner_root()?;
+    }
     match args.get(1).map(String::as_str) {
         Some("import-git") => caos::import_git::run(&args[2..]),
         Some("push-git") => caos::push_git::run(&args[2..]),

@@ -1,0 +1,6 @@
+# tests/model-anthropic, as an ENTRY (design/caos-expr.md, Phase 3): evaluating
+# this directory yields the test's ARG TREE, which dev/run-test then runs.
+#
+# A WORKER TEST, of a worker: the subject is the request std/model-anthropic
+# sends and the reply it returns. `model` resolves to the built tool.
+curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --model:@=DEEP-DEPS/model-anthropic

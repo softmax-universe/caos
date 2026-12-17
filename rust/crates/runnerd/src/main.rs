@@ -178,21 +178,76 @@ fn valid_engine_field(raw: &str) -> Option<&str> {
     }
 }
 
+fn non_generic_host_field(raw: &str) -> Option<&str> {
+    let trimmed = valid_engine_field(raw)?;
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed.eq_ignore_ascii_case("unknown") {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn sanitize_id_token(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn read_local_host_anchor() -> Option<String> {
+    for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+        if let Ok(contents) = std::fs::read_to_string(path) {
+            let trimmed = contents.trim();
+            if !trimmed.is_empty() && trimmed.chars().any(|c| c != '0') {
+                return Some(format!("mid-{}", &blob_oid(trimmed)[..12]));
+            }
+        }
+    }
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .and_then(|h| non_generic_host_field(&h).map(sanitize_id_token))
+}
+
 fn parse_engine_probe_output(
     docker_id: Option<&str>,
     podman_host_and_store: Option<&str>,
+    local_host_anchor: Option<&str>,
 ) -> Option<String> {
     if let Some(id) = docker_id.and_then(valid_engine_field) {
         return Some(id.to_string());
     }
     if let Some(raw) = podman_host_and_store {
-        let (host_part, store_part) = raw.trim().split_once('|').unwrap_or((raw.trim(), ""));
-        if let Some(host_id) = valid_engine_field(host_part) {
-            if let Some(graph_root) = valid_engine_field(store_part) {
-                return Some(format!("{host_id}:{}", &blob_oid(graph_root)[..12]));
-            }
-            return Some(host_id.to_string());
-        }
+        let trimmed = raw.trim();
+        let (host_part, store_part) = match trimmed.split_once('|') {
+            Some((h, s)) => (Some(h), Some(s)),
+            None => (None, Some(trimmed)),
+        };
+        let engine_host = host_part
+            .and_then(non_generic_host_field)
+            .map(sanitize_id_token);
+        let local_anchor = local_host_anchor
+            .and_then(non_generic_host_field)
+            .map(sanitize_id_token);
+        let host_key = match (engine_host, local_anchor) {
+            (Some(h), Some(a)) if h != a => Some(format!("{h}:{a}")),
+            (Some(h), _) => Some(h),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let store_hash = store_part
+            .and_then(valid_engine_field)
+            .map(|graph_root| blob_oid(graph_root)[..12].to_string());
+        return match (host_key, store_hash) {
+            (Some(h), Some(s)) => Some(format!("{h}:{s}")),
+            (Some(h), None) => Some(h),
+            (None, Some(s)) => Some(format!("store:{s}")),
+            (None, None) => None,
+        };
     }
     None
 }
@@ -207,44 +262,52 @@ fn probe_engine_id(docker_bin: &str, docker_args: &[String], timeout: Duration) 
     .ok()
     .filter(|o| o.status.success())
     .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    if let Some(id) = parse_engine_probe_output(docker_out.as_deref(), None) {
+    if let Some(id) = parse_engine_probe_output(docker_out.as_deref(), None, None) {
         return Some(id);
     }
+    let local_anchor = read_local_host_anchor();
+    // Upstream Podman's `define.Info` (`libpod/define/info.go`) exposes
+    // `Host.Hostname` and `Store.GraphRoot` (neither `Info.ID` nor `Host.ID`
+    // exists, and Go `text/template` exits 125 on unknown struct fields).
     let podman_out = run_command_with_timeout(
         docker_bin,
         docker_args,
-        &["info", "--format", "{{.Host.ID}}|{{.Store.GraphRoot}}"],
+        &[
+            "info",
+            "--format",
+            "{{.Host.Hostname}}|{{.Store.GraphRoot}}",
+        ],
         timeout,
     )
     .ok()
     .filter(|o| o.status.success())
     .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    if let Some(id) = parse_engine_probe_output(None, podman_out.as_deref()) {
+    if let Some(id) =
+        parse_engine_probe_output(None, podman_out.as_deref(), local_anchor.as_deref())
+    {
         return Some(id);
     }
-    let podman_host_only = run_command_with_timeout(
+    let podman_store_only = run_command_with_timeout(
         docker_bin,
         docker_args,
-        &["info", "--format", "{{.Host.ID}}"],
+        &["info", "--format", "{{.Store.GraphRoot}}"],
         timeout,
     )
     .ok()
     .filter(|o| o.status.success())
     .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    parse_engine_probe_output(None, podman_host_only.as_deref())
+    parse_engine_probe_output(None, podman_store_only.as_deref(), local_anchor.as_deref())
 }
 
-fn resolve_runnerd_id(
+fn resolve_runnerd_id_inner(
+    explicit: Option<&str>,
     docker_bin: &str,
     docker_args: &[String],
     role: Option<&str>,
     required: &BTreeMap<String, String>,
 ) -> String {
-    if let Ok(explicit) = std::env::var("CAOS_RUNNERD_ID") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
+    if let Some(trimmed) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return trimmed.to_string();
     }
     let scope = daemon_scope(role, required);
     if let Some(id) = probe_engine_id(docker_bin, docker_args, DOCKER_CMD_TIMEOUT) {
@@ -255,6 +318,16 @@ fn resolve_runnerd_id(
         "{}:{scope}",
         fallback_runnerd_id(host.as_deref(), random_u64())
     )
+}
+
+fn resolve_runnerd_id(
+    docker_bin: &str,
+    docker_args: &[String],
+    role: Option<&str>,
+    required: &BTreeMap<String, String>,
+) -> String {
+    let explicit = std::env::var("CAOS_RUNNERD_ID").ok();
+    resolve_runnerd_id_inner(explicit.as_deref(), docker_bin, docker_args, role, required)
 }
 
 /// How long each generic poll hangs. Purely a reconnect cadence — a generic
@@ -398,7 +471,8 @@ struct Config {
     server_url: String,
     /// Stable engine-scoped identifier reported on `/runner/poll`,
     /// `/runner/reap-poll`, `/runner/reaped`, and `CAOS_RUNNERD_ID`. Derived
-    /// from `CAOS_RUNNERD_ID` -> `docker info --format '{{.ID}}'` -> randomized
+    /// from `CAOS_RUNNERD_ID` -> Docker `{{.ID}}` / Podman
+    /// `{{.Host.Hostname}}|{{.Store.GraphRoot}}` (+ machine anchor) -> randomized
     /// host fallback so two machines never collide on `"unknown"`/`"localhost"`
     /// and a restarted `runnerd` on the same engine reaps orphans immediately.
     runnerd_id: String,
@@ -435,6 +509,7 @@ struct Config {
     /// design/cargo-workers.md phase 4) instead of running a nested runtime.
     docker_args: Vec<String>,
     docker_cmd_timeout: Duration,
+    slot_drain_timeout: Duration,
     /// The engine socket this runnerd can grant. It is bind-mounted only into
     /// worker containers whose IMAGE asks for it (`SOCKET_GRANT_ENV` in the
     /// image's own config env) — the socket is root-equivalent over this
@@ -621,6 +696,7 @@ fn main() {
         docker_bin,
         docker_args,
         docker_cmd_timeout: DOCKER_CMD_TIMEOUT,
+        slot_drain_timeout: REAP_SLOT_DRAIN_TIMEOUT,
         grants: Mutex::new(HashMap::new()),
         launches: (Mutex::new(LaunchRegistry::default()), Condvar::new()),
         socket: std::env::var("CAOS_RUNNER_SOCKET")
@@ -1214,17 +1290,19 @@ fn remove_container(config: &Config, name_or_id: &str) {
 /// still running, and so are any siblings that happen to share the label.
 fn reap_leftovers(config: &Config) {
     let filter = format!("label={OWNER_LABEL}={}", owner_id());
-    let out = Command::new(&config.docker_bin)
-        .args(&config.docker_args)
-        .args([
+    let out = run_command_with_timeout(
+        &config.docker_bin,
+        &config.docker_args,
+        &[
             "ps",
             "-aq",
             "--filter",
             "status=exited",
             "--filter",
             &filter,
-        ])
-        .output();
+        ],
+        config.docker_cmd_timeout,
+    );
     let listed = match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
         Ok(o) => {
@@ -1304,7 +1382,7 @@ fn rm_output_confirms_gone(success: bool, stderr: &str) -> bool {
 /// once both any local `Preparing`/`Running` slot launch has drained AND the
 /// engine confirms the container is dead or absent.
 fn confirm_container_gone(config: &Config, name: &str) -> bool {
-    let deadline = Instant::now() + REAP_SLOT_DRAIN_TIMEOUT;
+    let prep_deadline = Instant::now() + config.slot_drain_timeout;
     let still_running_in_slot = {
         let (lock, cvar) = &config.launches;
         let mut reg = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -1326,10 +1404,10 @@ fn confirm_container_gone(config: &Config, name: &str) -> bool {
                 kill_process(pid);
             }
             let now = Instant::now();
-            if now >= deadline {
+            if now >= prep_deadline {
                 return false;
             }
-            let wait = deadline
+            let wait = prep_deadline
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(100));
             let (next_reg, _) = cvar
@@ -1350,6 +1428,7 @@ fn confirm_container_gone(config: &Config, name: &str) -> bool {
         if !docker_rm_confirms_gone(config, name) {
             return false;
         }
+        let post_rm_deadline = Instant::now() + config.slot_drain_timeout;
         let (lock, cvar) = &config.launches;
         let mut reg = lock.lock().unwrap_or_else(|p| p.into_inner());
         while reg.active.contains_key(name) {
@@ -1357,10 +1436,10 @@ fn confirm_container_gone(config: &Config, name: &str) -> bool {
                 kill_process(pid);
             }
             let now = Instant::now();
-            if now >= deadline {
+            if now >= post_rm_deadline {
                 return false;
             }
-            let wait = deadline
+            let wait = post_rm_deadline
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(100));
             let (next_reg, _) = cvar
@@ -1848,6 +1927,7 @@ fn main() {
             docker_bin: mock_bin.to_string_lossy().into_owned(),
             docker_args: vec![dir.to_string_lossy().into_owned()],
             docker_cmd_timeout: Duration::from_secs(5),
+            slot_drain_timeout: Duration::from_secs(5),
             socket: None,
             grants: Mutex::new(HashMap::new()),
             launches: (Mutex::new(LaunchRegistry::default()), Condvar::new()),
@@ -1943,7 +2023,10 @@ fn main() {
     }
 
     #[test]
-    fn runnerd_id_scopes_sibling_roles_and_supports_podman_host_id() {
+    fn runnerd_id_scopes_sibling_roles_and_supports_real_podman_schema() {
+        use super::{probe_engine_id, random_u64, resolve_runnerd_id_inner};
+        use std::time::Duration;
+
         let plain_req = required_args("");
         let nix_req = required_args("required-nix=true");
         let s_plain = daemon_scope(Some("runnerd"), &plain_req);
@@ -1961,23 +2044,182 @@ fn main() {
         );
 
         assert_eq!(
-            parse_engine_probe_output(Some("docker-uuid-123\n"), None).as_deref(),
+            parse_engine_probe_output(Some("docker-uuid-123\n"), None, None).as_deref(),
             Some("docker-uuid-123")
         );
         let podman_a = parse_engine_probe_output(
             Some("<no value>"),
-            Some("podman-host-uuid|/var/lib/containers/a\n"),
+            Some("podman-ctr-a|/var/lib/containers/a\n"),
+            Some("mid-112233445566"),
         )
         .expect("podman host+store id");
         let podman_b = parse_engine_probe_output(
             Some("template: info:1:2: executing \"info\" at <.ID>"),
-            Some("podman-host-uuid|/var/lib/containers/b\n"),
+            Some("podman-ctr-a|/var/lib/containers/b\n"),
+            Some("mid-112233445566"),
         )
         .expect("second podman store id");
-        assert!(podman_a.starts_with("podman-host-uuid:"));
+        assert!(podman_a.starts_with("podman-ctr-a:mid-112233445566:"));
         assert_ne!(
             podman_a, podman_b,
             "isolated podman --root stores on one host must have distinct engine ids"
+        );
+        // Generic `localhost` / missing host part still preserves GraphRoot + local anchor.
+        let localhost_store = parse_engine_probe_output(
+            None,
+            Some("localhost|/caos-images/store\n"),
+            Some("mid-aabbccddeeff"),
+        )
+        .expect("localhost with machine anchor and store");
+        assert!(localhost_store.starts_with("mid-aabbccddeeff:"));
+        let store_only = parse_engine_probe_output(None, Some("|/caos-images/store\n"), None)
+            .expect("store-only fallback when host_part is empty");
+        assert!(store_only.starts_with("store:"));
+
+        // Compile a mock Podman CLI reproducing upstream `libpod/define/info.go`
+        // (exits 125 on `{{.ID}}` and `{{.Host.ID}}`, answers `{{.Host.Hostname}}`
+        // and `{{.Store.GraphRoot}}`) and verify `probe_engine_id` +
+        // `resolve_runnerd_id_inner` stay deterministic across restarts.
+        let dir = std::env::temp_dir().join(format!(
+            "caos-runnerd-podman-probe-{}-{:016x}",
+            std::process::id(),
+            random_u64()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct CleanDir(std::path::PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = CleanDir(dir.clone());
+        let mock_src = dir.join("mock_podman.rs");
+        let mock_bin = dir.join("mock-podman");
+        std::fs::write(
+            &mock_src,
+            r#"
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut graph_root = "/var/lib/containers/storage".to_string();
+    let mut fmt = String::new();
+    let mut saw_info = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" if i + 1 < args.len() => {
+                graph_root = args[i + 1].clone();
+                i += 2;
+            }
+            "info" => {
+                saw_info = true;
+                i += 1;
+            }
+            "--format" if i + 1 < args.len() => {
+                fmt = args[i + 1].clone();
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    if !saw_info {
+        std::process::exit(1);
+    }
+    if fmt.contains(".ID") {
+        eprintln!("Error: template: info:1:2: can't evaluate field ID in type define.HostInfo");
+        std::process::exit(125);
+    }
+    match fmt.as_str() {
+        "{{.Host.Hostname}}|{{.Store.GraphRoot}}" => {
+            println!("devstack-ctr-9a1b2c|{graph_root}");
+            std::process::exit(0);
+        }
+        "{{.Store.GraphRoot}}" => {
+            println!("{graph_root}");
+            std::process::exit(0);
+        }
+        _ => {
+            eprintln!("Error: unsupported format {fmt}");
+            std::process::exit(125);
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let compile = std::process::Command::new(rustc)
+            .arg(&mock_src)
+            .arg("-O")
+            .arg("-o")
+            .arg(&mock_bin)
+            .output()
+            .expect("invoke rustc for mock-podman");
+        assert!(
+            compile.status.success(),
+            "compiling mock-podman failed: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+
+        let podman_bin = mock_bin.to_string_lossy().into_owned();
+        let store_a_args = vec![
+            "--root".to_string(),
+            "/caos-images/store-a".to_string(),
+            "--runroot".to_string(),
+            "/run/caos/engine-a".to_string(),
+            "--transient-store".to_string(),
+        ];
+        let store_b_args = vec!["--root".to_string(), "/caos-images/store-b".to_string()];
+
+        let probed = probe_engine_id(&podman_bin, &store_a_args, Duration::from_secs(2))
+            .expect("real podman schema probe must succeed without {{.ID}} or {{.Host.ID}}");
+        assert!(
+            probed.starts_with("devstack-ctr-9a1b2c:"),
+            "unexpected probed id: {probed}"
+        );
+
+        let run1 = resolve_runnerd_id_inner(
+            None,
+            &podman_bin,
+            &store_a_args,
+            Some("runnerd"),
+            &plain_req,
+        );
+        let run2 = resolve_runnerd_id_inner(
+            None,
+            &podman_bin,
+            &store_a_args,
+            Some("runnerd"),
+            &plain_req,
+        );
+        assert_eq!(
+            run1, run2,
+            "Podman runnerd_id must stay identical across daemon restarts"
+        );
+        assert!(
+            run1.starts_with("engine:devstack-ctr-9a1b2c:"),
+            "Podman runnerd_id must not fall back to random host nonce: {run1}"
+        );
+
+        let run_nix = resolve_runnerd_id_inner(
+            None,
+            &podman_bin,
+            &store_a_args,
+            Some("runnerd-nix"),
+            &nix_req,
+        );
+        let run_other_store = resolve_runnerd_id_inner(
+            None,
+            &podman_bin,
+            &store_b_args,
+            Some("runnerd"),
+            &plain_req,
+        );
+        assert_ne!(run1, run_nix, "sibling plain vs nix runnerds must differ");
+        assert_ne!(
+            run1, run_other_store,
+            "distinct Podman --root stores must differ"
         );
     }
 
@@ -2010,6 +2252,7 @@ fn main() {
         let mock_bin = dir.join("mock-docker-err");
         let run_pid_file = dir.join("live_run.pid");
         let fail_rm_flag = dir.join("fail_rm");
+        let slow_rm_flag = dir.join("slow_rm");
         let hang_rm_flag = dir.join("hang_rm");
         std::fs::write(
             &mock_src,
@@ -2026,6 +2269,7 @@ fn main() {
     let dir = PathBuf::from(&args[0]);
     let pid_file = dir.join("live_run.pid");
     let fail_flag = dir.join("fail_rm");
+    let slow_flag = dir.join("slow_rm");
     let hang_flag = dir.join("hang_rm");
     let sub = &args[1..];
     match sub.first().map(String::as_str) {
@@ -2049,6 +2293,10 @@ fn main() {
             if fail_flag.exists() {
                 eprintln!("Cannot connect to the Docker daemon at unix:///var/run/docker.sock");
                 std::process::exit(1);
+            }
+            if slow_flag.exists() {
+                let _ = std::fs::remove_file(&slow_flag);
+                std::thread::sleep(Duration::from_millis(180));
             }
             if pid_file.exists() {
                 if let Ok(s) = std::fs::read_to_string(&pid_file) {
@@ -2173,7 +2421,8 @@ fn main() {
             network: "caos-net".to_string(),
             docker_bin: mock_bin.to_string_lossy().into_owned(),
             docker_args: vec![dir.to_string_lossy().into_owned()],
-            docker_cmd_timeout: Duration::from_millis(150),
+            docker_cmd_timeout: Duration::from_millis(350),
+            slot_drain_timeout: Duration::from_millis(100),
             socket: None,
             grants: Mutex::new(HashMap::new()),
             launches: (Mutex::new(LaunchRegistry::default()), Condvar::new()),
@@ -2205,9 +2454,15 @@ fn main() {
             "slot must remain held while container teardown failed"
         );
 
-        // Once daemon recovers, retry kills container and drains slot cleanly.
+        // Once daemon recovers, even a slow `rm -f` (180ms > 100ms
+        // `slot_drain_timeout`, < 350ms `docker_cmd_timeout`) resets its post-`rm`
+        // drain deadline, kills the container, and drains the slot in one pass.
         std::fs::remove_file(&fail_rm_flag).unwrap();
-        assert!(confirm_container_gone(&cfg, "caos-worker-daemon-err"));
+        std::fs::write(&slow_rm_flag, "1").unwrap();
+        assert!(
+            confirm_container_gone(&cfg, "caos-worker-daemon-err"),
+            "post-rm drain deadline must start after docker_rm_confirms_gone completes"
+        );
         t_slot.join().unwrap();
         assert!(cfg.launches.0.lock().unwrap().active.is_empty());
 

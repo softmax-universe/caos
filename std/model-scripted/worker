@@ -23,7 +23,7 @@
 set -euo pipefail
 shopt -s nullglob
 
-fail() { echo "scripted-model: $*" >&2; exit 1; }
+fail() { echo "model-scripted: $*" >&2; exit 1; }
 same() { [ "$(sha1sum < "$1")" = "$(sha1sum < "$2")" ]; }
 
 # needles <file> all|none: whether all, or none, of the file's lines (blank ones

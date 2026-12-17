@@ -6,8 +6,11 @@
 ../../dev/cli-test cli-test
 # What rustc splices into llm-step when it builds it (std/llm-step/.caos-expr:
 # --dep0, --dep1, --dep2, and worker-common). Here they are copied beside its
-# source, because `cargo test` needs the same layout rustc makes.
+# source, because `cargo test` needs the same layout rustc makes. model-http, the
+# model worker llm-step runs, is tested the same way, with llm-client and
+# worker-common beside it.
 ../../std/llm-step llm-step
+../../std/model-http model-http
 ../../std/llm-client llm-client
 ../../rust/crates/session-protocol session-protocol
 ../../rust/crates/git-locator git-locator

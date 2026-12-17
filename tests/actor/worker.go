@@ -8,10 +8,13 @@
 //	                                   This is also the crash-after-push case: a retry
 //	                                   re-applies the message and reaches the same head.
 //	after-idem  put b=2             -> a second commit whose parent is the first
-//	after-b     fresh branch, impure inner pushes a competing commit mid-request
+//	after-b     fresh branch, impure inner pushes a competing commit mid-request;
+//	            the request allows itself one attempt (--attempts=1)
 //	raced       the request FAILED (lost race, not cached); the competing head stands;
 //	            send the identical request again
-//	retried     the retry succeeded on top of the winner: state has x (winner) and a
+//	retried     the retry succeeded on top of the winner: state has x (winner) and a;
+//	            the same forced race again, with no --attempts
+//	absorbed    the one request succeeded: the wrapper applied the message again
 //	after-conc  4 concurrent puts (map-then, retried on a lost race) all landed
 //	after-lazy  a read touched one entry and the inner saw the others unmaterialized
 //	after-hit1/after-hit2
@@ -48,6 +51,10 @@ var (
 const own = "own"
 
 var affinity = own
+
+// attempts is the request's --attempts, or "" to send none: the wrapper then
+// applies a message that lost the race again itself, up to its default.
+var attempts = ""
 
 // try runs a command, returning its trimmed stdout and whether it succeeded.
 func try(dir, name string, args ...string) (string, bool) {
@@ -132,6 +139,9 @@ func actorRequest(message, requestID, inner string) string {
 	caos("put", "/tmp/msg", "/cas/msg")
 	args := []string{"prepare-request", "--base:@=/cas/args/actor", "--state-ref=" + stateRef,
 		"--inner:hash=" + inner, "--request-id=" + requestID + "-" + salt, "--message:@=/cas/msg"}
+	if attempts != "" {
+		args = append(args, "--attempts="+attempts)
+	}
 	switch affinity {
 	case "":
 	case own:
@@ -216,8 +226,10 @@ func main() {
 			w.True(stateFile(h2, "b") == "2", "state/b missing")
 			// A forced lost race: on a fresh branch the impure inner pushes a
 			// competing commit while the request is in flight, so the wrapper's
-			// lease (no head) fails.
+			// lease (no head) fails. With one attempt allowed, that fails the
+			// request.
 			stateRef = freshRef("race")
+			attempts = "1"
 			call("put a 1", "n5", probeInner("--race-ref="+stateRef), "raced", true)
 
 		case "raced":
@@ -229,6 +241,7 @@ func main() {
 			w.True(!has, "the lost request published anyway")
 			// The identical request again (same request-id): a cached failure would
 			// replay the failure; instead it re-runs against the new head.
+			attempts = "1"
 			call("put a 1", "n5", probeInner("--race-ref="+stateRef), "retried", false, "--winner="+winner)
 
 		case "retried":
@@ -240,6 +253,19 @@ func main() {
 			w.True(git("rev-parse", head+"^1") == winner, "the retry is not on top of the winner")
 			w.True(stateFile(head, "x") == "0", "the winner's entry was lost")
 			w.True(stateFile(head, "a") == "1", "state/a missing after the retry")
+			// The same forced race with no --attempts: the wrapper applies the
+			// message again itself, and the one request succeeds.
+			stateRef = freshRef("absorb")
+			call("put a 1", "n5b", probeInner("--race-ref="+stateRef), "absorbed", false)
+
+		case "absorbed":
+			head := remoteHead(stateRef)
+			w.True(head != "", "no branch after the absorbed race")
+			fetch(head)
+			w.True(git("rev-list", "--count", head) == "2", "expected the competing commit and one on top of it")
+			w.True(stateFile(head, "x") == "0", "the competing writer's entry was lost")
+			w.True(stateFile(head, "a") == "1", "the message that lost the race was not applied again")
+			w.True(readArg("result") == "ok", "the absorbed request replied '%s'", readArg("result"))
 			// Concurrent writers, each retrying a lost race, must converge with
 			// no lost update. FOUR, not twelve: one writer wins each round and
 			// the rest retry, so the rounds are sequential and twelve writers

@@ -1,0 +1,4 @@
+# std/resident-runtime: a minimal resident image for a compiled worker to be
+# baked onto (std/image-with-worker). This directory is a flake, so its image is
+# the flake-builder applied to the directory itself. It has no /worker of its own.
+run --base:@=DEEP-DEPS/flake-builder --in:@=. --lock:@=DEEP-DEPS/flake.lock

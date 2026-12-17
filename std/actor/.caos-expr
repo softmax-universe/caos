@@ -1,5 +1,11 @@
-# The actor wrapper (README.md), a std/go worker. One program, two
-# positions like run-and-update-ref: start reads the branch head and tail-calls
-# the inner request; finish publishes the new state by moving the branch with a
-# compare-and-swap. std/go has git, which start uses to read the head.
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go
+# The actor wrapper (README.md): one program, two positions like
+# run-and-update-ref. Start reads the branch head and tail-calls the inner
+# request; finish publishes the new state by moving the branch with a
+# compare-and-swap.
+#
+# A RESIDENT worker: the program is compiled by std/go-build and baked onto
+# std/resident-runtime by std/image-with-worker, so the image IS the program and
+# a request that names its actor as `affinity` is answered by a process that
+# stays (worker.go).
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/resident-runtime --worker=$BUILT

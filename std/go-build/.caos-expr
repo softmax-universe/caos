@@ -1,0 +1,6 @@
+# std/go-build: compile a Go worker and return the binary alone (worker.go
+# says how and why). A Go program on std/go, whose image is the toolchain.
+#
+#   BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+#   run --base:@=DEEP-DEPS/image-with-worker --image:@=<a flake image with no /worker> --worker=$BUILT
+curry --base:@=DEEP-DEPS/go --worker1:@=worker.go

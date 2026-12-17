@@ -62,6 +62,13 @@ session on the previous client: when an arg or a protocol changed (2026-12-02,
 `required-caosd` to `required-nix`) those sessions build jobs no runner takes
 and fail. It is not finished until step 7's fresh-session check passes.
 
+**Read these steps at `REV`, not from whatever checkout is at hand:**
+`git fetch origin && git show origin/main:prod/README.md`. A working tree on a
+branch holds the steps as they were when the branch forked. On 2026-12-17 a
+rollout followed a checkout 13 days behind `main`, whose copy had neither the
+watchdog step nor the secret-store step; the watchdog was switched late,
+after the server instead of with it.
+
 **caosd is stopped while the runners switch.** A claimed job has no execution
 deadline and the server keeps no record of which runner holds it. If a runner is
 restarted while it holds a claim, the server waits on that claim forever, and
@@ -150,6 +157,9 @@ new caosd starts with no claims.
    store was pushed (the root README, "Secrets"). Step 4 published a new
    commit on `refs/caos/dev` and `main` has moved, so neither is granted: step
    7's `drive` fails with `drive: no token at /secret/claude-oauth-token`.
+   (On 2026-12-17 `drive` ran with no push after step 4, though `std/go`, which
+   it is built on, had changed. Why is not known, and it says nothing about
+   the other secrets, so push anyway.)
    Whoever holds the secrets directory pushes it again, from their own
    machine:
 
@@ -237,8 +247,8 @@ script"). Read the reply at the session's `view:` URL, or without a browser:
 `.caos/transcript/` in that ref's tree, fetched into a scratch bare repository.
 Archive it after (`drive archive`).
 
-Run on one runner, and on 2026-12-08 on two runners and `nix-prod`. A revision
-whose runner protocol changed has not been tried.
+Run on one runner, and on 2026-12-08 and 2026-12-17 on two runners and
+`nix-prod`. A revision whose runner protocol changed has not been tried.
 
 ### Do not use `nixos-rebuild` directly
 

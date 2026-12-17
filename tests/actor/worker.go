@@ -16,6 +16,11 @@
 //	after-lazy  a read touched one entry and the inner saw the others unmaterialized
 //	after-hit1/after-hit2
 //	            the same read twice with different request-ids ran the inner once
+//	after-unkeyed   a put with no `affinity` published too (a process per job)
+//	after-stranger  a request naming another actor's `affinity` was refused
+//
+// Every request up to after-hit2 names its actor as `affinity`, so the wrapper
+// answers each actor's jobs from one resident process (std/actor/worker.go).
 package main
 
 import (
@@ -35,6 +40,14 @@ var (
 	stateRef string
 	url      string
 )
+
+// own is the affinity a request carries unless a stage says otherwise: the
+// actor's own state-ref, so the wrapper's one resident process for that actor
+// answers it (std/actor/worker.go). "" sends none, and the wrapper then runs
+// as a process per job; anything else is sent as it is.
+const own = "own"
+
+var affinity = own
 
 // try runs a command, returning its trimmed stdout and whether it succeeded.
 func try(dir, name string, args ...string) (string, bool) {
@@ -117,8 +130,16 @@ func actorRequest(message, requestID, inner string) string {
 	w.Must(os.WriteFile("/tmp/msg", []byte(message+"\n"), 0o644))
 	_ = os.Remove("/cas/msg")
 	caos("put", "/tmp/msg", "/cas/msg")
-	return caos("prepare-request", "--base:@=/cas/args/actor", "--state-ref="+stateRef,
-		"--inner:hash="+inner, "--request-id="+requestID+"-"+salt, "--message:@=/cas/msg")
+	args := []string{"prepare-request", "--base:@=/cas/args/actor", "--state-ref=" + stateRef,
+		"--inner:hash=" + inner, "--request-id=" + requestID + "-" + salt, "--message:@=/cas/msg"}
+	switch affinity {
+	case "":
+	case own:
+		args = append(args, "--affinity="+stateRef)
+	default:
+		args = append(args, "--affinity="+affinity)
+	}
+	return caos(args...)
 }
 
 // call sends message and continues at nextStage. With catch, a failed request
@@ -267,6 +288,26 @@ func main() {
 			fetch(last)
 			runs := git("rev-list", "--count", last)
 			w.True(runs == "1", "the inner ran %s times; the repeat should hit the cache", runs)
+			// Every request so far named its actor as `affinity`. One that names
+			// none is answered by a process of its own, against the same branch.
+			affinity = ""
+			call("put d 4", "n9", kvInner(), "after-unkeyed", false)
+
+		case "after-unkeyed":
+			head := remoteHead(stateRef)
+			w.True(head != "", "branch vanished")
+			w.True(stateFile(head, "d") == "4", "the request with no affinity did not publish")
+			w.True(stateFile(head, "c4") == "v4", "the request with no affinity lost the state")
+			// A request may not name another actor's affinity: it would queue
+			// behind that actor's messages and be answered by its process.
+			affinity = stateRef + "-someone-else"
+			call("put e 5", "n10", kvInner(), "after-stranger", true, "--h="+head)
+
+		case "after-stranger":
+			w.True(exists("/cas/args/error"), "a request naming another actor's affinity was answered")
+			complaint := readArg("error")
+			w.True(strings.Contains(complaint, "--affinity is"), "the wrong refusal: %s", complaint)
+			w.True(remoteHead(stateRef) == readArg("h"), "the refused request moved the branch")
 			w.Report("actor: ALL PASS\n")
 
 		default:

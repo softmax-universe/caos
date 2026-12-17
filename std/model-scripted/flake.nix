@@ -1,10 +1,10 @@
 {
-  # std/scripted-model: a scripted model for session tests, as a RESIDENT worker
+  # std/model-scripted: a scripted model for session tests, as a RESIDENT worker
   # (design/daemons.md) whose program is BAKED INTO THE IMAGE. A resident key is
   # (base, affinity), so the base has to be the code: an image that ran a
   # caller-supplied `worker1` would let any caller own a key and be handed every
   # later job for it. ./worker says what the model does.
-  description = "caos std/scripted-model — a scripted model for session tests, as a resident worker with its program baked in";
+  description = "caos std/model-scripted — a scripted model for session tests, as a resident worker with its program baked in";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -15,13 +15,13 @@
         system:
         let
           pkgs = import nixpkgs { inherit system; };
-          workerRoot = pkgs.runCommand "scripted-model-worker-root" { } ''
+          workerRoot = pkgs.runCommand "model-scripted-worker-root" { } ''
             mkdir -p $out
             install -m 755 ${./worker} $out/worker
           '';
         in
         pkgs.dockerTools.buildLayeredImage {
-          name = "caos-scripted-model";
+          name = "caos-model-scripted";
           tag = "latest";
           # No Entrypoint: runnerd forces `/bin/caos runner`, which execs /worker.
           contents = [

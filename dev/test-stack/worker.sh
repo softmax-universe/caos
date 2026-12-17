@@ -408,9 +408,8 @@ op_run_tests() {
   # only place that can bound it.
   if have max-parallel; then fields+=("max-parallel=$(arg max-parallel)"); fi
 
-  # A MOCK KEY for std/llm-call, std/llm-step, std/model-http (the model as a
-  # worker, which llm-step is to run in place of calling the API itself),
-  # dev/worker-test and std/go — not a
+  # A MOCK KEY for std/llm-call, std/model-http (the model worker llm-step runs,
+  # which is what holds the key), dev/worker-test and std/go — not a
   # secret: the value is a constant, and the only thing that ever sees it is a
   # stub HTTP server a test starts in its own container. Granted by locator to
   # paths in the commit above, so it is pushed ONCE: the store is a function of
@@ -423,7 +422,7 @@ op_run_tests() {
     local key
     key=$("$CLI" secrets-init --dir="$store") || fail "creating the test store"
     printf '%s' "$key" > /tmp/secret-readers.key
-    local readers=(std/llm-call std/llm-step std/model-http dev/worker-test std/go) reader
+    local readers=(std/llm-call std/model-http dev/worker-test std/go) reader
     {
       printf 'name=anthropic-api-key\n'
       printf 'value=mock-key-for-the-llm-call-stub\n'

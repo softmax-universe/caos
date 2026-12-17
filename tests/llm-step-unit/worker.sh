@@ -26,7 +26,7 @@ tgt="$(uname -m)-unknown-linux-musl"
 mkdir ws
 cp DEEP-DEPS/llm-step/Cargo.toml ws/
 cp -rL DEEP-DEPS/llm-step/src ws/src
-for crate in llm-client session-protocol git-locator worker-common; do
+for crate in session-protocol git-locator worker-common; do
   mkdir "ws/$crate"
   cp DEEP-DEPS/"$crate"/Cargo.toml "ws/$crate/"
   cp -rL DEEP-DEPS/"$crate"/src "ws/$crate/src"
@@ -59,9 +59,10 @@ for name in \
 done
 echo "  ok: $(grep -Eo 'test result: ok\. [0-9]+ passed' result/stdout | head -1)" >&2
 
-# std/model-http, the model as a worker, is outside the workspace in the same
-# way and laid out the same way (std/model-http/Cargo.toml). Its tests are the
-# ones of the max_tokens continuation.
+# std/model-http, the model worker llm-step runs for every round, is outside the
+# workspace in the same way and laid out the same way (std/model-http/Cargo.toml).
+# Its tests are the ones of the max_tokens continuation, which was the step's
+# until the model became a worker of its own.
 mkdir http
 cp DEEP-DEPS/model-http/Cargo.toml http/
 cp -rL DEEP-DEPS/model-http/src http/src

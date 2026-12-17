@@ -165,7 +165,10 @@ more way to be met: `/worker` comes from the flake, or from a layer baked onto
 it. It is still never an addition caos makes on its own.
 
 The binary comes from rustc's `--output=binary`, which returns it alone, with
-no runner bound around it.
+no runner bound around it. For a Go worker it comes from `std/go-build`, which
+builds the program inside `std/go`'s prelude module, in `std/go`'s image, and
+returns a static binary: the same source that runs as a script on `std/go`,
+compiled once instead of on every job (`tests/go-build` bakes one and runs it).
 
 ## Bootstrap
 

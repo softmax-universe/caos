@@ -53,9 +53,10 @@
 //! volumes into anything and is safe to run anywhere, while the jobs that need
 //! the nix store run on the nix runner.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -136,27 +137,124 @@ fn random_u64() -> u64 {
     nanos ^ ((std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
-fn resolve_runnerd_id(docker_bin: &str, docker_args: &[String]) -> String {
+fn daemon_scope(role: Option<&str>, required: &BTreeMap<String, String>) -> String {
+    let req_tag = if required.is_empty() {
+        "generic".to_string()
+    } else {
+        let joined: String = required
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("req-{}", &blob_oid(&joined)[..12])
+    };
+    let clean_role: Option<String> = role.map(str::trim).filter(|r| !r.is_empty()).map(|r| {
+        r.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    });
+    match clean_role {
+        Some(r) => format!("{r}:{req_tag}"),
+        None => req_tag,
+    }
+}
+
+fn valid_engine_field(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "<no value>"
+        || trimmed == "0"
+        || trimmed.contains("template:")
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn parse_engine_probe_output(
+    docker_id: Option<&str>,
+    podman_host_and_store: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = docker_id.and_then(valid_engine_field) {
+        return Some(id.to_string());
+    }
+    if let Some(raw) = podman_host_and_store {
+        let (host_part, store_part) = raw.trim().split_once('|').unwrap_or((raw.trim(), ""));
+        if let Some(host_id) = valid_engine_field(host_part) {
+            if let Some(graph_root) = valid_engine_field(store_part) {
+                return Some(format!("{host_id}:{}", &blob_oid(graph_root)[..12]));
+            }
+            return Some(host_id.to_string());
+        }
+    }
+    None
+}
+
+fn probe_engine_id(docker_bin: &str, docker_args: &[String], timeout: Duration) -> Option<String> {
+    let docker_out = run_command_with_timeout(
+        docker_bin,
+        docker_args,
+        &["info", "--format", "{{.ID}}"],
+        timeout,
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    if let Some(id) = parse_engine_probe_output(docker_out.as_deref(), None) {
+        return Some(id);
+    }
+    let podman_out = run_command_with_timeout(
+        docker_bin,
+        docker_args,
+        &["info", "--format", "{{.Host.ID}}|{{.Store.GraphRoot}}"],
+        timeout,
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    if let Some(id) = parse_engine_probe_output(None, podman_out.as_deref()) {
+        return Some(id);
+    }
+    let podman_host_only = run_command_with_timeout(
+        docker_bin,
+        docker_args,
+        &["info", "--format", "{{.Host.ID}}"],
+        timeout,
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    parse_engine_probe_output(None, podman_host_only.as_deref())
+}
+
+fn resolve_runnerd_id(
+    docker_bin: &str,
+    docker_args: &[String],
+    role: Option<&str>,
+    required: &BTreeMap<String, String>,
+) -> String {
     if let Ok(explicit) = std::env::var("CAOS_RUNNERD_ID") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
     }
-    if let Ok(out) = Command::new(docker_bin)
-        .args(docker_args)
-        .args(["info", "--format", "{{.ID}}"])
-        .output()
-    {
-        if out.status.success() {
-            let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !id.is_empty() && id != "<no value>" && id != "0" {
-                return format!("engine:{id}");
-            }
-        }
+    let scope = daemon_scope(role, required);
+    if let Some(id) = probe_engine_id(docker_bin, docker_args, DOCKER_CMD_TIMEOUT) {
+        return format!("engine:{id}:{scope}");
     }
     let host = std::fs::read_to_string("/etc/hostname").ok();
-    fallback_runnerd_id(host.as_deref(), random_u64())
+    format!(
+        "{}:{scope}",
+        fallback_runnerd_id(host.as_deref(), random_u64())
+    )
 }
 
 /// How long each generic poll hangs. Purely a reconnect cadence — a generic
@@ -173,6 +271,12 @@ const REAP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Maximum wait per reap attempt for a local slot still in `Preparing` or
 /// `Running` to drain before retrying on the next `reap_poll` tick.
 const REAP_SLOT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bounded wall-clock timeout for non-run engine metadata/teardown CLI calls
+/// (`info`, `rm -f`, `container inspect`) so a hung daemon or D-state teardown
+/// kills the CLI child and frees the reap worker slot instead of wedging
+/// `reap_poll_loop` forever.
+const DOCKER_CMD_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Bounded ring of container names already reaped on this `runnerd`, preventing
 /// a delayed `poll` response or slow `docker pull` from spawning a container
@@ -225,6 +329,71 @@ fn kill_process(pid: u32) {
     }
 }
 
+fn kill_process_group(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const SIGKILL: std::ffi::c_int = 9;
+    if let Ok(raw_pid) = i32::try_from(pid) {
+        if raw_pid > 0 {
+            unsafe {
+                let _ = kill(-raw_pid, SIGKILL);
+                let _ = kill(raw_pid, SIGKILL);
+            }
+        }
+    }
+}
+
+fn run_command_with_timeout(
+    bin: &str,
+    base_args: &[String],
+    extra_args: &[&str],
+    timeout: Duration,
+) -> std::io::Result<Output> {
+    let mut child = Command::new(bin)
+        .args(base_args)
+        .args(extra_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    let pid = child.id();
+    let deadline = Instant::now() + timeout;
+    let status: ExitStatus = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            kill_process_group(pid);
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("{bin} {} timed out after {timeout:?}", extra_args.join(" ")),
+            ));
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(10)),
+        );
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_end(&mut stdout);
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_end(&mut stderr);
+    }
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 struct Config {
     server_url: String,
     /// Stable engine-scoped identifier reported on `/runner/poll`,
@@ -265,6 +434,7 @@ struct Config {
     /// engine's API socket (the sibling/socket-delegation backend,
     /// design/cargo-workers.md phase 4) instead of running a nested runtime.
     docker_args: Vec<String>,
+    docker_cmd_timeout: Duration,
     /// The engine socket this runnerd can grant. It is bind-mounted only into
     /// worker containers whose IMAGE asks for it (`SOCKET_GRANT_ENV` in the
     /// image's own config env) — the socket is root-equivalent over this
@@ -435,7 +605,8 @@ fn main() {
         .split_whitespace()
         .map(str::to_string)
         .collect();
-    let runnerd_id = resolve_runnerd_id(&docker_bin, &docker_args);
+    let role = std::env::var("CAOS_RUNNERD_ROLE").ok();
+    let runnerd_id = resolve_runnerd_id(&docker_bin, &docker_args, role.as_deref(), &required);
     let config = Arc::new(Config {
         server_url: as_address(&env_or("CAOS_SERVER_URL", "http://caos-server")),
         runnerd_id,
@@ -449,6 +620,7 @@ fn main() {
         network: env_or("CAOS_DOCKER_NETWORK", "caos-net"),
         docker_bin,
         docker_args,
+        docker_cmd_timeout: DOCKER_CMD_TIMEOUT,
         grants: Mutex::new(HashMap::new()),
         launches: (Mutex::new(LaunchRegistry::default()), Condvar::new()),
         socket: std::env::var("CAOS_RUNNER_SOCKET")
@@ -704,6 +876,7 @@ fn slot_loop(config: &Config, slot: u32) {
 struct Job {
     arg_tree: String,
     nonce: String,
+    epoch: u64,
     image_ref: String,
     payload: String,
 }
@@ -783,6 +956,10 @@ fn poll(config: &Config) -> Result<Option<Job>, String> {
     let parsed = Job {
         arg_tree: field("req"),
         nonce: field("nonce"),
+        epoch: job
+            .get("epoch")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1),
         image_ref: field("image_ref"),
         payload: job.to_string(),
     };
@@ -961,7 +1138,16 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
                     kill_process(pid);
                 }
             }
-            child.wait_with_output()
+            let waited = child.wait_with_output();
+            {
+                let mut reg = config.launches.0.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(entry) = reg.active.get_mut(&name) {
+                    if entry.child_pid == Some(pid) {
+                        entry.child_pid = None;
+                    }
+                }
+            }
+            waited
         }
         Err(e) => Err(e),
     };
@@ -1003,10 +1189,12 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
 /// a leaked container, not a failed job — the job's result is already settled
 /// by the time we get here.
 fn remove_container(config: &Config, name_or_id: &str) {
-    let out = Command::new(&config.docker_bin)
-        .args(&config.docker_args)
-        .args(["rm", "-f", name_or_id])
-        .output();
+    let out = run_command_with_timeout(
+        &config.docker_bin,
+        &config.docker_args,
+        &["rm", "-f", name_or_id],
+        config.docker_cmd_timeout,
+    );
     match out {
         Ok(o) if o.status.success() => {}
         Ok(o) => eprintln!(
@@ -1076,7 +1264,12 @@ fn post_failure(config: &Config, job: &Job, error: &str, log: &str) -> Result<()
         .collect::<Vec<_>>()
         .join("\n");
     let body = serde_json::json!({
-        "req": job.arg_tree, "nonce": job.nonce, "ok": false, "error": error, "log": tail,
+        "req": job.arg_tree,
+        "nonce": job.nonce,
+        "epoch": job.epoch,
+        "ok": false,
+        "error": error,
+        "log": tail,
     });
     let url = format!("{}/runner/result", config.server_url.trim_end_matches('/'));
     let mut req = minreq::post(&url)
@@ -1148,11 +1341,15 @@ fn confirm_container_gone(config: &Config, name: &str) -> bool {
     };
 
     if still_running_in_slot {
-        // First ask the container engine to kill & remove the container cleanly;
-        // if `docker run` was still pre-registration (`No such container` while
-        // the slot is in `Running`), also `SIGKILL` the `docker run` CLI child
-        // and wait for the slot to drain before re-checking the engine.
-        let _ = docker_rm_confirms_gone(config, name);
+        // First ask the container engine to kill & remove the container cleanly.
+        // Only if `docker rm -f` succeeded OR confirmed the container absent on
+        // the engine (pre-registration race) may we `SIGKILL` the `docker run`
+        // CLI and drain the slot; on a transient daemon/teardown error we must
+        // leave the CLI waiting so the slot stays occupied until the next reap
+        // tick actually kills the container.
+        if !docker_rm_confirms_gone(config, name) {
+            return false;
+        }
         let (lock, cvar) = &config.launches;
         let mut reg = lock.lock().unwrap_or_else(|p| p.into_inner());
         while reg.active.contains_key(name) {
@@ -1177,10 +1374,12 @@ fn confirm_container_gone(config: &Config, name: &str) -> bool {
 }
 
 fn docker_rm_confirms_gone(config: &Config, name: &str) -> bool {
-    let out = Command::new(&config.docker_bin)
-        .args(&config.docker_args)
-        .args(["rm", "-f", name])
-        .output();
+    let out = run_command_with_timeout(
+        &config.docker_bin,
+        &config.docker_args,
+        &["rm", "-f", name],
+        config.docker_cmd_timeout,
+    );
     match out {
         Ok(o) => {
             let stderr = String::from_utf8_lossy(&o.stderr);
@@ -1190,11 +1389,12 @@ fn docker_rm_confirms_gone(config: &Config, name: &str) -> bool {
             // If `rm -f` exited nonzero without a clear "no such container"
             // message (e.g. a concurrent removal race), verify via `container
             // inspect` before treating the container as dead.
-            if let Ok(insp) = Command::new(&config.docker_bin)
-                .args(&config.docker_args)
-                .args(["container", "inspect", "--format", "{{.Id}}", name])
-                .output()
-            {
+            if let Ok(insp) = run_command_with_timeout(
+                &config.docker_bin,
+                &config.docker_args,
+                &["container", "inspect", "--format", "{{.Id}}", name],
+                config.docker_cmd_timeout,
+            ) {
                 let insp_err = String::from_utf8_lossy(&insp.stderr);
                 if !insp.status.success() && rm_output_confirms_gone(false, &insp_err) {
                     return true;
@@ -1290,11 +1490,18 @@ fn execute_reap_order(config: &Config, order: ReapOrder) {
     if let Some(token) = &config.token {
         ack_req = ack_req.with_header("Authorization", format!("Bearer {token}"));
     }
-    if let Err(e) = ack_req.send() {
-        eprintln!(
+    match ack_req.send() {
+        Ok(resp) if (200..300).contains(&resp.status_code) => {}
+        Ok(resp) => eprintln!(
+            "caos-runnerd: posting reaped confirmation for {} failed ({}): {}",
+            ack["container"],
+            resp.status_code,
+            resp.as_str().unwrap_or("").trim()
+        ),
+        Err(e) => eprintln!(
             "caos-runnerd: posting reaped confirmation for {}: {e}",
             ack["container"]
-        );
+        ),
     }
 }
 
@@ -1344,7 +1551,10 @@ fn reap_poll_loop(config: &Arc<Config>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fallback_runnerd_id, grants_volumes, required_args, rm_output_confirms_gone};
+    use super::{
+        daemon_scope, fallback_runnerd_id, grants_volumes, parse_engine_probe_output,
+        required_args, rm_output_confirms_gone,
+    };
 
     #[test]
     fn only_a_nix_runner_grants_volumes() {
@@ -1637,6 +1847,7 @@ fn main() {
             network: "caos-net".to_string(),
             docker_bin: mock_bin.to_string_lossy().into_owned(),
             docker_args: vec![dir.to_string_lossy().into_owned()],
+            docker_cmd_timeout: Duration::from_secs(5),
             socket: None,
             grants: Mutex::new(HashMap::new()),
             launches: (Mutex::new(LaunchRegistry::default()), Condvar::new()),
@@ -1729,5 +1940,300 @@ fn main() {
             !evs.iter().any(|e| e.contains("/runner/result")),
             "reaped containers must not post spurious crash failures: {evs:?}"
         );
+    }
+
+    #[test]
+    fn runnerd_id_scopes_sibling_roles_and_supports_podman_host_id() {
+        let plain_req = required_args("");
+        let nix_req = required_args("required-nix=true");
+        let s_plain = daemon_scope(Some("runnerd"), &plain_req);
+        let s_nix = daemon_scope(Some("runnerd-nix"), &nix_req);
+        assert_ne!(s_plain, s_nix);
+        assert_ne!(
+            daemon_scope(None, &plain_req),
+            daemon_scope(None, &nix_req),
+            "sibling runnerds with different CAOS_RUNNER_REQUIRE must never share a runnerd_id"
+        );
+        assert_eq!(
+            s_nix,
+            daemon_scope(Some("runnerd-nix"), &required_args("required-nix=true")),
+            "daemon scope must be deterministic across restarts"
+        );
+
+        assert_eq!(
+            parse_engine_probe_output(Some("docker-uuid-123\n"), None).as_deref(),
+            Some("docker-uuid-123")
+        );
+        let podman_a = parse_engine_probe_output(
+            Some("<no value>"),
+            Some("podman-host-uuid|/var/lib/containers/a\n"),
+        )
+        .expect("podman host+store id");
+        let podman_b = parse_engine_probe_output(
+            Some("template: info:1:2: executing \"info\" at <.ID>"),
+            Some("podman-host-uuid|/var/lib/containers/b\n"),
+        )
+        .expect("second podman store id");
+        assert!(podman_a.starts_with("podman-host-uuid:"));
+        assert_ne!(
+            podman_a, podman_b,
+            "isolated podman --root stores on one host must have distinct engine ids"
+        );
+    }
+
+    #[test]
+    fn failed_or_hung_docker_rm_keeps_slot_held_times_out_and_post_failure_sends_epoch() {
+        use super::{
+            confirm_container_gone, docker_rm_confirms_gone, poll, post_failure, random_u64,
+            run_container, Config, Job, LaunchRegistry,
+        };
+        use std::collections::{BTreeMap, HashMap};
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!(
+            "caos-runnerd-err-timeout-test-{}-{:016x}",
+            std::process::id(),
+            random_u64()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct CleanDir(std::path::PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = CleanDir(dir.clone());
+
+        let mock_src = dir.join("mock_docker_err.rs");
+        let mock_bin = dir.join("mock-docker-err");
+        let run_pid_file = dir.join("live_run.pid");
+        let fail_rm_flag = dir.join("fail_rm");
+        let hang_rm_flag = dir.join("hang_rm");
+        std::fs::write(
+            &mock_src,
+            r#"
+use std::path::PathBuf;
+use std::time::Duration;
+
+extern "C" {
+    fn kill(pid: i32, sig: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let dir = PathBuf::from(&args[0]);
+    let pid_file = dir.join("live_run.pid");
+    let fail_flag = dir.join("fail_rm");
+    let hang_flag = dir.join("hang_rm");
+    let sub = &args[1..];
+    match sub.first().map(String::as_str) {
+        Some("image") => {
+            std::process::exit(0);
+        }
+        Some("run") => {
+            let _ = std::fs::write(&pid_file, format!("{}", std::process::id()));
+            std::thread::sleep(Duration::from_secs(5));
+            std::process::exit(0);
+        }
+        Some("container") => {
+            eprintln!("Cannot connect to the Docker daemon");
+            std::process::exit(1);
+        }
+        Some("rm") => {
+            if hang_flag.exists() {
+                std::thread::sleep(Duration::from_secs(10));
+                std::process::exit(0);
+            }
+            if fail_flag.exists() {
+                eprintln!("Cannot connect to the Docker daemon at unix:///var/run/docker.sock");
+                std::process::exit(1);
+            }
+            if pid_file.exists() {
+                if let Ok(s) = std::fs::read_to_string(&pid_file) {
+                    if let Ok(pid) = s.trim().parse::<i32>() {
+                        unsafe {
+                            let _ = kill(pid, 9);
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(&pid_file);
+                std::process::exit(0);
+            }
+            eprintln!("Error response from daemon: No such container");
+            std::process::exit(1);
+        }
+        _ => std::process::exit(0),
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let compile = std::process::Command::new(rustc)
+            .arg(&mock_src)
+            .arg("-O")
+            .arg("-o")
+            .arg(&mock_bin)
+            .output()
+            .expect("invoke rustc for mock-docker-err");
+        assert!(
+            compile.status.success(),
+            "compiling mock-docker-err failed: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_results: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured_results);
+        let stop_srv = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_srv);
+        listener.set_nonblocking(true).unwrap();
+        let srv = std::thread::spawn(move || {
+            let mut served_poll = false;
+            while !stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let h_end = pos + 4;
+                            header_end = Some(h_end);
+                            let head = String::from_utf8_lossy(&req_buf[..pos]);
+                            for line in head.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(h_end) = header_end {
+                        if req_buf.len() >= h_end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let h_end = header_end.unwrap_or(req_buf.len());
+                let head_str = String::from_utf8_lossy(&req_buf[..h_end]);
+                let first_line = head_str.lines().next().unwrap_or("");
+                let body_str = String::from_utf8_lossy(&req_buf[h_end..]).into_owned();
+                let resp_body = if first_line.contains("/runner/poll") && !served_poll {
+                    served_poll = true;
+                    serde_json::json!({
+                        "job": {
+                            "req": "3333333333333333333333333333333333333333",
+                            "nonce": "daemon-err",
+                            "epoch": 4,
+                            "image_ref": "test/fast:v1"
+                        }
+                    })
+                    .to_string()
+                } else {
+                    if first_line.contains("/runner/result") {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_str) {
+                            captured_clone.lock().unwrap().push(v);
+                        }
+                    }
+                    "{}".to_string()
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(http.as_bytes());
+            }
+        });
+
+        let cfg = Arc::new(Config {
+            server_url: format!("http://{addr}"),
+            runnerd_id: "engine:test:runnerd:generic".to_string(),
+            worker_redis_addr: None,
+            token: None,
+            required: BTreeMap::new(),
+            volumes: false,
+            slots: 1,
+            network: "caos-net".to_string(),
+            docker_bin: mock_bin.to_string_lossy().into_owned(),
+            docker_args: vec![dir.to_string_lossy().into_owned()],
+            docker_cmd_timeout: Duration::from_millis(150),
+            socket: None,
+            grants: Mutex::new(HashMap::new()),
+            launches: (Mutex::new(LaunchRegistry::default()), Condvar::new()),
+        });
+
+        // 1. Start container, simulate daemon error on `docker rm -f`: must return
+        //    false WITHOUT killing `docker run` CLI or releasing the slot!
+        std::fs::write(&fail_rm_flag, "1").unwrap();
+        let job = poll(&cfg).unwrap().expect("job claimed");
+        assert_eq!(job.epoch, 4);
+        let cfg_slot = Arc::clone(&cfg);
+        let t_slot = std::thread::spawn(move || run_container(&cfg_slot, 0, &job));
+        let wait_run = Instant::now();
+        while !run_pid_file.exists() {
+            assert!(wait_run.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !confirm_container_gone(&cfg, "caos-worker-daemon-err"),
+            "daemon failure on docker rm -f must not report container gone"
+        );
+        assert!(
+            cfg.launches
+                .0
+                .lock()
+                .unwrap()
+                .active
+                .contains_key("caos-worker-daemon-err"),
+            "slot must remain held while container teardown failed"
+        );
+
+        // Once daemon recovers, retry kills container and drains slot cleanly.
+        std::fs::remove_file(&fail_rm_flag).unwrap();
+        assert!(confirm_container_gone(&cfg, "caos-worker-daemon-err"));
+        t_slot.join().unwrap();
+        assert!(cfg.launches.0.lock().unwrap().active.is_empty());
+
+        // 2. Hung `docker rm -f` must time out promptly and kill the hung CLI.
+        std::fs::write(&hang_rm_flag, "1").unwrap();
+        let t0 = Instant::now();
+        assert!(!docker_rm_confirms_gone(&cfg, "caos-worker-hung"));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "hung docker rm -f must time out promptly"
+        );
+
+        // 3. `post_failure` includes integer `epoch` on `/runner/result`.
+        let crash_job = Job {
+            arg_tree: "4444444444444444444444444444444444444444".to_string(),
+            nonce: "crash-nonce".to_string(),
+            epoch: 7,
+            image_ref: "test/fast:v1".to_string(),
+            payload: "{}".to_string(),
+        };
+        post_failure(&cfg, &crash_job, "container died", "boom").unwrap();
+
+        stop_srv.store(true, std::sync::atomic::Ordering::Relaxed);
+        srv.join().unwrap();
+        let results = captured_results.lock().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["epoch"], serde_json::json!(7));
     }
 }

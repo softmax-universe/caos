@@ -11,18 +11,20 @@
 //! keyed by (req, nonce); the first post per nonce wins.
 //!
 //! [`dispatch`] is the compute pipeline's entry: it enqueues the job, waits on
-//! a per-dispatch channel, and handles the two timeouts — a job no runner
-//! claims fails 503 after [`pending_timeout`]. A claimed job has NO execution
-//! deadline: it runs until its result arrives (a forced requeue would race a
-//! fresh worker against the still-running one; dead-worker detection is
-//! future work).
+//! a per-dispatch channel, and handles pending timeouts — a job no runner
+//! claims fails 503 after [`pending_timeout`]. A claimed job has NO wall-clock
+//! execution deadline: liveness is tracked by periodic `POST /runner/lease`
+//! heartbeats, moving lapsed containers into `Quarantined` until `caos-runnerd`
+//! confirms `docker rm -f` via `POST /runner/reaped` (with monotone `epoch`
+//! fencing rejecting late traffic from superseded workers with 410).
 //!
 //! A job carrying the reserved `affinity` entry is KEYED (design/daemons.md): the
 //! first one claimed makes its runner the key's OWNER, and every other job for
 //! the key queues for that owner and for nobody else, whether the owner is parked
 //! or busy. The owner holds a LEASE that its runner renews from a thread of its
-//! own. A lapse is how a dead owner is noticed: it fails the job in flight and
-//! hands the queue back to the pool.
+//! own. A lapse fails the job in flight, quarantines the key until kill
+//! confirmation when managed by a tracked `runnerd`, and then hands the queue
+//! back to the pool.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::mpsc;
@@ -189,6 +191,8 @@ enum PollReply {
     Job(String),
     /// Eviction: exit so your parent resumes polling.
     Exit,
+    /// Ownership lapsed or was released while parked (410 Gone).
+    Gone,
 }
 
 /// What a dispatch is answered with (over its per-dispatch channel).
@@ -727,7 +731,7 @@ pub(crate) fn sub_run(body: &str) -> Result<Vec<u8>, HttpError> {
         return Err(HttpError::new(400, "sub-run needs a lowercase job nonce"));
     }
 
-    let req_epoch = value["epoch"].as_u64();
+    let req_epoch = optional_u64_field(&value, "epoch")?;
     let (events, job_epoch) = {
         let st = lock();
         let Some(id) = st.by_nonce.get(nonce) else {
@@ -795,7 +799,7 @@ pub(crate) fn trace_child(config: &crate::Config, body: &str) -> Result<Vec<u8>,
         ));
     }
 
-    let req_epoch = value["epoch"].as_u64();
+    let req_epoch = optional_u64_field(&value, "epoch")?;
     let parent = {
         let st = lock();
         active_job_arg_tree(&st, nonce, req_epoch)?
@@ -829,7 +833,7 @@ pub(crate) fn trace_phase(config: &crate::Config, body: &str) -> Result<Vec<u8>,
             "trace-phase needs a short printable name",
         ));
     }
-    let req_epoch = value["epoch"].as_u64();
+    let req_epoch = optional_u64_field(&value, "epoch")?;
     let parent = {
         let st = lock();
         active_job_arg_tree(&st, nonce, req_epoch)?
@@ -854,6 +858,16 @@ fn active_job_arg_tree(
         return Err(HttpError::new(409, "job is not in flight"));
     }
     Ok(job.arg_tree.clone())
+}
+
+fn optional_u64_field(v: &serde_json::Value, field: &str) -> Result<Option<u64>, HttpError> {
+    match v.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(val) => val
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| HttpError::new(400, format!("{field} must be a non-negative integer"))),
+    }
 }
 
 fn valid_hex(value: &str, len: usize) -> bool {
@@ -1120,6 +1134,13 @@ fn settle_owner(st: &mut State, tenure: &str, keep: bool) {
     }
 }
 
+fn remove_parked_poll(st: &mut State, poll_id: u64, reply: PollReply) {
+    if let Some(pos) = st.parked.iter().position(|p| p.id == poll_id) {
+        let poll = st.parked.remove(pos);
+        let _ = poll.reply.send(reply);
+    }
+}
+
 /// End an ownership without failing anything: the key is free, and every job
 /// still queued for it goes back to the pending table (fresh deadline, unowned)
 /// to be offered again. The job in flight, if there is one, is left to post its
@@ -1130,7 +1151,7 @@ fn release_owner(st: &mut State, tenure: &str) {
     };
     st.by_key.remove(&owner.key);
     if let Some(poll_id) = owner.parked {
-        st.parked.retain(|p| p.id != poll_id);
+        remove_parked_poll(st, poll_id, PollReply::Gone);
     }
     // Offered in arrival order, so the first becomes the next owner and the
     // rest queue behind it.
@@ -1140,6 +1161,8 @@ fn release_owner(st: &mut State, tenure: &str) {
                 deadline: Instant::now() + pending_timeout(),
                 defer_generic_until: None,
             };
+            job.since = Instant::now();
+            job.kicked = false;
             job.tenure = None;
         }
         offer_job(st, id);
@@ -1179,7 +1202,7 @@ fn lapse_owner(st: &mut State, tenure: &str) {
             .and_modify(|e| *e = (*e).max(epoch))
             .or_insert(epoch);
         if let Some(poll_id) = parked {
-            st.parked.retain(|p| p.id != poll_id);
+            remove_parked_poll(st, poll_id, PollReply::Gone);
         }
         if let Some(current) = current {
             if st.jobs.contains_key(&current) {
@@ -1270,6 +1293,21 @@ const MAX_DEFERRED_REAPS: usize = 1024;
 const MAX_KEY_EPOCHS: usize = 4096;
 const RUNNERD_SEEN_RETENTION: Duration = Duration::from_secs(86_400);
 
+fn reap_matches(
+    r: &PendingReap,
+    runnerd_id: &str,
+    container: &str,
+    epoch: u64,
+    tenure: Option<&str>,
+    nonce: Option<&str>,
+) -> bool {
+    r.runnerd_id == runnerd_id
+        && r.container == container
+        && r.epoch == epoch
+        && r.tenure.as_deref() == tenure
+        && r.nonce.as_deref() == nonce
+}
+
 /// Idempotent: if the entry was already reaped, returns `false` without error.
 fn confirm_reap(
     st: &mut State,
@@ -1279,13 +1317,8 @@ fn confirm_reap(
     tenure: Option<&str>,
     nonce: Option<&str>,
 ) -> bool {
-    let matches_entry = |r: &PendingReap| {
-        r.runnerd_id == runnerd_id
-            && r.container == container
-            && r.epoch == epoch
-            && r.tenure.as_deref() == tenure
-            && r.nonce.as_deref() == nonce
-    };
+    let matches_entry =
+        |r: &PendingReap| reap_matches(r, runnerd_id, container, epoch, tenure, nonce);
     let cleared_deferred = if let Some(dpos) = st.deferred_reaps.iter().position(&matches_entry) {
         st.deferred_reaps.remove(dpos);
         true
@@ -1379,9 +1412,14 @@ fn sweep_once(st: &mut State, now: Instant, host_dead_ttl: Option<Duration>) {
                 reap.nonce.as_deref(),
             );
             let dup = st.deferred_reaps.iter().any(|d| {
-                d.runnerd_id == reap.runnerd_id
-                    && d.container == reap.container
-                    && d.epoch == reap.epoch
+                reap_matches(
+                    d,
+                    &reap.runnerd_id,
+                    &reap.container,
+                    reap.epoch,
+                    reap.tenure.as_deref(),
+                    reap.nonce.as_deref(),
+                )
             });
             if !dup {
                 if st.deferred_reaps.len() >= MAX_DEFERRED_REAPS {
@@ -1427,7 +1465,7 @@ pub(crate) fn lease(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, 
     check_auth(authorization)?;
     let v: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| HttpError::new(400, format!("invalid lease json: {e}")))?;
-    let req_epoch = v["epoch"].as_u64();
+    let req_epoch = optional_u64_field(&v, "epoch")?;
     let tenure = v["tenure"].as_str().unwrap_or_default();
     let mut st = lock();
     if !tenure.is_empty() {
@@ -1563,6 +1601,9 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
     let margin = (ttl / 5).min(MAX_POLL_MARGIN);
 
     let tenure = v["tenure"].as_str().map(str::to_string);
+    let poll_tenure_epoch = optional_u64_field(&v, "tenure_epoch")?;
+    let poll_epoch = optional_u64_field(&v, "epoch")?;
+    let owner_req_epoch = poll_tenure_epoch.or(poll_epoch);
     let runnerd_id = v["runnerd_id"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -1634,13 +1675,14 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
                 runnerd_id,
                 container_name,
             };
-            let parked = owner_poll(&mut st, tenure, poll)?;
+            let parked = owner_poll_at_epoch(&mut st, tenure, owner_req_epoch, poll)?;
             publish(&mut st);
             if !parked {
                 // Answered from the queue at once.
                 return match reply_rx.recv() {
                     Ok(PollReply::Job(payload)) => reply_job(&payload),
                     Ok(PollReply::Exit) => Ok(br#"{"exit":true}"#.to_vec()),
+                    Ok(PollReply::Gone) => Err(HttpError::new(410, "unknown or lapsed tenure")),
                     Err(_) => Err(HttpError::new(500, "poll reply lost")),
                 };
             }
@@ -1674,6 +1716,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
     match reply_rx.recv_timeout(ttl) {
         Ok(PollReply::Job(payload)) => reply_job(&payload),
         Ok(PollReply::Exit) => Ok(br#"{"exit":true}"#.to_vec()),
+        Ok(PollReply::Gone) => Err(HttpError::new(410, "unknown or lapsed tenure")),
         Err(_) => {
             // TTL expired — but a matcher may have claimed us in the race window:
             // if we're no longer parked, a reply is (about to be) in the channel.
@@ -1692,6 +1735,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
                 match reply_rx.recv() {
                     Ok(PollReply::Job(payload)) => reply_job(&payload),
                     Ok(PollReply::Exit) => Ok(br#"{"exit":true}"#.to_vec()),
+                    Ok(PollReply::Gone) => Err(HttpError::new(410, "unknown or lapsed tenure")),
                     Err(_) => Err(HttpError::new(500, "poll reply lost")),
                 }
             }
@@ -1705,7 +1749,17 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
 /// Polling renews the lease, and a poll for a tenure that is not live is an
 /// error rather than a wait: its owner lapsed or was evicted, the key may
 /// already belong to someone else, and the runner must stop.
+#[cfg(test)]
 fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, HttpError> {
+    owner_poll_at_epoch(st, tenure, None, poll)
+}
+
+fn owner_poll_at_epoch(
+    st: &mut State,
+    tenure: &str,
+    req_epoch: Option<u64>,
+    poll: ParkedPoll,
+) -> Result<bool, HttpError> {
     if let Some(owner) = st.owners.get(tenure) {
         if let Some(identity) = owner.key.split('/').nth(2) {
             if poll.required.get(NATIVE_IDENTITY_ARG).map(String::as_str) != Some(identity) {
@@ -1719,16 +1773,22 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
     let Some(owner) = st.owners.get_mut(tenure) else {
         return Err(HttpError::new(410, "unknown or lapsed tenure"));
     };
-    if owner.quarantined.is_some() {
+    if owner.quarantined.is_some() || req_epoch.is_some_and(|e| e != owner.epoch) {
         return Err(HttpError::new(
             410,
-            "tenure is quarantined pending kill confirmation",
+            "tenure is quarantined or epoch is stale",
         ));
     }
     if owner.current.is_some() {
         // A runner polls only after it has posted its result, and a result
         // that keeps the tenure clears `current`.
         return Err(HttpError::new(409, "tenure has a job in flight"));
+    }
+    let already_parked = owner
+        .parked
+        .is_some_and(|pid| st.parked.iter().any(|p| p.id == pid));
+    if already_parked {
+        return Err(HttpError::new(409, "tenure already has a parked poll"));
     }
     owner.lease_until = Instant::now() + lease_ttl();
     if let Some(id) = owner.queue.pop_front() {
@@ -1818,6 +1878,8 @@ pub(crate) fn result(authorization: Option<&str>, body: &str) -> Result<Vec<u8>,
         return Err(HttpError::new(400, "result missing req/nonce"));
     }
 
+    let req_epoch = optional_u64_field(&v, "epoch")?;
+
     let mut st = lock();
     let Some(&id) = st.by_nonce.get(nonce) else {
         return Err(HttpError::new(410, "unknown or consumed nonce"));
@@ -1825,7 +1887,7 @@ pub(crate) fn result(authorization: Option<&str>, body: &str) -> Result<Vec<u8>,
     if st.jobs[&id].arg_tree != arg_tree {
         return Err(HttpError::new(410, "nonce does not belong to this req"));
     }
-    if let Some(epoch) = v["epoch"].as_u64() {
+    if let Some(epoch) = req_epoch {
         if epoch != st.jobs[&id].epoch {
             return Err(HttpError::new(410, "stale job epoch"));
         }
@@ -3412,5 +3474,230 @@ mod tests {
         assert_eq!(total_cur_hangs, total_unkeyed_crash_cases);
         assert_eq!(total_ttl_hangs, 0);
         assert_eq!(total_quar_hangs, 0);
+    }
+
+    #[test]
+    fn parked_owner_poll_returns_410_not_500_on_lapse_and_release() {
+        let _serial = lock_global_state_test();
+        let req_args = keyed("parked-410-slot");
+
+        // 1. Tracked owner parked in `poll()` when `lapse_owner` fires -> HTTP 410.
+        let tenure_tracked = {
+            let mut st = lock();
+            *st = State::default();
+            let r = park_tracked_generic(&mut st, "host-410");
+            let (jid, _ev) = submit(&mut st, req_args.clone(), "parked-410-1");
+            let p = answered_job(&r);
+            let tenure = p["tenure"].as_str().unwrap().to_string();
+            st.jobs.remove(&jid);
+            settle_owner(&mut st, &tenure, true);
+            tenure
+        };
+        let poll_body_1 = serde_json::json!({
+            "required": req_args,
+            "tenure": tenure_tracked,
+            "tenure_epoch": 1,
+            "runnerd_id": "host-410",
+            "container_name": "caos-worker-parked-1",
+            "ttl_ms": 5000,
+        })
+        .to_string();
+        let t1 = std::thread::spawn(move || poll(None, &poll_body_1));
+        let wait1 = Instant::now();
+        loop {
+            let is_parked = {
+                let st = lock();
+                st.owners
+                    .get(&tenure_tracked)
+                    .and_then(|o| o.parked)
+                    .is_some()
+            };
+            if is_parked {
+                break;
+            }
+            assert!(wait1.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let mut st = lock();
+            lapse_owner(&mut st, &tenure_tracked);
+        }
+        let err1 = t1
+            .join()
+            .unwrap()
+            .expect_err("lapsed parked poll must error");
+        assert_eq!(
+            err1.status(),
+            410,
+            "expected 410, got {}: {}",
+            err1.status(),
+            err1.message()
+        );
+
+        // 2. Owner parked in `poll()` when `release_owner` / `lease(release: true)` fires -> HTTP 410.
+        let req_args_2 = keyed("parked-410-release-slot");
+        let tenure_rel = {
+            let mut st = lock();
+            *st = State::default();
+            let r = park_generic(&mut st);
+            let (jid, _ev) = submit(&mut st, req_args_2.clone(), "parked-410-2");
+            let p = answered_job(&r);
+            let tenure = p["tenure"].as_str().unwrap().to_string();
+            st.jobs.remove(&jid);
+            settle_owner(&mut st, &tenure, true);
+            tenure
+        };
+        let poll_body_2 = serde_json::json!({
+            "required": req_args_2,
+            "tenure": tenure_rel,
+            "tenure_epoch": 1,
+            "ttl_ms": 5000,
+        })
+        .to_string();
+        let t2 = std::thread::spawn(move || poll(None, &poll_body_2));
+        let wait2 = Instant::now();
+        loop {
+            let is_parked = {
+                let st = lock();
+                st.owners.get(&tenure_rel).and_then(|o| o.parked).is_some()
+            };
+            if is_parked {
+                break;
+            }
+            assert!(wait2.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Second concurrent owner poll while already parked must be rejected 409!
+        let dup_err = poll(
+            None,
+            &serde_json::json!({
+                "required": keyed("parked-410-release-slot"),
+                "tenure": tenure_rel,
+                "tenure_epoch": 1,
+                "ttl_ms": 50,
+            })
+            .to_string(),
+        )
+        .expect_err("duplicate concurrent owner poll must fail 409");
+        assert_eq!(dup_err.status(), 409);
+        // Stale tenure_epoch on owner poll must fail 410!
+        let stale_err = poll(
+            None,
+            &serde_json::json!({
+                "required": keyed("parked-410-release-slot"),
+                "tenure": tenure_rel,
+                "tenure_epoch": 99,
+                "ttl_ms": 50,
+            })
+            .to_string(),
+        )
+        .expect_err("stale tenure_epoch on owner poll must fail 410");
+        assert_eq!(stale_err.status(), 410);
+
+        lease(
+            None,
+            &serde_json::json!({ "tenure": tenure_rel, "epoch": 1, "release": true }).to_string(),
+        )
+        .unwrap();
+        let err2 = t2
+            .join()
+            .unwrap()
+            .expect_err("released parked poll must error");
+        assert_eq!(
+            err2.status(),
+            410,
+            "expected 410, got {}: {}",
+            err2.status(),
+            err2.message()
+        );
+    }
+
+    #[test]
+    fn malformed_epoch_returns_400_and_release_owner_resets_kicked() {
+        let _serial = lock_global_state_test();
+        let valid_req = "a".repeat(40);
+        let valid_nonce = "b".repeat(32);
+
+        // Malformed non-u64 `epoch` / `tenure_epoch` must return 400 on every endpoint.
+        for bad_epoch in [
+            serde_json::json!("abc"),
+            serde_json::json!(-1),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(
+                sub_run(
+                    &serde_json::json!({
+                        "req": valid_req,
+                        "nonce": valid_nonce,
+                        "epoch": bad_epoch,
+                    })
+                    .to_string()
+                )
+                .unwrap_err()
+                .status(),
+                400
+            );
+            assert_eq!(
+                lease(
+                    None,
+                    &serde_json::json!({
+                        "nonce": valid_nonce,
+                        "epoch": bad_epoch,
+                    })
+                    .to_string()
+                )
+                .unwrap_err()
+                .status(),
+                400
+            );
+            assert_eq!(
+                result(
+                    None,
+                    &serde_json::json!({
+                        "req": valid_req,
+                        "nonce": valid_nonce,
+                        "epoch": bad_epoch,
+                        "ok": true,
+                        "result": format!("tree {valid_req}"),
+                    })
+                    .to_string()
+                )
+                .unwrap_err()
+                .status(),
+                400
+            );
+            assert_eq!(
+                poll(
+                    None,
+                    &serde_json::json!({
+                        "required": {},
+                        "tenure": "t-any",
+                        "tenure_epoch": bad_epoch,
+                        "ttl_ms": 20,
+                    })
+                    .to_string()
+                )
+                .unwrap_err()
+                .status(),
+                400
+            );
+        }
+
+        // `release_owner` must reset `job.kicked = false` when returning queued
+        // jobs to `Pending` so `owner_poll` eviction still sees them.
+        let mut st = State::default();
+        let r1 = park_generic(&mut st);
+        let (j1, _ev1) = submit(&mut st, keyed("kick-reset"), "kr-1");
+        let tenure1 = answered_job(&r1)["tenure"].as_str().unwrap().to_string();
+        let (j2, _ev2) = submit(&mut st, keyed("kick-reset"), "kr-2");
+        assert!(matches!(st.jobs[&j2].phase, Phase::Queued));
+        st.jobs.get_mut(&j2).unwrap().kicked = true;
+        st.jobs.remove(&j1);
+        release_owner(&mut st, &tenure1);
+        assert!(matches!(st.jobs[&j2].phase, Phase::Pending { .. }));
+        assert!(
+            !st.jobs[&j2].kicked,
+            "release_owner must reset job.kicked on queued jobs returned to Pending"
+        );
     }
 }

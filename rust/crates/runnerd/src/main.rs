@@ -53,10 +53,11 @@
 //! volumes into anything and is safe to run anywhere, while the jobs that need
 //! the nix store run on the nix runner.
 
-use std::collections::HashMap;
-use std::process::Command;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The caos binary inside every compute image, forced as the entrypoint.
 const CAOS_BIN: &str = "/bin/caos";
@@ -113,6 +114,51 @@ fn owner_id() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+fn fallback_runnerd_id(hostname: Option<&str>, nonce: u64) -> String {
+    let base = hostname
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && *h != "unknown" && *h != "localhost")
+        .unwrap_or("host");
+    format!("host:{base}:{nonce:016x}")
+}
+
+fn random_u64() -> u64 {
+    let mut buf = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return u64::from_le_bytes(buf);
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    nanos ^ ((std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+fn resolve_runnerd_id(docker_bin: &str, docker_args: &[String]) -> String {
+    if let Ok(explicit) = std::env::var("CAOS_RUNNERD_ID") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(out) = Command::new(docker_bin)
+        .args(docker_args)
+        .args(["info", "--format", "{{.ID}}"])
+        .output()
+    {
+        if out.status.success() {
+            let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !id.is_empty() && id != "<no value>" && id != "0" {
+                return format!("engine:{id}");
+            }
+        }
+    }
+    let host = std::fs::read_to_string("/etc/hostname").ok();
+    fallback_runnerd_id(host.as_deref(), random_u64())
+}
+
 /// How long each generic poll hangs. Purely a reconnect cadence — a generic
 /// runner never idles out, it just polls again.
 const POLL_TTL: Duration = Duration::from_secs(60);
@@ -120,8 +166,73 @@ const POLL_TTL: Duration = Duration::from_secs(60);
 /// Backoff after a failed poll (server down or restarting).
 const POLL_RETRY: Duration = Duration::from_secs(2);
 
+/// Cadence at which this runnerd polls `/runner/reap-poll` for quarantined
+/// containers whose lease lapsed on `caos-server`.
+const REAP_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Maximum wait per reap attempt for a local slot still in `Preparing` or
+/// `Running` to drain before retrying on the next `reap_poll` tick.
+const REAP_SLOT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bounded ring of container names already reaped on this `runnerd`, preventing
+/// a delayed `poll` response or slow `docker pull` from spawning a container
+/// after `/runner/reaped` was acknowledged.
+const MAX_REAPED_TOMBSTONES: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchStage {
+    Preparing,
+    Running,
+}
+
+struct ActiveLaunch {
+    stage: LaunchStage,
+    child_pid: Option<u32>,
+    aborted: bool,
+}
+
+#[derive(Default)]
+struct LaunchRegistry {
+    active: HashMap<String, ActiveLaunch>,
+    tombstoned: HashSet<String>,
+    tombstone_order: VecDeque<String>,
+}
+
+impl LaunchRegistry {
+    fn record_tombstone(&mut self, name: &str) {
+        if self.tombstoned.insert(name.to_string()) {
+            if self.tombstone_order.len() >= MAX_REAPED_TOMBSTONES {
+                if let Some(oldest) = self.tombstone_order.pop_front() {
+                    self.tombstoned.remove(&oldest);
+                }
+            }
+            self.tombstone_order.push_back(name.to_string());
+        }
+    }
+}
+
+fn kill_process(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const SIGKILL: std::ffi::c_int = 9;
+    if let Ok(raw_pid) = i32::try_from(pid) {
+        if raw_pid > 0 {
+            unsafe {
+                let _ = kill(raw_pid, SIGKILL);
+            }
+        }
+    }
+}
+
 struct Config {
     server_url: String,
+    /// Stable engine-scoped identifier reported on `/runner/poll`,
+    /// `/runner/reap-poll`, `/runner/reaped`, and `CAOS_RUNNERD_ID`. Derived
+    /// from `CAOS_RUNNERD_ID` -> `docker info --format '{{.ID}}'` -> randomized
+    /// host fallback so two machines never collide on `"unknown"`/`"localhost"`
+    /// and a restarted `runnerd` on the same engine reaps orphans immediately.
+    runnerd_id: String,
     /// Address (host:port) of a redis a worker may use for its OWN caching,
     /// injected as `CAOS_WORKER_REDIS_ADDR` into every worker container. This
     /// is a courtesy, not a contract: unset means no worker is offered one, so
@@ -165,6 +276,10 @@ struct Config {
     /// content-addressed, so a cached answer cannot go stale, and the same
     /// handful of images run over and over.
     grants: Mutex<HashMap<String, ImageGrants>>,
+    /// Coordinates active slot launches (`Preparing` / `Running`) with
+    /// `confirm_container_gone` so `"No such container"` during a cold
+    /// `docker pull` never reports `/runner/reaped` and then spawns `docker run`.
+    launches: (Mutex<LaunchRegistry>, Condvar),
 }
 
 /// What an image asks for in its own config env. Both are read from the IMAGE,
@@ -314,8 +429,16 @@ fn main() {
     install_termination_handlers();
     let required = required_args(&env_or("CAOS_RUNNER_REQUIRE", ""));
     let volumes = grants_volumes(&required);
+    let docker_bin = env_or("CAOS_DOCKER_BIN", "docker");
+    let docker_args: Vec<String> = std::env::var("CAOS_DOCKER_ARGS")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let runnerd_id = resolve_runnerd_id(&docker_bin, &docker_args);
     let config = Arc::new(Config {
         server_url: as_address(&env_or("CAOS_SERVER_URL", "http://caos-server")),
+        runnerd_id,
         worker_redis_addr: std::env::var("CAOS_WORKER_REDIS_ADDR")
             .ok()
             .filter(|s| !s.is_empty()),
@@ -324,13 +447,10 @@ fn main() {
             .filter(|t| !t.is_empty()),
         slots: env_or("CAOS_RUNNER_SLOTS", "8").parse().unwrap_or(8),
         network: env_or("CAOS_DOCKER_NETWORK", "caos-net"),
-        docker_bin: env_or("CAOS_DOCKER_BIN", "docker"),
-        docker_args: std::env::var("CAOS_DOCKER_ARGS")
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_string)
-            .collect(),
+        docker_bin,
+        docker_args,
         grants: Mutex::new(HashMap::new()),
+        launches: (Mutex::new(LaunchRegistry::default()), Condvar::new()),
         socket: std::env::var("CAOS_RUNNER_SOCKET")
             .ok()
             .filter(|s| !s.is_empty()),
@@ -353,12 +473,115 @@ fn main() {
         }
     );
     reap_leftovers(&config);
+    {
+        let config = Arc::clone(&config);
+        std::thread::spawn(move || reap_poll_loop(&config));
+    }
     let mut threads = Vec::new();
     for slot in 1..config.slots {
         let config = Arc::clone(&config);
         threads.push(std::thread::spawn(move || slot_loop(&config, slot)));
     }
     slot_loop(&config, 0);
+}
+
+fn register_claimed_launch(config: &Config, name: &str) -> bool {
+    let mut reg = config.launches.0.lock().unwrap_or_else(|p| p.into_inner());
+    if reg.tombstoned.contains(name) {
+        return false;
+    }
+    reg.active.entry(name.to_string()).or_insert(ActiveLaunch {
+        stage: LaunchStage::Preparing,
+        child_pid: None,
+        aborted: false,
+    });
+    true
+}
+
+fn is_launch_aborted(config: &Config, name: &str) -> bool {
+    let reg = config.launches.0.lock().unwrap_or_else(|p| p.into_inner());
+    reg.tombstoned.contains(name) || reg.active.get(name).is_some_and(|e| e.aborted)
+}
+
+struct LaunchGuard<'a> {
+    config: &'a Config,
+    name: String,
+}
+
+impl<'a> LaunchGuard<'a> {
+    fn acquire(config: &'a Config, name: &str) -> Option<Self> {
+        let mut reg = config.launches.0.lock().unwrap_or_else(|p| p.into_inner());
+        if reg.tombstoned.contains(name) || reg.active.get(name).is_some_and(|e| e.aborted) {
+            if reg.active.remove(name).is_some() {
+                config.launches.1.notify_all();
+            }
+            return None;
+        }
+        reg.active.entry(name.to_string()).or_insert(ActiveLaunch {
+            stage: LaunchStage::Preparing,
+            child_pid: None,
+            aborted: false,
+        });
+        Some(LaunchGuard {
+            config,
+            name: name.to_string(),
+        })
+    }
+}
+
+impl Drop for LaunchGuard<'_> {
+    fn drop(&mut self) {
+        let mut reg = self
+            .config
+            .launches
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        reg.active.remove(&self.name);
+        self.config.launches.1.notify_all();
+    }
+}
+
+fn run_docker_for_launch(
+    config: &Config,
+    launch_name: &str,
+    args: &[&str],
+) -> std::io::Result<std::process::Output> {
+    if is_launch_aborted(config, launch_name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "launch aborted by reap order",
+        ));
+    }
+    let child = Command::new(&config.docker_bin)
+        .args(&config.docker_args)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    {
+        let mut reg = config.launches.0.lock().unwrap_or_else(|p| p.into_inner());
+        let aborted = reg.tombstoned.contains(launch_name)
+            || reg.active.get(launch_name).is_some_and(|e| e.aborted);
+        if let Some(entry) = reg.active.get_mut(launch_name) {
+            entry.child_pid = Some(pid);
+        }
+        if aborted {
+            kill_process(pid);
+        }
+    }
+    let out = child.wait_with_output();
+    {
+        let mut reg = config.launches.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = reg.active.get_mut(launch_name) {
+            if entry.child_pid == Some(pid) {
+                entry.child_pid = None;
+            }
+        }
+    }
+    out
 }
 
 /// Does this image ASK for the engine socket (`SOCKET_GRANT_ENV` in its config
@@ -370,16 +593,16 @@ fn main() {
 /// it, so a miss pulls first. Both answers are memoized per ref: a wrong
 /// answer here is a silent loss of containment, so the failure mode is chosen
 /// deliberately — anything that goes wrong reads as "no grant".
-fn image_grants(config: &Config, image_ref: &str) -> ImageGrants {
-    if let Some(known) = config.grants.lock().expect("grant memo").get(image_ref) {
-        return known.clone();
+/// Returns `None` if `launch_name` was tombstoned/reaped mid-pull so neither
+/// `docker run` nor the `config.grants` memo is touched.
+fn image_grants(config: &Config, launch_name: &str, image_ref: &str) -> Option<ImageGrants> {
+    if is_launch_aborted(config, launch_name) {
+        return None;
     }
-    let inspect = |args: &[&str]| {
-        Command::new(&config.docker_bin)
-            .args(&config.docker_args)
-            .args(args)
-            .output()
-    };
+    if let Some(known) = config.grants.lock().expect("grant memo").get(image_ref) {
+        return Some(known.clone());
+    }
+    let inspect = |args: &[&str]| run_docker_for_launch(config, launch_name, args);
     let mut out = inspect(&[
         "image",
         "inspect",
@@ -388,8 +611,14 @@ fn image_grants(config: &Config, image_ref: &str) -> ImageGrants {
         image_ref,
     ]);
     if !matches!(&out, Ok(o) if o.status.success()) {
+        if is_launch_aborted(config, launch_name) {
+            return None;
+        }
         // Not pulled yet: `run` would have fetched it, so fetch it here.
         let _ = inspect(&["pull", image_ref]);
+        if is_launch_aborted(config, launch_name) {
+            return None;
+        }
         out = inspect(&[
             "image",
             "inspect",
@@ -397,6 +626,9 @@ fn image_grants(config: &Config, image_ref: &str) -> ImageGrants {
             "{{range .Config.Env}}{{println .}}{{end}}",
             image_ref,
         ]);
+    }
+    if is_launch_aborted(config, launch_name) {
+        return None;
     }
     let mut grants = ImageGrants::default();
     match &out {
@@ -447,7 +679,7 @@ fn image_grants(config: &Config, image_ref: &str) -> ImageGrants {
         .lock()
         .expect("grant memo")
         .insert(image_ref.to_string(), grants.clone());
-    grants
+    Some(grants)
 }
 
 /// One slot: poll for a job, run its container, wait for the container to die,
@@ -523,6 +755,7 @@ fn poll(config: &Config) -> Result<Option<Job>, String> {
     let body = serde_json::json!({
         "required": config.required,
         "lineage": [],
+        "runnerd_id": config.runnerd_id,
         "ttl_ms": POLL_TTL.as_millis() as u64,
     });
     let url = format!("{}/runner/poll", config.server_url.trim_end_matches('/'));
@@ -559,6 +792,14 @@ fn poll(config: &Config) -> Result<Option<Job>, String> {
             parsed.payload
         ));
     }
+    let container_name = format!("caos-worker-{}", parsed.nonce);
+    if !register_claimed_launch(config, &container_name) {
+        eprintln!(
+            "caos-runnerd: dropping pre-reaped job {} ({container_name})",
+            parsed.arg_tree
+        );
+        return Ok(None);
+    }
     Ok(Some(parsed))
 }
 
@@ -575,11 +816,18 @@ fn poll(config: &Config) -> Result<Option<Job>, String> {
 /// engine answers from an event, not a poll — and delete the container
 /// ourselves afterwards.
 fn run_container(config: &Config, slot: u32, job: &Job) {
+    let name = format!("caos-worker-{}", job.nonce);
+    let Some(launch_guard) = LaunchGuard::acquire(config, &name) else {
+        eprintln!(
+            "runnerd slot {slot}: arg_tree {} ({name}) aborted before launch by reap order",
+            job.arg_tree
+        );
+        return;
+    };
     eprintln!(
         "runnerd slot {slot}: arg_tree {} -> container ({})",
         job.arg_tree, job.image_ref
     );
-    let name = format!("caos-worker-{}", job.nonce);
     let mut command = Command::new(&config.docker_bin);
     command
         .args(&config.docker_args) // global flags (e.g. --remote --url …) precede `run`
@@ -596,8 +844,15 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
         // the store's disk at ~19 MB/s in a suite run, fsyncing as it went, on
         // the volume whose fsync latency is what every container start waits on.
         .args(["--log-driver", "none"]);
-    // One inspect answers both grants, memoized together.
-    let grants = image_grants(config, &job.image_ref);
+    // One inspect answers both grants, memoized together; returns `None` if a
+    // reap order arrived while pulling the image.
+    let Some(grants) = image_grants(config, &name, &job.image_ref) else {
+        eprintln!(
+            "runnerd slot {slot}: arg_tree {} ({name}) aborted during image pull by reap order",
+            job.arg_tree
+        );
+        return;
+    };
     if let Some(sock) = &config.socket {
         if grants.socket {
             // Hand THIS worker the engine socket so its own inner runnerd can
@@ -672,17 +927,53 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
     if let Some(addr) = &config.worker_redis_addr {
         command.args(["-e", &format!("CAOS_WORKER_REDIS_ADDR={addr}")]);
     }
-    let out = command
+    command
         .args(["-e", &format!("CAOS_SERVER_URL={}", config.server_url)])
+        .args(["-e", &format!("CAOS_RUNNERD_ID={}", config.runnerd_id)])
+        .args(["-e", &format!("CAOS_CONTAINER_NAME={name}")])
         .args(["--entrypoint", CAOS_BIN])
         .arg(&job.image_ref)
         .arg("runner")
         .arg(format!("--job={}", job.payload))
-        .output();
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    {
+        let mut reg = config.launches.0.lock().unwrap_or_else(|p| p.into_inner());
+        if reg.tombstoned.contains(&name) || reg.active.get(&name).is_some_and(|e| e.aborted) {
+            return;
+        }
+        if let Some(entry) = reg.active.get_mut(&name) {
+            entry.stage = LaunchStage::Running;
+        }
+    }
+    let out = match command.spawn() {
+        Ok(child) => {
+            let pid = child.id();
+            {
+                let mut reg = config.launches.0.lock().unwrap_or_else(|p| p.into_inner());
+                let aborted = reg.tombstoned.contains(&name)
+                    || reg.active.get(&name).is_some_and(|e| e.aborted);
+                if let Some(entry) = reg.active.get_mut(&name) {
+                    entry.child_pid = Some(pid);
+                }
+                if aborted {
+                    kill_process(pid);
+                }
+            }
+            child.wait_with_output()
+        }
+        Err(e) => Err(e),
+    };
     // Delete it ourselves, now that we hold its exit status and its log. A
     // plain `rm -f` is one DELETE the engine answers synchronously — none of
     // the auto-remove machinery, and nothing polls.
     remove_container(config, &name);
+    let was_reaped = is_launch_aborted(config, &name);
+    drop(launch_guard);
+    if was_reaped {
+        return;
+    }
     let failure = match out {
         Ok(out) => {
             // Relay the container's log (the runner relays its workers' output
@@ -805,9 +1096,255 @@ fn post_failure(config: &Config, job: &Job, error: &str, log: &str) -> Result<()
     }
 }
 
+/// Whether a `docker rm -f <container>` or `docker container inspect` output
+/// confirmed the container is absent on the engine (as opposed to a runtime
+/// teardown failure such as `"docker-runc not found"` or an unreachable daemon).
+fn rm_output_confirms_gone(success: bool, stderr: &str) -> bool {
+    if success {
+        return true;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no such container") || lower.contains("no container with name or id")
+}
+
+/// Kill and remove a quarantined container (`docker rm -f`), returning `true`
+/// once both any local `Preparing`/`Running` slot launch has drained AND the
+/// engine confirms the container is dead or absent.
+fn confirm_container_gone(config: &Config, name: &str) -> bool {
+    let deadline = Instant::now() + REAP_SLOT_DRAIN_TIMEOUT;
+    let still_running_in_slot = {
+        let (lock, cvar) = &config.launches;
+        let mut reg = lock.lock().unwrap_or_else(|p| p.into_inner());
+        reg.record_tombstone(name);
+        if let Some(entry) = reg.active.get_mut(name) {
+            entry.aborted = true;
+            if entry.stage == LaunchStage::Preparing {
+                if let Some(pid) = entry.child_pid {
+                    kill_process(pid);
+                }
+            }
+        }
+        while reg
+            .active
+            .get(name)
+            .is_some_and(|e| e.stage == LaunchStage::Preparing)
+        {
+            if let Some(pid) = reg.active.get(name).and_then(|e| e.child_pid) {
+                kill_process(pid);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(100));
+            let (next_reg, _) = cvar
+                .wait_timeout(reg, wait)
+                .unwrap_or_else(|p| p.into_inner());
+            reg = next_reg;
+        }
+        reg.active.contains_key(name)
+    };
+
+    if still_running_in_slot {
+        // First ask the container engine to kill & remove the container cleanly;
+        // if `docker run` was still pre-registration (`No such container` while
+        // the slot is in `Running`), also `SIGKILL` the `docker run` CLI child
+        // and wait for the slot to drain before re-checking the engine.
+        let _ = docker_rm_confirms_gone(config, name);
+        let (lock, cvar) = &config.launches;
+        let mut reg = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while reg.active.contains_key(name) {
+            if let Some(pid) = reg.active.get(name).and_then(|e| e.child_pid) {
+                kill_process(pid);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(100));
+            let (next_reg, _) = cvar
+                .wait_timeout(reg, wait)
+                .unwrap_or_else(|p| p.into_inner());
+            reg = next_reg;
+        }
+    }
+
+    docker_rm_confirms_gone(config, name)
+}
+
+fn docker_rm_confirms_gone(config: &Config, name: &str) -> bool {
+    let out = Command::new(&config.docker_bin)
+        .args(&config.docker_args)
+        .args(["rm", "-f", name])
+        .output();
+    match out {
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            if rm_output_confirms_gone(o.status.success(), &stderr) {
+                return true;
+            }
+            // If `rm -f` exited nonzero without a clear "no such container"
+            // message (e.g. a concurrent removal race), verify via `container
+            // inspect` before treating the container as dead.
+            if let Ok(insp) = Command::new(&config.docker_bin)
+                .args(&config.docker_args)
+                .args(["container", "inspect", "--format", "{{.Id}}", name])
+                .output()
+            {
+                let insp_err = String::from_utf8_lossy(&insp.stderr);
+                if !insp.status.success() && rm_output_confirms_gone(false, &insp_err) {
+                    return true;
+                }
+            }
+            eprintln!(
+                "caos-runnerd: reaping quarantined {name} failed (will retry): {}",
+                stderr.trim()
+            );
+            false
+        }
+        Err(e) => {
+            eprintln!("caos-runnerd: reaping quarantined {name} failed (will retry): {e}");
+            false
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ReapOrder {
+    container: String,
+    epoch: u64,
+    tenure: Option<String>,
+    nonce: Option<String>,
+}
+
+/// Non-blocking poll against `POST /runner/reap-poll` so `runnerd_last_seen`
+/// stays fresh even when a background `docker rm -f` stalls in D-state I/O.
+fn fetch_reap_orders(config: &Config) -> Result<Vec<ReapOrder>, String> {
+    let poll_url = format!(
+        "{}/runner/reap-poll",
+        config.server_url.trim_end_matches('/')
+    );
+    let poll_body = serde_json::json!({ "runnerd_id": config.runnerd_id });
+    let mut req = minreq::post(&poll_url)
+        .with_header("content-type", "application/json")
+        .with_timeout(10)
+        .with_body(poll_body.to_string());
+    if let Some(token) = &config.token {
+        req = req.with_header("Authorization", format!("Bearer {token}"));
+    }
+    let resp = req.send().map_err(|e| format!("POST {poll_url}: {e}"))?;
+    if resp.status_code != 200 {
+        return Err(format!(
+            "reap-poll failed ({}): {}",
+            resp.status_code,
+            resp.as_str().unwrap_or("")
+        ));
+    }
+    let v: serde_json::Value = serde_json::from_str(resp.as_str().unwrap_or(""))
+        .map_err(|e| format!("invalid reap-poll reply: {e}"))?;
+    let Some(kills) = v["kills"].as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut orders = Vec::with_capacity(kills.len());
+    for item in kills {
+        let Some(container) = item["container"].as_str() else {
+            continue;
+        };
+        let Some(epoch) = item["epoch"].as_u64() else {
+            continue;
+        };
+        orders.push(ReapOrder {
+            container: container.to_string(),
+            epoch,
+            tenure: item["tenure"].as_str().map(str::to_string),
+            nonce: item["nonce"].as_str().map(str::to_string),
+        });
+    }
+    Ok(orders)
+}
+
+fn execute_reap_order(config: &Config, order: ReapOrder) {
+    if !confirm_container_gone(config, &order.container) {
+        return;
+    }
+    let reaped_url = format!("{}/runner/reaped", config.server_url.trim_end_matches('/'));
+    let mut ack = serde_json::json!({
+        "runnerd_id": config.runnerd_id,
+        "container": order.container,
+        "epoch": order.epoch,
+    });
+    if let Some(tenure) = order.tenure {
+        ack["tenure"] = serde_json::Value::String(tenure);
+    }
+    if let Some(nonce) = order.nonce {
+        ack["nonce"] = serde_json::Value::String(nonce);
+    }
+    let mut ack_req = minreq::post(&reaped_url)
+        .with_header("content-type", "application/json")
+        .with_timeout(10)
+        .with_body(ack.to_string());
+    if let Some(token) = &config.token {
+        ack_req = ack_req.with_header("Authorization", format!("Bearer {token}"));
+    }
+    if let Err(e) = ack_req.send() {
+        eprintln!(
+            "caos-runnerd: posting reaped confirmation for {}: {e}",
+            ack["container"]
+        );
+    }
+}
+
+fn reap_poll_loop(config: &Arc<Config>) {
+    let in_flight: Arc<Mutex<HashSet<(String, u64)>>> = Arc::new(Mutex::new(HashSet::new()));
+    let max_concurrent = (config.slots as usize).saturating_add(4);
+    loop {
+        match fetch_reap_orders(config) {
+            Ok(orders) => {
+                for order in orders {
+                    let key = (order.container.clone(), order.epoch);
+                    {
+                        let mut active = in_flight.lock().unwrap_or_else(|p| p.into_inner());
+                        if active.contains(&key) || active.len() >= max_concurrent {
+                            continue;
+                        }
+                        active.insert(key.clone());
+                    }
+                    let cfg = Arc::clone(config);
+                    let active = Arc::clone(&in_flight);
+                    std::thread::spawn(move || {
+                        struct Guard {
+                            set: Arc<Mutex<HashSet<(String, u64)>>>,
+                            key: (String, u64),
+                        }
+                        impl Drop for Guard {
+                            fn drop(&mut self) {
+                                self.set
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .remove(&self.key);
+                            }
+                        }
+                        let _guard = Guard { set: active, key };
+                        execute_reap_order(&cfg, order);
+                    });
+                }
+                std::thread::sleep(REAP_POLL_INTERVAL);
+            }
+            Err(e) => {
+                eprintln!("caos-runnerd: {e}");
+                std::thread::sleep(POLL_RETRY);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{grants_volumes, required_args};
+    use super::{fallback_runnerd_id, grants_volumes, required_args, rm_output_confirms_gone};
 
     #[test]
     fn only_a_nix_runner_grants_volumes() {
@@ -822,5 +1359,375 @@ mod tests {
         assert!(grants_volumes(&required_args(
             "required-pool=x,required-nix=true"
         )));
+    }
+
+    #[test]
+    fn rm_output_distinguishes_absent_containers_from_engine_errors() {
+        assert!(rm_output_confirms_gone(true, ""));
+        assert!(rm_output_confirms_gone(
+            false,
+            "Error response from daemon: No such container: caos-worker-abc"
+        ));
+        assert!(rm_output_confirms_gone(
+            false,
+            "Error: no container with name or ID \"caos-worker-abc\" found: no such container"
+        ));
+        // Runtime teardown errors containing bare "not found" on a still-live
+        // container MUST NOT be treated as confirmed kills!
+        assert!(!rm_output_confirms_gone(
+            false,
+            "Error response from daemon: cannot stop container caos-worker-abc: executable file 'docker-runc' not found in $PATH"
+        ));
+        assert!(!rm_output_confirms_gone(
+            false,
+            "Error: OCI runtime error: unmount target not found while container still running"
+        ));
+        assert!(!rm_output_confirms_gone(
+            false,
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock"
+        ));
+    }
+
+    #[test]
+    fn fallback_runnerd_id_never_collides_on_unknown_or_localhost() {
+        let a = fallback_runnerd_id(None, 0x1234);
+        let b = fallback_runnerd_id(Some("localhost\n"), 0x5678);
+        assert_eq!(a, "host:host:0000000000001234");
+        assert_eq!(b, "host:host:0000000000005678");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn pre_creation_pull_reap_and_live_run_reap_never_spawn_after_ack() {
+        use super::{
+            execute_reap_order, poll, random_u64, run_container, Config, LaunchRegistry, ReapOrder,
+        };
+        use std::collections::{BTreeMap, HashMap};
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!(
+            "caos-runnerd-reap-test-{}-{:016x}",
+            std::process::id(),
+            random_u64()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct CleanDir(std::path::PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = CleanDir(dir.clone());
+
+        // Compile a tiny standalone mock-docker binary with `rustc` so the test
+        // works inside `std/cargo/bake.nix` (where `PATH` has `rustc` + `cc` +
+        // `git` and NO `/bin/sh` or `sleep`).
+        let mock_src = dir.join("mock_docker.rs");
+        let mock_bin = dir.join("mock-docker");
+        let log_file = dir.join("events.log");
+        let run_pid_file = dir.join("live_run.pid");
+        std::fs::write(
+            &mock_src,
+            r#"
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+extern "C" {
+    fn kill(pid: i32, sig: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+fn append(path: &PathBuf, line: &str) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let dir = PathBuf::from(&args[0]);
+    let log = dir.join("events.log");
+    let pid_file = dir.join("live_run.pid");
+    let sub = &args[1..];
+    match sub.first().map(String::as_str) {
+        Some("image") => {
+            let img = sub.last().map(String::as_str).unwrap_or("");
+            if img.contains("fast") {
+                println!("CAOS_GRANT_VOLUMES=/nix");
+                std::process::exit(0);
+            }
+            eprintln!("Error: No such image: {img}");
+            std::process::exit(1);
+        }
+        Some("pull") => {
+            let img = sub.get(1).map(String::as_str).unwrap_or("");
+            append(&log, &format!("PULL_START {img}"));
+            std::thread::sleep(Duration::from_secs(4));
+            append(&log, &format!("PULL_DONE {img}"));
+            std::process::exit(0);
+        }
+        Some("run") => {
+            let mut name = String::new();
+            let mut i = 0;
+            while i + 1 < sub.len() {
+                if sub[i] == "--name" {
+                    name = sub[i + 1].clone();
+                    break;
+                }
+                i += 1;
+            }
+            append(&log, &format!("DOCKER_RUN {name}"));
+            let _ = std::fs::write(&pid_file, format!("{}", std::process::id()));
+            std::thread::sleep(Duration::from_secs(4));
+            std::process::exit(0);
+        }
+        Some("rm") => {
+            let name = sub.last().map(String::as_str).unwrap_or("");
+            if name == "caos-worker-live-run" && pid_file.exists() {
+                if let Ok(s) = std::fs::read_to_string(&pid_file) {
+                    if let Ok(pid) = s.trim().parse::<i32>() {
+                        unsafe {
+                            let _ = kill(pid, 9);
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(&pid_file);
+                append(&log, &format!("RM_KILLED {name}"));
+                std::process::exit(0);
+            }
+            append(&log, &format!("RM_NOSUCH {name}"));
+            eprintln!("Error response from daemon: No such container: {name}");
+            std::process::exit(1);
+        }
+        _ => std::process::exit(0),
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let compile = std::process::Command::new(rustc)
+            .arg(&mock_src)
+            .arg("-O")
+            .arg("-o")
+            .arg(&mock_bin)
+            .output()
+            .expect("invoke rustc for mock-docker");
+        assert!(
+            compile.status.success(),
+            "compiling mock-docker failed: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let poll_queue: Arc<Mutex<std::collections::VecDeque<serde_json::Value>>> =
+            Arc::new(Mutex::new(std::collections::VecDeque::from([
+                serde_json::json!({
+                    "job": {
+                        "req": "1111111111111111111111111111111111111111",
+                        "nonce": "pull-race",
+                        "image_ref": "test/slow-pull:v1"
+                    }
+                }),
+                serde_json::json!({
+                    "job": {
+                        "req": "2222222222222222222222222222222222222222",
+                        "nonce": "live-run",
+                        "image_ref": "test/fast:v1"
+                    }
+                }),
+            ])));
+        let stop_srv = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let srv_events_clone = Arc::clone(&server_events);
+        let poll_queue_clone = Arc::clone(&poll_queue);
+        let log_for_srv = log_file.clone();
+        let stop_srv_clone = Arc::clone(&stop_srv);
+        listener.set_nonblocking(true).unwrap();
+        let srv = std::thread::spawn(move || {
+            while !stop_srv_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let h_end = pos + 4;
+                            header_end = Some(h_end);
+                            let head = String::from_utf8_lossy(&req_buf[..pos]);
+                            for line in head.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(h_end) = header_end {
+                        if req_buf.len() >= h_end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let head_end = header_end.unwrap_or(req_buf.len());
+                let head_str = String::from_utf8_lossy(&req_buf[..head_end]);
+                let first_line = head_str.lines().next().unwrap_or("");
+                let body_str = String::from_utf8_lossy(&req_buf[head_end..]).into_owned();
+                let resp_body = if first_line.contains("/runner/poll") {
+                    poll_queue_clone
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| serde_json::json!({}))
+                        .to_string()
+                } else if first_line.contains("/runner/reaped") {
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&log_for_srv)
+                    {
+                        let _ = writeln!(f, "SERVER_GOT_REAPED {body_str}");
+                    }
+                    srv_events_clone
+                        .lock()
+                        .unwrap()
+                        .push(format!("REAPED:{body_str}"));
+                    "{}".to_string()
+                } else {
+                    srv_events_clone
+                        .lock()
+                        .unwrap()
+                        .push(format!("OTHER:{first_line}:{body_str}"));
+                    "{}".to_string()
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(http.as_bytes());
+            }
+        });
+
+        let cfg = Arc::new(Config {
+            server_url: format!("http://{addr}"),
+            runnerd_id: "engine:test-runnerd".to_string(),
+            worker_redis_addr: None,
+            token: None,
+            required: BTreeMap::new(),
+            volumes: true,
+            slots: 1,
+            network: "caos-net".to_string(),
+            docker_bin: mock_bin.to_string_lossy().into_owned(),
+            docker_args: vec![dir.to_string_lossy().into_owned()],
+            socket: None,
+            grants: Mutex::new(HashMap::new()),
+            launches: (Mutex::new(LaunchRegistry::default()), Condvar::new()),
+        });
+
+        // 1. Pre-creation reap arriving mid-`docker pull`: must kill pull, never
+        //    spawn `docker run`, avoid poisoning `grants`, and ACK `/runner/reaped`
+        //    only AFTER `Preparing` has drained.
+        let job1 = poll(&cfg).unwrap().expect("job1 claimed");
+        let cfg_slot = Arc::clone(&cfg);
+        let t_slot1 = std::thread::spawn(move || run_container(&cfg_slot, 0, &job1));
+
+        let wait_start = Instant::now();
+        while !std::fs::read_to_string(&log_file)
+            .unwrap_or_default()
+            .contains("PULL_START test/slow-pull:v1")
+        {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(3),
+                "timed out waiting for PULL_START"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        execute_reap_order(
+            &cfg,
+            ReapOrder {
+                container: "caos-worker-pull-race".to_string(),
+                epoch: 2,
+                tenure: Some("t1".to_string()),
+                nonce: None,
+            },
+        );
+        t_slot1.join().unwrap();
+
+        let log1 = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            !log1.contains("DOCKER_RUN caos-worker-pull-race"),
+            "tombstoned pre-creation job must NEVER spawn docker run; log:\n{log1}"
+        );
+        assert!(
+            !log1.contains("PULL_DONE test/slow-pull:v1"),
+            "in-flight docker pull must be SIGKILLed promptly on reap; log:\n{log1}"
+        );
+        assert!(
+            log1.contains("SERVER_GOT_REAPED"),
+            "server must receive /runner/reaped after Preparing drains; log:\n{log1}"
+        );
+        assert!(
+            !cfg.grants.lock().unwrap().contains_key("test/slow-pull:v1"),
+            "aborted image pull must not poison the grants memo"
+        );
+
+        // 2. Live `Running` container reap: kills running container, drains slot,
+        //    posts `/runner/reaped`, and suppresses crash `/runner/result` noise.
+        let job2 = poll(&cfg).unwrap().expect("job2 claimed");
+        let cfg_slot2 = Arc::clone(&cfg);
+        let t_slot2 = std::thread::spawn(move || run_container(&cfg_slot2, 0, &job2));
+
+        let wait_run = Instant::now();
+        while !run_pid_file.exists() {
+            assert!(
+                wait_run.elapsed() < Duration::from_secs(3),
+                "timed out waiting for DOCKER_RUN caos-worker-live-run"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        execute_reap_order(
+            &cfg,
+            ReapOrder {
+                container: "caos-worker-live-run".to_string(),
+                epoch: 3,
+                tenure: None,
+                nonce: Some("live-run".to_string()),
+            },
+        );
+        t_slot2.join().unwrap();
+
+        stop_srv.store(true, std::sync::atomic::Ordering::Relaxed);
+        srv.join().unwrap();
+
+        let evs = server_events.lock().unwrap().clone();
+        assert_eq!(
+            evs.iter().filter(|e| e.starts_with("REAPED:")).count(),
+            2,
+            "expected exactly 2 /runner/reaped ACKs, got: {evs:?}"
+        );
+        assert!(
+            !evs.iter().any(|e| e.contains("/runner/result")),
+            "reaped containers must not post spurious crash failures: {evs:?}"
+        );
     }
 }

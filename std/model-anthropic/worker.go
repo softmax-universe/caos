@@ -18,6 +18,8 @@
 //	value=sk-ant-oat01-...
 //	reader:@@=git+https://github.com/softmax-universe/caos?ref=refs/heads/main&dir=std/model-anthropic
 //
+// Get the secret's value by running `claude setup-token`.
+//
 // The API accepts such a token only on a request shaped like Claude Code's, so
 // `prepare` shapes it: a bearer token under the OAuth beta header, Claude
 // Code's first system block, and every caller tool named `mcp__<name>`. The

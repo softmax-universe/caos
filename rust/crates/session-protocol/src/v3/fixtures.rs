@@ -54,7 +54,7 @@ pub(crate) fn golden_with_applied(store: &mut dyn ObjectStore) -> (Oid, [Applied
                 actor: "user".to_string(),
                 model: None,
                 blocks: vec![Block::Payload {
-                    path: format!("{}/body", paths::transcript_payload_dir(0, "user-0")),
+                    path: format!("{}/body", paths::transcript_payload_dir(paths::Format::V9, 0, "user-0")),
                 }],
                 proposal: None,
                 source_tree_resolution: None,
@@ -447,7 +447,7 @@ pub(super) fn assistant_message(
             name: tool.to_string(),
             arguments: format!(
                 "{}/{name}",
-                paths::transcript_payload_dir(ordinal, message_id)
+                paths::transcript_payload_dir(paths::Format::V9, ordinal, message_id)
             ),
         });
         payloads.push((name, b"{}".to_vec()));

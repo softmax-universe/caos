@@ -351,7 +351,7 @@ fn a_root_parents_its_content_commit_and_a_fork_merges_a_newer_one_in() {
 /// commit, transcript entries keyed `conversation` -- still validates, is
 /// appended to as v6, and forks into a v7 session that carries its history.
 #[test]
-fn a_v6_session_appends_as_v6_and_forks_into_v8() {
+fn a_v6_session_appends_as_v6_and_forks_into_v9() {
     let mut store = MemoryStore::new();
     let genesis = super::oid::ensure_genesis(&mut store).unwrap();
     let signature = client_signature("Old", "old@example.com", 1_700_000_000);
@@ -417,7 +417,7 @@ fn a_v6_session_appends_as_v6_and_forks_into_v8() {
     validate_spine(&store, &head, &mut HashSet::new()).unwrap();
     let view = Session::open(&store, &head).unwrap();
     assert_eq!(view.format().unwrap(), paths::Format::V6);
-    let entry_path = paths::transcript_entry_path(0, "user-0");
+    let entry_path = paths::transcript_entry_path(paths::Format::V6, 0, "user-0");
     let stored = String::from_utf8(view.snapshot().read(&entry_path).unwrap().unwrap()).unwrap();
     assert!(stored.contains("\"conversation\":\"old-talk\""), "{stored}");
     assert_eq!(
@@ -476,7 +476,7 @@ fn a_v6_session_appends_as_v6_and_forks_into_v8() {
     let forked = mint(&mut store, &head, &applied, fork.kind(), &signature).unwrap();
     validate_spine(&store, &forked, &mut HashSet::new()).unwrap();
     let view = Session::open(&store, &forked).unwrap();
-    assert_eq!(view.format().unwrap(), paths::Format::V8);
+    assert_eq!(view.format().unwrap(), paths::Format::V9);
     // The fork wrote the index once: the old call is a file of the new tree,
     // and its payload is still found in the history behind the fork.
     assert!(view

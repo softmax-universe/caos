@@ -287,7 +287,7 @@ fn v5_transcript(store: &dyn ObjectStore, tree: &Oid) -> Result<Vec<Entry>, Stri
 /// An entry's payload references moved to the payload directory of the
 /// ordinal it lands at, which differs from its v5 one only past a gap.
 fn retarget(mut entry: TranscriptEntry, ordinal: u64) -> TranscriptEntry {
-    let dir = paths::transcript_payload_dir(ordinal, &entry.message_id);
+    let dir = paths::transcript_payload_dir(paths::Format::V9, ordinal, &entry.message_id);
     for block in &mut entry.blocks {
         let target = match block {
             Block::Payload { path } => path,
@@ -438,7 +438,7 @@ mod tests {
 
         let mut tree = TreeBuilder::from(Some(root_tree));
         tree.put(
-            &paths::transcript_entry_path(0, "u1"),
+            &paths::transcript_entry_path(paths::Format::V6, 0, "u1"),
             Mode::Blob,
             json(serde_json::json!({
                 "message_id": "u1", "conversation": "old", "role": "user", "actor": "me",
@@ -461,10 +461,10 @@ mod tests {
             serde_json::json!([{"event": "request", "value": {"id": REQUEST, "round": 0}}]),
         );
 
-        let dir = paths::transcript_payload_dir(1, "a1");
+        let dir = paths::transcript_payload_dir(paths::Format::V6, 1, "a1");
         let mut tree = TreeBuilder::from(Some(prompted_tree));
         tree.put(
-            &paths::transcript_entry_path(1, "a1"),
+            &paths::transcript_entry_path(paths::Format::V6, 1, "a1"),
             Mode::Blob,
             json(serde_json::json!({
                 "message_id": "a1", "conversation": "old", "role": "assistant",

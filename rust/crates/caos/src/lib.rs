@@ -3002,6 +3002,59 @@ pub fn put_object_file(t: &dyn Transport, kind: &str, src: &str) -> Result<(), S
     Ok(())
 }
 
+/// `put-objects <src-file>` — store every object in `<src-file>`, a stream of
+/// serialized objects (`<blob|tree|commit> <size>\0<content>`, one after
+/// another, each after whatever it references that is among them), and print
+/// their hashes, one a line, in order. `put-object` for a writer that made
+/// several objects at once (a session's append: blobs, the trees on their
+/// path, a commit or two): one request, published by the server as one.
+/// Each object is checked as `put-object` checks it.
+pub fn put_objects_file(t: &dyn Transport, src: &str) -> Result<(), String> {
+    let bytes = std::fs::read(src).map_err(|e| format!("{src}: {e}"))?;
+    let objects = split_serialized_objects(&bytes).map_err(|e| format!("{src}: {e}"))?;
+    for (kind, content) in &objects {
+        if kind == "commit" {
+            gix::objs::CommitRef::from_bytes(content, gix::hash::Kind::Sha1)
+                .map_err(|e| format!("{src} holds an invalid commit: {e}"))?;
+        }
+        // Every one, stored or not: asking the server about each would cost
+        // the round trips this command is here to save.
+        refuse_if_leaks(content, &format!("a {kind}"))?;
+    }
+    for oid in t.put_objects(&objects)? {
+        println!("{oid}");
+    }
+    Ok(())
+}
+
+/// The objects of a `put-objects` stream, as `(kind, content)`.
+fn split_serialized_objects(mut bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut objects = Vec::new();
+    while !bytes.is_empty() {
+        let nul = bytes
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or("an object header has no NUL after it")?;
+        let header = std::str::from_utf8(&bytes[..nul]).map_err(|_| "an object header is not text")?;
+        let (kind, size) = header
+            .split_once(' ')
+            .ok_or_else(|| format!("object header {header:?} is not `<kind> <size>`"))?;
+        if !matches!(kind, "blob" | "tree" | "commit") {
+            return Err(format!("put-objects stores blobs, trees and commits, not {kind:?}"));
+        }
+        let size: usize = size
+            .parse()
+            .map_err(|_| format!("object header {header:?} has no size"))?;
+        let rest = &bytes[nul + 1..];
+        if rest.len() < size {
+            return Err(format!("a {kind} of {size} bytes is cut short at {}", rest.len()));
+        }
+        objects.push((kind.to_string(), rest[..size].to_vec()));
+        bytes = &rest[size..];
+    }
+    Ok(objects)
+}
+
 /// `hash <path>` — print the git hash recorded on a CAS path. The setuid route
 /// to a path's identity: a worker minting a commit needs its parent's *hash*
 /// (for the `parent` line), and an unfetched placeholder's xattr is unreadable

@@ -270,6 +270,13 @@ impl Config {
                             .to_string(),
                     );
                 }
+                if read_arg_opt("model")?.is_some() {
+                    return Err(
+                        "--model is for the model this step binds (std/model-http); \
+                         a --model-request carries its own, bound on it as `model`"
+                            .to_string(),
+                    );
+                }
                 Some(ModelRequest::Given(template))
             }
             (None, Some(image)) => Some(ModelRequest::Http {

@@ -85,23 +85,28 @@ private func axSetSize(_ element: AXUIElement, _ sz: CGSize) -> AXError {
 private func matchRunningApps(_ query: String) -> [NSRunningApplication] {
     let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard !needle.isEmpty else { return [] }
-    let apps = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
-    let exact = apps.filter {
-        ($0.bundleIdentifier?.lowercased() == needle) || ($0.localizedName?.lowercased() == needle)
+    let guiApps = NSWorkspace.shared.runningApplications.filter {
+        !$0.isTerminated && $0.activationPolicy != .prohibited
     }
+    let sortRegularFirst: (NSRunningApplication, NSRunningApplication) -> Bool = { a, b in
+        let ar = (a.activationPolicy == .regular) ? 0 : 1
+        let br = (b.activationPolicy == .regular) ? 0 : 1
+        return ar < br
+    }
+    let exact = guiApps.filter {
+        ($0.bundleIdentifier?.lowercased() == needle) || ($0.localizedName?.lowercased() == needle)
+    }.sorted(by: sortRegularFirst)
     if !exact.isEmpty { return exact }
-    return apps.filter {
+    return guiApps.filter {
         ($0.bundleIdentifier?.lowercased().contains(needle) == true)
             || ($0.localizedName?.lowercased().contains(needle) == true)
-    }
+    }.sorted(by: sortRegularFirst)
 }
 
 private func resolveApplicationURL(appSpec: String?, targetURL: URL) -> URL? {
     if let raw = appSpec?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-        if let running = matchRunningApps(raw).first, let bundleURL = running.bundleURL {
-            return bundleURL
-        }
-        if let byBundle = NSWorkspace.shared.urlForApplication(withBundleIdentifier: raw) {
+        if let byBundle = NSWorkspace.shared.urlForApplication(withBundleIdentifier: raw),
+           byBundle.pathExtension.lowercased() == "app" {
             return byBundle
         }
         let name = raw.hasSuffix(".app") ? String(raw.dropLast(4)) : raw
@@ -114,6 +119,11 @@ private func resolveApplicationURL(appSpec: String?, targetURL: URL) -> URL? {
         ]
         for candidate in candidates where FileManager.default.fileExists(atPath: candidate) {
             return URL(fileURLWithPath: candidate)
+        }
+        if let running = matchRunningApps(raw).first(where: {
+            $0.activationPolicy == .regular && $0.bundleURL?.pathExtension.lowercased() == "app"
+        }), let bundleURL = running.bundleURL {
+            return bundleURL
         }
         return nil
     }

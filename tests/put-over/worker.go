@@ -52,31 +52,31 @@ func main() {
 		write("/tmp/dir/inner/b.txt", "b\n")
 		// /cas/base/sub is a placeholder: `put` left the base one level deep,
 		// and nothing has fetched below it. It is taken by its hash.
-		w.Caos("put", "--over:@=/cas/base", "/cas/out",
+		w.Caos("put", "--over:@=/cas/base", "/cas/built",
 			"sub/y.txt", "/tmp/new.txt", // a file beside what is there
 			"made/on/the/way", "/tmp/dir", // a directory, under ones that are not there
 			"carried", "/cas/base/sub", // an object in the CAS, unread
 			"link/repo", "/cas/commit", // a commit: a gitlink
 			"gone.txt", "--rm")
-		w.GetAll("/cas/out")
+		w.GetAll("/cas/built")
 		w.GetAll("/cas/base")
-		w.True(w.Read("/cas/out/sub/y.txt") == "new\n", "sub/y.txt is not the new file")
-		w.True(w.Read("/cas/out/made/on/the/way/a.txt") == "a\n", "the directory did not arrive")
-		w.True(w.Read("/cas/out/made/on/the/way/inner/b.txt") == "b\n", "the directory lost its inside")
-		w.True(!w.Exists("/cas/out/gone.txt"), "--rm left gone.txt")
+		w.True(w.Read("/cas/built/sub/y.txt") == "new\n", "sub/y.txt is not the new file")
+		w.True(w.Read("/cas/built/made/on/the/way/a.txt") == "a\n", "the directory did not arrive")
+		w.True(w.Read("/cas/built/made/on/the/way/inner/b.txt") == "b\n", "the directory lost its inside")
+		w.True(!w.Exists("/cas/built/gone.txt"), "--rm left gone.txt")
 
 		w.Step("everything else is carried, as the same objects")
-		w.True(w.Read("/cas/out/keep.txt") == "keep\n", "keep.txt changed")
-		w.True(w.Read("/cas/out/sub/x.txt") == "x\n", "sub/x.txt changed")
-		w.True(w.Hash("/cas/out/sub/deep") == w.Hash("/cas/base/sub/deep"),
+		w.True(w.Read("/cas/built/keep.txt") == "keep\n", "keep.txt changed")
+		w.True(w.Read("/cas/built/sub/x.txt") == "x\n", "sub/x.txt changed")
+		w.True(w.Hash("/cas/built/sub/deep") == w.Hash("/cas/base/sub/deep"),
 			"the untouched directory beside a change is a different object")
-		w.True(w.Hash("/cas/out/carried") == w.Hash("/cas/base/sub"),
+		w.True(w.Hash("/cas/built/carried") == w.Hash("/cas/base/sub"),
 			"a CAS source did not arrive as the object recorded there")
-		w.True(w.Hash("/cas/out/sub") != w.Hash("/cas/base/sub"), "sub did not change")
+		w.True(w.Hash("/cas/built/sub") != w.Hash("/cas/base/sub"), "sub did not change")
 
 		w.Step("a commit-valued source is a gitlink")
-		w.True(w.Caos("kind", "/cas/out/link/repo") == "commit", "link/repo is not a commit")
-		w.True(w.Hash("/cas/out/link/repo") == commit, "link/repo is not the commit put there")
+		w.True(w.Caos("kind", "/cas/built/link/repo") == "commit", "link/repo is not a commit")
+		w.True(w.Hash("/cas/built/link/repo") == commit, "link/repo is not the commit put there")
 
 		w.Step("a commit, by hash, stands for its tree")
 		w.Caos("put", "--over="+commit, "/cas/of-commit", "sub", "--rm")

@@ -191,9 +191,10 @@ pub fn parse_transcript_entry_path(path: &str) -> Result<(u64, String), String> 
         .strip_prefix(&format!("{TRANSCRIPT_DIR}/"))
         .ok_or_else(invalid)?;
     let (bucket, filename) = match rest.split_once('/') {
-        Some((bucket, filename)) if is_transcript_bucket(bucket) => {
-            (Some(bucket.parse::<u64>().map_err(|_| invalid())?), filename)
-        }
+        Some((bucket, filename)) if is_transcript_bucket(bucket) => (
+            Some(bucket.parse::<u64>().map_err(|_| invalid())?),
+            filename,
+        ),
         Some(_) => return Err(invalid()),
         None => (None, rest),
     };

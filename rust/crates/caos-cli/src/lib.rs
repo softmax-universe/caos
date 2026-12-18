@@ -2243,11 +2243,9 @@ pub fn image_arg_reader(argument: &str, session: &str) -> String {
 /// its own, so it is named by where it lives: the directory beside the step's
 /// (`std/model-http` beside `std/llm-step`, in caos or wherever caos is mounted).
 pub fn model_worker_reader(argument: &str, session: &str) -> String {
-    match argument.strip_suffix(LLM_STEP_ARG) {
-        Some(stem) if stem.ends_with('/') || stem.ends_with('=') => {
-            image_arg_reader(&format!("{stem}{LLM_MODEL_WORKER}"), session)
-        }
-        _ => {
+    match model_worker_arg(argument) {
+        Some(worker) => image_arg_reader(&worker, session),
+        None => {
             format!("a reader for the {LLM_MODEL_WORKER} directory beside the one {argument} names")
         }
     }

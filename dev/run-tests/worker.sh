@@ -252,10 +252,17 @@ summarize)
         "${marks[$i]}" "$width" "${names[$i]}" "${times[$i]}s" "${hashes[$i]}"
     done
     echo
-    if [ "$failn" -eq 0 ]; then
-      echo "SUITE OK: $passn/$((passn + failn)) passed"
+    total=$((passn + failn + errn))
+    errors=""
+    if [ "$errn" -gt 0 ]; then
+      errors=", $errn could not run (!: something outside caos did not answer; run again with a fresh --test-salt)"
+    fi
+    if [ "$failn" -gt 0 ]; then
+      echo "SUITE FAILED: $passn/$total passed, $failn failed$errors"
+    elif [ "$errn" -gt 0 ]; then
+      echo "SUITE ERROR: $passn/$total passed$errors"
     else
-      echo "SUITE FAILED: $passn/$((passn + failn)) passed"
+      echo "SUITE OK: $passn/$total passed"
     fi
     echo "(times are each test's LAST ACTUAL RUN; an unchanged test is a cache"
     echo " hit and replays the time it recorded then."

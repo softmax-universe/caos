@@ -571,9 +571,7 @@ fn under(path: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// An entry in either layout (`paths::transcript_entry_path`), not a payload.
 fn transcript_record_path(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix(&format!("{}/", paths::TRANSCRIPT_DIR)) else {
-        return false;
-    };
-    !rest.contains('/') && paths::parse_transcript_entry_path(path).is_ok()
+    paths::parse_transcript_entry_path(path).is_ok()
 }

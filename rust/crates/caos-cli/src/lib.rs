@@ -657,12 +657,10 @@ fn prepare_queued_request_detail(
         &[format!("--head:commit={queued_head}")],
         &secrets,
     )?;
-    // The step calls no model itself: it runs the worker its expression binds
-    // as `model-image` (std/model-http), and the key is that worker's, not the
-    // step's. So the question is asked of that image, as a request on it alone.
-    // A step that binds none is one from before the model was a worker of its
-    // own, which holds the key itself.
-    let model = caos::tree_entry(t, &request, MODEL_IMAGE_ARG)?;
+    // The step calls no model itself: it runs the worker it was given as
+    // `model-request` (`resolve_model_request`), and the key is that worker's,
+    // not the step's. So the question is asked of that request, on it alone.
+    let model = caos::tree_entry(t, &request, MODEL_REQUEST_ARG)?;
     let granted = match &model {
         Some(image) => caos::prepare_client_request_granted(t, image, &[], &secrets)?.1,
         None => granted,

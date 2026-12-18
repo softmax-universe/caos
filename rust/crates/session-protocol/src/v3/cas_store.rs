@@ -1120,7 +1120,9 @@ mod tests {
         assert!(server.borrow().objects.is_empty());
         Session::open(&writer, &head).unwrap();
 
-        writer.publish_deferred(std::slice::from_ref(&head)).unwrap();
+        writer
+            .publish_deferred(std::slice::from_ref(&head))
+            .unwrap();
         assert_complete(&server.borrow(), &head);
         let sent: usize = server.borrow().commands.values().sum();
         let sent_directly: usize = direct.borrow().commands.values().sum();

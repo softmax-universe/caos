@@ -7206,3 +7206,102 @@ mod line_result_tests {
         assert!(parse_line_result("sleeping").is_err());
     }
 }
+
+#[cfg(test)]
+mod batching_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    /// A server that counts its requests, and takes a batch only when what
+    /// each object names is stored or earlier in it.
+    #[derive(Default)]
+    struct Server {
+        objects: RefCell<HashMap<String, (String, Vec<u8>)>>,
+        requests: RefCell<Vec<usize>>,
+    }
+    impl Transport for Server {
+        fn put_object(&self, kind: &str, bytes: &[u8]) -> Result<gix::ObjectId, String> {
+            self.put_objects(&[(kind.to_string(), bytes.to_vec())])
+                .map(|ids| ids[0])
+        }
+        fn put_objects(
+            &self,
+            objects: &[(String, Vec<u8>)],
+        ) -> Result<Vec<gix::ObjectId>, String> {
+            self.requests.borrow_mut().push(objects.len());
+            let mut ids = Vec::new();
+            for (kind, bytes) in objects {
+                if kind == "tree" {
+                    let tree = gix::objs::TreeRef::from_bytes(bytes, gix::hash::Kind::Sha1)
+                        .map_err(|e| e.to_string())?;
+                    for entry in &tree.entries {
+                        if !self.objects.borrow().contains_key(&entry.oid.to_string()) {
+                            return Err(format!("{} is not stored yet", entry.oid));
+                        }
+                    }
+                }
+                let oid = hash_bytes(kind, bytes)?;
+                self.objects
+                    .borrow_mut()
+                    .insert(oid.to_string(), (kind.clone(), bytes.clone()));
+                ids.push(oid);
+            }
+            Ok(ids)
+        }
+        fn get_object(&self, oid: &str) -> Result<(String, Vec<u8>), String> {
+            self.objects
+                .borrow()
+                .get(oid)
+                .cloned()
+                .ok_or_else(|| format!("missing {oid}"))
+        }
+        fn has_object(&self, oid: &str) -> Result<bool, String> {
+            Ok(self.objects.borrow().contains_key(oid))
+        }
+        fn server_url(&self) -> Result<String, String> {
+            Ok("http://server".into())
+        }
+    }
+
+    fn entry(name: &str, kind: gix::objs::tree::EntryKind, oid: gix::ObjectId) -> gix::objs::tree::Entry {
+        gix::objs::tree::Entry {
+            mode: kind.into(),
+            filename: name.as_bytes().into(),
+            oid,
+        }
+    }
+
+    #[test]
+    fn what_is_written_is_held_readable_and_stored_in_one_request() {
+        use gix::objs::tree::EntryKind;
+        let server = Server::default();
+        let batching = Batching::new(&server);
+        let a = batching.put_object("blob", b"a").unwrap();
+        // The same object twice is held once.
+        assert_eq!(batching.put_object("blob", b"a").unwrap(), a);
+        let inner = post_tree(&batching, vec![entry("a", EntryKind::Blob, a)]).unwrap();
+        let root = post_tree(&batching, vec![entry("d", EntryKind::Tree, inner)]).unwrap();
+        // Nothing has gone out, and what is held reads back.
+        assert!(server.requests.borrow().is_empty());
+        assert!(batching.has_object(&root.to_string()).unwrap());
+        assert_eq!(batching.get_object(&a.to_string()).unwrap().1, b"a");
+
+        batching.flush_writes().unwrap();
+        assert_eq!(*server.requests.borrow(), [3]);
+        assert!(server.has_object(&root.to_string()).unwrap());
+        // Flushed, nothing more goes out.
+        batching.flush_writes().unwrap();
+        assert_eq!(*server.requests.borrow(), [3]);
+    }
+
+    #[test]
+    fn asking_for_the_server_stores_what_is_held_first() {
+        let server = Server::default();
+        let batching = Batching::new(&server);
+        let a = batching.put_object("blob", b"a").unwrap();
+        batching.server_url().unwrap();
+        assert!(server.has_object(&a.to_string()).unwrap());
+        assert_eq!(*server.requests.borrow(), [1]);
+    }
+}

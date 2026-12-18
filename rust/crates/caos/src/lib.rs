@@ -6281,6 +6281,227 @@ mod memo_tests {
 }
 
 #[cfg(test)]
+mod put_over_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    /// A store that remembers which objects were sent to it, in order.
+    #[derive(Default)]
+    struct Store {
+        objects: RefCell<HashMap<String, (String, Vec<u8>)>>,
+        sent: RefCell<Vec<String>>,
+    }
+    impl Transport for Store {
+        fn put_object(&self, kind: &str, bytes: &[u8]) -> Result<gix::ObjectId, String> {
+            let oid = hash_bytes(kind, bytes)?;
+            self.objects
+                .borrow_mut()
+                .insert(oid.to_string(), (kind.into(), bytes.to_vec()));
+            self.sent.borrow_mut().push(kind.to_string());
+            Ok(oid)
+        }
+        fn get_object(&self, oid: &str) -> Result<(String, Vec<u8>), String> {
+            self.objects
+                .borrow()
+                .get(oid)
+                .cloned()
+                .ok_or_else(|| format!("missing {oid}"))
+        }
+        fn has_object(&self, oid: &str) -> Result<bool, String> {
+            Ok(self.objects.borrow().contains_key(oid))
+        }
+        fn server_url(&self) -> Result<String, String> {
+            Err("no server in this fixture".into())
+        }
+    }
+
+    fn blob(t: &Store, text: &str) -> gix::ObjectId {
+        t.put_object("blob", text.as_bytes()).unwrap()
+    }
+    fn tree(t: &Store, entries: &[(&str, &str, gix::ObjectId)]) -> gix::ObjectId {
+        post_tree(
+            t,
+            entries
+                .iter()
+                .map(|(name, kind, oid)| gix::objs::tree::Entry {
+                    mode: eval::mode_of_kind(kind),
+                    filename: name.as_bytes().into(),
+                    oid: *oid,
+                })
+                .collect(),
+        )
+        .unwrap()
+    }
+    /// A source that is in the store already, as a CAS path's is.
+    fn stored(kind: &str, oid: gix::ObjectId) -> Option<Hashed> {
+        Some(Hashed {
+            mode: eval::mode_of_kind(kind),
+            oid,
+            body: Body::Stored,
+        })
+    }
+    fn change(path: &str, to: Option<Hashed>) -> TreeChange {
+        (tree_path(path).unwrap(), to)
+    }
+    /// `name -> hash` of the tree `oid`.
+    fn listing(t: &Store, oid: &gix::ObjectId) -> Vec<(String, String)> {
+        fetch_tree_entries(t, &oid.to_string())
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    String::from_utf8(entry_name(e).to_vec()).unwrap(),
+                    e.oid.to_string(),
+                )
+            })
+            .collect()
+    }
+    fn entry(t: &Store, oid: &gix::ObjectId, name: &str) -> gix::ObjectId {
+        let hash = listing(t, oid)
+            .into_iter()
+            .find(|(found, _)| found == name)
+            .unwrap_or_else(|| panic!("no {name} in {oid}"))
+            .1;
+        parse_oid(&hash).unwrap()
+    }
+
+    /// keep, gone, sub/{x, deep/z}
+    fn base(t: &Store) -> gix::ObjectId {
+        let (a, b) = (blob(t, "a"), blob(t, "b"));
+        let deep = tree(t, &[("z", "blob", b)]);
+        let sub = tree(t, &[("x", "blob", a), ("deep", "tree", deep)]);
+        tree(
+            t,
+            &[("keep", "blob", a), ("gone", "blob", b), ("sub", "tree", sub)],
+        )
+    }
+
+    #[test]
+    fn changes_land_on_their_paths_and_everything_else_is_carried() {
+        let t = Store::default();
+        let root = base(&t);
+        let new = blob(&t, "new");
+        let before_sub = entry(&t, &root, "sub");
+        t.sent.borrow_mut().clear();
+
+        let out = put_over_tree(
+            &t,
+            &root.to_string(),
+            vec![
+                change("sub/y", stored("blob", new)),
+                change("made/on/the/way", stored("blob", new)),
+                change("gone", None),
+            ],
+        )
+        .unwrap();
+
+        let names: Vec<String> = listing(&t, &out).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["keep", "made", "sub"]);
+        assert_eq!(entry(&t, &out, "keep"), entry(&t, &root, "keep"));
+        let sub = entry(&t, &out, "sub");
+        assert_ne!(sub, before_sub);
+        assert_eq!(entry(&t, &sub, "y"), new);
+        assert_eq!(entry(&t, &sub, "x"), entry(&t, &before_sub, "x"));
+        // The untouched directory beside the change is the same object.
+        assert_eq!(entry(&t, &sub, "deep"), entry(&t, &before_sub, "deep"));
+        let made = entry(&t, &out, "made");
+        let way = entry(&t, &entry(&t, &entry(&t, &made, "on"), "the"), "way");
+        assert_eq!(way, new);
+        // Sent: the trees on the changed paths (sub, made, made/on, made/on/the,
+        // the root) and nothing else.
+        assert_eq!(*t.sent.borrow(), ["tree"; 5]);
+    }
+
+    #[test]
+    fn a_commit_stands_for_its_tree_and_a_commit_source_is_a_gitlink() {
+        let t = Store::default();
+        let root = base(&t);
+        let commit = t
+            .put_object(
+                "commit",
+                format!(
+                    "tree {root}\nauthor a <a@example.invalid> 0 +0000\n\
+                     committer a <a@example.invalid> 0 +0000\n\nbase\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let out = put_over_tree(
+            &t,
+            &commit.to_string(),
+            vec![change("sources/repo", stored("commit", commit))],
+        )
+        .unwrap();
+        assert_eq!(entry(&t, &out, "keep"), entry(&t, &root, "keep"));
+        let sources = entry(&t, &out, "sources");
+        let link = fetch_tree_entries(&t, &sources.to_string())
+            .unwrap()
+            .unwrap()
+            .remove(0);
+        assert_eq!(link.oid, commit);
+        assert_eq!(link.mode.kind(), gix::objs::tree::EntryKind::Commit);
+    }
+
+    #[test]
+    fn a_directory_left_empty_goes_and_an_emptied_root_is_the_empty_tree() {
+        let t = Store::default();
+        let root = base(&t);
+        let out = put_over_tree(
+            &t,
+            &root.to_string(),
+            vec![change("sub/deep/z", None), change("sub/x", None)],
+        )
+        .unwrap();
+        let names: Vec<String> = listing(&t, &out).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["gone", "keep"]);
+
+        let nothing = put_over_tree(
+            &t,
+            &root.to_string(),
+            vec![
+                change("keep", None),
+                change("gone", None),
+                change("sub", None),
+            ],
+        )
+        .unwrap();
+        assert_eq!(nothing, hash_bytes("tree", &[]).unwrap());
+        assert!(listing(&t, &nothing).is_empty());
+    }
+
+    #[test]
+    fn mistakes_are_refused_by_name() {
+        let t = Store::default();
+        let root = base(&t).to_string();
+        let new = blob(&t, "new");
+        let refused = |changes: Vec<TreeChange>| put_over_tree(&t, &root, changes).unwrap_err();
+
+        let error = refused(vec![change("sub/nope", None)]);
+        assert!(error.contains("--rm sub/nope"), "{error}");
+        let error = refused(vec![change("keep/under", stored("blob", new))]);
+        assert!(error.contains("keep is not a directory"), "{error}");
+        let error = refused(vec![
+            change("sub/x", stored("blob", new)),
+            change("sub/x", None),
+        ]);
+        assert!(error.contains("sub/x is given twice"), "{error}");
+        let error = refused(vec![
+            change("sub", None),
+            change("sub/x", stored("blob", new)),
+        ]);
+        assert!(error.contains("sub is given, and so is a path under it"), "{error}");
+        let error = put_over_tree(&t, &new.to_string(), vec![change("a", None)]).unwrap_err();
+        assert!(error.contains("--over names a blob"), "{error}");
+
+        for path in ["", "/a", "a/", "a//b", "a/../b", "./a", "a/.git/b"] {
+            assert!(tree_path(path).is_err(), "{path:?} was accepted");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tool_resolution_tests {
     use super::*;
     use std::cell::{Cell, RefCell};

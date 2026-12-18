@@ -115,12 +115,12 @@ pub fn apply(
     parent_head: Option<&Oid>,
     transition: &Transition,
 ) -> Result<Applied, String> {
-    apply_writing(store, parent_head, transition, paths::Format::V8)
+    apply_writing(store, parent_head, transition, paths::Format::V9)
 }
 
-/// What `apply` does, writing a fork in `fork_format`: v8 for a fork made now.
-/// Validation re-applies a fork that an earlier build wrote as v7, and has to
-/// arrive at the tree that build wrote.
+/// What `apply` does, writing a fork in `fork_format`: v9 for a fork made now.
+/// Validation re-applies a fork that an earlier build wrote as v7 or v8, and
+/// has to arrive at the tree that build wrote.
 pub(crate) fn apply_writing(
     store: &mut dyn ObjectStore,
     parent_head: Option<&Oid>,

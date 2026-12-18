@@ -34,6 +34,9 @@ import (
 
 const invalid = "https://caos-github-batch.invalid/repo.git"
 
+// Nothing listens on port 1: a connection there is refused, which is no answer.
+const silent = "https://127.0.0.1:1/repo.git"
+
 // Not stored on the server, so /git/push refuses it as a validation error.
 const unknown = "0123456789abcdef0123456789abcdef01234567"
 

@@ -224,8 +224,14 @@ summarize)
       if grep -q "^RUN-TEST: PASS" "$c/verdict"; then
         mark="✓"; passn=$((passn + 1))
       else
-        mark="✗"
-        failn=$((failn + 1))
+        # ERROR (!): the test could not check what it is for, because
+        # something outside caos did not answer (dev/run-test, "verdict").
+        # Not a regression, so counted apart from the failures.
+        if grep -q "^RUN-TEST: ERROR" "$c/verdict"; then
+          mark="!"; errn=$((errn + 1))
+        else
+          mark="✗"; failn=$((failn + 1))
+        fi
         # THE LAST LINES, NOT THE FIRST: a test narrates its way down and
           # ends at `fail`, so the tail is the assertion that broke with its stage
         # heading right above it.

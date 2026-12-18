@@ -284,6 +284,24 @@ impl State<CasGit> {
     }
 }
 
+impl State<CasGit> {
+    /// The commit of a spawn on `expected`.
+    fn mint_spawn(&mut self, expected: &Oid, transition: &Transition) -> Result<Oid, String> {
+        let applied = apply(&mut self.store, Some(expected), transition)?;
+        if applied.ordinal.is_some() {
+            return Err("subagent.spawn unexpectedly appended a transcript entry".to_string());
+        }
+        let signature = inherited_signature(&self.store, expected)?;
+        mint(
+            &mut self.store,
+            expected,
+            &applied,
+            transition.kind(),
+            &signature,
+        )
+    }
+}
+
 fn server_url() -> Result<String, String> {
     let base =
         std::env::var("CAOS_SERVER_URL").map_err(|_| "CAOS_SERVER_URL not set".to_string())?;

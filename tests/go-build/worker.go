@@ -5,7 +5,7 @@
 //
 //   - one file (./greeter.go, which imports `caos/w`) builds to an ELF blob;
 //   - baked onto an image with no /worker and NO GO TOOLCHAIN
-//     (std/llm-step-runtime), it runs as that image's worker: the binary is
+//     (std/git-runtime), it runs as that image's worker: the binary is
 //     static, and reads its args and writes its result like any worker;
 //   - a directory (./multi: two files and a subpackage) builds too, and caos'
 //     metadata in it is left out.

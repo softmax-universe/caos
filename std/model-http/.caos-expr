@@ -8,10 +8,10 @@
 # its program: a resident image must not run a program its caller binds
 # (design/flake-images.md, "image-with-worker").
 #
-# The image is std/llm-step-runtime, shared with the step: what this worker
+# The image is std/git-runtime, shared with the step: what this worker
 # needs of it is the CA certificates and the resident declaration, and a
 # second flake that differed only by lacking git would be a second image to
 # build and keep. The two do not share a process: a resident key is (base,
 # affinity), and the baked program makes each a base of its own.
 BUILT=run --base:@=DEEP-DEPS/rustc --src:@=. --dep0:@=DEEP-DEPS/llm-client --output=binary
-run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/llm-step-runtime --worker=$BUILT
+run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/git-runtime --worker=$BUILT

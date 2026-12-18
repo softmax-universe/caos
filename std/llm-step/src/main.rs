@@ -50,7 +50,7 @@ const MAX_TOKENS: u64 = 64000;
 /// One step, or every step of one session.
 ///
 /// A job that names an `affinity` (its caller passes the session) on an image
-/// that declares itself resident (std/llm-step-runtime) is answered by a
+/// that declares itself resident (std/git-runtime, the image this binary is baked onto) is answered by a
 /// process that STAYS: it finishes with `caos next`, and the server hands the
 /// session's next step to it rather than to a new container
 /// (design/daemons.md). A tool call is three steps, so that is three starts

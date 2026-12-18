@@ -137,10 +137,11 @@ inputs: it lays the user source out as a cargo project linking
 `worker-common`, `run-then`s the compile into the `cargo` ref, and its
 output is `curry(<runtime>, worker1=<built binary>)` — a worker returning a
 worker. The runtime defaults to rustc's bound shared runner, so ordinary callers
-pass only `--src`. A tool that needs a richer userland may pass an
-`--output-runner` ArgTree; `std/run-and-update-ref` uses this
-to select the literal-flake `std/git-runner` without changing the shared seeded
-runner or the runtime on which rustc itself executes.
+pass only `--src`. A tool that needs a richer userland asks for the binary
+alone (`--output=binary`) and bakes it onto an image that has it, as the next
+section describes; `std/run-and-update-ref` does this with `std/git-runtime`,
+without changing the shared seeded runner or the runtime on which rustc itself
+executes.
 
 ### image-with-worker: a compiled worker as a layer of an image
 
@@ -159,10 +160,12 @@ with one more `layer<NN>` holding the binary at `/worker`. The flake's image is
 built once; a new binary costs one small layer; and the binary is part of the
 image's hash, so a different program is a different key.
 
-`std/llm-step` is built this way, on `std/llm-step-runtime` (git, CA
+`std/llm-step` is built this way, on `std/git-runtime` (git, CA
 certificates, `CAOS_RESIDENT=1`, no `/worker`), and so is `std/model-http`, the
 model worker it runs, on the same image: two programs baked onto one flake
-image are two images, and so two resident keys. So the contract above has one
+image are two images, and so two resident keys. So is every other compiled
+worker that needs git: `std/run-and-update-ref` and the history tools. So the
+contract above has one
 more way to be met: `/worker` comes from the flake, or from a layer baked onto
 it. It is still never an addition caos makes on its own.
 

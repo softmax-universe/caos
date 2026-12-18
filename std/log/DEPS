@@ -1,8 +1,9 @@
 # What this tool builds from (format `<path> <name>`): the shared source of the
-# history tools, the compiler, the crates the source uses, and the runner that has
-# git (the tools ask git about a commit).
+# history tools, the compiler, the crates the source uses, and the image that has
+# git (the tools ask git about a commit), with the tool that bakes the binary in.
 ../git-history git-history
 ../../caos-core/rustc rustc
-../git-runner git-runner
+../git-runtime git-runtime
+../image-with-worker image-with-worker
 ../../rust/crates/session-protocol session-protocol
 ../../rust/crates/git-locator git-locator

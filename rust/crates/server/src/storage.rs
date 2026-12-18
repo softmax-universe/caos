@@ -655,6 +655,5 @@ mod tests {
         for id in &ids {
             assert!(!stored(&store, id), "{id} was stored");
         }
-        let _ = Kind::Commit;
     }
 }

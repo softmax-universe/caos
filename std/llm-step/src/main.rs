@@ -305,9 +305,14 @@ impl Config {
             record,
             list_tools,
             merge_refs: read_arg_opt("merge-refs")?,
-            model: match answers_model {
-                true => read_arg("model")?,
-                false => String::new(),
+            model: match (answers_model, &model_request) {
+                (false, _) => String::new(),
+                (true, Some(ModelRequest::Given(_))) => model_name(&arg("model-request"))?
+                    .ok_or(
+                        "the --model-request binds no `model`: curry the model's name onto it \
+                         (`--model=<name>`), which is where the step reads it",
+                    )?,
+                (true, _) => read_arg("model")?,
             },
             model_request,
             // A listing describes tools, which no session owns.

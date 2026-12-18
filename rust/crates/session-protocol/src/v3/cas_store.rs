@@ -205,41 +205,292 @@ impl CasStore {
 
     fn store(&mut self, kind: ObjectKind, bytes: &[u8]) -> Result<Oid, StoreError> {
         let oid = object_id(kind, bytes);
-        if self.cache.borrow().objects.contains_key(&oid) {
+        if self.holds(&oid) {
             return Ok(oid);
         }
-        let file = std::env::temp_dir().join(format!(
-            "cas-store-{}-{}",
-            std::process::id(),
-            SCRATCH_FILES.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(&file, bytes)
-            .map_err(|e| StoreError::Other(format!("writing {}: {e}", file.display())))?;
-        let output = self.caos(&[
-            "put-object".to_string(),
-            kind.as_str().to_string(),
-            file.display().to_string(),
-        ]);
-        let _ = std::fs::remove_file(&file);
-        let output =
-            output.map_err(|e| StoreError::Other(format!("running {}: {e}", self.program)))?;
-        if !output.status.success() {
-            return Err(StoreError::Other(format!(
-                "caos put-object {}: {}",
-                kind.as_str(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
+        if let Some(held) = self.deferred.borrow_mut().as_mut() {
+            held.insert(oid.clone(), (kind, bytes.to_vec()));
+            return Ok(oid);
         }
-        let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if printed != oid.as_str() {
-            return Err(StoreError::Other(format!(
-                "caos put-object stored {printed}, expected {oid}"
-            )));
-        }
+        self.post(kind, bytes, &oid).map_err(StoreError::Other)?;
         self.cache
             .borrow_mut()
             .insert(oid.clone(), kind, bytes.to_vec());
         Ok(oid)
+    }
+
+    /// `caos put-object`: one object, whose parts the server must have.
+    fn post(&self, kind: ObjectKind, bytes: &[u8], oid: &Oid) -> Result<(), String> {
+        let file = scratch_file(bytes, false)?;
+        let args = [
+            "put-object".to_string(),
+            kind.as_str().to_string(),
+            file.display().to_string(),
+        ];
+        let stored = self.run_for_hash(&args, oid);
+        let _ = std::fs::remove_file(&file);
+        stored
+    }
+
+    /// Run a command that stores `oid` and prints its hash, and check that it
+    /// did.
+    fn run_for_hash(&self, args: &[String], oid: &Oid) -> Result<(), String> {
+        let output = self
+            .caos(args)
+            .map_err(|e| format!("running {}: {e}", self.program))?;
+        let what = format!("caos {}", args[0]);
+        if !output.status.success() {
+            return Err(format!(
+                "{what}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if printed != oid.as_str() {
+            return Err(format!("{what} stored {printed}, expected {oid}"));
+        }
+        Ok(())
+    }
+
+    /// Hold back the objects written from here on, until
+    /// [`CasStore::publish_deferred`]: they are read back from here, and
+    /// nothing outside this store can see them. For the few objects between a
+    /// ref's read and its move, which only that move publishes.
+    pub fn defer_writes(&self) {
+        let mut deferred = self.deferred.borrow_mut();
+        if deferred.is_none() {
+            *deferred = Some(Held::new());
+        }
+    }
+
+    /// Send the server what `heads` (commits) need of the objects held back,
+    /// and stop holding writes back. What none of them needs is dropped, as
+    /// if never written: with no heads, everything held back is. Each new
+    /// commit costs two commands, its tree laid over its first parent's
+    /// (`caos put --over`) and the commit itself (`caos put-commit`).
+    pub fn publish_deferred(&self, heads: &[Oid]) -> Result<(), String> {
+        let Some(held) = self.deferred.borrow_mut().take() else {
+            return Ok(());
+        };
+        let mut publication = Publication {
+            held: &held,
+            sent: HashSet::new(),
+        };
+        let result = heads
+            .iter()
+            .try_for_each(|head| self.send_commit(&mut publication, head));
+        let mut cache = self.cache.borrow_mut();
+        for oid in publication.sent {
+            if let Some((kind, bytes)) = held.get(&oid) {
+                cache.insert(oid.clone(), *kind, bytes.clone());
+            }
+        }
+        result
+    }
+
+    /// A held-back object, or one the server has.
+    fn object_in(
+        &self,
+        publication: &Publication,
+        oid: &Oid,
+        want: ObjectKind,
+    ) -> Result<Vec<u8>, String> {
+        let (kind, bytes) = match publication.held.get(oid) {
+            Some(held) => held.clone(),
+            None => self.fetch(oid).map_err(String::from)?,
+        };
+        if kind != want {
+            return Err(format!("{oid} is a {}, not a {}", kind.as_str(), want.as_str()));
+        }
+        Ok(bytes)
+    }
+
+    fn tree_in(&self, publication: &Publication, oid: &Oid) -> Result<Vec<TreeEntry>, String> {
+        let bytes = self.object_in(publication, oid, ObjectKind::Tree)?;
+        parse_tree_bytes(oid, &bytes).map_err(String::from)
+    }
+
+    fn commit_in(&self, publication: &Publication, oid: &Oid) -> Result<CommitInfo, String> {
+        let bytes = self.object_in(publication, oid, ObjectKind::Commit)?;
+        parse_commit_bytes(oid, &bytes).map_err(String::from)
+    }
+
+    /// A held-back commit, after its parents: its tree over its first
+    /// parent's, then the commit, byte for byte as it was written.
+    fn send_commit(&self, publication: &mut Publication, oid: &Oid) -> Result<(), String> {
+        if !publication.unsent(oid) {
+            return Ok(());
+        }
+        let commit = self.commit_in(publication, oid)?;
+        for parent in &commit.parents {
+            self.send_commit(publication, parent)?;
+        }
+        let base = match commit.parents.first() {
+            Some(parent) => Some(self.commit_in(publication, parent)?.tree),
+            None => None,
+        };
+        self.send_tree(publication, base.as_ref(), &commit.tree)?;
+        let bytes = self.object_in(publication, oid, ObjectKind::Commit)?;
+        let file = scratch_file(&bytes, false)?;
+        let args = [
+            "put-commit".to_string(),
+            file.display().to_string(),
+            scratch_cas_path("commit"),
+        ];
+        let sent = self.run_for_hash(&args, oid);
+        let _ = std::fs::remove_file(&file);
+        sent?;
+        publication.sent.insert(oid.clone());
+        Ok(())
+    }
+
+    /// A held-back tree, as the changes that make it from `base` (a tree the
+    /// server has; none for the empty tree), in one `caos put --over`.
+    fn send_tree(
+        &self,
+        publication: &mut Publication,
+        base: Option<&Oid>,
+        tree: &Oid,
+    ) -> Result<(), String> {
+        if !publication.unsent(tree) {
+            return Ok(());
+        }
+        let over = base.map_or(EMPTY_TREE.to_string(), Oid::to_string);
+        let mut args = vec![
+            "put".to_string(),
+            format!("--over={over}"),
+            scratch_cas_path("tree"),
+        ];
+        let mut files = Vec::new();
+        let mut covered = Vec::new();
+        let changed = self.tree_changes(
+            publication,
+            base,
+            tree,
+            "",
+            &mut args,
+            &mut files,
+            &mut covered,
+        );
+        let sent = changed.and_then(|()| {
+            if args.len() == 3 {
+                // No change from the base: the empty tree, which is no change
+                // from nothing. Nothing to lay over, so as it is.
+                let bytes = self.object_in(publication, tree, ObjectKind::Tree)?;
+                self.post(ObjectKind::Tree, &bytes, tree)
+            } else {
+                self.run_for_hash(&args, tree)
+            }
+        });
+        for file in files {
+            let _ = std::fs::remove_file(file);
+        }
+        sent?;
+        publication.sent.extend(covered);
+        Ok(())
+    }
+
+    /// The `<path> <source>` pairs of `caos put --over` that make `new` from
+    /// `old` under `prefix`, onto `args`. Held-back trees on the way are
+    /// walked into and held-back blobs written to `files`; both go on
+    /// `covered`, sent once the command is. Anything else is named by hash.
+    #[allow(clippy::too_many_arguments)]
+    fn tree_changes(
+        &self,
+        publication: &mut Publication,
+        old: Option<&Oid>,
+        new: &Oid,
+        prefix: &str,
+        args: &mut Vec<String>,
+        files: &mut Vec<PathBuf>,
+        covered: &mut Vec<Oid>,
+    ) -> Result<(), String> {
+        covered.push(new.clone());
+        let before: HashMap<String, TreeEntry> = match old {
+            Some(old) => self
+                .tree_in(publication, old)?
+                .into_iter()
+                .map(|entry| (entry.name.clone(), entry))
+                .collect(),
+            None => HashMap::new(),
+        };
+        let after = self.tree_in(publication, new)?;
+        for entry in &after {
+            let path = format!("{prefix}{}", entry.name);
+            let was = before.get(&entry.name);
+            if was.is_some_and(|was| was.oid == entry.oid && was.mode == entry.mode) {
+                continue;
+            }
+            let by_hash = |kind: &str| format!("--object={kind}:{}", entry.oid);
+            let source = if !publication.unsent(&entry.oid) {
+                by_hash(entry_kind(entry.mode))
+            } else {
+                match entry.mode {
+                    Mode::Tree => match was {
+                        Some(was) if was.mode == Mode::Tree => {
+                            let under = format!("{path}/");
+                            self.tree_changes(
+                                publication,
+                                Some(&was.oid),
+                                &entry.oid,
+                                &under,
+                                args,
+                                files,
+                                covered,
+                            )?;
+                            continue;
+                        }
+                        None if entry.oid.as_str() != EMPTY_TREE => {
+                            let under = format!("{path}/");
+                            self.tree_changes(
+                                publication,
+                                None,
+                                &entry.oid,
+                                &under,
+                                args,
+                                files,
+                                covered,
+                            )?;
+                            continue;
+                        }
+                        // In place of a file, nothing can go under it in the
+                        // same command, and an empty tree has nothing to lay:
+                        // the tree on its own, then by its hash.
+                        _ => {
+                            self.send_tree(publication, None, &entry.oid)?;
+                            by_hash("tree")
+                        }
+                    },
+                    Mode::Commit => {
+                        self.send_commit(publication, &entry.oid)?;
+                        by_hash("commit")
+                    }
+                    Mode::Link => {
+                        let target = self.object_in(publication, &entry.oid, ObjectKind::Blob)?;
+                        self.post(ObjectKind::Blob, &target, &entry.oid)?;
+                        publication.sent.insert(entry.oid.clone());
+                        by_hash("link")
+                    }
+                    Mode::Blob | Mode::Executable => {
+                        let bytes = self.object_in(publication, &entry.oid, ObjectKind::Blob)?;
+                        let file = scratch_file(&bytes, entry.mode == Mode::Executable)?;
+                        let source = file.display().to_string();
+                        files.push(file);
+                        covered.push(entry.oid.clone());
+                        source
+                    }
+                }
+            };
+            args.push(path);
+            args.push(source);
+        }
+        for name in before.keys() {
+            if !after.iter().any(|entry| &entry.name == name) {
+                args.push(format!("{prefix}{name}"));
+                args.push("--rm".to_string());
+            }
+        }
+        Ok(())
     }
 
     /// Whether `ancestor` is `descendant` or on its spine, the chain of FIRST

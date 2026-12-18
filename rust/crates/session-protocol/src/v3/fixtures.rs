@@ -439,6 +439,18 @@ pub(super) fn assistant_message(
     calls: &[(&str, &str)],
     session: &str,
 ) -> Transition {
+    assistant_message_in(paths::Format::V9, ordinal, message_id, calls, session)
+}
+
+/// [`assistant_message`] for a session of `format`, whose payloads are laid
+/// out as that format lays them out.
+pub(super) fn assistant_message_in(
+    format: paths::Format,
+    ordinal: u64,
+    message_id: &str,
+    calls: &[(&str, &str)],
+    session: &str,
+) -> Transition {
     let mut blocks = vec![Block::Text {
         text: "Working".to_string(),
     }];

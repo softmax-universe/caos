@@ -4272,7 +4272,6 @@ pub fn caos_prepare_request(t: &dyn Transport, kvs: &[String]) -> Result<(), Str
     let (bty, bval, kvs) = split_base_arg("prepare-request", kvs)?;
     let image = eval_base(t, Some(&cas), bty, bval)?;
     let request = prepare_request(t, &Base::Ref(image), Some(&cas), &kvs, &Secrets::default())?;
-    t.flush_writes()?;
     println!("{request}");
     Ok(())
 }

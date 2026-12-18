@@ -22,7 +22,8 @@ set -euo pipefail
 # THE ANSWER STAGE. The daemon answers with a `report` (or a blob); a `@root`
 # tool answers with `{stdout, failed?}` (design/tool-contract.md), so the
 # daemon's answer comes back here to be reshaped. A report that says FAILED
-# marks the call failed, as the harness read it before.
+# marks the call failed, as the harness read it before, and so does a SUITE
+# ERROR: a test that could not run has not passed (dev/run-tests).
 if [ -e /cas/args/stage ]; then
   caos get /cas/args/result
   res=/tmp/caos-test-answer

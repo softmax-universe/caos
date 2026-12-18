@@ -136,6 +136,16 @@ func apiRequest(method, raw, body, token string) (*http.Request, error) {
 	return req, nil
 }
 
+// noAnswer is an operation's error when the remote did not answer at all: no
+// response, a timeout, a refused or dropped connection. It says nothing about
+// the remote, so it must not become a result, which caos would keep for good
+// (batch).
+type noAnswer struct{ error }
+
+func unanswered(format string, args ...any) error {
+	return noAnswer{fmt.Errorf(format, args...)}
+}
+
 // noResponse says that a call got no answer, and that a write may still have
 // arrived.
 func noResponse(req *http.Request, err error) string {

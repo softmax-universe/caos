@@ -85,9 +85,20 @@ pub fn child_request(
     prompt_head: &Oid,
     parent_system: &str,
 ) -> Result<(Oid, Oid), String> {
+    // The parent's session is bound under either name (`Config::read`): a
+    // client binds `session`, the server's MCP endpoint `conversation`. Both
+    // go, or the child's own binding below is a rebind curry refuses. And a
+    // parent that ran this spawn as a tools-only call (`caos mcp`) must not
+    // hand that mode down: the child answers a model, it does not replay the
+    // parent's call.
     const DROP: &[&str] = &[
         "affinity",
         "session",
+        "conversation",
+        "tools-only",
+        "tool",
+        "arguments",
+        "max-result-chars",
         "head",
         "system",
         "subagent",
@@ -111,7 +122,10 @@ pub fn child_request(
         .copied()
         .filter(|name| Path::new(&arg(name)).exists())
         .collect::<Vec<_>>();
-    let child_system = format!("{parent_system}\n\n{FOCUSED_SYSTEM}");
+    let child_system = match parent_system.trim().is_empty() {
+        true => FOCUSED_SYSTEM.to_string(),
+        false => format!("{parent_system}\n\n{FOCUSED_SYSTEM}"),
+    };
     // `head` must be a commit-kinded arg (the worker reads it with `cas_hash`
     // and the server refuses a bare hash that is not a tree or blob), so the
     // prompt commit is materialized at a /cas path first, as the client does.

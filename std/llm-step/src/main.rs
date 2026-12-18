@@ -2829,6 +2829,27 @@ fn spawn_agent_call(
             return Ok(true);
         }
     };
+    // A tools-only step answers no model, so `Config::read` took neither its
+    // system prompt nor its model. The child does answer one, and inherits
+    // both from this step's arguments. The step's expression binds a model
+    // worker (`model-image`) but not which model to ask it for, and a bare
+    // step has no `--model` to give (`caos mcp`: the session's model is the
+    // harness's own). Saying so here beats a child that fails on its first
+    // step where nobody is looking.
+    let (parent_system, parent_model) = match cfg.tools_only {
+        None => (cfg.system.clone(), cfg.model.clone()),
+        Some(_) => (
+            read_arg_opt("system")?.unwrap_or_default(),
+            read_arg_opt("model")?.unwrap_or_default(),
+        ),
+    };
+    if parent_model.trim().is_empty() {
+        site.fail(
+            state,
+            "agent-spawn needs a model name for the child to ask its model worker for, and this session's step binds none (`--model`). A session whose model is an outside harness (Claude Code through `caos mcp`) runs tools only, so there is no model name for a child to inherit.",
+        )?;
+        return Ok(true);
+    }
     let run_and_update_ref_image = cfg
         .run_and_update_ref_image
         .as_deref()
@@ -2905,7 +2926,7 @@ fn spawn_agent_call(
     let prompt_head = mint_detached(state, &root, &prompt_transition, &signature)?;
     state.push_code(&prompt_head)?;
     let (configuration, child_request) =
-        subagents::child_request(&child_id, &prompt_head, &cfg.system)?;
+        subagents::child_request(&child_id, &prompt_head, &parent_system)?;
 
     // The child's first commit is its prompt: the request it runs answers it.
     let initial_head = prompt_head.clone();
@@ -2935,7 +2956,7 @@ fn spawn_agent_call(
         spawn_intent: SpawnIntent {
             tool: call.id.clone(),
             prompt: prompt_path,
-            model: cfg.model.clone(),
+            model: parent_model,
             configuration: configuration.to_string(),
             content,
         },

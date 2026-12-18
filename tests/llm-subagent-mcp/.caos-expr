@@ -1,0 +1,7 @@
+# tests/llm-subagent-mcp, as an ENTRY (design/caos-expr.md, Phase 3): evaluating this
+# directory yields the test's ARG TREE, which dev/run-test then runs.
+#
+# tests/llm-subagent-path as the server's MCP endpoint runs it: each agent operation
+# is ONE tools-only run of the step, with the session bound as `conversation`
+# (rust/crates/server/src/mcp.rs, `step_params`) and no model turn around it.
+curry --base:@=DEEP-DEPS/worker-test --worker1:@=worker.sh --agent-spawn:@=DEEP-DEPS/agent-spawn --agent-wait:@=DEEP-DEPS/agent-wait --agent-harvest:@=DEEP-DEPS/agent-harvest --llm-step:@=DEEP-DEPS/llm-step --model-scripted:@=DEEP-DEPS/model-scripted --tool:@=DEEP-DEPS/llm-test-tool --common:@=DEEP-DEPS/llm-test/worker-common.sh

@@ -207,7 +207,7 @@ fn store_commits(config: &Config, contents: &[&[u8]]) -> Result<Vec<gix::ObjectI
         gix::objs::CommitRef::from_bytes(content, repo.object_hash())
             .map_err(|err| HttpError::new(400, format!("invalid commit: {err}")))?;
     }
-    validate_commits_with_git(config, contents)?;
+    validate_commits_with_git(config, contents, None)?;
     contents
         .iter()
         .map(|content| {

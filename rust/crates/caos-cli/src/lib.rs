@@ -57,7 +57,7 @@ pub const LLM_MODEL_WORKER: &str = "model-http";
 /// The model a step runs, as the step takes it and as this client does
 /// (`--model-request:@=caos-std/model-api-anthropic-opus-4-8`): a model worker
 /// with the model's name bound on it. Optional here: without it the client
-/// makes one, of [`LLM_MODEL_WORKER`] and `--model`. See [`resolve_model_request`].
+/// makes one, of [`LLM_MODEL_WORKER`] and `--model` (`resolve_model_request`).
 pub const MODEL_REQUEST_ARG: &str = "model-request";
 const AUTO_NAME_PREFIX: &str = "talk-";
 

@@ -697,8 +697,10 @@ mod tests {
                 _ => Vec::new(),
             };
             for part in named {
+                // Git holds the empty tree whether it was stored or not.
                 assert!(
-                    server.objects.contains_key(part.as_str()),
+                    server.objects.contains_key(part.as_str())
+                        || part.as_str() == "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
                     "{oid} names {part}, which the server lacks"
                 );
             }

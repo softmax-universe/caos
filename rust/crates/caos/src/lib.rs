@@ -7222,13 +7222,9 @@ mod batching_tests {
     }
     impl Transport for Server {
         fn put_object(&self, kind: &str, bytes: &[u8]) -> Result<gix::ObjectId, String> {
-            self.put_objects(&[(kind.to_string(), bytes.to_vec())])
-                .map(|ids| ids[0])
+            self.put_objects(&[(kind.to_string(), bytes.to_vec())]).map(|ids| ids[0])
         }
-        fn put_objects(
-            &self,
-            objects: &[(String, Vec<u8>)],
-        ) -> Result<Vec<gix::ObjectId>, String> {
+        fn put_objects(&self, objects: &[(String, Vec<u8>)]) -> Result<Vec<gix::ObjectId>, String> {
             self.requests.borrow_mut().push(objects.len());
             let mut ids = Vec::new();
             for (kind, bytes) in objects {

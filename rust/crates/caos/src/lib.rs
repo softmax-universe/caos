@@ -6374,7 +6374,11 @@ mod put_over_tests {
         let sub = tree(t, &[("x", "blob", a), ("deep", "tree", deep)]);
         tree(
             t,
-            &[("keep", "blob", a), ("gone", "blob", b), ("sub", "tree", sub)],
+            &[
+                ("keep", "blob", a),
+                ("gone", "blob", b),
+                ("sub", "tree", sub),
+            ],
         )
     }
 

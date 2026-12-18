@@ -516,7 +516,7 @@ impl CasStore {
             if &current == ancestor {
                 return Ok(Some(true));
             }
-            if !self.cache.borrow().objects.contains_key(&current) {
+            if !self.holds(&current) {
                 if fetched > limit {
                     return Ok(None);
                 }

@@ -2493,7 +2493,7 @@ const PUT_OVER_USAGE: &str = "usage: put (--over=<hash> | --over:@=<cas-path>) <
 ///
 /// What it reads of the base is the trees on the changed paths and nothing
 /// else; what it sends is the new objects and those trees. Everything
-/// untouched is carried by its hash.
+/// untouched is carried by its hash. It prints the new tree's hash.
 pub fn put_over(t: &dyn Transport, args: &[String]) -> Result<(), String> {
     let cas = cas_dir();
     let (base, dst, mut rest) = match args {

@@ -101,6 +101,7 @@ impl TurnOptions {
         match image_arg_name(argument) {
             Some(LLM_STEP_ARG) => self.llm_step = Some(argument.to_string()),
             Some(LLM_CALL_ARG) => self.llm_call = Some(argument.to_string()),
+            Some(MODEL_REQUEST_ARG) => self.model_request = Some(argument.to_string()),
             _ => return false,
         }
         true

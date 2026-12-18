@@ -620,6 +620,43 @@ impl CasStore {
     }
 }
 
+/// A file of this process's own, holding `bytes`: executable or not, since a
+/// file `caos put` stores is a blob of that mode.
+fn scratch_file(bytes: &[u8], executable: bool) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = std::env::temp_dir().join(format!(
+        "cas-store-{}-{}",
+        std::process::id(),
+        SCRATCH_FILES.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&file, bytes).map_err(|e| format!("writing {}: {e}", file.display()))?;
+    let mode = if executable { 0o755 } else { 0o644 };
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("setting the mode of {}: {e}", file.display()))?;
+    Ok(file)
+}
+
+/// A CAS path no other command of this process has used, for a command that
+/// must record what it made somewhere.
+fn scratch_cas_path(what: &str) -> String {
+    format!(
+        "/cas/{what}-{}-{}",
+        std::process::id(),
+        SCRATCH_FILES.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// A tree entry's kind as `caos put --over=... --object=<kind>:<hash>` spells it.
+fn entry_kind(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Blob => "blob",
+        Mode::Executable => "exec",
+        Mode::Link => "link",
+        Mode::Tree => "tree",
+        Mode::Commit => "commit",
+    }
+}
+
 fn looks_missing(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("404") || lower.contains("not found") || lower.contains("no such object")

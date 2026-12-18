@@ -148,32 +148,30 @@ struct Config {
     list_tools: bool,
     merge_refs: Option<String>,
     model: String,
-    /// The model: what this step runs for each round. It calls no API itself.
-    /// `None` only for a run that answers no model. See
+    /// The model: the request this step runs for each round, its
+    /// `model-request`. A template that takes `{message, request-id}` and
+    /// returns the API's response JSON as a blob, with whatever arguments of
+    /// its own its caller bound: the model's name as `model`, which the step
+    /// reads off it (`model_name`), and for std/model-http the API's address
+    /// as `base-url`. The step calls no API itself and binds no model of its
+    /// own. `None` only for a run that answers no model. See
     /// [`dispatch_model_round`].
-    model_request: Option<ModelRequest>,
+    model_request: Option<String>,
     session: String,
 }
 
-/// The request a model round runs: a template that takes `{message,
-/// request-id}` and returns the API's response JSON as a blob.
-#[derive(Clone)]
-enum ModelRequest {
-    /// `model-request`: a template its caller built, run exactly as given. A
-    /// test binds a scripted model here (std/model-scripted), with whatever
-    /// arguments of its own that takes. One of them is `model`, the model's
-    /// name, which the step reads off the template (`model_name`): a step
-    /// given a model request takes no `--model` beside it.
-    Given(String),
-    /// `model-image`: the worker this step's own expression binds, std/model-http,
-    /// a client of the Messages API over HTTP. The step completes the template:
-    /// `base-url` when its caller names another API (a test's stub), and its own
-    /// `affinity`, so one resident process answers every round of a session as
-    /// one answers every step of it (`main`).
-    Http {
-        image: String,
-        base_url: Option<String>,
-    },
+/// Where a model request's arg tree at `dir` keeps its binding of `name`,
+/// whether or not it has one. Both shapes of an arg tree are read, the curry
+/// node `{base, args/<name>}` and the flat `{base, <name>}`, as a tool's `help`
+/// is (tools.rs, `std_tool`).
+fn model_request_arg(dir: &str, name: &str) -> Result<String, String> {
+    caos(["get", dir])?;
+    let args = format!("{dir}/args");
+    if Path::new(&args).exists() {
+        caos(["get", &args])?;
+        return Ok(format!("{args}/{name}"));
+    }
+    Ok(format!("{dir}/{name}"))
 }
 
 /// The model's name, read off a model request's arg tree at `dir`: its `model`
@@ -182,18 +180,9 @@ enum ModelRequest {
 /// to it and a step is told one thing, not two.
 ///
 /// It does not matter how the binding got there: a caller curried it on, or
-/// the worker's own expression binds one. Both shapes of an arg tree are read,
-/// the curry node `{base, args/model}` and the flat `{base, model}`, as a
-/// tool's `help` is (tools.rs, `std_tool`).
+/// the worker's own expression binds one.
 fn model_name(dir: &str) -> Result<Option<String>, String> {
-    caos(["get", dir])?;
-    let args = format!("{dir}/args");
-    let file = if Path::new(&args).exists() {
-        caos(["get", &args])?;
-        format!("{args}/model")
-    } else {
-        format!("{dir}/model")
-    };
+    let file = model_request_arg(dir, "model")?;
     if !Path::new(&file).exists() {
         return Ok(None);
     }

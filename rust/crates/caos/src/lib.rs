@@ -2847,9 +2847,7 @@ pub fn put_commit_fields(t: &dyn Transport, args: &[String]) -> Result<(), Strin
 /// A git identity as a commit's `author` or `committer` line holds it: one
 /// line, `Name <email> <unix-seconds> <+hhmm>`.
 fn ident(flag: &str, value: &str) -> Result<String, String> {
-    let wrong = || {
-        format!("--{flag} is not `Name <email> <unix-seconds> <+hhmm>`: {value:?}")
-    };
+    let wrong = || format!("--{flag} is not `Name <email> <unix-seconds> <+hhmm>`: {value:?}");
     if value.contains('\n') {
         return Err(wrong());
     }

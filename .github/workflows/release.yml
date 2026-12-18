@@ -624,6 +624,7 @@ jobs:
             fi
 
             # Fail on the last report's `failed` marker.
+            cat "$out/stdout" >/dev/null
             # The tool is prod's, which may predate the ERROR verdict and mark
             # only FAILED, so the banner is read here as well.
             # An `if`, not `! test ...`: `set -e` never stops on a command

@@ -989,24 +989,25 @@ fn dispatch_model_round(
         ("message", Arg::Path(&message)),
         ("request-id", Arg::Lit(previous.as_str())),
     ];
-    // What the step adds for the model it binds itself. A resident process is
-    // keyed by `affinity`, and the step passes on its own, which is its session
-    // (`run` refuses any other): a step that has none gets a model process per
-    // round, as it gets a step process per step.
-    let affinity = read_arg_opt("affinity")?;
-    let template = match model {
-        ModelRequest::Given(template) => template,
-        ModelRequest::Http { image, base_url } => {
-            if let Some(base_url) = base_url {
-                bindings.push(("base-url", Arg::Lit(base_url)));
-            }
-            if let Some(affinity) = &affinity {
-                bindings.push(("affinity", Arg::Lit(affinity)));
-            }
-            image
+    // THE STEP PROVIDES THE AFFINITY. A resident process is keyed by
+    // `affinity`, and the step passes on its own, which is its session (`run`
+    // refuses any other): one model process answers every round of a session,
+    // as one step process answers every step of it. A step that has none gets
+    // a model process per round, as it gets a step process per step. A model
+    // request that binds its own keeps it: an actor's is the branch its state
+    // lives on (std/model-scripted), which is not this step's to replace.
+    let affinity = match read_arg_opt("affinity")? {
+        Some(affinity)
+            if !Path::new(&model_request_arg(&arg("model-request"), "affinity")?).exists() =>
+        {
+            Some(affinity)
         }
+        _ => None,
     };
-    let model = prepare_request(Arg::Hash(template), &bindings)?;
+    if let Some(affinity) = &affinity {
+        bindings.push(("affinity", Arg::Lit(affinity)));
+    }
+    let model = prepare_request(Arg::Hash(model), &bindings)?;
     let me = self_curry(
         None,
         request,

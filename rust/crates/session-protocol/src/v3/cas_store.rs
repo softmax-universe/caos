@@ -1221,7 +1221,9 @@ mod tests {
         let next = next.build(&mut store).unwrap();
         let second = commit(&mut store, next, vec![first.clone()]);
 
-        store.publish_deferred(std::slice::from_ref(&second)).unwrap();
+        store
+            .publish_deferred(std::slice::from_ref(&second))
+            .unwrap();
         assert_complete(&server.borrow(), &second);
         let commands = server.borrow().commands.clone();
         // One for each commit, and one for the directory where a file was,

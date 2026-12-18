@@ -807,6 +807,164 @@ mod tests {
         groups
     }
 
+    /// Store an object on the stand-in server, as `cat-object` will print it.
+    fn keep(server: &mut FakeServer, kind: ObjectKind, bytes: &[u8]) -> Oid {
+        let oid = object_id(kind, bytes);
+        let mut stored = format!("{} {}\n", kind.as_str(), bytes.len()).into_bytes();
+        stored.extend_from_slice(bytes);
+        server.objects.insert(oid.to_string(), stored);
+        oid
+    }
+
+    fn fake_tree(server: &FakeServer, hash: &str) -> Vec<TreeEntry> {
+        if hash == EMPTY_TREE {
+            return Vec::new();
+        }
+        let oid = Oid::parse(hash, "tree").unwrap();
+        let stored = server
+            .objects
+            .get(hash)
+            .unwrap_or_else(|| panic!("the server lacks tree {hash}"));
+        let (kind, content) = parse_cat_object(&oid, stored).unwrap();
+        assert_eq!(kind, ObjectKind::Tree);
+        parse_tree_bytes(&oid, &content).unwrap()
+    }
+
+    type FakeChange = (Vec<String>, Option<(Mode, Oid)>);
+
+    /// `put --over=<base> <cas-path> (<path> <source>)...`, as `caos` lays it
+    /// out; an `--object` must name an object the server holds, as a tree
+    /// naming it would be refused otherwise (a gitlink's commit excepted).
+    fn fake_put_over(server: &mut FakeServer, args: &[String]) -> (i32, Vec<u8>, Vec<u8>) {
+        use std::os::unix::fs::PermissionsExt;
+        let base = args[1].strip_prefix("--over=").expect("--over=<hash>");
+        let mut changes: Vec<FakeChange> = Vec::new();
+        for pair in args[3..].chunks(2) {
+            let path = pair[0].split('/').map(str::to_string).collect();
+            let change = if pair[1] == "--rm" {
+                None
+            } else if let Some(spec) = pair[1].strip_prefix("--object=") {
+                let (kind, hash) = spec.split_once(':').unwrap();
+                let mode = match kind {
+                    "blob" => Mode::Blob,
+                    "exec" => Mode::Executable,
+                    "link" => Mode::Link,
+                    "tree" => Mode::Tree,
+                    "commit" => Mode::Commit,
+                    other => panic!("--object of kind {other}"),
+                };
+                assert!(
+                    mode == Mode::Commit
+                        || hash == EMPTY_TREE
+                        || server.objects.contains_key(hash),
+                    "--object={spec} names what the server lacks"
+                );
+                Some((mode, Oid::parse(hash, "object").unwrap()))
+            } else {
+                let bytes = std::fs::read(&pair[1]).unwrap();
+                let bits = std::fs::metadata(&pair[1]).unwrap().permissions().mode();
+                let mode = if bits & 0o111 != 0 {
+                    Mode::Executable
+                } else {
+                    Mode::Blob
+                };
+                Some((mode, keep(server, ObjectKind::Blob, &bytes)))
+            };
+            changes.push((path, change));
+        }
+        let entries = fake_tree(server, base);
+        let root = fake_lay(server, entries, changes)
+            .unwrap_or_else(|| keep(server, ObjectKind::Tree, &[]));
+        (0, format!("{root}\n").into_bytes(), Vec::new())
+    }
+
+    fn fake_lay(
+        server: &mut FakeServer,
+        mut entries: Vec<TreeEntry>,
+        changes: Vec<FakeChange>,
+    ) -> Option<Oid> {
+        let mut below: std::collections::BTreeMap<String, Vec<FakeChange>> = Default::default();
+        for (mut path, change) in changes {
+            let name = path.remove(0);
+            if !path.is_empty() {
+                below.entry(name).or_default().push((path, change));
+                continue;
+            }
+            let before = entries.len();
+            entries.retain(|entry| entry.name != name);
+            match change {
+                Some((mode, oid)) => entries.push(TreeEntry { name, mode, oid }),
+                None => assert!(entries.len() < before, "--rm {name}: no such path"),
+            }
+        }
+        for (name, changes) in below {
+            let inner = match entries.iter().find(|entry| entry.name == name) {
+                Some(entry) => {
+                    assert_eq!(entry.mode, Mode::Tree, "{name} is not a directory");
+                    fake_tree(server, entry.oid.as_str())
+                }
+                None => Vec::new(),
+            };
+            entries.retain(|entry| entry.name != name);
+            if let Some(oid) = fake_lay(server, inner, changes) {
+                entries.push(TreeEntry {
+                    name,
+                    mode: Mode::Tree,
+                    oid,
+                });
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        // Git's order: a tree sorts as if its name ended in `/`.
+        let key = |entry: &TreeEntry| {
+            let mut key = entry.name.clone().into_bytes();
+            if entry.mode == Mode::Tree {
+                key.push(b'/');
+            }
+            key
+        };
+        entries.sort_by_key(key);
+        Some(keep(server, ObjectKind::Tree, &encode_tree_bytes(&entries)))
+    }
+
+    /// Every object `head` reaches, gitlinked commits aside: all must be on
+    /// the server for a reader to open what it names.
+    fn assert_complete(server: &FakeServer, head: &Oid) {
+        let mut commits = vec![head.clone()];
+        let mut trees = Vec::new();
+        let mut seen = HashSet::new();
+        while let Some(oid) = commits.pop() {
+            if !seen.insert(oid.clone()) {
+                continue;
+            }
+            let stored = server.objects.get(oid.as_str());
+            let stored = stored.unwrap_or_else(|| panic!("commit {oid} is not on the server"));
+            let (_, content) = parse_cat_object(&oid, stored).unwrap();
+            let commit = parse_commit_bytes(&oid, &content).unwrap();
+            trees.push(commit.tree);
+            commits.extend(commit.parents);
+        }
+        while let Some(oid) = trees.pop() {
+            if !seen.insert(oid.clone()) {
+                continue;
+            }
+            for entry in fake_tree(server, oid.as_str()) {
+                match entry.mode {
+                    Mode::Tree => trees.push(entry.oid),
+                    Mode::Commit => {}
+                    _ => assert!(
+                        server.objects.contains_key(entry.oid.as_str()),
+                        "blob {} at {} is not on the server",
+                        entry.oid,
+                        entry.name
+                    ),
+                }
+            }
+        }
+    }
+
     /// A stand-in for `caos`, speaking the real commands' formats, so the real
     /// `CasStore` -- parsing, hash check, cache, ref moves -- runs without a
     /// server.

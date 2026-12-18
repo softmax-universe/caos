@@ -625,14 +625,6 @@ jobs:
             fi
 
             # Fail on the last report's `failed` marker.
-            ! test -e "$out/failed"
-=======
-            out="$(mktemp -d)/result"
-            caos-cli run "$out" --base:@@="$tool" --root:@=.
-            # What `run-tool` does with a tool's answer: print the report, and
-            # fail on the tool's `failed` marker.
-            cat "$out/stdout"
->>>>>>> f9ee80245df0aaa6816f92e01b001a9f72f60cb0
             # The tool is prod's, which may predate the ERROR verdict and mark
             # only FAILED, so the banner is read here as well.
             # An `if`, not `! test ...`: `set -e` never stops on a command

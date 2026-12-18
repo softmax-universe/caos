@@ -5,7 +5,8 @@
 // as text for an agent that is reviewing how a session went.
 //
 // WHERE A SESSION LIVES (design/chat.md, v3/events.rs, v3/paths.rs):
-//   - the TIP'S TREE holds the transcript: `.caos/transcript/<n>-<id>.json`, one
+//   - the TIP'S TREE holds the transcript: `.caos/transcript/<n>-<id>.json`, or
+//     from v9 `.caos/transcript/<n/100>/<n>-<id>.json`, one
 //     entry per message, and beside it `<n>-<id>/args-<call>.json`, the arguments
 //     of the tool calls that message declared.
 //   - the COMMIT MESSAGES hold everything about execution, on the first-parent

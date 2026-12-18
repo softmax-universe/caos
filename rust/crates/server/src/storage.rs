@@ -265,39 +265,17 @@ fn write(config: &Config, kind: gix::object::Kind, data: &[u8]) -> std::io::Resu
 /// links by type against the live store and each other (a commit may be the
 /// parent of the next) without traversing existing history. Startup and
 /// checked ingestion certify that stored objects already have their full
-/// closure.
-fn validate_commits_with_git(config: &Config, contents: &[&[u8]]) -> Result<(), HttpError> {
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-
-    struct Staged(PathBuf);
-    impl Drop for Staged {
-        fn drop(&mut self) {
-            if let Err(error) = std::fs::remove_dir_all(&self.0) {
-                eprintln!(
-                    "cannot remove commit validation directory {}: {error}",
-                    self.0.display()
-                );
-            }
-        }
+/// closure. `pending` is a directory of loose objects about to be published
+/// with them (`POST /objects`), which their links may name too.
+fn validate_commits_with_git(
+    config: &Config,
+    contents: &[&[u8]],
+    pending: Option<&std::path::Path>,
+) -> Result<(), HttpError> {
+    if contents.is_empty() {
+        return Ok(());
     }
-
-    let root = std::path::Path::new(&config.git_dir).join("caos-commit-checks");
-    std::fs::create_dir_all(&root)?;
-    let staged = loop {
-        let path = root.join(format!(
-            "{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match std::fs::create_dir(&path) {
-            Ok(()) => break Staged(path),
-            // Another process, or a directory left by an earlier crashed one.
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    };
+    let staged = PrivateDir::new(config, "caos-commit-checks")?;
     let repo = gix::init_bare(&staged.0).map_err(|error| {
         HttpError::new(
             500,

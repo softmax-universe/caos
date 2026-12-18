@@ -2722,11 +2722,125 @@ fn lay_over(
 /// further calls (it's a commit-typed path, so `--name:@=` and `:commit=` args
 /// both carry it as a gitlink).
 pub fn put_commit(t: &dyn Transport, src: &str, dst: &str) -> Result<(), String> {
+    let bytes = std::fs::read(src).map_err(|e| format!("{src}: {e}"))?;
+    put_commit_bytes(t, &bytes, src, dst)
+}
+
+const PUT_COMMIT_FIELDS_USAGE: &str = "usage: put-commit <cas-path> (--tree=<hash> | --tree:@=<cas-path>) \
+     [--parent=<hash> | --parent:@=<cas-path>]... --author=<ident> [--committer=<ident>] \
+     (--message=<text> | --message-file=<file>)\n\
+     where <ident> is `Name <email> <unix-seconds> <+hhmm>`";
+
+/// `put-commit <cas-path> --tree... [--parent...]... --author=<ident>
+/// [--committer=<ident>] (--message=<text> | --message-file=<file>)` — mint a
+/// commit from its fields, so a worker need not lay out a raw commit itself.
+/// A tree and a parent are a hash (`=`) or the CAS path it is recorded at
+/// (`:@=`), as `ref-set` spells them; parents are in the order given, the
+/// first being the one a first-parent walk follows. The committer is the
+/// author unless given. The message is taken byte for byte. Otherwise it is
+/// [`put_commit`]: the same checks, and the hash printed.
+pub fn put_commit_fields(t: &dyn Transport, args: &[String]) -> Result<(), String> {
+    let (dst, flags) = match args {
+        [dst, flags @ ..] if !dst.starts_with("--") => (dst, flags),
+        _ => return Err(PUT_COMMIT_FIELDS_USAGE.to_string()),
+    };
+    let cas = cas_dir();
+    let hash_of = |flag: &str, value: &str, spelled_by_path: bool| -> Result<String, String> {
+        let hash = if spelled_by_path {
+            read_hash(&validate_descendant(&cas, value)?)?
+        } else {
+            value.to_string()
+        };
+        if !is_hash(&hash) {
+            return Err(format!("--{flag} is not a hash: {hash:?}"));
+        }
+        Ok(hash.to_ascii_lowercase())
+    };
+    let (mut tree, mut parents, mut author, mut committer, mut message) =
+        (None, Vec::new(), None, None, None);
+    for flag in flags {
+        let once = |slot: &mut Option<_>, value, name: &str| match slot.replace(value) {
+            None => Ok(()),
+            Some(_) => Err(format!("put-commit: --{name} given twice")),
+        };
+        if let Some(value) = flag.strip_prefix("--tree:@=") {
+            once(&mut tree, hash_of("tree", value, true)?, "tree")?;
+        } else if let Some(value) = flag.strip_prefix("--tree=") {
+            once(&mut tree, hash_of("tree", value, false)?, "tree")?;
+        } else if let Some(value) = flag.strip_prefix("--parent:@=") {
+            parents.push(hash_of("parent", value, true)?);
+        } else if let Some(value) = flag.strip_prefix("--parent=") {
+            parents.push(hash_of("parent", value, false)?);
+        } else if let Some(value) = flag.strip_prefix("--author=") {
+            once(&mut author, ident("author", value)?, "author")?;
+        } else if let Some(value) = flag.strip_prefix("--committer=") {
+            once(&mut committer, ident("committer", value)?, "committer")?;
+        } else if let Some(value) = flag.strip_prefix("--message=") {
+            once(&mut message, value.as_bytes().to_vec(), "message")?;
+        } else if let Some(path) = flag.strip_prefix("--message-file=") {
+            let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            once(&mut message, bytes, "message")?;
+        } else {
+            return Err(format!("put-commit does not take {flag:?}\n{PUT_COMMIT_FIELDS_USAGE}"));
+        }
+    }
+    let missing = |name: &str| format!("put-commit needs --{name}\n{PUT_COMMIT_FIELDS_USAGE}");
+    let tree = tree.ok_or_else(|| missing("tree"))?;
+    let author = author.ok_or_else(|| missing("author"))?;
+    let message = message.ok_or_else(|| missing("message or --message-file"))?;
+    let committer = committer.unwrap_or_else(|| author.clone());
+    let bytes = commit_bytes(&tree, &parents, &author, &committer, &message);
+    put_commit_bytes(t, &bytes, "the commit", dst)
+}
+
+/// A git identity as a commit's `author` or `committer` line holds it: one
+/// line, `Name <email> <unix-seconds> <+hhmm>`.
+fn ident(flag: &str, value: &str) -> Result<String, String> {
+    let wrong = || {
+        format!("--{flag} is not `Name <email> <unix-seconds> <+hhmm>`: {value:?}")
+    };
+    if value.contains('\n') {
+        return Err(wrong());
+    }
+    let (who, when) = value.rsplit_once('>').ok_or_else(wrong)?;
+    let mut when = when.split_whitespace();
+    let (Some(seconds), Some(zone), None) = (when.next(), when.next(), when.next()) else {
+        return Err(wrong());
+    };
+    let zone_ok = zone.len() == 5
+        && matches!(zone.as_bytes()[0], b'+' | b'-')
+        && zone[1..].bytes().all(|b| b.is_ascii_digit());
+    if !who.contains('<') || seconds.parse::<i64>().is_err() || !zone_ok {
+        return Err(wrong());
+    }
+    Ok(value.to_string())
+}
+
+/// The raw bytes of a commit, in git's layout.
+fn commit_bytes(
+    tree: &str,
+    parents: &[String],
+    author: &str,
+    committer: &str,
+    message: &[u8],
+) -> Vec<u8> {
+    let mut bytes = format!("tree {tree}\n").into_bytes();
+    for parent in parents {
+        bytes.extend_from_slice(format!("parent {parent}\n").as_bytes());
+    }
+    bytes.extend_from_slice(format!("author {author}\ncommitter {committer}\n\n").as_bytes());
+    bytes.extend_from_slice(message);
+    bytes
+}
+
+/// Store `bytes` as a commit and record it at `dst`, printing its hash. `what`
+/// names the bytes for an error.
+fn put_commit_bytes(t: &dyn Transport, bytes: &[u8], what: &str, dst: &str) -> Result<(), String> {
     let cas = cas_dir();
     let target = validate_target(&cas, dst)?;
     probe_xattr(&cas)?;
-
-    let bytes = std::fs::read(src).map_err(|e| format!("{src}: {e}"))?;
+    let bytes = bytes.to_vec();
+    let src = what;
     gix::objs::CommitRef::from_bytes(&bytes, gix::hash::Kind::Sha1)
         .map_err(|e| format!("{src} is not a valid commit: {e}"))?;
     // A minted commit isn't stored via `send`, so assert here too: its message

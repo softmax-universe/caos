@@ -325,22 +325,23 @@ fn split_posted_object(body: &[u8]) -> Result<(gix::object::Kind, &[u8], &[u8]),
         .ok_or_else(|| HttpError::new(400, "malformed object: missing NUL after header"))?;
     let header = std::str::from_utf8(&body[..nul])
         .map_err(|_| HttpError::new(400, "malformed object header"))?;
-    let content = &body[nul + 1..];
+    let after = &body[nul + 1..];
     let (kind, size) = header
         .split_once(' ')
         .ok_or_else(|| HttpError::new(400, "malformed object header: expected '<type> <size>'"))?;
     let size: usize = size
         .parse()
         .map_err(|_| HttpError::new(400, format!("malformed object size: {size:?}")))?;
-    if size != content.len() {
+    if size > after.len() {
         return Err(HttpError::new(
             400,
-            format!("object size {size} != content length {}", content.len()),
+            format!("object size {size} != content length {}", after.len()),
         ));
     }
     let kind = gix::object::Kind::from_bytes(kind.as_bytes())
         .map_err(|_| HttpError::new(400, format!("unknown object type: {kind:?}")))?;
-    Ok((kind, content))
+    let (content, rest) = after.split_at(size);
+    Ok((kind, content, rest))
 }
 
 /// Store a blob in the object database, returning its id. Compute uses this to

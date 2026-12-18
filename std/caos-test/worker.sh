@@ -31,6 +31,8 @@ if [ -e /cas/args/stage ]; then
   if [ -d /cas/args/result ]; then
     caos get /cas/args/result/report
     cp /cas/args/result/report "$res/stdout"
+    # The whole result's hash, last: what `rerun-of` takes (dev/test-stack).
+    printf 'suite record: %s\n' "$(caos hash /cas/args/result)" >> "$res/stdout"
   else
     cp /cas/args/result "$res/stdout"
   fi

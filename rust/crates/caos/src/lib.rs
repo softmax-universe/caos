@@ -6670,6 +6670,85 @@ mod put_over_tests {
             assert!(tree_path(path).is_err(), "{path:?} was accepted");
         }
     }
+
+    #[test]
+    fn an_object_by_hash_is_carried_with_the_kind_given() {
+        let t = Store::default();
+        let root = base(&t);
+        let sub = entry(&t, &root, "sub");
+        let x = entry(&t, &sub, "x");
+        let out = put_over_tree(
+            &t,
+            &root.to_string(),
+            vec![
+                change("copy", Some(object_source(&format!("tree:{sub}")).unwrap())),
+                change("run", Some(object_source(&format!("exec:{x}")).unwrap())),
+            ],
+        )
+        .unwrap();
+        assert_eq!(entry(&t, &out, "copy"), sub);
+        let run = fetch_tree_entries(&t, &out.to_string())
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .find(|e| entry_name(e) == b"run")
+            .unwrap();
+        assert_eq!(run.mode.kind(), gix::objs::tree::EntryKind::BlobExecutable);
+        assert_eq!(run.oid, x);
+
+        for spec in ["tree", "tree:", "tag:", "blob:abc", &format!("symlink:{x}")] {
+            assert!(object_source(spec).is_err(), "{spec:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn the_empty_tree_is_a_base_the_store_need_not_hold() {
+        let t = Store::default();
+        let new = blob(&t, "new");
+        let empty = hash_bytes("tree", &[]).unwrap().to_string();
+        assert!(!t.has_object(&empty).unwrap());
+        let out = put_over_tree(&t, &empty, vec![change("a/b", stored("blob", new))]).unwrap();
+        assert_eq!(entry(&t, &entry(&t, &out, "a"), "b"), new);
+    }
+
+    #[test]
+    fn a_commit_from_fields_is_laid_out_as_git_lays_it_out() {
+        let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        let (p1, p2) = ("a".repeat(40), "b".repeat(40));
+        let who = "caos <test@caos> 1700000000 +0000";
+        let bytes = commit_bytes(tree, &[p1.clone(), p2.clone()], who, who, b"two\n\nlines\n");
+        let parsed = gix::objs::CommitRef::from_bytes(&bytes, gix::hash::Kind::Sha1).unwrap();
+        assert_eq!(parsed.tree().to_string(), tree);
+        let parents: Vec<String> = parsed.parents().map(|p| p.to_string()).collect();
+        assert_eq!(parents, [p1, p2]);
+        assert_eq!(parsed.message, "two\n\nlines\n");
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            format!(
+                "tree {tree}\nparent {}\nparent {}\nauthor {who}\ncommitter {who}\n\ntwo\n\nlines\n",
+                "a".repeat(40),
+                "b".repeat(40)
+            )
+        );
+    }
+
+    #[test]
+    fn an_ident_is_one_line_with_a_time_and_a_zone() {
+        assert!(ident("author", "A B <a@b> 1700000000 +0130").is_ok());
+        assert!(ident("author", "A <a@b> 0 -0800").is_ok());
+        for bad in [
+            "A <a@b>",
+            "A <a@b> 1700000000",
+            "A <a@b> soon +0000",
+            "A <a@b> 1 0000",
+            "A <a@b> 1 +00",
+            "A a@b 1 +0000",
+            "A <a@b> 1 +0000\nparent x",
+            "A <a@b> 1 +0000 extra",
+        ] {
+            assert!(ident("author", bad).is_err(), "{bad:?} was accepted");
+        }
+    }
 }
 
 #[cfg(test)]

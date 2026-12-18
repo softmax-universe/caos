@@ -456,7 +456,7 @@ op_run_tests() {
     # core is the usual reason) only WARNS and "approves nothing": the push still
     # succeeds, holding a key nobody is granted. That is right for a user's
     # store, which covers old commits, and wrong for this one, which names one
-    # commit and four tools that must all exist. It used to be recorded as done
+    # commit and the tools it lists, which must all exist. It used to be recorded as done
     # regardless, and then surfaced a suite later as one test's guess ("the stub
     # received no request at all", "a missing secret grant fails here") with the
     # reason already discarded to /dev/null.

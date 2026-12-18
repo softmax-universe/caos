@@ -102,9 +102,11 @@ Where the code differs from, or settles, what the sections below say:
   `worker1`. One consequence: a session's steps now run one at a time, so a
   step that arrives while another is calling the model waits for it.
 - **`std/model-http` is resident.** It is the model worker `llm-step` runs for
-  each round (design/agent-harness.md, "The model is a worker"). The step
-  passes its own `affinity`, the session, so one process answers every round
-  of a session and a round starts no container after the first. It shares
+  each round when a caller gives it one as `model-request`
+  (design/agent-harness.md, "The model is a worker"). The step adds its own
+  `affinity`, the session, to whatever model request it is given, so one
+  process answers every round of a session and a round starts no container
+  after the first. It shares
   `std/git-runtime` with the step and has its binary baked in the same
   way; the baked program makes it a different `base`, so the two are
   different keys. It keeps nothing between jobs: each reads its own arguments

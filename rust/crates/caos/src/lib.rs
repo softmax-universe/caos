@@ -2483,6 +2483,8 @@ const PUT_OVER_USAGE: &str = "usage: put (--over=<hash> | --over:@=<cas-path>) <
 /// are made as needed. The source is `put`'s: an outside file or directory is
 /// stored, and a path inside the CAS is taken by the hash recorded there and
 /// neither read nor sent, so a commit-valued CAS path becomes a gitlink.
+/// `--object=<kind>:<hash>` names an object the store holds by its hash
+/// ([`object_source`]), for a caller that has hashes rather than paths.
 /// `--rm` in place of a source removes the path, and a directory left with
 /// nothing in it goes with it, since git has no empty trees.
 ///

@@ -442,6 +442,17 @@ pub trait Transport {
     /// Store a git object (`blob` or `tree`) and return its id.
     fn put_object(&self, kind: &str, content: &[u8]) -> Result<gix::ObjectId, String>;
 
+    /// Store several objects, each `(kind, content)` after everything it
+    /// references that is among them, and return their ids in order. One
+    /// at a time unless the transport can do better: see
+    /// [`HttpTransport`]'s, one request and one publication for them all.
+    fn put_objects(&self, objects: &[(String, Vec<u8>)]) -> Result<Vec<gix::ObjectId>, String> {
+        objects
+            .iter()
+            .map(|(kind, content)| self.put_object(kind, content))
+            .collect()
+    }
+
     /// Fetch a git object's `(kind, content)` by hex hash.
     fn get_object(&self, hash: &str) -> Result<(String, Vec<u8>), String>;
 

@@ -785,6 +785,8 @@ mod tests {
         objects: HashMap<String, Vec<u8>>,
         refs: HashMap<String, String>,
         paths: HashMap<String, String>,
+        /// Commands run, by name.
+        commands: HashMap<String, usize>,
     }
 
     type Server = Rc<RefCell<FakeServer>>;

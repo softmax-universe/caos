@@ -58,11 +58,16 @@ pub(crate) fn post_object(config: &Config, body: &[u8]) -> Result<Vec<u8>, HttpE
 /// blobs, the trees on its path, its commits), not one or two for each.
 ///
 /// Each object's dependencies must be in the store or earlier in the body,
-/// as for one object at a time. Blobs and trees are checked and written as
-/// they come; then the commits are checked by git together, once, and
-/// written. A refused object stops the request: what was written before it is
-/// complete in itself, and nothing after it is written.
+/// as for one object at a time. The whole request is ONE PUBLICATION
+/// ([`crate::loose::Staging`]): every object is checked and staged privately,
+/// the commits are checked by git together against the store and the staged
+/// objects, and only then does anything appear in the store, children first,
+/// made durable by two filesystem flushes for the lot. One at a time, each
+/// object costs two fsyncs of its own (its file, then its directory), which
+/// on a busy disk is most of what a session's append costs. A refused object
+/// refuses the request, and nothing of it is stored.
 pub(crate) fn post_objects(config: &Config, body: &[u8]) -> Result<Vec<u8>, HttpError> {
+    use gix::object::Kind;
     let mut objects = Vec::new();
     let mut rest = body;
     while !rest.is_empty() {
@@ -70,24 +75,124 @@ pub(crate) fn post_objects(config: &Config, body: &[u8]) -> Result<Vec<u8>, Http
         objects.push((kind, content));
         rest = tail;
     }
-    let mut ids = vec![None; objects.len()];
-    let mut commits = Vec::new();
-    for (index, (kind, content)) in objects.iter().enumerate() {
-        if *kind == gix::object::Kind::Commit {
-            commits.push(index);
-        } else {
-            ids[index] = Some(store_part(config, *kind, content)?);
-        }
+    if objects.is_empty() {
+        return Ok(Vec::new());
     }
-    let contents: Vec<&[u8]> = commits.iter().map(|&index| objects[index].1).collect();
-    for (index, id) in commits.iter().zip(store_commits(config, &contents)?) {
-        ids[*index] = Some(id);
+    let repo = config.repo.to_thread_local();
+    let batch = PrivateDir::new(config, "caos-batches")?;
+    let staged_objects = batch.0.join("objects");
+    let mut staging = crate::loose::Staging::new(staged_objects.clone())?;
+    let mut staged: std::collections::HashMap<gix::ObjectId, Kind> = Default::default();
+    let mut ids = Vec::with_capacity(objects.len());
+    let mut commits: Vec<&[u8]> = Vec::new();
+    for (kind, content) in &objects {
+        let (kind, bytes) = match kind {
+            Kind::Blob => (Kind::Blob, content.to_vec()),
+            Kind::Tree => {
+                let tree = gix::objs::TreeRef::from_bytes(content, repo.object_hash())
+                    .map_err(|err| HttpError::new(400, format!("invalid tree: {err}")))?;
+                validate_tree_in_batch(&repo, &tree, &staged)?;
+                use gix::objs::WriteTo;
+                let mut encoded = Vec::with_capacity(content.len());
+                tree.write_to(&mut encoded)
+                    .map_err(|err| HttpError::new(500, format!("failed to encode tree: {err}")))?;
+                (Kind::Tree, encoded)
+            }
+            Kind::Commit => {
+                // Stored as sent, byte for byte, so its hash is exactly what
+                // the client computed; git checks its links below.
+                gix::objs::CommitRef::from_bytes(content, repo.object_hash())
+                    .map_err(|err| HttpError::new(400, format!("invalid commit: {err}")))?;
+                commits.push(content);
+                (Kind::Commit, content.to_vec())
+            }
+            other => {
+                return Err(HttpError::new(
+                    400,
+                    format!("unsupported object type: {other} (expected blob, tree, or commit)"),
+                ))
+            }
+        };
+        let id = staging
+            .add(kind, &bytes)
+            .map_err(|err| HttpError::new(500, format!("staging a {kind}: {err}")))?;
+        staged.insert(id, kind);
+        ids.push(id);
     }
+    validate_commits_with_git(config, &commits, Some(&staged_objects))?;
+    staging
+        .publish(&std::path::Path::new(&config.git_dir).join("objects"))
+        .map_err(|err| HttpError::new(500, format!("publishing objects: {err}")))?;
     let mut out = String::new();
-    for id in ids.into_iter().flatten() {
+    for id in ids {
         out.push_str(&format!("{id}\n"));
     }
     Ok(out.into_bytes())
+}
+
+/// A directory of this process's own under the repository (so on the store's
+/// filesystem), removed when dropped.
+struct PrivateDir(std::path::PathBuf);
+
+impl PrivateDir {
+    fn new(config: &Config, parent: &str) -> Result<Self, HttpError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::path::Path::new(&config.git_dir).join(parent);
+        std::fs::create_dir_all(&root)?;
+        loop {
+            let path = root.join(format!(
+                "{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                // Another process, or a directory left by an earlier crashed one.
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("cannot remove {}: {error}", self.0.display());
+        }
+    }
+}
+
+/// [`validate_tree_dependencies`] for a tree in a batch: an entry may also be
+/// an object staged before it in the same request.
+fn validate_tree_in_batch(
+    repo: &gix::Repository,
+    tree: &gix::objs::TreeRef<'_>,
+    staged: &std::collections::HashMap<gix::ObjectId, gix::object::Kind>,
+) -> Result<(), HttpError> {
+    for entry in &tree.entries {
+        if entry.mode.is_commit() {
+            continue;
+        }
+        let expected = if entry.mode.is_tree() {
+            gix::object::Kind::Tree
+        } else {
+            gix::object::Kind::Blob
+        };
+        let id = entry.oid.to_owned();
+        match staged.get(&id) {
+            Some(kind) if *kind == expected => {}
+            Some(kind) => {
+                return Err(HttpError::new(
+                    400,
+                    format!("dependency {id} is {kind}, expected {expected}"),
+                ))
+            }
+            None => require_object(repo, id, expected)?,
+        }
+    }
+    Ok(())
 }
 
 /// Check and store commits whose trees and parents are stored, or are among

@@ -10,12 +10,15 @@
 //!               caller chooses it and nothing here reads it.
 //!   (result)    the API's response JSON, as a blob
 //!
-//! and two arguments of its own:
+//! and three arguments of its own:
 //!
+//!   model       the model's name. Nothing here reads it: llm-step reads it
+//!               off the request it was given and puts it in `message`. It is
+//!               bound on this worker so that one object says which model.
 //!   base-url    where the API is, when it is not `DEFAULT_BASE_URL` (a test
 //!               names its stub)
 //!   affinity    the key of a resident process (design/daemons.md). llm-step
-//!               passes its session.
+//!               adds its session.
 //!
 //! The API key is the `anthropic-api-key` secret, granted to THIS image and to
 //! nothing that calls it: the step that asks for a round never holds the key.

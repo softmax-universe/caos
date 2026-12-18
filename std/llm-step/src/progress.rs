@@ -581,15 +581,15 @@ fn retarget_transcript_transition(
     parent_tree: &Oid,
     mut transition: Transition,
 ) -> Result<Transition, String> {
-    let ordinal = Session::open_tree(store, parent_tree)?.transcript_len()?;
+    let parent = Session::open_tree(store, parent_tree)?;
     if let Transition::MessageAppend { entry, payloads } = &mut transition {
-        retarget_entry(entry, payloads, ordinal);
+        let dir = parent.next_payload_dir(&entry.message_id)?;
+        retarget_entry(entry, payloads, &dir);
     }
     Ok(transition)
 }
 
-fn retarget_entry(entry: &mut TranscriptEntry, payloads: &[(String, Vec<u8>)], ordinal: u64) {
-    let dir = paths::transcript_payload_dir(ordinal, &entry.message_id);
+fn retarget_entry(entry: &mut TranscriptEntry, payloads: &[(String, Vec<u8>)], dir: &str) {
     for block in &mut entry.blocks {
         let target = match block {
             Block::Payload { path } => Some(path),

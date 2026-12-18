@@ -1156,7 +1156,10 @@ mod tests {
         assert!(server.borrow().objects.is_empty());
         // Not cached either, so not taken for stored: a read misses, and a
         // write sends it.
-        assert_eq!(store.read_blob(&blob), Err(StoreError::Missing(blob.clone())));
+        assert_eq!(
+            store.read_blob(&blob),
+            Err(StoreError::Missing(blob.clone()))
+        );
         store.write_blob(b"never sent").unwrap();
         assert!(server.borrow().objects.contains_key(blob.as_str()));
     }

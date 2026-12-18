@@ -548,6 +548,54 @@ impl Transport for HttpTransport {
         parse_oid(text)
     }
 
+    /// `POST /objects`: all of them in one request, which the server checks
+    /// and publishes as one, with one flush to disk for the lot instead of two
+    /// for each. A server without the endpoint (404) gets them one at a time.
+    fn put_objects(&self, objects: &[(String, Vec<u8>)]) -> Result<Vec<gix::ObjectId>, String> {
+        if objects.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut body = Vec::new();
+        for (kind, content) in objects {
+            body.extend_from_slice(format!("{kind} {}\0", content.len()).as_bytes());
+            body.extend_from_slice(content);
+        }
+        let answer = server_call(
+            &self.base,
+            &ServerRequest {
+                method: "POST",
+                path: "/objects",
+                headers: &[],
+                body: Some(&body),
+                timeout_secs: None,
+            },
+        );
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(error) if error.contains("server returned 404") => {
+                return objects
+                    .iter()
+                    .map(|(kind, content)| self.put_object(kind, content))
+                    .collect();
+            }
+            Err(error) => return Err(error),
+        };
+        let text = std::str::from_utf8(&answer)
+            .map_err(|e| format!("POST /objects: invalid response: {e}"))?;
+        let ids = text
+            .lines()
+            .map(parse_oid)
+            .collect::<Result<Vec<_>, _>>()?;
+        if ids.len() != objects.len() {
+            return Err(format!(
+                "POST /objects: sent {} objects, the server answered {} ids",
+                objects.len(),
+                ids.len()
+            ));
+        }
+        Ok(ids)
+    }
+
     fn concurrent(&self) -> Option<&(dyn Transport + Sync)> {
         Some(self)
     }

@@ -34,7 +34,7 @@ if [ -e /cas/args/stage ]; then
   else
     cp /cas/args/result "$res/stdout"
   fi
-  if grep -q FAILED "$res/stdout"; then
+  if grep -qE 'FAILED|^SUITE ERROR' "$res/stdout"; then
     printf 'the suite failed\n' > "$res/failed"
   fi
   caos put "$res" /cas/out

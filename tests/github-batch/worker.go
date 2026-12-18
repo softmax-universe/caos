@@ -147,12 +147,22 @@ func launch(i int, salt string) {
 	w.Step(fmt.Sprintf("case %d: %s", i, c.name))
 	request := caos("prepare-request", "--base:hash="+caos("hash", "/cas/args/github"),
 		"--batch="+c.batch, fmt.Sprintf("--request-id=github-batch-%d-%s", i, salt))
-	caos("run-request-then", request, "--then:hash="+next(i))
+	// --catch: a run that fails reaches `check` as --error, so a case can
+	// require it.
+	caos("run-request-then", request, "--then:hash="+next(i), "--catch")
 }
 
 func check(i int) {
 	c := cases[i]
+	if _, err := os.Lstat("/cas/args/error"); err == nil {
+		message := read("/cas/args/error")
+		w.True(c.failure != "", "case %q: the run failed: %s", c.name, message)
+		w.True(strings.Contains(message, c.failure), "case %q: the run failed without saying %q: %s", c.name, c.failure, message)
+		fmt.Fprintf(os.Stderr, "  ok: failed: %s\n", strings.Join(strings.Fields(message), " "))
+		return
+	}
 	text := read("/cas/args/result")
+	w.True(c.failure == "", "case %q: the run answered where it must fail saying %q: %s", c.name, c.failure, text)
 	var results []map[string]any
 	w.True(json.Unmarshal([]byte(text), &results) == nil, "case %q: the result is not a JSON array: %s", c.name, text)
 	w.True(len(results) == len(c.expect), "case %q: %d results for %d expected: %s", c.name, len(results), len(c.expect), text)

@@ -861,9 +861,7 @@ mod tests {
                     other => panic!("--object of kind {other}"),
                 };
                 assert!(
-                    mode == Mode::Commit
-                        || hash == EMPTY_TREE
-                        || server.objects.contains_key(hash),
+                    mode == Mode::Commit || hash == EMPTY_TREE || server.objects.contains_key(hash),
                     "--object={spec} names what the server lacks"
                 );
                 Some((mode, Oid::parse(hash, "object").unwrap()))

@@ -2802,11 +2802,13 @@ pub fn put_commit_fields(t: &dyn Transport, args: &[String]) -> Result<(), Strin
     };
     let (mut tree, mut parents, mut author, mut committer, mut message) =
         (None, Vec::new(), None, None, None);
-    for flag in flags {
-        let once = |slot: &mut Option<_>, value, name: &str| match slot.replace(value) {
+    fn once<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<(), String> {
+        match slot.replace(value) {
             None => Ok(()),
             Some(_) => Err(format!("put-commit: --{name} given twice")),
-        };
+        }
+    }
+    for flag in flags {
         if let Some(value) = flag.strip_prefix("--tree:@=") {
             once(&mut tree, hash_of("tree", value, true)?, "tree")?;
         } else if let Some(value) = flag.strip_prefix("--tree=") {

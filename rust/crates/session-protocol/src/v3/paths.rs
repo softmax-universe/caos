@@ -206,6 +206,9 @@ pub fn parse_transcript_entry_path(path: &str) -> Result<(u64, String), String> 
         return Err(invalid());
     }
     let ordinal = ordinal.parse::<u64>().map_err(|_| invalid())?;
+    if bucket.is_some_and(|bucket| bucket != ordinal / TRANSCRIPT_BUCKET) {
+        return Err(invalid());
+    }
     Ok((ordinal, message_id.to_string()))
 }
 

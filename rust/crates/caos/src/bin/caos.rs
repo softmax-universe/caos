@@ -80,6 +80,11 @@ fn run(args: &[String]) -> Result<(), String> {
             let (path, depth) = caos::parse_get(&args[2..])?;
             caos::get(&http()?, path, depth)
         }
+        // `put --over...` builds a tree from one that is there; see
+        // `caos::put_over`.
+        Some("put") if args.get(2).is_some_and(|arg| arg.starts_with("--over")) => {
+            caos::put_over(&http()?, &args[2..])
+        }
         Some("put") => match (args.get(2), args.get(3), args.get(4)) {
             (Some(src), Some(dst), None) => caos::put(&http()?, src, dst),
             _ => Err(usage(args)),

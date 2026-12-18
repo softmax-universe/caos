@@ -183,6 +183,8 @@ fn validate_tree_in_batch(
         let id = entry.oid.to_owned();
         match staged.get(&id) {
             Some(kind) if *kind == expected => {}
+            // Git holds the empty tree whether it was stored or not.
+            None if id.is_empty_tree() => {}
             Some(kind) => {
                 return Err(HttpError::new(
                     400,

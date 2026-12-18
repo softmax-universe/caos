@@ -2829,24 +2829,27 @@ fn spawn_agent_call(
             return Ok(true);
         }
     };
-    // THE CHILD'S MODEL: what the call chose, else the parent's. `model` is the
-    // name the step puts in a round's request body and `model-request` the
-    // worker that answers the round, by the hash `eval_path` gives for its
-    // entry (std/model-anthropic, std/model-openai, a caller's own).
-    let value = call.value();
-    let chosen = subagents::optional_string(&value, "model", subagents::SPAWN_TOOL).and_then(
-        |name| {
-            let request =
-                subagents::optional_string(&value, "model-request", subagents::SPAWN_TOOL)?
-                    .map(|oid| {
-                        Oid::parse(&oid, "model-request").map_err(|error| {
-                            format!("{error}: `model-request` is the hash eval_path gives for a model worker's entry, such as caos-std/model-anthropic")
-                        })
-                    })
-                    .transpose()?;
-            Ok(subagents::ChildModel { name, request })
-        },
-    );
+    // THE CHILD'S MODEL: the model request the call chose, else the parent's.
+    // The request is the worker that answers a round, with the model's name
+    // bound on it as `model` (`model_name`), and the call names it by hash:
+    // what `eval_path` gives for a directory whose expression curries a model
+    // worker with `--model=<name>`.
+    let chosen = subagents::optional_string(&call.value(), "model-request", subagents::SPAWN_TOOL)
+        .and_then(|oid| {
+            oid.map(|oid| {
+                let oid = Oid::parse(&oid, "model-request").map_err(|error| {
+                    format!("{error}: `model-request` is the hash eval_path gives for a model worker with its `model` bound")
+                })?;
+                let dir = fresh("spawn-model-request");
+                caos(["get-hash", oid.as_str(), &dir])
+                    .map_err(|error| format!("agent-spawn: reading the model-request {oid}: {error}"))?;
+                let name = model_name(&dir)?.ok_or_else(|| {
+                    format!("agent-spawn: the model-request {oid} binds no `model`, so the child would not know which model to ask it for. Curry the name onto the worker (`curry --base:@=caos-std/model-anthropic --model=<name>` as a directory's .caos-expr) and pass the hash eval_path gives for that.")
+                })?;
+                Ok((oid, name))
+            })
+            .transpose()
+        });
     let chosen = match chosen {
         Ok(chosen) => chosen,
         Err(error) => {
@@ -2855,24 +2858,29 @@ fn spawn_agent_call(
         }
     };
     // A tools-only step answers no model, so `Config::read` took neither its
-    // system prompt nor its model. The child does answer one, and inherits
-    // both from this step's arguments. The step's expression binds a model
-    // worker (`model-image`) but not which model to ask it for, and a bare
-    // step has no `--model` to give (`caos mcp`: the session's model is the
-    // harness's own), so there the call has to name one. Saying so here
-    // beats a child that fails on its first step where nobody is looking.
-    let (parent_system, parent_model) = match cfg.tools_only {
-        None => (cfg.system.clone(), cfg.model.clone()),
-        Some(_) => (
-            read_arg_opt("system")?.unwrap_or_default(),
-            read_arg_opt("model")?.unwrap_or_default(),
+    // system prompt nor its model's name. The child does answer one, and
+    // inherits both from this step's arguments. A bare step has no model for a
+    // child to inherit (`caos mcp`: the session's model is the harness's own),
+    // so there the call has to give one. Saying so here beats a child that
+    // fails on its first step where nobody is looking.
+    let parent_system = match cfg.tools_only {
+        None => cfg.system.clone(),
+        Some(_) => read_arg_opt("system")?.unwrap_or_default(),
+    };
+    let (chosen, child_model) = match chosen {
+        Some((oid, name)) => (Some(oid), name),
+        None => (
+            None,
+            match cfg.tools_only {
+                None => cfg.model.clone(),
+                Some(_) => inherited_model_name()?.unwrap_or_default(),
+            },
         ),
     };
-    let child_model = chosen.name.clone().unwrap_or(parent_model);
     if child_model.trim().is_empty() {
         site.fail(
             state,
-            "agent-spawn needs a model name for the child to ask its model worker for: pass `model`. This session's step binds none (`--model`) for a child to inherit, as when its model is an outside harness (Claude Code through `caos mcp`), which runs tools only.",
+            "agent-spawn needs a model for the child: pass `model-request`, the hash eval_path gives for a model worker with its `model` bound. This session's step names none for a child to inherit, as when its model is an outside harness (Claude Code through `caos mcp`), which runs tools only.",
         )?;
         return Ok(true);
     }

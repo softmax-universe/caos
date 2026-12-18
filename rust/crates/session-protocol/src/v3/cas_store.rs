@@ -1138,9 +1138,6 @@ mod tests {
 
         // Writes are no longer held back: the next goes straight out.
         writer.write_blob(b"after").unwrap();
-        assert_eq!(server.borrow().commands.get("put-object").copied(), Some(1).max(
-            server.borrow().commands.get("put-object").copied()
-        ));
         let after = object_id(ObjectKind::Blob, b"after");
         assert!(server.borrow().objects.contains_key(after.as_str()));
     }

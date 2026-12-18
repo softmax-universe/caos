@@ -586,9 +586,41 @@ func lsRemote(source string, t string, refs ...string) (string, error) {
 	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("reading the refs of %s failed: check the repository and the token", source)
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && !silent(exit) {
+			return "", fmt.Errorf("reading the refs of %s failed: check the repository and the token", source)
+		}
+		return "", unanswered("reading the refs of %s failed: the remote did not answer (a timeout or a refused or dropped connection); nothing is kept, so run it again", source)
 	}
 	return string(out), nil
+}
+
+// silent says a failed git call got no answer from the remote, as opposed to
+// one the remote, or DNS, answered with a refusal. `timeout` exits 124, or 137
+// once it has to kill. Otherwise git's stderr decides, and since the remote
+// writes it, it is only matched, never shown.
+//
+// A host that does not resolve counts as an answer: a test names `.invalid`
+// hosts to get a refusal, and curl words a DNS outage the same way.
+func silent(exit *exec.ExitError) bool {
+	if code := exit.ExitCode(); code == 124 || code == 137 {
+		return true
+	}
+	stderr := strings.ToLower(string(exit.Stderr))
+	for _, sign := range noAnswerSigns {
+		if strings.Contains(stderr, sign) {
+			return true
+		}
+	}
+	return false
+}
+
+// noAnswerSigns are what git and curl say when the remote did not answer.
+var noAnswerSigns = []string{
+	"timed out", "failed to connect", "couldn't connect", "connection refused",
+	"connection reset", "recv failure", "send failure", "empty reply from server",
+	"early eof", "rpc failed", "unexpected disconnect", "hung up unexpectedly",
+	"ssl", "tls", "http/2 stream", "returned error: 5", "returned error: 429",
 }
 
 // branchHead is the branch's commit on the remote, or "" when it does not

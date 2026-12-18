@@ -190,7 +190,7 @@ fn validate_commit_inner(store: &dyn ObjectStore, commit: &Oid) -> Result<Valida
     // A fork is re-applied in the format it was written in: its own.
     let fork_format = match kind {
         Kind::SessionFork => child.format()?,
-        _ => paths::Format::V8,
+        _ => paths::Format::V9,
     };
     let applied = apply_writing(
         &mut dry_run,

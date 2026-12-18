@@ -154,7 +154,23 @@ impl CasStore {
         run(args)
     }
 
+    /// Whether the object is here without asking the server: read or written
+    /// already, or held back.
+    fn holds(&self, oid: &Oid) -> bool {
+        self.cache.borrow().objects.contains_key(oid)
+            || self
+                .deferred
+                .borrow()
+                .as_ref()
+                .is_some_and(|held| held.contains_key(oid))
+    }
+
     fn fetch(&self, oid: &Oid) -> Result<(ObjectKind, Vec<u8>), StoreError> {
+        if let Some(held) = self.deferred.borrow().as_ref() {
+            if let Some((kind, bytes)) = held.get(oid) {
+                return Ok((*kind, bytes.clone()));
+            }
+        }
         if let Some((kind, bytes)) = self.cache.borrow().objects.get(oid) {
             return Ok((*kind, bytes.clone()));
         }

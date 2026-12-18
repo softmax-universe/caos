@@ -277,9 +277,15 @@ fn step_params(
     // The step saves what is longer than this in the session and answers
     // with where (see `spill_notice`).
     let limit = caller.max_result_chars.to_string();
+    // `affinity` is the server's key for a resident worker (design/daemons.md):
+    // the three steps of a call, and every later call of this session, are
+    // handed to one llm-step process, which keeps the session objects it has
+    // read, and not to a new one each time. The step refuses any value but
+    // its own session.
     let pairs = [
         step_arg,
         ("conversation", session),
+        ("affinity", session),
         ("tools-only", call),
         ("tool", step_name),
         ("arguments", arguments.as_str()),

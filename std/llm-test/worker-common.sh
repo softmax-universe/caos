@@ -13,7 +13,9 @@ error() { echo "ERROR: $*" >&2; exit 1; }
 # fixed id would replay the first run's answer under every later salt -- a
 # GitHub outage included. Needs $SALT (llm_test_setup).
 call_id() {
-  printf '%s-%s' "$1" "$(printf '%s' "$SALT" | git hash-object --stdin | cut -c1-12)"
+  local salt_hash
+  salt_hash=$(printf '%s' "$SALT" | git hash-object --stdin) || fail "hashing the test salt"
+  printf '%s-%s' "$1" "${salt_hash:0:12}"
 }
 
 # tool_results <request.json>: every tool result the request carries, one line

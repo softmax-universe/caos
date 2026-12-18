@@ -609,7 +609,8 @@ op_run_tests() {
       rm -f "/tmp/rerun-results/${d##*/}"
       cp -R "$d" "/tmp/rerun-results/${d##*/}"
     done
-    caos put /tmp/rerun-results /cas/rerun-results >/dev/null || fail "storing the merged records"
+    # Numbered like the stack logs: this daemon answers many messages.
+    caos put /tmp/rerun-results "/cas/rerun-results.$n" >/dev/null || fail "storing the merged records"
     git -C "$SRC" show "$(tested_commit):dev/run-tests/worker.sh" > /tmp/run-tests.sh \
       || fail "reading dev/run-tests from the tree"
     {

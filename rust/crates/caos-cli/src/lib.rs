@@ -50,13 +50,15 @@ pub const MODEL_API_SECRET_VALUE_FILE: &str = ".anthropic-api-key-value";
 pub const LLM_STEP_ARG: &str = "llm-step";
 /// The one-shot call that titles a session, named the same way.
 pub const LLM_CALL_ARG: &str = "llm-call";
-/// The worker a step runs for each model round, and the name of its directory
-/// beside the step's (`std/model-http`). It is not named on the command line:
-/// the step's own expression binds it, as its `model-image` argument. It is
-/// what the model key is granted to.
+/// The worker a step runs for each model round unless `--model-request` names
+/// another, and the name of its directory beside the step's (`std/model-http`).
+/// It is what the model key is granted to.
 pub const LLM_MODEL_WORKER: &str = "model-http";
-/// The argument a step's expression binds its model worker as.
-const MODEL_IMAGE_ARG: &str = "model-image";
+/// The model a step runs, as the step takes it and as this client does
+/// (`--model-request:@=caos-std/model-api-anthropic-opus-4-8`): a model worker
+/// with the model's name bound on it. Optional here: without it the client
+/// makes one, of [`LLM_MODEL_WORKER`] and `--model`. See [`resolve_model_request`].
+pub const MODEL_REQUEST_ARG: &str = "model-request";
 const AUTO_NAME_PREFIX: &str = "talk-";
 
 pub const DEFAULT_MODEL: &str = "claude-opus-4-8";

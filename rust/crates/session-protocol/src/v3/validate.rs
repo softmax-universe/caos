@@ -373,9 +373,8 @@ fn transcript_change(
         .ok_or_else(|| format!("{}: changed transcript record is absent", kind.as_str()))?;
     let entry = TranscriptEntry::parse(&bytes)
         .map_err(|error| format!("{}: transcript record is invalid: {error}", kind.as_str()))?;
-    let (ordinal, message_id) = paths::parse_transcript_entry_path(path)
+    let payload_dir = paths::payload_dir_of(path)
         .map_err(|error| format!("{}: transcript path is invalid: {error}", kind.as_str()))?;
-    let payload_dir = paths::transcript_payload_dir(ordinal, &message_id);
     let payloads = payload_changes(kind, child, changes, &payload_dir)?;
     Ok((entry, payloads))
 }

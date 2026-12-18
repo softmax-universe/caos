@@ -619,7 +619,11 @@ mod tests {
             .args(["fsck", "--strict", "--no-dangling"])
             .output()
             .unwrap();
-        assert!(fsck.status.success(), "{}", String::from_utf8_lossy(&fsck.stderr));
+        assert!(
+            fsck.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fsck.stderr)
+        );
     }
 
     #[test]

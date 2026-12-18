@@ -297,8 +297,8 @@ are the kind of thing that is invisible until 29 clients arrive at once.
   `.caos-expr`). Once built, the core is cached by key, so the next stack or
   tree that reaches it is a hit.
 - **A fresh dev stack's first run can lose its mock API key to a cold core.**
-  `dev/test-stack/worker.sh` grants the mock key by evaluating `std/llm-call`,
-  `model-http`, `dev/worker-test` and `std/go` at the tree's commit, and records
+  `dev/test-stack/worker.sh` grants the mock key by evaluating the tools the
+  tree lists in `tests/mock-key-readers` at the tree's commit, and records
   the grant as done even when that evaluation timed out behind the build above.
   Every test that needs the key then fails the same way (`the stub received no
   request at all`, or a turn that never finishes), and nothing retries. If a

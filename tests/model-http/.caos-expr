@@ -6,4 +6,4 @@
 # process answers the rounds of a session. The API is a stub this test hosts,
 # so it stays alive for its turns; worker-common.sh curries each turn and polls
 # the session ref.
-curry --base:@=DEEP-DEPS/worker-test --worker1:@=worker.sh --llm-step:@=DEEP-DEPS/llm-step --model-http:@=DEEP-DEPS/model-http --stub:@=DEEP-DEPS/llm-stub --tool:@=DEEP-DEPS/llm-test-tool --common:@=DEEP-DEPS/llm-test/worker-common.sh
+curry --base:@=DEEP-DEPS/worker-test --worker1:@=worker.sh --llm-step:@=DEEP-DEPS/llm-step --model-http:@=DEEP-DEPS/model-http --model-api:@=DEEP-DEPS/model-api-anthropic-opus-4-8 --stub:@=DEEP-DEPS/llm-stub --tool:@=DEEP-DEPS/llm-test-tool --common:@=DEEP-DEPS/llm-test/worker-common.sh

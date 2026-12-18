@@ -22,7 +22,8 @@ set -euo pipefail
 # THE ANSWER STAGE. The daemon answers with a `report` (or a blob); a `@root`
 # tool answers with `{stdout, failed?}` (design/tool-contract.md), so the
 # daemon's answer comes back here to be reshaped. A report that says FAILED
-# marks the call failed, as the harness read it before.
+# marks the call failed, as the harness read it before, and so does a SUITE
+# ERROR: a test that could not run has not passed (dev/run-tests).
 if [ -e /cas/args/stage ]; then
   caos get /cas/args/result
   res=/tmp/caos-test-answer
@@ -30,10 +31,14 @@ if [ -e /cas/args/stage ]; then
   if [ -d /cas/args/result ]; then
     caos get /cas/args/result/report
     cp /cas/args/result/report "$res/stdout"
+    # The whole result's hash, last: what `rerun-of` takes (dev/test-stack).
+    # The copy keeps the checkout's read-only mode.
+    chmod u+w "$res/stdout"
+    printf 'suite record: %s\n' "$(caos hash /cas/args/result)" >> "$res/stdout"
   else
     cp /cas/args/result "$res/stdout"
   fi
-  if grep -q FAILED "$res/stdout"; then
+  if grep -qE 'FAILED|^SUITE ERROR' "$res/stdout"; then
     printf 'the suite failed\n' > "$res/failed"
   fi
   caos put "$res" /cas/out
@@ -78,6 +83,17 @@ forward=()
 for name in test-salt only max-parallel; do
   if [ -e "/cas/args/$name" ]; then forward+=("--$name:@=/cas/args/$name"); fi
 done
+# `rerun-of` is a hash in text; the daemon is handed the record itself.
+if [ -e /cas/args/rerun-of ]; then
+  caos get /cas/args/rerun-of
+  rerun_of=$(cat /cas/args/rerun-of)
+  rerun_of=${rerun_of//[[:space:]]/}
+  if [[ ! "$rerun_of" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "caos-test: rerun-of must be the 40-hex hash of a \`suite record:\` line, not '$rerun_of'" >&2
+    exit 1
+  fi
+  forward+=("--rerun-of:hash=$rerun_of")
+fi
 
 request=$(caos prepare-request --base:@=/cas/args/daemon \
   "--affinity=$tree" --op=run-tests --in:@="$in" "${forward[@]}")

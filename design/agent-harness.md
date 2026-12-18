@@ -102,10 +102,10 @@ own image):
   request to a model worker (below), and the `anthropic-api-key` secret is
   granted to that worker, `std/model-http`, at `/secret/anthropic-api-key`;
 - curried config: `system` (the system prompt), `bash-image` (the
-  tool registry — just bash for now, an image ref), `model`, `model-image`
-  (the model worker, bound by the step's own expression), `base-url` (passed on
-  to that worker; default `https://api.anthropic.com`; tests point it at a
-  stub), `model-request` (a caller's own model, run in its place), `session`
+  tool registry — just bash for now, an image ref), `model-request` (the
+  model: a model worker with the model's name bound on it as `model`, which
+  the step reads from there, and for `std/model-http` the API's address as
+  `base-url`, which tests point at a stub), `session`
   (names the progress ref);
 - continuation state, curried by the worker itself between tool calls:
   `step:commit=` (the newest step commit), `pending` / `results` (JSON arrays
@@ -454,8 +454,15 @@ or refs. It links the HTTP/retry library (`std/llm-client`) directly.
 **The model is a worker.** `llm-step` does not call the API: for every round
 it runs a request that takes the request body as `message` (and a `request-id`,
 the head the reply will be appended to) and returns the API's response JSON,
-with itself as the callback. That request is `std/model-http` unless the caller
-binds `model-request` (a test binds `std/model-scripted`). `std/model-http`
+with itself as the callback. That request is the `model-request` its caller
+binds: `std/model-http` with a model curried on (`std/model-api-anthropic-*`
+are ready ones, and the client makes one from `--model` and `--base-url`),
+`std/model-anthropic` or `std/model-openai` for a subscription, or in a test
+`std/model-scripted`. The step binds no model of its own and takes no `--model`
+or `--base-url`. A `model-request` carries the model's name as its own `model`
+argument, whether a caller curried it on or the worker's expression binds it,
+and the step reads it there for the request body and the transcript. The step
+adds its session as the request's `affinity`. `std/model-http`
 links the same library, owns the retry and the `max_tokens` continuation, and
 is the only image of a session granted the model key. A round therefore costs
 a dispatch and a second leg of the step, which is why both are resident

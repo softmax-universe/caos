@@ -1,6 +1,7 @@
 # What this test reaches for (format `<path> <name>`).
 ../../std/go go
 ../../std/llm-step llm-step
+../../std/model-http model-http
 ../../std/bash-tool bash-tool
 ../../std/create-squashed-stack create-squashed-stack
 ../../std/llm-stub llm-stub

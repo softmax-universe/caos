@@ -269,8 +269,8 @@ if grep -qx 'api-key' <<<"$request_args"; then
   fail "session request still contains a curried API key"
 fi
 # THE KEY IS THE MODEL WORKER'S, NOT THE STEP'S. The step calls no API: it runs
-# the worker its expression binds as `model-image` (std/model-http), and that
-# image is what the grant marked. So the step's own ArgTree carries no
+# the model request the client gave it, std/model-http with the model's name
+# curried on, and that worker's image is what the grant marked. So the step's own ArgTree carries no
 # `secret-hash`, and is still isolated by the secret, because it names the
 # marked image by hash. A curry node keeps its bindings under `args/`.
 if grep -qx 'secret-hash' <<<"$request_args"; then
@@ -281,8 +281,20 @@ server_tree() {
     | { IFS= read -r -d '' _header; cat; } \
     | git hash-object -w -t tree --stdin >/dev/null
 }
-model_image=$(git rev-parse --verify -q "$request:model-image") \
-  || fail "session request names no model worker"
+model_request=$(git rev-parse --verify -q "$request:model-request") \
+  || fail "session request names no model request"
+# The client curried `--model` and `--base-url` onto the worker as a LAYER
+# (`curry_client_object`): the node binds those two under `args/`, and its
+# `base` is a blob naming the worker's own tree, which the grant marked.
+server_tree "$model_request" || fail "reading the model request from the server"
+server_tree "$(git rev-parse "$model_request:args")" \
+  || fail "reading the model request's bindings from the server"
+bound=$(git ls-tree --name-only "$model_request:args")
+grep -qx 'model' <<<"$bound" || fail "the model request binds no model name: $bound"
+grep -qx 'base-url' <<<"$bound" || fail "the model request binds no base-url: $bound"
+model_image=$(curl -fsS "$CAOS_SERVER_URL/object/$(git rev-parse "$model_request:base")" \
+  | { IFS= read -r -d '' _header; cat; }) \
+  || fail "reading which worker the model request is a curry of"
 server_tree "$model_image" || fail "reading the model worker's image from the server"
 model_args=$(git ls-tree --name-only "$model_image")
 if grep -qx 'args' <<<"$model_args"; then

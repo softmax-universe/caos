@@ -1,0 +1,6 @@
+# std/model-api-anthropic-opus-4-8: Claude Opus 4.8 on Anthropic's API, billed
+# to an API key. A ready model request for llm-step's `model-request`:
+# std/model-http with the model's name and the API's address bound on it, which
+# is where the step reads the name. The `anthropic-api-key` secret is
+# std/model-http's, so that is the image a secret store names as its reader.
+curry --base:@=DEEP-DEPS/model-http --model=claude-opus-4-8 --base-url=https://api.anthropic.com

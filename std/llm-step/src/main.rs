@@ -148,30 +148,58 @@ struct Config {
     list_tools: bool,
     merge_refs: Option<String>,
     model: String,
-    /// The model: what this step runs for each round. It calls no API itself.
-    /// `None` only for a run that answers no model. See
+    /// The model: the request this step runs for each round, its
+    /// `model-request`. A template that takes `{message, request-id}` and
+    /// returns the API's response JSON as a blob, with whatever arguments of
+    /// its own its caller bound: the model's name as `model`, which the step
+    /// reads off it (`model_name`), and for std/model-http the API's address
+    /// as `base-url`. The step calls no API itself and binds no model of its
+    /// own. `None` only for a run that answers no model. See
     /// [`dispatch_model_round`].
-    model_request: Option<ModelRequest>,
+    model_request: Option<String>,
     session: String,
 }
 
-/// The request a model round runs: a template that takes `{message,
-/// request-id}` and returns the API's response JSON as a blob.
-#[derive(Clone)]
-enum ModelRequest {
-    /// `model-request`: a template its caller built, run exactly as given. A
-    /// test binds a scripted model here (std/model-scripted), with whatever
-    /// arguments of its own that takes.
-    Given(String),
-    /// `model-image`: the worker this step's own expression binds, std/model-http,
-    /// a client of the Messages API over HTTP. The step completes the template:
-    /// `base-url` when its caller names another API (a test's stub), and its own
-    /// `affinity`, so one resident process answers every round of a session as
-    /// one answers every step of it (`main`).
-    Http {
-        image: String,
-        base_url: Option<String>,
-    },
+/// Where a model request's arg tree at `dir` keeps its binding of `name`,
+/// whether or not it has one. Both shapes of an arg tree are read, the curry
+/// node `{base, args/<name>}` and the flat `{base, <name>}`, as a tool's `help`
+/// is (tools.rs, `std_tool`).
+fn model_request_arg(dir: &str, name: &str) -> Result<String, String> {
+    caos(["get", dir])?;
+    let args = format!("{dir}/args");
+    if Path::new(&args).exists() {
+        caos(["get", &args])?;
+        return Ok(format!("{args}/{name}"));
+    }
+    Ok(format!("{dir}/{name}"))
+}
+
+/// The model's name, read off a model request's arg tree at `dir`: its `model`
+/// binding. The step puts it in every round's request body and signs the
+/// model's entries with it, so the name travels with the worker that answers
+/// to it and a step is told one thing, not two.
+///
+/// It does not matter how the binding got there: a caller curried it on, or
+/// the worker's own expression binds one.
+fn model_name(dir: &str) -> Result<Option<String>, String> {
+    let file = model_request_arg(dir, "model")?;
+    if !Path::new(&file).exists() {
+        return Ok(None);
+    }
+    caos(["get", &file])?;
+    let name = fs::read_to_string(&file).map_err(|error| format!("reading {file}: {error}"))?;
+    let name = name.trim();
+    Ok((!name.is_empty()).then(|| name.to_string()))
+}
+
+/// The model name this step's own arguments give: its model request's, when
+/// it was given one.
+fn inherited_model_name() -> Result<Option<String>, String> {
+    let request = arg("model-request");
+    if Path::new(&request).exists() {
+        return model_name(&request);
+    }
+    Ok(None)
 }
 
 fn image_arg(name: &str) -> Result<Option<String>, String> {
@@ -220,33 +248,31 @@ impl Config {
         // tools for a session whose model is Claude Code's own, and requiring
         // an Anthropic key of it would refuse a turn over a call nothing makes.
         let answers_model = tools_only.is_none() && !list_tools && record.is_none();
-        // The model is a request (see `dispatch_model_round`): the one a caller
-        // gives, else the worker this step's expression binds. The step calls
-        // no API itself, so it reads no key: the model request holds its own.
-        let model_request = match (image_arg("model-request")?, image_arg("model-image")?) {
-            (Some(template), _) => {
-                if read_arg_opt("base-url")?.is_some() {
-                    return Err(
-                        "--base-url is for the model this step binds (std/model-http); \
-                         a --model-request takes its own arguments"
-                            .to_string(),
-                    );
-                }
-                Some(ModelRequest::Given(template))
+        // The model is a request (see `dispatch_model_round`), and the caller
+        // gives it. The step calls no API itself, so it reads no key: the model
+        // request holds its own. What configures a model goes on that request
+        // and nowhere else, so the two arguments the step once took for the
+        // worker it bound itself are refused by name, not ignored. (`model` is
+        // still what a harness's recorded event names its model with: see
+        // `record`.)
+        for (name, gone) in [("base-url", true), ("model", record.is_none())] {
+            if gone && read_arg_opt(name)?.is_some() {
+                return Err(format!(
+                    "llm-step takes no --{name}: bind it on the --model-request, the model \
+                     worker this step runs (std/model-api-anthropic-opus-4-8, or a curry \
+                     of std/model-http with --model and --base-url)"
+                ));
             }
-            (None, Some(image)) => Some(ModelRequest::Http {
-                image,
-                base_url: read_arg_opt("base-url")?,
-            }),
-            (None, None) if answers_model => {
-                return Err(
-                    "llm-step has no model to run: neither --model-request nor the \
-                     --model-image its expression binds (std/llm-step/.caos-expr)"
-                        .to_string(),
-                )
-            }
-            (None, None) => None,
-        };
+        }
+        let model_request = image_arg("model-request")?;
+        if answers_model && model_request.is_none() {
+            return Err(
+                "llm-step has no model to run: pass --model-request, a model worker with \
+                 the model's name bound on it as `model` (std/model-api-anthropic-opus-4-8, \
+                 or a curry of std/model-http, std/model-anthropic or std/model-openai)"
+                    .to_string(),
+            );
+        }
         Ok(Self {
             system: match answers_model {
                 true => read_arg("system")?,
@@ -261,8 +287,11 @@ impl Config {
             list_tools,
             merge_refs: read_arg_opt("merge-refs")?,
             model: match answers_model {
-                true => read_arg("model")?,
                 false => String::new(),
+                true => model_name(&arg("model-request"))?.ok_or(
+                    "the --model-request binds no `model`: curry the model's name onto it \
+                     (`--model=<name>`), which is where the step reads it",
+                )?,
             },
             model_request,
             // A listing describes tools, which no session owns.
@@ -945,7 +974,7 @@ const MODEL_ROUND: &str = "model round";
 /// never the cached answer to another, and a retry of the same round names the
 /// same request.
 fn dispatch_model_round(
-    model: &ModelRequest,
+    model: &str,
     request: &Oid,
     body: &Value,
     previous: &Oid,
@@ -960,24 +989,25 @@ fn dispatch_model_round(
         ("message", Arg::Path(&message)),
         ("request-id", Arg::Lit(previous.as_str())),
     ];
-    // What the step adds for the model it binds itself. A resident process is
-    // keyed by `affinity`, and the step passes on its own, which is its session
-    // (`run` refuses any other): a step that has none gets a model process per
-    // round, as it gets a step process per step.
-    let affinity = read_arg_opt("affinity")?;
-    let template = match model {
-        ModelRequest::Given(template) => template,
-        ModelRequest::Http { image, base_url } => {
-            if let Some(base_url) = base_url {
-                bindings.push(("base-url", Arg::Lit(base_url)));
-            }
-            if let Some(affinity) = &affinity {
-                bindings.push(("affinity", Arg::Lit(affinity)));
-            }
-            image
+    // THE STEP PROVIDES THE AFFINITY. A resident process is keyed by
+    // `affinity`, and the step passes on its own, which is its session (`run`
+    // refuses any other): one model process answers every round of a session,
+    // as one step process answers every step of it. A step that has none gets
+    // a model process per round, as it gets a step process per step. A model
+    // request that binds its own keeps it: an actor's is the branch its state
+    // lives on (std/model-scripted), which is not this step's to replace.
+    let affinity = match read_arg_opt("affinity")? {
+        Some(affinity)
+            if !Path::new(&model_request_arg(&arg("model-request"), "affinity")?).exists() =>
+        {
+            Some(affinity)
         }
+        _ => None,
     };
-    let model = prepare_request(Arg::Hash(template), &bindings)?;
+    if let Some(affinity) = &affinity {
+        bindings.push(("affinity", Arg::Lit(affinity)));
+    }
+    let model = prepare_request(Arg::Hash(model), &bindings)?;
     let me = self_curry(
         None,
         request,
@@ -2829,24 +2859,58 @@ fn spawn_agent_call(
             return Ok(true);
         }
     };
+    // THE CHILD'S MODEL: the model request the call chose, else the parent's.
+    // The request is the worker that answers a round, with the model's name
+    // bound on it as `model` (`model_name`), and the call names it by hash:
+    // what `eval_path` gives for a directory whose expression curries a model
+    // worker with `--model=<name>`.
+    let chosen = subagents::optional_string(&call.value(), "model-request", subagents::SPAWN_TOOL)
+        .and_then(|oid| {
+            oid.map(|oid| {
+                let oid = Oid::parse(&oid, "model-request").map_err(|error| {
+                    format!("{error}: `model-request` is the hash eval_path gives for a model worker with its `model` bound")
+                })?;
+                let dir = fresh("spawn-model-request");
+                caos(["get-hash", oid.as_str(), &dir])
+                    .map_err(|error| format!("agent-spawn: reading the model-request {oid}: {error}"))?;
+                let name = model_name(&dir)?.ok_or_else(|| {
+                    format!("agent-spawn: the model-request {oid} binds no `model`, so the child would not know which model to ask it for. Curry the name onto the worker (`curry --base:hash={oid} --model=<name>` as a directory's .caos-expr) and pass the hash eval_path gives for that directory.")
+                })?;
+                Ok((oid, name))
+            })
+            .transpose()
+        });
+    let chosen = match chosen {
+        Ok(chosen) => chosen,
+        Err(error) => {
+            site.fail(state, &error)?;
+            return Ok(true);
+        }
+    };
     // A tools-only step answers no model, so `Config::read` took neither its
-    // system prompt nor its model. The child does answer one, and inherits
-    // both from this step's arguments. The step's expression binds a model
-    // worker (`model-image`) but not which model to ask it for, and a bare
-    // step has no `--model` to give (`caos mcp`: the session's model is the
-    // harness's own). Saying so here beats a child that fails on its first
-    // step where nobody is looking.
-    let (parent_system, parent_model) = match cfg.tools_only {
-        None => (cfg.system.clone(), cfg.model.clone()),
-        Some(_) => (
-            read_arg_opt("system")?.unwrap_or_default(),
-            read_arg_opt("model")?.unwrap_or_default(),
+    // system prompt nor its model's name. The child does answer one, and
+    // inherits both from this step's arguments. A bare step has no model for a
+    // child to inherit (`caos mcp`: the session's model is the harness's own),
+    // so there the call has to give one. Saying so here beats a child that
+    // fails on its first step where nobody is looking.
+    let parent_system = match cfg.tools_only {
+        None => cfg.system.clone(),
+        Some(_) => read_arg_opt("system")?.unwrap_or_default(),
+    };
+    let (chosen, child_model) = match chosen {
+        Some((oid, name)) => (Some(oid), name),
+        None => (
+            None,
+            match cfg.tools_only {
+                None => cfg.model.clone(),
+                Some(_) => inherited_model_name()?.unwrap_or_default(),
+            },
         ),
     };
-    if parent_model.trim().is_empty() {
+    if child_model.trim().is_empty() {
         site.fail(
             state,
-            "agent-spawn needs a model name for the child to ask its model worker for, and this session's step binds none (`--model`). A session whose model is an outside harness (Claude Code through `caos mcp`) runs tools only, so there is no model name for a child to inherit.",
+            "agent-spawn needs a model for the child: pass `model-request`, the hash eval_path gives for a model worker with its `model` bound. This session's step names none for a child to inherit, as when its model is an outside harness (Claude Code through `caos mcp`), which runs tools only.",
         )?;
         return Ok(true);
     }
@@ -2926,7 +2990,7 @@ fn spawn_agent_call(
     let prompt_head = mint_detached(state, &root, &prompt_transition, &signature)?;
     state.push_code(&prompt_head)?;
     let (configuration, child_request) =
-        subagents::child_request(&child_id, &prompt_head, &parent_system)?;
+        subagents::child_request(&child_id, &prompt_head, &parent_system, chosen.as_ref())?;
 
     // The child's first commit is its prompt: the request it runs answers it.
     let initial_head = prompt_head.clone();
@@ -2956,7 +3020,7 @@ fn spawn_agent_call(
         spawn_intent: SpawnIntent {
             tool: call.id.clone(),
             prompt: prompt_path,
-            model: parent_model,
+            model: child_model,
             configuration: configuration.to_string(),
             content,
         },

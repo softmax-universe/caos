@@ -103,16 +103,20 @@ Where the code differs from, or settles, what the sections below say:
   `worker1`. One consequence: a session's steps now run one at a time, so a
   step that arrives while another is calling the model waits for it.
 - **`std/model-http` is resident.** It is the model worker `llm-step` runs for
-  each round (design/agent-harness.md, "The model is a worker"). The step
-  passes its own `affinity`, the session, so one process answers every round
-  of a session and a round starts no container after the first. It shares
+  each round when a caller gives it one as `model-request`
+  (design/agent-harness.md, "The model is a worker"). The step adds its own
+  `affinity`, the session, to whatever model request it is given, so one
+  process answers every round of a session and a round starts no container
+  after the first. It shares
   `std/git-runtime` with the step and has its binary baked in the same
   way; the baked program makes it a different `base`, so the two are
   different keys. It keeps nothing between jobs: each reads its own arguments
   and its own secret. A session that is talking to its model therefore holds
   two resident containers, the step's and the model's, until they are
-  evicted. A caller's own `model-request` is run as given, with no `affinity`
-  added.
+  evicted. A model request that binds an `affinity` of its own keeps it (an
+  actor's is the branch its state lives on), `std/model-anthropic` and
+  `std/model-openai` are resident the same way: Go programs compiled by
+  `std/go-build`, baked onto `std/resident-runtime`, serving with `w.Serve`.
 - **Tests:** `tests/resident` (a resident image under `dev/resident-test`: one
   process for three concurrent messages, serialized, `/cas` content kept; an
   explicit stop; a new container after it; a killed worker fails only its job;

@@ -559,6 +559,7 @@ jobs:
             }
             tool="git+https://github.com/$GITHUB_REPOSITORY?rev=$rev&dir=std/caos-test"
             echo "running caos-test from the prod server's version: $tool"
+<<<<<<< 3637b489ea91e4eff2a9fc111b60beb6e0951472
             dir="$(mktemp -d)"
 
             # One caos-test call into the directory $1, with the arguments
@@ -625,9 +626,20 @@ jobs:
 
             # Fail on the last report's `failed` marker.
             ! test -e "$out/failed"
+=======
+            out="$(mktemp -d)/result"
+            caos-cli run "$out" --base:@@="$tool" --root:@=.
+            # What `run-tool` does with a tool's answer: print the report, and
+            # fail on the tool's `failed` marker.
+            cat "$out/stdout"
+>>>>>>> f9ee80245df0aaa6816f92e01b001a9f72f60cb0
             # The tool is prod's, which may predate the ERROR verdict and mark
             # only FAILED, so the banner is read here as well.
-            ! grep -q '^SUITE ERROR' "$out/stdout"
+            # An `if`, not `! test ...`: `set -e` never stops on a command
+            # negated with `!`, so only the step's last such line decided.
+            if test -e "$out/failed" || grep -q '^SUITE ERROR' "$out/stdout"; then
+              exit 1
+            fi
           else
             echo "the prod server cannot report its version, so there is no std to pin (is it deployed from a build with /version?): $(tr '\n' ' ' <"$err")" >&2
             exit 1

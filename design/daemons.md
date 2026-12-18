@@ -114,7 +114,9 @@ Where the code differs from, or settles, what the sections below say:
   two resident containers, the step's and the model's, until they are
   evicted. A model request that binds an `affinity` of its own keeps it (an
   actor's is the branch its state lives on), and a worker whose image is not
-  resident is unaffected by being given one.
+  resident (`std/model-anthropic`, `std/model-openai`) is given one all the
+  same: a keyed message is an ordinary job (Principles, 1), though no test
+  runs one of those two under a step.
 - **Tests:** `tests/resident` (a resident image under `dev/resident-test`: one
   process for three concurrent messages, serialized, `/cas` content kept; an
   explicit stop; a new container after it; a killed worker fails only its job;

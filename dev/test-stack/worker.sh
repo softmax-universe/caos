@@ -639,7 +639,7 @@ op_run_tests() {
   # `results/<test>` stays addressable, which is what lets `caos-test-result
   # <hash>` read one test's full output.
   phase_end "done"
-  reply /tmp/suite
+  reply "$out"
 }
 
 # Answer "not running" for an op that would not start a stack. True if it did.

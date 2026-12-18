@@ -156,10 +156,12 @@ fn write(config: &Config, kind: gix::object::Kind, data: &[u8]) -> std::io::Resu
 }
 
 /// Validate only posted commit objects with Git, before publishing their bytes.
-/// Only the candidate goes into the pack. Git checks its links by type against
-/// the live store without traversing existing history. Startup and checked
-/// ingestion certify that stored objects already have their full closure.
-fn validate_commit_with_git(config: &Config, content: &[u8]) -> Result<(), HttpError> {
+/// Only the candidates go into the pack, all of them in one: Git checks their
+/// links by type against the live store and each other (a commit may be the
+/// parent of the next) without traversing existing history. Startup and
+/// checked ingestion certify that stored objects already have their full
+/// closure.
+fn validate_commits_with_git(config: &Config, contents: &[&[u8]]) -> Result<(), HttpError> {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);

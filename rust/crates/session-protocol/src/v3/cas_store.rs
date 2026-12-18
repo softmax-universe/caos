@@ -1228,7 +1228,9 @@ mod tests {
         assert_eq!(commands.get("put-commit"), Some(&2), "{commands:?}");
 
         let reader = CasStore::with_runner("caos", fake_caos(&server));
-        let tree = reader.read_tree(&reader.read_commit(&first).unwrap().tree).unwrap();
+        let tree = reader
+            .read_tree(&reader.read_commit(&first).unwrap().tree)
+            .unwrap();
         let modes: Vec<(&str, Mode)> = tree
             .iter()
             .map(|entry| (entry.name.as_str(), entry.mode))

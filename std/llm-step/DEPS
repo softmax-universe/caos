@@ -15,7 +15,6 @@
 ../../caos-core/rustc rustc
 ../image-with-worker image-with-worker
 ../git-runtime git-runtime
-../model-http model-http
 ../../rust/crates/session-protocol session-protocol
 ../rgrep rgrep
 ../run-and-update-ref run-and-update-ref

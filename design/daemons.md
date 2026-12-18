@@ -112,8 +112,9 @@ Where the code differs from, or settles, what the sections below say:
   different keys. It keeps nothing between jobs: each reads its own arguments
   and its own secret. A session that is talking to its model therefore holds
   two resident containers, the step's and the model's, until they are
-  evicted. A caller's own `model-request` is run as given, with no `affinity`
-  added.
+  evicted. A model request that binds an `affinity` of its own keeps it (an
+  actor's is the branch its state lives on), and a worker whose image is not
+  resident is unaffected by being given one.
 - **Tests:** `tests/resident` (a resident image under `dev/resident-test`: one
   process for three concurrent messages, serialized, `/cas` content kept; an
   explicit stop; a new container after it; a killed worker fails only its job;

@@ -4027,7 +4027,8 @@ pub fn caos_sub_run(t: &dyn Transport, arg_tree: &str) -> Result<(), String> {
     t.ensure_pushed(arg_tree)?;
     let nonce = runner::job_nonce()
         .ok_or_else(|| "sub-run is available only inside a running worker".to_string())?;
-    request_sub_run(&t.server_url()?, arg_tree, &nonce)?;
+    let epoch = runner::job_epoch();
+    request_sub_run(&t.server_url()?, arg_tree, &nonce, epoch)?;
     println!("request {arg_tree}");
     Ok(())
 }
@@ -4358,7 +4359,11 @@ pub fn caos_trace_child(t: &dyn Transport, name: &str, arg_tree: &str) -> Result
     }
     let nonce = runner::job_nonce()
         .ok_or_else(|| "trace-child is available only inside a running worker".to_string())?;
-    let body = serde_json::json!({"req": arg_tree, "nonce": nonce, "name": name}).to_string();
+    let mut payload = serde_json::json!({"req": arg_tree, "nonce": nonce, "name": name});
+    if let Some(epoch) = runner::job_epoch() {
+        payload["epoch"] = serde_json::Value::from(epoch);
+    }
+    let body = payload.to_string();
     server_call(
         &t.server_url()?,
         &ServerRequest {
@@ -4381,7 +4386,11 @@ pub fn caos_trace_child(t: &dyn Transport, name: &str, arg_tree: &str) -> Result
 pub fn caos_trace_phase(t: &dyn Transport, name: Option<&str>) -> Result<(), String> {
     let nonce = runner::job_nonce()
         .ok_or_else(|| "trace-phase is available only inside a running worker".to_string())?;
-    let body = serde_json::json!({"nonce": nonce, "name": name}).to_string();
+    let mut payload = serde_json::json!({"nonce": nonce, "name": name});
+    if let Some(epoch) = runner::job_epoch() {
+        payload["epoch"] = serde_json::Value::from(epoch);
+    }
+    let body = payload.to_string();
     server_call(
         &t.server_url()?,
         &ServerRequest {
@@ -5229,8 +5238,17 @@ fn run_path(arg_tree: &str) -> String {
 /// Ask the server to start `arg_tree` with the current in-flight job's
 /// un-hashed context. The response acknowledges admission only; the sub-run
 /// continues on a server thread after this call returns.
-fn request_sub_run(base: &str, arg_tree: &str, nonce: &str) -> Result<(), String> {
-    let body = serde_json::json!({"req": arg_tree, "nonce": nonce}).to_string();
+fn request_sub_run(
+    base: &str,
+    arg_tree: &str,
+    nonce: &str,
+    epoch: Option<u64>,
+) -> Result<(), String> {
+    let mut payload = serde_json::json!({"req": arg_tree, "nonce": nonce});
+    if let Some(epoch) = epoch {
+        payload["epoch"] = serde_json::Value::from(epoch);
+    }
+    let body = payload.to_string();
     server_call(
         base,
         &ServerRequest {

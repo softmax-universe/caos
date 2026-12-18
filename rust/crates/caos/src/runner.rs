@@ -93,6 +93,11 @@ const SECRET_DIR: &str = crate::SECRET_DIR;
 struct RunnerJob {
     arg_tree: String,
     nonce: String,
+    /// Monotone generation counter echoed on lease renewals and results so late
+    /// traffic from a superseded worker is rejected (410).
+    epoch: u64,
+    /// Monotone generation counter for `tenure` when this is a keyed job.
+    tenure_epoch: u64,
     token: Option<String>,
     /// Present on a keyed job (design/daemons.md): the id of the ownership this
     /// runner holds for the job's instance. It names the lease to renew and the
@@ -129,9 +134,19 @@ impl RunnerJob {
                 .collect::<Result<Vec<_>, String>>()?,
             _ => Vec::new(),
         };
+        let epoch = v
+            .get("epoch")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1);
+        let tenure_epoch = v
+            .get("tenure_epoch")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(epoch);
         Ok(RunnerJob {
             arg_tree,
             nonce,
+            epoch,
+            tenure_epoch,
             token: field("token").map(str::to_string),
             tenure: field("tenure").map(str::to_string),
             secrets,
@@ -201,7 +216,7 @@ struct Output {
 type SharedOutput = Arc<Mutex<Output>>;
 
 /// Why a leave happened; only for the message a failed job carries.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Leave {
     Evicted,
     LifetimeCap,
@@ -248,6 +263,11 @@ struct Runner {
     /// names that runner must be able to evict us toward it. Empty when a plain
     /// runnerd started us, which is what both used to hard-code.
     requires: std::collections::BTreeMap<String, String>,
+    /// Container lineage injected by `caos-runnerd` (`CAOS_RUNNERD_ID` and
+    /// `CAOS_CONTAINER_NAME`), echoed on warm and owner polls so the server
+    /// knows which host daemon to ask to kill this container if its lease lapses.
+    runnerd_id: Option<String>,
+    container_name: Option<String>,
 }
 
 /// `runner --job=<json>` — run the handed-in job through the staged lifecycle,
@@ -268,6 +288,12 @@ pub fn run(job_json: &str) -> Result<(), String> {
         image_oid: None,
         affinity_oid: None,
         requires: std::collections::BTreeMap::new(),
+        runnerd_id: std::env::var("CAOS_RUNNERD_ID")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        container_name: std::env::var("CAOS_CONTAINER_NAME")
+            .ok()
+            .filter(|s| !s.is_empty()),
     };
     if runner.cfg.resident {
         serve_next_socket(runner.tx.clone())?;
@@ -285,7 +311,14 @@ pub fn run(job_json: &str) -> Result<(), String> {
         if matches!(after, After::Done) {
             return Ok(());
         }
-        match next_job(&runner.t, &oid, &runner.requires, &token)? {
+        match next_job(
+            &runner.t,
+            &oid,
+            &runner.requires,
+            &token,
+            runner.runnerd_id.as_deref(),
+            runner.container_name.as_deref(),
+        )? {
             Some(next) => job = next,
             None => return Ok(()),
         }
@@ -299,24 +332,66 @@ impl Runner {
     /// and nothing has said it (see `run`).
     fn life(&mut self, first: RunnerJob) -> Result<(After, Option<String>), String> {
         let mut job = first;
+        // Run the 5s lease heartbeat on BOTH resident keyed jobs (`tenure`) and
+        // ordinary one-off builds (`nonce`), and verify the lease synchronously
+        // BEFORE materializing `/cas/args` or spawning `/worker` so a container
+        // whose start lease already lapsed during a slow image pull exits before
+        // touching persistent state or starting the build.
+        let (target, lease_epoch) = match &job.tenure {
+            Some(tenure) => (HeartbeatTarget::Tenure(tenure.clone()), job.tenure_epoch),
+            None => (HeartbeatTarget::Nonce(job.nonce.clone()), job.epoch),
+        };
+        let precheck =
+            check_lease_precheck(&self.t, &target, lease_epoch, &job.token, self.cfg.renew);
+        if precheck == PrecheckOutcome::FenceGone {
+            return Ok((After::Done, None));
+        }
+        let heartbeat = Some(Heartbeat::start(
+            &self.t,
+            target,
+            lease_epoch,
+            job.token.clone(),
+            self.cfg.renew,
+            precheck == PrecheckOutcome::Renewed,
+        ));
         let cas = match self.prepare(&job, true) {
             Ok(prepared) => prepared,
             Err(error) => {
+                let lost = heartbeat.as_ref().is_some_and(Heartbeat::lost);
+                if let Some(hb) = &heartbeat {
+                    hb.stop();
+                }
+                if lost {
+                    remove_secrets();
+                    let _ = remove_cas(&crate::cas_dir());
+                    return Ok((After::Done, None));
+                }
                 self.post(&job, &Err(error.clone()), None, false)?;
                 reset_after_job(&self.cfg);
                 return Ok((After::Poll, Some(error)));
             }
         };
+        if heartbeat.as_ref().is_some_and(Heartbeat::lost) {
+            if let Some(hb) = &heartbeat {
+                hb.stop();
+            }
+            let _ = remove_cas(&cas);
+            return Ok((After::Done, None));
+        }
         // The lifetime cap measures a DAEMON's life, which starts with its keyed job:
         // a warm runner that has been idle for hours is not already out of time.
         if job.tenure.is_some() {
             self.started = Instant::now();
         }
-        let heartbeat = job
-            .tenure
-            .clone()
-            .map(|tenure| Heartbeat::start(&self.t, tenure, job.token.clone(), self.cfg.renew));
-        let worker = self.spawn_worker()?;
+        let worker = match self.spawn_worker() {
+            Ok(w) => w,
+            Err(e) => {
+                if let Some(hb) = &heartbeat {
+                    hb.stop();
+                }
+                return Err(e);
+            }
+        };
         let outcome = self.supervise(&mut job, &cas, &worker, heartbeat.as_ref());
         if let Some(heartbeat) = &heartbeat {
             heartbeat.stop();
@@ -463,7 +538,7 @@ impl Runner {
             }
             let outcome = match leave {
                 Some(leave) => Polled::Leave(leave),
-                None => self.poll_owner(&tenure, job.token.clone())?,
+                None => self.poll_owner(&tenure, job.tenure_epoch, job.token.clone())?,
             };
             match outcome {
                 Polled::Idle => {}
@@ -478,11 +553,33 @@ impl Runner {
                 }
                 Polled::Job(next) => match self.prepare(&next, false) {
                     Ok(_) => {
+                        if let Some(leave) = self.must_leave(heartbeat) {
+                            remove_secrets();
+                            narrow_reset();
+                            let _ = reply.send(Answer::Leave);
+                            self.terminate(worker);
+                            if let Some(heartbeat) = heartbeat {
+                                heartbeat.release(leave);
+                            }
+                            reset_after_job(&self.cfg);
+                            return Ok(Some((After::Done, None)));
+                        }
                         *job = next;
                         let _ = reply.send(Answer::Job);
                         return Ok(None);
                     }
                     Err(error) => {
+                        if let Some(leave) = self.must_leave(heartbeat) {
+                            remove_secrets();
+                            narrow_reset();
+                            let _ = reply.send(Answer::Leave);
+                            self.terminate(worker);
+                            if let Some(heartbeat) = heartbeat {
+                                heartbeat.release(leave);
+                            }
+                            reset_after_job(&self.cfg);
+                            return Ok(Some((After::Done, None)));
+                        }
                         // This job could not be set up, and the daemon never
                         // saw it: fail it, keep the instance, keep polling.
                         self.post(&next, &Err(error), None, true)?;
@@ -500,18 +597,16 @@ impl Runner {
     /// takes, and an image that declares a cap for its daemons must not kill the
     /// ordinary jobs it also runs.
     fn must_leave(&self, heartbeat: Option<&Heartbeat>) -> Option<Leave> {
-        let heartbeat = heartbeat?;
-        if heartbeat.lost() {
-            return Some(Leave::LeaseLost);
-        }
-        match self.cfg.max_life {
-            Some(max) if self.started.elapsed() >= max => Some(Leave::LifetimeCap),
-            _ => None,
-        }
+        decide_leave(heartbeat, self.cfg.max_life, self.started, Instant::now())
     }
 
     /// One long-poll for the instance's next job, on the tenure.
-    fn poll_owner(&self, tenure: &str, token: Option<String>) -> Result<Polled, String> {
+    fn poll_owner(
+        &self,
+        tenure: &str,
+        tenure_epoch: u64,
+        token: Option<String>,
+    ) -> Result<Polled, String> {
         let (Some(image), Some(affinity)) = (&self.image_oid, &self.affinity_oid) else {
             return Err("a resident job's args name no base or affinity".to_string());
         };
@@ -519,15 +614,22 @@ impl Runner {
         let mut required = self.requires.clone();
         required.insert("base".to_string(), image.clone());
         required.insert("affinity".to_string(), affinity.clone());
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "required": required,
             "tenure": tenure,
+            "tenure_epoch": tenure_epoch,
             // Our parent is the runnerd that started us — it polls with just the
             // `required*` args we share with it once we die, so a job we can't
             // serve can evict us toward it.
             "lineage": [ &self.requires ],
             "ttl_ms": ttl_ms,
         });
+        if let Some(runnerd_id) = &self.runnerd_id {
+            body["runnerd_id"] = serde_json::Value::String(runnerd_id.clone());
+        }
+        if let Some(container_name) = &self.container_name {
+            body["container_name"] = serde_json::Value::String(container_name.clone());
+        }
         let url = runner_url(&self.t, "poll")?;
         let resp = runner_post(
             &url,
@@ -596,6 +698,7 @@ impl Runner {
             }
         }
         write_root_file(&cas.join(NONCE_FILE), &job.nonce)?;
+        write_root_file(&cas.join(EPOCH_FILE), &job.epoch.to_string())?;
         Ok(cas)
     }
 
@@ -617,6 +720,8 @@ impl Runner {
         let (uid, gid) = (self.cfg.uid, self.cfg.gid);
         let mut command = Command::new(DEFAULT_WORKER);
         command
+            .env_remove("CAOS_RUNNERD_ID")
+            .env_remove("CAOS_CONTAINER_NAME")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -714,10 +819,10 @@ impl Runner {
         // exists next to `/cas/out`.
         let mut body = match ran {
             Ok(result) => serde_json::json!({
-                "req": job.arg_tree, "nonce": job.nonce, "ok": true, "result": result,
+                "req": job.arg_tree, "nonce": job.nonce, "epoch": job.epoch, "ok": true, "result": result,
             }),
             Err(error) => serde_json::json!({
-                "req": job.arg_tree, "nonce": job.nonce, "ok": false, "error": error,
+                "req": job.arg_tree, "nonce": job.nonce, "epoch": job.epoch, "ok": false, "error": error,
             }),
         };
         if let Some(oid) = out_trace {
@@ -788,77 +893,207 @@ fn relay(stream: impl Read + Send + 'static, output: SharedOutput) -> JoinHandle
     })
 }
 
-/// Renews the lease on an instance while this runner holds it. A lease is how
-/// the server tells a dead owner from a slow one, so this runs on a thread of
-/// its own and never waits on the worker.
+#[derive(Clone)]
+enum HeartbeatTarget {
+    Tenure(String),
+    Nonce(String),
+}
+
+fn lease_request_body(target: &HeartbeatTarget, epoch: u64) -> String {
+    match target {
+        HeartbeatTarget::Tenure(tenure) => {
+            serde_json::json!({ "tenure": tenure, "epoch": epoch }).to_string()
+        }
+        HeartbeatTarget::Nonce(nonce) => {
+            serde_json::json!({ "nonce": nonce, "epoch": epoch }).to_string()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrecheckOutcome {
+    Renewed,
+    FenceGone,
+    TransientError,
+}
+
+fn renew_http_timeout_secs(renew: Duration) -> u64 {
+    ((renew.as_millis() as u64 * 3) / 5000).clamp(1, 4)
+}
+
+/// Synchronously probe `POST /runner/lease` once before materializing `/cas/args`
+/// or spawning `/worker`. Distinguishes `410 Gone` (`FenceGone`) from `2xx`
+/// (`Renewed`, so `Heartbeat::start` skips an immediate duplicate POST) and
+/// transient transport errors (`TransientError`).
+fn check_lease_precheck(
+    t: &HttpTransport,
+    target: &HeartbeatTarget,
+    epoch: u64,
+    token: &Option<String>,
+    renew: Duration,
+) -> PrecheckOutcome {
+    let Ok(url) = runner_url(t, "lease") else {
+        return PrecheckOutcome::TransientError;
+    };
+    check_lease_precheck_url(&url, target, epoch, token, renew_http_timeout_secs(renew))
+}
+
+fn check_lease_precheck_url(
+    url: &str,
+    target: &HeartbeatTarget,
+    epoch: u64,
+    token: &Option<String>,
+    timeout_secs: u64,
+) -> PrecheckOutcome {
+    let body = lease_request_body(target, epoch);
+    match runner_post(url, &body, token, timeout_secs) {
+        Ok(resp) if resp.status_code == 410 => PrecheckOutcome::FenceGone,
+        Ok(resp) if (200..300).contains(&resp.status_code) => PrecheckOutcome::Renewed,
+        _ => PrecheckOutcome::TransientError,
+    }
+}
+
+#[cfg(test)]
+fn check_lease_gone_url(
+    url: &str,
+    target: &HeartbeatTarget,
+    epoch: u64,
+    token: &Option<String>,
+) -> bool {
+    check_lease_precheck_url(url, target, epoch, token, 3) == PrecheckOutcome::FenceGone
+}
+
+fn decide_leave(
+    heartbeat: Option<&Heartbeat>,
+    max_life: Option<Duration>,
+    started: Instant,
+    now: Instant,
+) -> Option<Leave> {
+    let heartbeat = heartbeat?;
+    if heartbeat.lost() {
+        return Some(Leave::LeaseLost);
+    }
+    if matches!(heartbeat.target, HeartbeatTarget::Tenure(_)) {
+        if let Some(max) = max_life {
+            if now.saturating_duration_since(started) >= max {
+                return Some(Leave::LifetimeCap);
+            }
+        }
+    }
+    None
+}
+
+/// Renews the lease on an instance (`tenure`) or a one-off build (`nonce`)
+/// while this runner holds it. A lease is how the server tells a dead worker
+/// from a slow one, so this runs on a thread of its own and never waits on the
+/// worker.
 struct Heartbeat {
     stop: Arc<AtomicBool>,
     lost: Arc<AtomicBool>,
+    handle: Mutex<Option<JoinHandle<()>>>,
     url: Option<String>,
     token: Option<String>,
-    tenure: String,
+    target: HeartbeatTarget,
+    epoch: u64,
 }
 
 impl Heartbeat {
-    fn start(t: &HttpTransport, tenure: String, token: Option<String>, renew: Duration) -> Self {
+    fn start(
+        t: &HttpTransport,
+        target: HeartbeatTarget,
+        epoch: u64,
+        token: Option<String>,
+        renew: Duration,
+        skip_initial_post: bool,
+    ) -> Self {
         let url = runner_url(t, "lease").ok();
-        let heartbeat = Heartbeat {
-            stop: Arc::new(AtomicBool::new(false)),
-            lost: Arc::new(AtomicBool::new(false)),
-            url,
-            token,
-            tenure,
-        };
-        if let Some(url) = heartbeat.url.clone() {
-            let (stop, lost) = (heartbeat.stop.clone(), heartbeat.lost.clone());
-            let (token, tenure) = (heartbeat.token.clone(), heartbeat.tenure.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let lost = Arc::new(AtomicBool::new(false));
+        let handle = url.clone().map(|url| {
+            let (stop, lost) = (stop.clone(), lost.clone());
+            let (token, target) = (token.clone(), target.clone());
+            let http_timeout = renew_http_timeout_secs(renew);
             std::thread::spawn(move || {
-                let body = serde_json::json!({ "tenure": tenure }).to_string();
-                while !stop.load(Ordering::Relaxed) {
+                let body = lease_request_body(&target, epoch);
+                if skip_initial_post {
+                    let first_until = Instant::now() + renew;
+                    while Instant::now() < first_until && !stop.load(Ordering::SeqCst) {
+                        let rem = first_until.saturating_duration_since(Instant::now());
+                        std::thread::sleep(rem.min(Duration::from_millis(25)));
+                    }
+                }
+                while !stop.load(Ordering::SeqCst) {
+                    let tick_start = Instant::now();
                     // A failed renewal is retried at the next tick. Only the
-                    // server saying the tenure is gone ends it: anything else is
-                    // a network blip, and the lease has two renewals of slack.
-                    if let Ok(resp) = runner_post(&url, &body, &token, 10) {
+                    // server saying the tenure/nonce is gone (410) ends it:
+                    // anything else is a network blip, and bounding the HTTP
+                    // timeout below `renew` while scheduling relative to
+                    // `tick_start` preserves two renewals of slack.
+                    if let Ok(resp) = runner_post(&url, &body, &token, http_timeout) {
                         if resp.status_code == 410 {
-                            lost.store(true, Ordering::Relaxed);
+                            lost.store(true, Ordering::SeqCst);
                             return;
                         }
                     }
-                    let until = Instant::now() + renew;
-                    while Instant::now() < until && !stop.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(50));
+                    let until = tick_start + renew;
+                    while Instant::now() < until && !stop.load(Ordering::SeqCst) {
+                        let rem = until.saturating_duration_since(Instant::now());
+                        std::thread::sleep(rem.min(Duration::from_millis(25)));
                     }
                 }
-            });
+            })
+        });
+        Heartbeat {
+            stop,
+            lost,
+            handle: Mutex::new(handle),
+            url,
+            token,
+            target,
+            epoch,
         }
-        heartbeat
     }
 
     fn lost(&self) -> bool {
-        self.lost.load(Ordering::Relaxed)
+        self.lost.load(Ordering::SeqCst)
     }
 
     fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::SeqCst);
+        let handle = self.handle.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
     }
 
     /// Give the instance back, so what queued behind it is offered to the pool
-    /// now rather than when the lease runs out. Nothing to give back if the
-    /// server already took it.
+    /// now rather than when the lease runs out. Joins the background renewal
+    /// thread first so no in-flight renewal races `release` or the next warm job.
     fn release(&self, why: Leave) {
         self.stop();
-        if matches!(why, Leave::LeaseLost) {
+        if matches!(why, Leave::LeaseLost) || self.lost() {
             return;
         }
-        if let Some(url) = &self.url {
-            let body = serde_json::json!({ "tenure": self.tenure, "release": true });
-            let _ = runner_post(url, &body.to_string(), &self.token, 10);
+        if let (Some(url), HeartbeatTarget::Tenure(tenure)) = (&self.url, &self.target) {
+            let body = serde_json::json!({
+                "tenure": tenure,
+                "epoch": self.epoch,
+                "release": true,
+            });
+            let _ = runner_post(url, &body.to_string(), &self.token, 5);
         }
     }
 }
 
-/// The root-owned files holding a resident worker's current job context.
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The root-owned files holding a worker's current job context.
 const NONCE_FILE: &str = "nonce";
+const EPOCH_FILE: &str = "epoch";
 
 /// Write `contents` root-owned and readable by root only: it is `caos`, which is
 /// setuid-root, that reads these, never the worker.
@@ -873,6 +1108,13 @@ fn write_root_file(path: &Path, contents: &str) -> Result<(), String> {
 /// [`trust_job_context_files`]); anything else is not in a job and has none.
 pub fn job_nonce() -> Option<String> {
     read_context_file(NONCE_FILE)
+}
+
+/// The monotone generation counter of the job a worker is running, written
+/// alongside `/cas/nonce` so worker-side `/sub-run` and `/trace/*` calls carry
+/// the job's epoch fence.
+pub fn job_epoch() -> Option<u64> {
+    read_context_file(EPOCH_FILE)?.parse::<u64>().ok()
 }
 
 /// The salt of the job a worker is running. In the worker-side `caos` it is the
@@ -903,7 +1145,7 @@ fn read_context_file(name: &str) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-/// Whether this process may trust `/cas/nonce` and `/cas/args/salt`. Only `/bin/caos`,
+/// Whether this process may trust `/cas/nonce`, `/cas/epoch`, and `/cas/args/salt`. Only `/bin/caos`,
 /// the worker-side binary, turns it on. A client that merely shares a container
 /// with a runner — the test stack's tested `caos-cli`, run by an interpreter whose
 /// `/cas` belongs to the OUTER job — must not pick up the outer job's context.
@@ -1110,11 +1352,13 @@ fn next_job(
     image_oid: &str,
     requires: &std::collections::BTreeMap<String, String>,
     token: &Option<String>,
+    runnerd_id: Option<&str>,
+    container_name: Option<&str>,
 ) -> Result<Option<RunnerJob>, String> {
     let ttl_ms = crate::env_u32(RUNNER_TTL_ENV).unwrap_or(DEFAULT_RUNNER_TTL_MS);
     let mut required = requires.clone();
     required.insert("base".to_string(), image_oid.to_string());
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "required": required,
         // Our parent is the runnerd that started us (`Runner::requires`; a
         // plain runnerd when that is empty) — it polls with just those args
@@ -1122,6 +1366,12 @@ fn next_job(
         "lineage": [ requires ],
         "ttl_ms": ttl_ms,
     });
+    if let Some(runnerd_id) = runnerd_id {
+        body["runnerd_id"] = serde_json::Value::String(runnerd_id.to_string());
+    }
+    if let Some(container_name) = container_name {
+        body["container_name"] = serde_json::Value::String(container_name.to_string());
+    }
     let url = runner_url(t, "poll")?;
     // The HTTP timeout only backstops a dead server; the poll itself hangs for
     // the TTL server-side, so pad well past it (seconds granularity).
@@ -1212,8 +1462,11 @@ fn reset_after_job(cfg: &Config) {
 /// checked against its oid, so a stale entry is still correct for its oid),
 /// the scratch directories, and every process. That is the point of staying.
 fn narrow_reset() {
-    let cas = crate::cas_dir();
-    for name in ["args", "out", "out-trace", NONCE_FILE] {
+    narrow_reset_at(&crate::cas_dir());
+}
+
+fn narrow_reset_at(cas: &Path) {
+    for name in ["args", "out", "out-trace", NONCE_FILE, EPOCH_FILE] {
         let path = cas.join(name);
         let _ = if path.is_dir() && !path.is_symlink() {
             std::fs::remove_dir_all(&path)
@@ -1380,5 +1633,162 @@ mod tests {
         assert_eq!(answer_status("leave"), Ok(LEAVE_STATUS));
         assert_eq!(answer_status("refused no way"), Err("no way".to_string()));
         assert!(answer_status("").is_err());
+    }
+
+    #[test]
+    fn parses_job_epoch_and_tenure_epoch_with_legacy_default() {
+        let legacy = RunnerJob::parse(r#"{"req":"abc","nonce":"n1"}"#).unwrap();
+        assert_eq!(legacy.epoch, 1);
+        assert_eq!(legacy.tenure_epoch, 1);
+        assert!(legacy.tenure.is_none());
+
+        let fenced = RunnerJob::parse(
+            r#"{"req":"abc","nonce":"n2","epoch":3,"tenure":"t1","tenure_epoch":2}"#,
+        )
+        .unwrap();
+        assert_eq!(fenced.epoch, 3);
+        assert_eq!(fenced.tenure_epoch, 2);
+        assert_eq!(fenced.tenure.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn unkeyed_nonce_heartbeat_ignores_resident_lifetime_cap() {
+        let started = Instant::now();
+        let past_cap = started + Duration::from_secs(3600);
+        let cap = Some(Duration::from_secs(600));
+
+        let nonce_hb = Heartbeat {
+            stop: Arc::new(AtomicBool::new(false)),
+            lost: Arc::new(AtomicBool::new(false)),
+            handle: Mutex::new(None),
+            url: None,
+            token: None,
+            target: HeartbeatTarget::Nonce("n1".to_string()),
+            epoch: 1,
+        };
+        assert_eq!(
+            decide_leave(Some(&nonce_hb), cap, started, past_cap),
+            None,
+            "CAOS_RESIDENT_MAX_SECS must never terminate an unkeyed one-off build"
+        );
+
+        let tenure_hb = Heartbeat {
+            stop: Arc::new(AtomicBool::new(false)),
+            lost: Arc::new(AtomicBool::new(false)),
+            handle: Mutex::new(None),
+            url: None,
+            token: None,
+            target: HeartbeatTarget::Tenure("t1".to_string()),
+            epoch: 1,
+        };
+        assert_eq!(
+            decide_leave(Some(&tenure_hb), cap, started, past_cap),
+            Some(Leave::LifetimeCap),
+            "keyed resident tenure still enforces CAOS_RESIDENT_MAX_SECS"
+        );
+
+        nonce_hb.lost.store(true, Ordering::Relaxed);
+        assert_eq!(
+            decide_leave(Some(&nonce_hb), cap, started, past_cap),
+            Some(Leave::LeaseLost),
+            "lost lease (410) still terminates unkeyed build immediately"
+        );
+    }
+
+    #[test]
+    fn pre_prepare_lease_check_aborts_only_on_410() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for status in ["410 Gone", "200 OK"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let url = format!("http://{addr}/runner/lease");
+        let target = HeartbeatTarget::Nonce("n-precheck".to_string());
+        assert!(
+            check_lease_gone_url(&url, &target, 2, &None),
+            "410 Gone must abort before prepare/spawn_worker"
+        );
+        assert!(
+            !check_lease_gone_url(&url, &target, 2, &None),
+            "200 OK renews lease and continues into prepare"
+        );
+        srv.join().unwrap();
+        assert!(
+            !check_lease_gone_url("http://127.0.0.1:1/runner/lease", &target, 2, &None),
+            "transient connection error must not be treated as 410"
+        );
+    }
+
+    #[test]
+    fn heartbeat_bounds_timeout_skips_immediate_dup_joins_on_stop_and_cleans_epoch_file() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::AtomicUsize;
+
+        assert_eq!(renew_http_timeout_secs(Duration::from_secs(5)), 3);
+        assert!(renew_http_timeout_secs(Duration::from_secs(5)) < 5);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_clone = Arc::clone(&stop_srv);
+        let srv = std::thread::spawn(move || {
+            while !stop_srv_clone.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_nonblocking(false);
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+        });
+
+        let transport = HttpTransport::new(&format!("http://{addr}"));
+        // When `skip_initial_post` is true (right after `PrecheckOutcome::Renewed`),
+        // starting and stopping before `renew` elapses must send 0 duplicate POSTs
+        // and `stop()` must join the background thread synchronously.
+        let hb = Heartbeat::start(
+            &transport,
+            HeartbeatTarget::Nonce("n-skip".to_string()),
+            3,
+            None,
+            Duration::from_secs(2),
+            true,
+        );
+        std::thread::sleep(Duration::from_millis(60));
+        hb.stop();
+        assert!(hb.handle.lock().unwrap().is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        stop_srv.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+
+        // Root-owned `/cas/epoch` and `/cas/nonce` lifecycle across `narrow_reset_at`.
+        let dir = std::env::temp_dir().join(format!("caos-epoch-file-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_root_file(&dir.join(NONCE_FILE), "nonce-xyz").unwrap();
+        write_root_file(&dir.join(EPOCH_FILE), "5").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(EPOCH_FILE)).unwrap(), "5");
+        narrow_reset_at(&dir);
+        assert!(!dir.join(NONCE_FILE).exists());
+        assert!(!dir.join(EPOCH_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

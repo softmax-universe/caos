@@ -144,9 +144,21 @@ pub fn child_request(
         "result",
         "error",
     ];
+    // What the call chose for the child's model replaces what the parent binds.
+    // A worker of the caller's choosing takes its own arguments, so the
+    // `base-url` the parent gave std/model-http goes with it: the step refuses
+    // the two together (`Config::read`).
+    let mut replaced: Vec<&str> = Vec::new();
+    if model.name.is_some() {
+        replaced.push("model");
+    }
+    if model.request.is_some() {
+        replaced.extend(["model-request", "base-url"]);
+    }
     let unbind = DROP
         .iter()
         .copied()
+        .chain(replaced)
         .filter(|name| Path::new(&arg(name)).exists())
         .collect::<Vec<_>>();
     let child_system = match parent_system.trim().is_empty() {

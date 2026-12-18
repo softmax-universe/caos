@@ -1,9 +1,9 @@
 //! model-http: the model, as a client of the Anthropic Messages API over HTTP.
 //!
 //! `llm-step` never calls a model itself. It runs a request for every round
-//! (`dispatch_model_round` there) and this worker is the one it runs unless
-//! its caller names another. The contract is the one every model request
-//! meets:
+//! (`dispatch_model_round` there), the `model-request` its caller gave it, and
+//! this worker with a model's name curried on is one (std/model-api-anthropic-*).
+//! The contract is the one every model request meets:
 //!
 //!   message     the request body, as JSON: what is POSTed to `/v1/messages`
 //!   request-id  what makes one round's request differ from another's. The

@@ -6501,7 +6501,10 @@ mod put_over_tests {
             change("sub", None),
             change("sub/x", stored("blob", new)),
         ]);
-        assert!(error.contains("sub is given, and so is a path under it"), "{error}");
+        assert!(
+            error.contains("sub is given, and so is a path under it"),
+            "{error}"
+        );
         let error = put_over_tree(&t, &new.to_string(), vec![change("a", None)]).unwrap_err();
         assert!(error.contains("--over names a blob"), "{error}");
 

@@ -975,6 +975,7 @@ mod tests {
         let server = Rc::clone(server);
         Box::new(move |args| {
             let mut server = server.borrow_mut();
+            *server.commands.entry(args[0].clone()).or_default() += 1;
             let (code, stdout, stderr) = match args[0].as_str() {
                 "put-object" => {
                     let bytes = std::fs::read(&args[2])?;

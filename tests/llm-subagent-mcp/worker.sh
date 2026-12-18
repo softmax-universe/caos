@@ -161,6 +161,13 @@ for name in 01-child-reports 02-child-writes; do
   used=$(grep -cF "rule $name" /tmp/stub/log || true)
   [ "$used" -ge 1 ] || fail "rule $name answered no request"
 done
+# Every round so far is this child's, and each asked the worker the call named
+# for the model the call named, with no system prompt but the child's own: the
+# bare step had none to hand down.
+strays=$(jq -s --arg parent "$SYSTEM" \
+  '[.[] | select(.model != "spawn-model" or (.system | contains($parent)))] | length' \
+  /tmp/stub/request-*.json) || fail "reading the model's recorded requests"
+[ "$strays" -eq 0 ] || fail "$strays of the child's rounds did not ask for spawn-model, or carried a parent's system prompt"
 terminal_head=$($TOOL children --repo /tmp/repo --head "$head" \
   | jq -r --arg child "$child" 'select(.id == $child) | .terminal_head')
 assert_oid "$terminal_head" "child terminal head"

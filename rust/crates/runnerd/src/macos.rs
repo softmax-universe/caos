@@ -18,6 +18,8 @@ mod imp {
     const ENV_PREFLIGHT_PREFIX: &str = "CAOS_MACOS_PREFLIGHT_CMD";
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) const ENV_MACOS_PATH: &str = "CAOS_MACOS_PATH";
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) const ENV_MACOS_PASSTHROUGH: &str = "CAOS_MACOS_PASSTHROUGH_ENV";
     const DEFAULT_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,8 +43,10 @@ mod imp {
         pub(crate) caos_bin: String,
         pub(crate) worker_bin: String,
         pub(crate) user_home: Option<String>,
+        pub(crate) user_name: Option<String>,
         pub(crate) developer_dir: Option<String>,
         pub(crate) custom_path: Option<String>,
+        pub(crate) passthrough_env: Vec<(String, String)>,
     }
 
     pub(crate) struct MacosJob {
@@ -265,11 +269,65 @@ mod imp {
         entries.join(":")
     }
 
+    fn is_reserved_child_env_key(key: &str) -> bool {
+        key.starts_with("CAOS_")
+            || matches!(
+                key,
+                "HOME"
+                    | "TMPDIR"
+                    | "PATH"
+                    | "LANG"
+                    | "USER"
+                    | "LOGNAME"
+                    | "GIT_TERMINAL_PROMPT"
+                    | "RUSTUP_HOME"
+                    | "CARGO_HOME"
+                    | "DEVELOPER_DIR"
+            )
+    }
+
+    pub(crate) fn parse_passthrough_env_with<F>(
+        raw: &str,
+        lookup_env: F,
+    ) -> Result<Vec<(String, String)>, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for item in raw.split(',') {
+            let key = item.trim();
+            if key.is_empty() {
+                continue;
+            }
+            if !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || key.as_bytes()[0].is_ascii_digit()
+            {
+                return Err(format!(
+                    "invalid env var name {key:?} in {ENV_MACOS_PASSTHROUGH}"
+                ));
+            }
+            if is_reserved_child_env_key(key) {
+                return Err(format!(
+                    "reserved env var {key:?} is not allowed in {ENV_MACOS_PASSTHROUGH}"
+                ));
+            }
+            if seen.insert(key.to_string()) {
+                if let Some(val) = lookup_env(key) {
+                    out.push((key.to_string(), val));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) fn child_env_vars(
         config: &MacosConfig,
         profile: &HostProfile,
         job_dir: &Path,
-    ) -> Result<Vec<(&'static str, String)>, String> {
+    ) -> Result<Vec<(String, String)>, String> {
         let home = if profile.preserve_home {
             config
                 .user_home
@@ -278,38 +336,62 @@ mod imp {
         } else {
             job_dir.join("home").to_string_lossy().into_owned()
         };
-        let mut vars = vec![
-            ("CAOS_SERVER_URL", config.server_url.clone()),
+        let mut vars: Vec<(String, String)> = vec![
+            ("CAOS_SERVER_URL".to_string(), config.server_url.clone()),
             (
-                "CAOS_CAS_DIR",
+                "CAOS_CAS_DIR".to_string(),
                 job_dir.join("cas").to_string_lossy().into_owned(),
             ),
             (
-                "CAOS_SECRET_DIR",
+                "CAOS_SECRET_DIR".to_string(),
                 job_dir.join("secret").to_string_lossy().into_owned(),
             ),
-            ("CAOS_WORKER_BIN", config.worker_bin.clone()),
-            ("CAOS_RUNNER_TTL_MS", "0".to_string()),
-            ("TMPDIR", job_dir.join("tmp").to_string_lossy().into_owned()),
+            ("CAOS_WORKER_BIN".to_string(), config.worker_bin.clone()),
+            ("CAOS_RUNNER_TTL_MS".to_string(), "0".to_string()),
             (
-                "CAOS_DERIVED_DATA",
+                "TMPDIR".to_string(),
+                job_dir.join("tmp").to_string_lossy().into_owned(),
+            ),
+            (
+                "CAOS_DERIVED_DATA".to_string(),
                 job_dir.join("derived_data").to_string_lossy().into_owned(),
             ),
             (
-                "CAOS_SIM_SET",
+                "CAOS_SIM_SET".to_string(),
                 job_dir.join("sim").to_string_lossy().into_owned(),
             ),
-            ("HOME", home),
+            ("HOME".to_string(), home),
             (
-                "PATH",
+                "PATH".to_string(),
                 child_path_env(
                     &config.caos_bin,
                     config.user_home.as_deref(),
                     config.custom_path.as_deref(),
                 ),
             ),
-            ("LANG", "en_US.UTF-8".to_string()),
+            ("LANG".to_string(), "en_US.UTF-8".to_string()),
+            ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
         ];
+        let resolved_user = config
+            .user_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                config
+                    .user_home
+                    .as_deref()
+                    .and_then(|h| Path::new(h).file_name())
+                    .and_then(|n| n.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        if let Some(user) = resolved_user {
+            vars.push(("USER".to_string(), user.clone()));
+            vars.push(("LOGNAME".to_string(), user));
+        }
         if !profile.preserve_home {
             if let Some(host_home) = config
                 .user_home
@@ -317,15 +399,18 @@ mod imp {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                vars.push(("RUSTUP_HOME", format!("{host_home}/.rustup")));
+                vars.push(("RUSTUP_HOME".to_string(), format!("{host_home}/.rustup")));
                 vars.push((
-                    "CARGO_HOME",
+                    "CARGO_HOME".to_string(),
                     job_dir.join("home/.cargo").to_string_lossy().into_owned(),
                 ));
             }
         }
         if let Some(dev_dir) = &config.developer_dir {
-            vars.push(("DEVELOPER_DIR", dev_dir.clone()));
+            vars.push(("DEVELOPER_DIR".to_string(), dev_dir.clone()));
+        }
+        for (k, v) in &config.passthrough_env {
+            vars.push((k.clone(), v.clone()));
         }
         Ok(vars)
     }
@@ -478,6 +563,17 @@ mod darwin {
             .ok()
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty());
+        let user_name = std::env::var("USER")
+            .ok()
+            .or_else(|| std::env::var("LOGNAME").ok())
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
+        let passthrough_env = match std::env::var(ENV_MACOS_PASSTHROUGH) {
+            Ok(raw) if !raw.trim().is_empty() => {
+                parse_passthrough_env_with(&raw, |k| std::env::var(k).ok())?
+            }
+            _ => Vec::new(),
+        };
 
         Ok(MacosConfig {
             server_url,
@@ -487,8 +583,10 @@ mod darwin {
             caos_bin,
             worker_bin,
             user_home,
+            user_name,
             developer_dir,
             custom_path,
+            passthrough_env,
         })
     }
 
@@ -1560,8 +1658,10 @@ mod darwin {
                 caos_bin: "caos".to_string(),
                 worker_bin: "caos-worker-runner".to_string(),
                 user_home: None,
+                user_name: None,
                 developer_dir: None,
                 custom_path: None,
+                passthrough_env: Vec::new(),
             };
 
             reap_orphans(&config);
@@ -1718,6 +1818,18 @@ mod tests {
 
     #[test]
     fn child_env_isolates_or_preserves_home_and_masks_secrets() {
+        let passthrough = parse_passthrough_env_with(
+            "GIT_CONFIG_COUNT, GIT_CONFIG_KEY_0, UNSET_KEY",
+            |k| match k {
+                "GIT_CONFIG_COUNT" => Some("1".to_string()),
+                "GIT_CONFIG_KEY_0" => Some("credential.useHttpPath".to_string()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert!(parse_passthrough_env_with("CAOS_RUNNER_TOKEN", |_| None).is_err());
+        assert!(parse_passthrough_env_with("HOME", |_| None).is_err());
+
         let config = MacosConfig {
             server_url: "http://100.64.0.1:9090".to_string(),
             token: Some("tok".to_string()),
@@ -1726,8 +1838,10 @@ mod tests {
             caos_bin: "/Users/ci/bin/caos".to_string(),
             worker_bin: "/Users/ci/bin/caos-worker-runner".to_string(),
             user_home: Some("/Users/ci".to_string()),
+            user_name: None,
             developer_dir: Some("/Applications/Xcode.app/Contents/Developer".to_string()),
             custom_path: None,
+            passthrough_env: passthrough,
         };
         let job_dir = PathBuf::from("/Users/ci/Library/Caches/caos-runnerd/runs/n1");
 
@@ -1738,7 +1852,7 @@ mod tests {
             preserve_home: false,
             preflight_cmd: None,
         };
-        let env_iso: HashMap<&str, String> = child_env_vars(&config, &isolated, &job_dir)
+        let env_iso: HashMap<String, String> = child_env_vars(&config, &isolated, &job_dir)
             .unwrap()
             .into_iter()
             .collect();
@@ -1772,12 +1886,18 @@ mod tests {
             env_iso["DEVELOPER_DIR"],
             "/Applications/Xcode.app/Contents/Developer"
         );
+        assert_eq!(env_iso["USER"], "ci");
+        assert_eq!(env_iso["LOGNAME"], "ci");
+        assert_eq!(env_iso["GIT_TERMINAL_PROMPT"], "0");
+        assert_eq!(env_iso["GIT_CONFIG_COUNT"], "1");
+        assert_eq!(env_iso["GIT_CONFIG_KEY_0"], "credential.useHttpPath");
+        assert!(!env_iso.contains_key("UNSET_KEY"));
 
         let preserved = HostProfile {
             preserve_home: true,
             ..isolated
         };
-        let env_pres: HashMap<&str, String> = child_env_vars(&config, &preserved, &job_dir)
+        let env_pres: HashMap<String, String> = child_env_vars(&config, &preserved, &job_dir)
             .unwrap()
             .into_iter()
             .collect();

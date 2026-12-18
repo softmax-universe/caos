@@ -457,7 +457,15 @@ func importRevision(op operation, t string, r result) error {
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("importing %s at %s failed. Check the repository, commit and token, then retry", op.Repository, commit)
+		// The server says only that its fetch failed, so ask the remote
+		// directly whether it answers. A connection that dropped mid-fetch from
+		// a remote that answers this is still kept as a failure.
+		failed := fmt.Sprintf("importing %s at %s failed", op.Repository, commit)
+		var none noAnswer
+		if _, err := lsRemote(op.Repository, t, "HEAD"); errors.As(err, &none) {
+			return unanswered("%s: the remote did not answer (a timeout or a refused or dropped connection); nothing is kept, so run it again", failed)
+		}
+		return fmt.Errorf("%s. Check the repository, commit and token, then retry", failed)
 	}
 	if strings.TrimSpace(stdout.String()) != commit {
 		return fmt.Errorf("import-git returned %q, not %s", strings.TrimSpace(stdout.String()), commit)

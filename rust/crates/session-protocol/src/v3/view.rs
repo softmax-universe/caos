@@ -583,9 +583,10 @@ impl<'s> Session<'s> {
 
     /// Whether this session keeps the latest record of every call, task,
     /// subagent and publication in its tree (`paths::RECORDS_DIR`), so that
-    /// reading one does not read the session's history. A v8 session does.
+    /// reading one does not read the session's history. A v8 or v9 session
+    /// does.
     pub fn indexed(&self) -> Result<bool, String> {
-        Ok(self.format()? == paths::Format::V8)
+        Ok(self.format()? >= paths::Format::V8)
     }
 
     fn record<T>(

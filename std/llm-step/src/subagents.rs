@@ -79,16 +79,6 @@ pub fn optional_string(call: &Value, name: &str, tool: &str) -> Result<Option<St
     }
 }
 
-/// The model a spawn call chose for its child, where it chose one. Each part
-/// left out is the parent's.
-#[derive(Default)]
-pub struct ChildModel {
-    /// The model's name, which the step puts in every round's request body.
-    pub name: Option<String>,
-    /// The model worker: a request template for the step's `model-request`.
-    pub request: Option<Oid>,
-}
-
 pub fn agent_title(prompt: &str) -> String {
     const MAX_CHARS: usize = 60;
     let compact = prompt.split_whitespace().collect::<Vec<_>>().join(" ");

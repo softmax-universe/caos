@@ -24,7 +24,7 @@ pub fn declarations() -> [Value; 3] {
                 "properties": {
                     "prompt": {"type": "string", "description": "A self-contained task with the desired output and constraints."},
                     "paths": {"type":"array", "items":{"type":"string"}, "description":"Optional session-relative paths to copy. Omit for all content. Select gitlinks as whole source trees. Protocol metadata is always excluded."},
-                    "model-request": {"type": "string", "description": "Optional model for the child: the hash eval_path gives for a model worker with its `model` bound, such as a directory whose .caos-expr is `curry --base:hash=<worker> --model=<name>`, <worker> being the hash eval_path gives for caos-std/model-anthropic. Omit to use this session's."}
+                    "model-request": {"type": "string", "description": "Optional model for the child: the hash eval_path gives for a model worker with its `model` bound: a ready one such as caos-std/model-api-anthropic-opus-4-8, or a directory whose .caos-expr is `curry --base:hash=<worker> --model=<name>`, <worker> being the hash eval_path gives for caos-std/model-anthropic. Omit to use this session's."}
                 },
                 "required": ["prompt"]
             }

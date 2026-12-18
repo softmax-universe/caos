@@ -75,7 +75,9 @@ jq -e --arg commit "$imported" '.commit == $commit and .repository == "https://g
 jq -r '.messages[].content | select(type == "array") | .[] | select(.type == "tool_result" and .tool_use_id == "help") | .content | if type == "array" then .[0].text else . end' /tmp/stub/request-3.json > /tmp/help.text
 grep -q "into" /tmp/help.text || fail "tool_help did not describe the entry: $(cat /tmp/help.text)"
 grep -q "Unused name inside root" /tmp/help.text || fail "tool_help lost the parameter docs: $(cat /tmp/help.text)"
-grep -qF 'Hello World!' /tmp/stub/request-4.json || fail "the read could not see the imported blob"
+grep -qF 'Hello World!' /tmp/stub/request-4.json \
+  || fail "the read could not see the imported blob; the tool results were:
+$(tool_results /tmp/stub/request-4.json)"
 
 # The import is reached only by path: llm-step registers no import tool of its own.
 jq -e '.tools | any(.name == "import_source") | not' /tmp/stub/request-1.json >/dev/null \

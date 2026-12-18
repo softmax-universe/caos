@@ -2267,6 +2267,14 @@ fn atomically(
 ) -> Result<(), String> {
     let tmp = temp_path(target)?;
     let result = build(&tmp).and_then(|()| {
+        // BSD/APFS `rename(2)` requires owner-write permission on an existing
+        // destination directory (`MODE_PLACEHOLDER_DIR = 0o500`) when non-root.
+        if let Ok(meta) = std::fs::symlink_metadata(target) {
+            let mode = meta.permissions().mode();
+            if meta.is_dir() && (mode & 0o200 == 0) {
+                let _ = set_mode(target, mode | 0o200);
+            }
+        }
         std::fs::rename(&tmp, target)
             .map_err(|e| format!("renaming into place {}: {e}", target.display()))
     });
@@ -6366,8 +6374,17 @@ mod host_runner_tests {
         assert!(is_scheme_image("docker://alpine"));
         assert!(!is_scheme_image("aaaa"));
 
-        // Verify xattr probe succeeds on non-root Darwin/Linux temp filesystem.
+        // Verify xattr probe and non-root APFS replacement of a 0500 placeholder directory.
         probe_xattr(&cas).unwrap();
+        let placeholder = cas.join("nested-placeholder");
+        write_placeholder(&placeholder, "tree", &"a".repeat(40)).unwrap();
+        assert!(!is_loaded(&placeholder));
+        atomically(&placeholder, |tmp| {
+            std::fs::create_dir(tmp).map_err(|e| e.to_string())?;
+            set_mode(tmp, MODE_FETCHED_DIR)
+        })
+        .unwrap();
+        assert!(is_loaded(&placeholder));
 
         // Leak scan rejects output containing secret without echoing the secret value.
         let err = refuse_if_leaks(b"hello super-secret-token-987 world", "out").unwrap_err();

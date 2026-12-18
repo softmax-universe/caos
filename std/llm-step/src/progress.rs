@@ -412,24 +412,18 @@ impl<S: RefStore> State<S> {
         if transitions.is_empty() {
             return Err("an append needs a transition".into());
         }
-        let mut candidate = expected.clone();
-        let mut ordinal = None;
-        let mut kinds = Vec::new();
-        for transition in transitions {
-            let parent = self.store.read_commit(&candidate).map_err(String::from)?;
-            let transition = retarget_transcript_transition(&self.store, &parent.tree, transition)?;
-            let applied = apply(&mut self.store, Some(&candidate), &transition)?;
-            let signature = inherited_signature(&self.store, &candidate)?;
-            candidate = mint(
-                &mut self.store,
-                &candidate,
-                &applied,
-                transition.kind(),
-                &signature,
-            )?;
-            ordinal = ordinal.or(applied.ordinal);
-            kinds.push(transition.kind().as_str());
-        }
+        // What the commits are made of reaches the server just before the ref
+        // moves to them, in a few commands, not object by object.
+        self.store.defer_writes();
+        let minted = self.mint_all(expected, transitions);
+        let heads = match &minted {
+            Ok((candidate, _, _)) => vec![candidate.clone()],
+            Err(_) => Vec::new(),
+        };
+        let published = self.store.publish_deferred(&heads);
+        let (candidate, ordinal, kinds) = minted?;
+        published?;
+        crate::timing::phase("publish objects");
         let pushed = self
             .store
             .push_ref_value(&self.refname, Some(expected), Some(&candidate));

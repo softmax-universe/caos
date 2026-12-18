@@ -6,9 +6,16 @@
 //!
 //! This is deliberately not a `CodeOps`: merging, merge bases and the like need
 //! git, and a caller that needs them builds its own `GitStore`.
+//!
+//! A caller about to make several objects and then move a ref to the last can
+//! have them held back ([`CasStore::defer_writes`]) and sent together
+//! ([`CasStore::publish_deferred`]): a commit and its new tree in two commands
+//! (`caos put --over` and `caos put-commit`), whatever the depth of the
+//! change, in place of one `put-object` for every object on its path.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};

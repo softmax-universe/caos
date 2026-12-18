@@ -58,6 +58,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod macos;
+
 /// The caos binary inside every compute image, forced as the entrypoint.
 const CAOS_BIN: &str = "/bin/caos";
 
@@ -115,10 +117,57 @@ fn owner_id() -> String {
 
 /// How long each generic poll hangs. Purely a reconnect cadence — a generic
 /// runner never idles out, it just polls again.
-const POLL_TTL: Duration = Duration::from_secs(60);
+pub(crate) const POLL_TTL: Duration = Duration::from_secs(60);
 
 /// Backoff after a failed poll (server down or restarting).
-const POLL_RETRY: Duration = Duration::from_secs(2);
+pub(crate) const POLL_RETRY: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Docker,
+    Macos,
+}
+
+fn parse_backend_args(args: &[String], env_backend: Option<&str>) -> Result<Backend, String> {
+    let mut cli_backend: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        if let Some(val) = arg.strip_prefix("--backend=") {
+            cli_backend = Some(val.to_string());
+        } else if arg == "--backend" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "--backend requires a value (docker or macos)".to_string())?;
+            cli_backend = Some(val.clone());
+            i += 1;
+        } else {
+            return Err(format!("unknown argument: {arg}"));
+        }
+        i += 1;
+    }
+    let raw = cli_backend
+        .as_deref()
+        .or(env_backend)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("docker");
+    match raw {
+        "docker" => Ok(Backend::Docker),
+        "macos" => Ok(Backend::Macos),
+        other => Err(format!(
+            "unknown runnerd backend {other:?} (expected docker or macos)"
+        )),
+    }
+}
+
+fn resolve_server_url(raw_url: &str, backend: Backend) -> String {
+    if backend == Backend::Macos || raw_url.starts_with("https://") {
+        raw_url.to_string()
+    } else {
+        as_address(raw_url)
+    }
+}
 
 struct Config {
     server_url: String,
@@ -311,17 +360,38 @@ fn as_address(url: &str) -> String {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let env_backend = std::env::var("CAOS_RUNNER_BACKEND").ok();
+    let backend = match parse_backend_args(&args, env_backend.as_deref()) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("caos-runnerd: {e}");
+            std::process::exit(2);
+        }
+    };
+    let raw_server_url = env_or("CAOS_SERVER_URL", "http://caos-server");
+    let server_url = resolve_server_url(&raw_server_url, backend);
+    let token = std::env::var("CAOS_RUNNER_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty());
+
+    if backend == Backend::Macos {
+        if let Err(e) = macos::run(server_url, token) {
+            eprintln!("caos-runnerd: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     install_termination_handlers();
     let required = required_args(&env_or("CAOS_RUNNER_REQUIRE", ""));
     let volumes = grants_volumes(&required);
     let config = Arc::new(Config {
-        server_url: as_address(&env_or("CAOS_SERVER_URL", "http://caos-server")),
+        server_url,
         worker_redis_addr: std::env::var("CAOS_WORKER_REDIS_ADDR")
             .ok()
             .filter(|s| !s.is_empty()),
-        token: std::env::var("CAOS_RUNNER_TOKEN")
-            .ok()
-            .filter(|t| !t.is_empty()),
+        token,
         slots: env_or("CAOS_RUNNER_SLOTS", "8").parse().unwrap_or(8),
         network: env_or("CAOS_DOCKER_NETWORK", "caos-net"),
         docker_bin: env_or("CAOS_DOCKER_BIN", "docker"),
@@ -469,11 +539,11 @@ fn slot_loop(config: &Config, slot: u32) {
 /// A claimed job: the fields runnerd itself needs, plus the payload verbatim to
 /// hand the container. (`req` is the wire field name; its value is the ArgTree
 /// hash.)
-struct Job {
-    arg_tree: String,
-    nonce: String,
-    image_ref: String,
-    payload: String,
+pub(crate) struct Job {
+    pub(crate) arg_tree: String,
+    pub(crate) nonce: String,
+    pub(crate) image_ref: String,
+    pub(crate) payload: String,
 }
 
 /// A git blob's object id: sha1 over `blob <len>\0` then the content. The
@@ -518,31 +588,10 @@ fn grants_volumes(required: &std::collections::BTreeMap<String, String>) -> bool
     required.get(caos_world::REQUIRED_NIX_ARG) == Some(&blob_oid(caos_world::REQUIRED_NIX_VALUE))
 }
 
-/// One long-poll. `Some(job)` to run; `None` on idle/evicted.
-fn poll(config: &Config) -> Result<Option<Job>, String> {
-    let body = serde_json::json!({
-        "required": config.required,
-        "lineage": [],
-        "ttl_ms": POLL_TTL.as_millis() as u64,
-    });
-    let url = format!("{}/runner/poll", config.server_url.trim_end_matches('/'));
-    let mut req = minreq::post(&url)
-        .with_header("content-type", "application/json")
-        .with_timeout(POLL_TTL.as_secs() + 15)
-        .with_body(body.to_string());
-    if let Some(token) = &config.token {
-        req = req.with_header("Authorization", format!("Bearer {token}"));
-    }
-    let resp = req.send().map_err(|e| format!("POST {url}: {e}"))?;
-    if resp.status_code != 200 {
-        return Err(format!(
-            "poll failed ({}): {}",
-            resp.status_code,
-            resp.as_str().unwrap_or("")
-        ));
-    }
-    let v: serde_json::Value = serde_json::from_str(resp.as_str().unwrap_or(""))
-        .map_err(|e| format!("invalid poll reply: {e}"))?;
+/// Parse and validate a `POST /runner/poll` response body into `(job, raw_json)`.
+pub(crate) fn parse_poll_response(body: &str) -> Result<Option<(Job, serde_json::Value)>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("invalid poll reply: {e}"))?;
     let Some(job) = v.get("job").filter(|j| j.is_object()) else {
         return Ok(None);
     };
@@ -559,7 +608,47 @@ fn poll(config: &Config) -> Result<Option<Job>, String> {
             parsed.payload
         ));
     }
-    Ok(Some(parsed))
+    Ok(Some((parsed, job.clone())))
+}
+
+/// Execute one `POST /runner/poll` request with the given `required` filter.
+pub(crate) fn poll_job(
+    server_url: &str,
+    token: Option<&str>,
+    required: serde_json::Value,
+) -> Result<Option<(Job, serde_json::Value)>, String> {
+    let body = serde_json::json!({
+        "required": required,
+        "lineage": [],
+        "ttl_ms": POLL_TTL.as_millis() as u64,
+    });
+    let url = format!("{}/runner/poll", server_url.trim_end_matches('/'));
+    let mut req = minreq::post(&url)
+        .with_header("content-type", "application/json")
+        .with_timeout(POLL_TTL.as_secs() + 15)
+        .with_body(body.to_string());
+    if let Some(token) = token {
+        req = req.with_header("Authorization", format!("Bearer {token}"));
+    }
+    let resp = req.send().map_err(|e| format!("POST {url}: {e}"))?;
+    if resp.status_code != 200 {
+        return Err(format!(
+            "poll failed ({}): {}",
+            resp.status_code,
+            resp.as_str().unwrap_or("")
+        ));
+    }
+    parse_poll_response(resp.as_str().unwrap_or(""))
+}
+
+/// One long-poll. `Some(job)` to run; `None` on idle/evicted.
+fn poll(config: &Config) -> Result<Option<Job>, String> {
+    Ok(poll_job(
+        &config.server_url,
+        config.token.as_deref(),
+        serde_json::to_value(&config.required).unwrap_or_else(|_| serde_json::json!({})),
+    )?
+    .map(|(job, _)| job))
 }
 
 /// Run the job's container and wait it out. The container posts its own
@@ -770,9 +859,16 @@ fn reap_leftovers(config: &Config) {
     }
 }
 
-/// The crash backstop: report a container that died without (necessarily)
+/// The crash backstop: report a runner worker that died without (necessarily)
 /// posting. A 410 means it did post before dying — the job is settled.
-fn post_failure(config: &Config, job: &Job, error: &str, log: &str) -> Result<(), String> {
+pub(crate) fn post_failure_payload(
+    server_url: &str,
+    token: Option<&str>,
+    arg_tree: &str,
+    nonce: &str,
+    error: &str,
+    log: &str,
+) -> Result<(), String> {
     // Keep only the tail of a big log: the failure is usually at the end, and
     // the message lands in an error string a client will read.
     let tail: String = log
@@ -785,14 +881,34 @@ fn post_failure(config: &Config, job: &Job, error: &str, log: &str) -> Result<()
         .collect::<Vec<_>>()
         .join("\n");
     let body = serde_json::json!({
-        "req": job.arg_tree, "nonce": job.nonce, "ok": false, "error": error, "log": tail,
+        "req": arg_tree, "nonce": nonce, "ok": false, "error": error, "log": tail,
     });
-    let url = format!("{}/runner/result", config.server_url.trim_end_matches('/'));
+    post_result_json(server_url, token, &body, 30)
+}
+
+fn post_failure(config: &Config, job: &Job, error: &str, log: &str) -> Result<(), String> {
+    post_failure_payload(
+        &config.server_url,
+        config.token.as_deref(),
+        &job.arg_tree,
+        &job.nonce,
+        error,
+        log,
+    )
+}
+
+pub(crate) fn post_result_json(
+    server_url: &str,
+    token: Option<&str>,
+    body: &serde_json::Value,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    let url = format!("{}/runner/result", server_url.trim_end_matches('/'));
     let mut req = minreq::post(&url)
         .with_header("content-type", "application/json")
-        .with_timeout(30)
+        .with_timeout(timeout_secs)
         .with_body(body.to_string());
-    if let Some(token) = &config.token {
+    if let Some(token) = token {
         req = req.with_header("Authorization", format!("Bearer {token}"));
     }
     let resp = req.send().map_err(|e| format!("POST {url}: {e}"))?;
@@ -807,7 +923,7 @@ fn post_failure(config: &Config, job: &Job, error: &str, log: &str) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::{grants_volumes, required_args};
+    use super::*;
 
     #[test]
     fn only_a_nix_runner_grants_volumes() {
@@ -822,5 +938,44 @@ mod tests {
         assert!(grants_volumes(&required_args(
             "required-pool=x,required-nix=true"
         )));
+    }
+
+    #[test]
+    fn parse_backend_args_prefers_cli_over_env_and_rejects_unknown() {
+        let argv = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_backend_args(&argv(&["runnerd"]), None).unwrap(),
+            Backend::Docker
+        );
+        assert_eq!(
+            parse_backend_args(&argv(&["runnerd"]), Some("macos")).unwrap(),
+            Backend::Macos
+        );
+        assert_eq!(
+            parse_backend_args(&argv(&["runnerd", "--backend=macos"]), Some("docker")).unwrap(),
+            Backend::Macos
+        );
+        assert_eq!(
+            parse_backend_args(&argv(&["runnerd", "--backend", "docker"]), Some("macos")).unwrap(),
+            Backend::Docker
+        );
+        assert!(parse_backend_args(&argv(&["runnerd", "--backend=bogus"]), None).is_err());
+        assert!(parse_backend_args(&argv(&["runnerd", "--unknown"]), None).is_err());
+    }
+
+    #[test]
+    fn resolve_server_url_bypasses_as_address_for_macos_and_https() {
+        assert_eq!(
+            resolve_server_url("http://localhost.invalid:8080", Backend::Macos),
+            "http://localhost.invalid:8080"
+        );
+        assert_eq!(
+            resolve_server_url("https://caos.example.com/api", Backend::Docker),
+            "https://caos.example.com/api"
+        );
+        assert_eq!(
+            resolve_server_url("https://caos.example.com:8443", Backend::Macos),
+            "https://caos.example.com:8443"
+        );
     }
 }

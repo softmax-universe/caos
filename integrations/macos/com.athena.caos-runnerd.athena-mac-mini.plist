@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.athena.caos-runnerd</string>
+
+  <!-- Must run in the user's Aqua GUI session so child jobs have WindowServer,
+       login keychain, Screen Recording, Accessibility, and Automation TCC access. -->
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__HOME__/.local/bin/caos-runnerd</string>
+    <string>--backend=macos</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>CAOS_RUNNER_BACKEND</key>
+    <string>macos</string>
+    <key>CAOS_SERVER_URL</key>
+    <string>http://__CAOS_SERVER_TAILSCALE_IP__:__CAOS_SERVER_PORT__</string>
+    <key>CAOS_RUNNER_TOKEN</key>
+    <string>__CAOS_RUNNER_TOKEN__</string>
+    <key>CAOS_HOST_PROFILES</key>
+    <string>host://darwin-arm64/xcode=2,host://darwin-arm64/macos=2,host://darwin-arm64/gui=1:preserve_home</string>
+    <key>CAOS_BIN</key>
+    <string>__HOME__/.local/bin/caos</string>
+    <key>CAOS_WORKER_BIN</key>
+    <string>__HOME__/.local/bin/caos-worker-runner</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>ExitTimeOut</key>
+  <integer>15</integer>
+
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/caos-runnerd.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/caos-runnerd.err.log</string>
+</dict>
+</plist>

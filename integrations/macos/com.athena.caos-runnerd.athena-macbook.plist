@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.athena.caos-runnerd</string>
+
+  <!-- Must run in the user's Aqua GUI session so child jobs have WindowServer,
+       login keychain, USB device pairing trust records, and TCC grants. -->
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__HOME__/.local/bin/caos-runnerd</string>
+    <string>--backend=macos</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>CAOS_RUNNER_BACKEND</key>
+    <string>macos</string>
+    <key>CAOS_SERVER_URL</key>
+    <string>http://__CAOS_SERVER_TAILSCALE_IP__:__CAOS_SERVER_PORT__</string>
+    <key>CAOS_RUNNER_TOKEN</key>
+    <string>__CAOS_RUNNER_TOKEN__</string>
+    <key>CAOS_HOST_PROFILES</key>
+    <string>host://darwin-arm64/iphone-paired=1:preserve_home,host://darwin-arm64/gui=1:preserve_home</string>
+    <key>CAOS_MACOS_PREFLIGHT_CMD_IPHONE_PAIRED</key>
+    <string>xcrun devicectl list devices --quiet --timeout 10 --json-output - | /usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if any(x.get("hardwareProperties",{}).get("reality")=="physical" and x.get("hardwareProperties",{}).get("deviceType")=="iPhone" and x.get("connectionProperties",{}).get("pairingState")=="paired" and x.get("connectionProperties",{}).get("tunnelState") in ("connected","disconnected") for x in d.get("result",{}).get("devices",[])) else 1)'</string>
+    <key>CAOS_BIN</key>
+    <string>__HOME__/.local/bin/caos</string>
+    <key>CAOS_WORKER_BIN</key>
+    <string>__HOME__/.local/bin/caos-worker-runner</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>ExitTimeOut</key>
+  <integer>15</integer>
+
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/caos-runnerd.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/caos-runnerd.err.log</string>
+</dict>
+</plist>

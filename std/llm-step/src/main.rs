@@ -161,7 +161,9 @@ struct Config {
 enum ModelRequest {
     /// `model-request`: a template its caller built, run exactly as given. A
     /// test binds a scripted model here (std/model-scripted), with whatever
-    /// arguments of its own that takes.
+    /// arguments of its own that takes. One of them is `model`, the model's
+    /// name, which the step reads off the template (`model_name`): a step
+    /// given a model request takes no `--model` beside it.
     Given(String),
     /// `model-image`: the worker this step's own expression binds, std/model-http,
     /// a client of the Messages API over HTTP. The step completes the template:

@@ -50,13 +50,15 @@ pub const MODEL_API_SECRET_VALUE_FILE: &str = ".anthropic-api-key-value";
 pub const LLM_STEP_ARG: &str = "llm-step";
 /// The one-shot call that titles a session, named the same way.
 pub const LLM_CALL_ARG: &str = "llm-call";
-/// The worker a step runs for each model round, and the name of its directory
-/// beside the step's (`std/model-http`). It is not named on the command line:
-/// the step's own expression binds it, as its `model-image` argument. It is
-/// what the model key is granted to.
+/// The worker a step runs for each model round unless `--model-request` names
+/// another, and the name of its directory beside the step's (`std/model-http`).
+/// It is what the model key is granted to.
 pub const LLM_MODEL_WORKER: &str = "model-http";
-/// The argument a step's expression binds its model worker as.
-const MODEL_IMAGE_ARG: &str = "model-image";
+/// The model a step runs, as the step takes it and as this client does
+/// (`--model-request:@=caos-std/model-api-anthropic-opus-4-8`): a model worker
+/// with the model's name bound on it. Optional here: without it the client
+/// makes one, of [`LLM_MODEL_WORKER`] and `--model` (`resolve_model_request`).
+pub const MODEL_REQUEST_ARG: &str = "model-request";
 const AUTO_NAME_PREFIX: &str = "talk-";
 
 pub const DEFAULT_MODEL: &str = "claude-opus-4-8";
@@ -80,6 +82,10 @@ pub struct TurnOptions {
     pub llm_step: Option<String>,
     /// The `--llm-call:<type>=<value>` argument, verbatim (title generation).
     pub llm_call: Option<String>,
+    /// The `--model-request:<type>=<value>` argument, verbatim: the model the
+    /// step runs, in place of the one this client makes from `model` and
+    /// `base_url`.
+    pub model_request: Option<String>,
 }
 
 impl TurnOptions {
@@ -95,6 +101,7 @@ impl TurnOptions {
         match image_arg_name(argument) {
             Some(LLM_STEP_ARG) => self.llm_step = Some(argument.to_string()),
             Some(LLM_CALL_ARG) => self.llm_call = Some(argument.to_string()),
+            Some(MODEL_REQUEST_ARG) => self.model_request = Some(argument.to_string()),
             _ => return false,
         }
         true
@@ -650,12 +657,10 @@ fn prepare_queued_request_detail(
         &[format!("--head:commit={queued_head}")],
         &secrets,
     )?;
-    // The step calls no model itself: it runs the worker its expression binds
-    // as `model-image` (std/model-http), and the key is that worker's, not the
-    // step's. So the question is asked of that image, as a request on it alone.
-    // A step that binds none is one from before the model was a worker of its
-    // own, which holds the key itself.
-    let model = caos::tree_entry(t, &request, MODEL_IMAGE_ARG)?;
+    // The step calls no model itself: it runs the worker it was given as
+    // `model-request` (`resolve_model_request`), and the key is that worker's,
+    // not the step's. So the question is asked of that request, on it alone.
+    let model = caos::tree_entry(t, &request, MODEL_REQUEST_ARG)?;
     let granted = match &model {
         Some(image) => caos::prepare_client_request_granted(t, image, &[], &secrets)?.1,
         None => granted,
@@ -2131,15 +2136,68 @@ fn resolve_llm(
         format!("--session={id}"),
         format!("--affinity={id}"),
     ];
+    let llm_base = resolve_image_arg(t, options.llm_step.as_deref(), LLM_STEP_ARG, secrets, None)?;
     config.push(format!(
+        "--{MODEL_REQUEST_ARG}:hash={}",
+        resolve_model_request(t, options, secrets)?
+    ));
+    curry_client_object(t, &llm_base, &config).map(|hash| hash.to_string())
+}
+
+/// The model a session's step runs: a model worker with the model's name bound
+/// on it, which is all the step is told about its model (`std/llm-step`,
+/// `model_name`).
+///
+/// `--model-request` names one outright: `caos-std/model-api-anthropic-opus-4-8`,
+/// or a directory whose expression curries a model worker with `--model`.
+/// Without it the client makes one: the `model-http` worker beside the step,
+/// with `--model` (or [`DEFAULT_MODEL`]) and `--base-url` curried on. That
+/// worker has no argument of its own for the same reason its reader has none
+/// ([`model_worker_reader`]): it is found by where the step lives.
+fn resolve_model_request(
+    t: &GitTransport,
+    options: &TurnOptions,
+    secrets: &Secrets,
+) -> Result<String, String> {
+    if let Some(argument) = options.model_request.as_deref() {
+        if options.base_url.is_some() {
+            return Err(format!(
+                "--base-url goes with the {LLM_MODEL_WORKER} worker this client curries a model \
+                 onto; a --{MODEL_REQUEST_ARG} carries its own, bound on it"
+            ));
+        }
+        return resolve_image_arg(t, Some(argument), MODEL_REQUEST_ARG, secrets, None);
+    }
+    let step = options
+        .llm_step
+        .as_deref()
+        .ok_or_else(|| missing_image_arg(LLM_STEP_ARG))?;
+    let worker = model_worker_arg(step).ok_or_else(|| {
+        format!(
+            "{step} does not say where the {LLM_MODEL_WORKER} directory beside it is, so name \
+             the model: --{MODEL_REQUEST_ARG}:<type>=<a model worker with its model bound>"
+        )
+    })?;
+    let base = eval_cli_image_arg(t, &worker, secrets, None).map_err(|error| {
+        format!("the {LLM_MODEL_WORKER} worker beside --{LLM_STEP_ARG} ({worker}): {error}")
+    })?;
+    let mut bound = vec![format!(
         "--model={}",
         options.model.as_deref().unwrap_or(DEFAULT_MODEL)
-    ));
+    )];
     if let Some(base_url) = &options.base_url {
-        config.push(format!("--base-url={base_url}"));
+        bound.push(format!("--base-url={base_url}"));
     }
-    let llm_base = resolve_image_arg(t, options.llm_step.as_deref(), LLM_STEP_ARG, secrets, None)?;
-    curry_client_object(t, &llm_base, &config).map(|hash| hash.to_string())
+    curry_client_object(t, &base, &bound).map(|hash| hash.to_string())
+}
+
+/// The argument that names the `model-http` directory beside the step an
+/// `--llm-step` argument names (`std/model-http` beside `std/llm-step`, in caos
+/// or wherever caos is mounted), or `None` when the argument does not end in
+/// the step's directory name: a hash, or a step kept under another name.
+fn model_worker_arg(argument: &str) -> Option<String> {
+    let stem = argument.strip_suffix(LLM_STEP_ARG)?;
+    (stem.ends_with('/') || stem.ends_with('=')).then(|| format!("{stem}{LLM_MODEL_WORKER}"))
 }
 
 fn invoked_as() -> String {
@@ -2183,11 +2241,9 @@ pub fn image_arg_reader(argument: &str, session: &str) -> String {
 /// its own, so it is named by where it lives: the directory beside the step's
 /// (`std/model-http` beside `std/llm-step`, in caos or wherever caos is mounted).
 pub fn model_worker_reader(argument: &str, session: &str) -> String {
-    match argument.strip_suffix(LLM_STEP_ARG) {
-        Some(stem) if stem.ends_with('/') || stem.ends_with('=') => {
-            image_arg_reader(&format!("{stem}{LLM_MODEL_WORKER}"), session)
-        }
-        _ => {
+    match model_worker_arg(argument) {
+        Some(worker) => image_arg_reader(&worker, session),
+        None => {
             format!("a reader for the {LLM_MODEL_WORKER} directory beside the one {argument} names")
         }
     }

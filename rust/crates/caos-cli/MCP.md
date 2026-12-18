@@ -364,7 +364,8 @@ the request ended `interrupted` — before it could be forked; that step is gone
   endpoint does. A child needs a model, and the bare step a Claude Code
   session names has none for it to inherit, so there the call gives one as
   `model-request`: the hash `eval-path` gives for a model worker with the
-  model's name bound on it, such as a directory whose `.caos-expr` is
+  model's name bound on it. `caos-std/model-api-anthropic-opus-4-8` and its
+  neighbours are ready ones; another is a directory whose `.caos-expr` is
   `curry --base:hash=<worker> --model=<name>`, `<worker>` being the hash
   `eval-path` gives for `caos-std/model-anthropic`. Without it the
   spawn is refused, and says so. Whether the secret that worker reads is

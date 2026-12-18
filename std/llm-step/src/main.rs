@@ -148,32 +148,30 @@ struct Config {
     list_tools: bool,
     merge_refs: Option<String>,
     model: String,
-    /// The model: what this step runs for each round. It calls no API itself.
-    /// `None` only for a run that answers no model. See
+    /// The model: the request this step runs for each round, its
+    /// `model-request`. A template that takes `{message, request-id}` and
+    /// returns the API's response JSON as a blob, with whatever arguments of
+    /// its own its caller bound: the model's name as `model`, which the step
+    /// reads off it (`model_name`), and for std/model-http the API's address
+    /// as `base-url`. The step calls no API itself and binds no model of its
+    /// own. `None` only for a run that answers no model. See
     /// [`dispatch_model_round`].
-    model_request: Option<ModelRequest>,
+    model_request: Option<String>,
     session: String,
 }
 
-/// The request a model round runs: a template that takes `{message,
-/// request-id}` and returns the API's response JSON as a blob.
-#[derive(Clone)]
-enum ModelRequest {
-    /// `model-request`: a template its caller built, run exactly as given. A
-    /// test binds a scripted model here (std/model-scripted), with whatever
-    /// arguments of its own that takes. One of them is `model`, the model's
-    /// name, which the step reads off the template (`model_name`): a step
-    /// given a model request takes no `--model` beside it.
-    Given(String),
-    /// `model-image`: the worker this step's own expression binds, std/model-http,
-    /// a client of the Messages API over HTTP. The step completes the template:
-    /// `base-url` when its caller names another API (a test's stub), and its own
-    /// `affinity`, so one resident process answers every round of a session as
-    /// one answers every step of it (`main`).
-    Http {
-        image: String,
-        base_url: Option<String>,
-    },
+/// Where a model request's arg tree at `dir` keeps its binding of `name`,
+/// whether or not it has one. Both shapes of an arg tree are read, the curry
+/// node `{base, args/<name>}` and the flat `{base, <name>}`, as a tool's `help`
+/// is (tools.rs, `std_tool`).
+fn model_request_arg(dir: &str, name: &str) -> Result<String, String> {
+    caos(["get", dir])?;
+    let args = format!("{dir}/args");
+    if Path::new(&args).exists() {
+        caos(["get", &args])?;
+        return Ok(format!("{args}/{name}"));
+    }
+    Ok(format!("{dir}/{name}"))
 }
 
 /// The model's name, read off a model request's arg tree at `dir`: its `model`
@@ -182,18 +180,9 @@ enum ModelRequest {
 /// to it and a step is told one thing, not two.
 ///
 /// It does not matter how the binding got there: a caller curried it on, or
-/// the worker's own expression binds one. Both shapes of an arg tree are read,
-/// the curry node `{base, args/model}` and the flat `{base, model}`, as a
-/// tool's `help` is (tools.rs, `std_tool`).
+/// the worker's own expression binds one.
 fn model_name(dir: &str) -> Result<Option<String>, String> {
-    caos(["get", dir])?;
-    let args = format!("{dir}/args");
-    let file = if Path::new(&args).exists() {
-        caos(["get", &args])?;
-        format!("{args}/model")
-    } else {
-        format!("{dir}/model")
-    };
+    let file = model_request_arg(dir, "model")?;
     if !Path::new(&file).exists() {
         return Ok(None);
     }
@@ -203,15 +192,14 @@ fn model_name(dir: &str) -> Result<Option<String>, String> {
     Ok((!name.is_empty()).then(|| name.to_string()))
 }
 
-/// The model name this step's own arguments give: its model request's, else
-/// the `--model` that goes with the worker the step binds itself
-/// (`ModelRequest::Http`).
+/// The model name this step's own arguments give: its model request's, when
+/// it was given one.
 fn inherited_model_name() -> Result<Option<String>, String> {
     let request = arg("model-request");
     if Path::new(&request).exists() {
         return model_name(&request);
     }
-    read_arg_opt("model")
+    Ok(None)
 }
 
 fn image_arg(name: &str) -> Result<Option<String>, String> {
@@ -260,40 +248,31 @@ impl Config {
         // tools for a session whose model is Claude Code's own, and requiring
         // an Anthropic key of it would refuse a turn over a call nothing makes.
         let answers_model = tools_only.is_none() && !list_tools && record.is_none();
-        // The model is a request (see `dispatch_model_round`): the one a caller
-        // gives, else the worker this step's expression binds. The step calls
-        // no API itself, so it reads no key: the model request holds its own.
-        let model_request = match (image_arg("model-request")?, image_arg("model-image")?) {
-            (Some(template), _) => {
-                if read_arg_opt("base-url")?.is_some() {
-                    return Err(
-                        "--base-url is for the model this step binds (std/model-http); \
-                         a --model-request takes its own arguments"
-                            .to_string(),
-                    );
-                }
-                if read_arg_opt("model")?.is_some() {
-                    return Err(
-                        "--model is for the model this step binds (std/model-http); \
-                         a --model-request carries its own, bound on it as `model`"
-                            .to_string(),
-                    );
-                }
-                Some(ModelRequest::Given(template))
+        // The model is a request (see `dispatch_model_round`), and the caller
+        // gives it. The step calls no API itself, so it reads no key: the model
+        // request holds its own. What configures a model goes on that request
+        // and nowhere else, so the two arguments the step once took for the
+        // worker it bound itself are refused by name, not ignored. (`model` is
+        // still what a harness's recorded event names its model with: see
+        // `record`.)
+        for (name, gone) in [("base-url", true), ("model", record.is_none())] {
+            if gone && read_arg_opt(name)?.is_some() {
+                return Err(format!(
+                    "llm-step takes no --{name}: bind it on the --model-request, the model \
+                     worker this step runs (std/model-api-anthropic-opus-4-8, or a curry \
+                     of std/model-http with --model and --base-url)"
+                ));
             }
-            (None, Some(image)) => Some(ModelRequest::Http {
-                image,
-                base_url: read_arg_opt("base-url")?,
-            }),
-            (None, None) if answers_model => {
-                return Err(
-                    "llm-step has no model to run: neither --model-request nor the \
-                     --model-image its expression binds (std/llm-step/.caos-expr)"
-                        .to_string(),
-                )
-            }
-            (None, None) => None,
-        };
+        }
+        let model_request = image_arg("model-request")?;
+        if answers_model && model_request.is_none() {
+            return Err(
+                "llm-step has no model to run: pass --model-request, a model worker with \
+                 the model's name bound on it as `model` (std/model-api-anthropic-opus-4-8, \
+                 or a curry of std/model-http, std/model-anthropic or std/model-openai)"
+                    .to_string(),
+            );
+        }
         Ok(Self {
             system: match answers_model {
                 true => read_arg("system")?,
@@ -307,14 +286,12 @@ impl Config {
             record,
             list_tools,
             merge_refs: read_arg_opt("merge-refs")?,
-            model: match (answers_model, &model_request) {
-                (false, _) => String::new(),
-                (true, Some(ModelRequest::Given(_))) => model_name(&arg("model-request"))?
-                    .ok_or(
-                        "the --model-request binds no `model`: curry the model's name onto it \
-                         (`--model=<name>`), which is where the step reads it",
-                    )?,
-                (true, _) => read_arg("model")?,
+            model: match answers_model {
+                false => String::new(),
+                true => model_name(&arg("model-request"))?.ok_or(
+                    "the --model-request binds no `model`: curry the model's name onto it \
+                     (`--model=<name>`), which is where the step reads it",
+                )?,
             },
             model_request,
             // A listing describes tools, which no session owns.
@@ -997,7 +974,7 @@ const MODEL_ROUND: &str = "model round";
 /// never the cached answer to another, and a retry of the same round names the
 /// same request.
 fn dispatch_model_round(
-    model: &ModelRequest,
+    model: &str,
     request: &Oid,
     body: &Value,
     previous: &Oid,
@@ -1012,24 +989,25 @@ fn dispatch_model_round(
         ("message", Arg::Path(&message)),
         ("request-id", Arg::Lit(previous.as_str())),
     ];
-    // What the step adds for the model it binds itself. A resident process is
-    // keyed by `affinity`, and the step passes on its own, which is its session
-    // (`run` refuses any other): a step that has none gets a model process per
-    // round, as it gets a step process per step.
-    let affinity = read_arg_opt("affinity")?;
-    let template = match model {
-        ModelRequest::Given(template) => template,
-        ModelRequest::Http { image, base_url } => {
-            if let Some(base_url) = base_url {
-                bindings.push(("base-url", Arg::Lit(base_url)));
-            }
-            if let Some(affinity) = &affinity {
-                bindings.push(("affinity", Arg::Lit(affinity)));
-            }
-            image
+    // THE STEP PROVIDES THE AFFINITY. A resident process is keyed by
+    // `affinity`, and the step passes on its own, which is its session (`run`
+    // refuses any other): one model process answers every round of a session,
+    // as one step process answers every step of it. A step that has none gets
+    // a model process per round, as it gets a step process per step. A model
+    // request that binds its own keeps it: an actor's is the branch its state
+    // lives on (std/model-scripted), which is not this step's to replace.
+    let affinity = match read_arg_opt("affinity")? {
+        Some(affinity)
+            if !Path::new(&model_request_arg(&arg("model-request"), "affinity")?).exists() =>
+        {
+            Some(affinity)
         }
+        _ => None,
     };
-    let model = prepare_request(Arg::Hash(template), &bindings)?;
+    if let Some(affinity) = &affinity {
+        bindings.push(("affinity", Arg::Lit(affinity)));
+    }
+    let model = prepare_request(Arg::Hash(model), &bindings)?;
     let me = self_curry(
         None,
         request,

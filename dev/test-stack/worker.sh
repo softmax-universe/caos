@@ -632,7 +632,7 @@ op_run_tests() {
     fi
     echo "stack logs: $logs_hash"
     echo "  (caos-test-result hash=$logs_hash log=<name>, one of: $(stack_log_names))"
-  } >> /tmp/suite/report
+  } >> "$out/report"
 
   # THE WHOLE RESULT TREE, not just the report. A tree with a `report` file has
   # the report printed, and a FAILED banner in it marks the call a failure, while

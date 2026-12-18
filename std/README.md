@@ -147,7 +147,7 @@ property of the container. A tool that has to fetch something can.
 | `llm-client` | The Anthropic API transport crate (retry, TLS) that `model-http` and `llm-call` link. |
 | `llm-call` | A single model call as an entry, for an expression that wants one without a session. |
 | `model-anthropic` | A model for `llm-step`'s `model-request`: calls the Anthropic Messages API with a Claude subscription's OAuth token (the `anthropic-oauth-token` secret), shaped as Claude Code's requests are, so usage is charged to the subscription. A Go program, resident: one process answers a session's rounds. |
-| `model-openai` | A model for `llm-step`'s `model-request`: calls the Codex backend with a ChatGPT subscription's access token (the `openai-oauth-token` secret), translating the Messages request to a Responses one and back. Does not refresh the token. A Go program on `std/go`. |
+| `model-openai` | A model for `llm-step`'s `model-request`: calls the Codex backend with a ChatGPT subscription's access token (the `openai-oauth-token` secret), translating the Messages request to a Responses one and back. Does not refresh the token. A Go program, resident like `model-anthropic`. |
 | `tree-map` | Runs a worker (its `run` arg) over every directory of a tree and returns a sparse tree of the results, same shape as the input, one cached job per directory. Other args are forwarded to the worker. `rgrep` is built on it. |
 | `rgrep` | The search worker behind the step's `grep` tool: `tree-map` over a Go grep of one directory (`rgrep/level`). |
 | `run-and-update-ref` | The async worker: one binary, two stages, behind `run_async` and the subagent tools. |

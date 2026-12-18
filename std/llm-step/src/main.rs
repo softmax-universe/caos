@@ -974,7 +974,7 @@ const MODEL_ROUND: &str = "model round";
 /// never the cached answer to another, and a retry of the same round names the
 /// same request.
 fn dispatch_model_round(
-    model: &ModelRequest,
+    model: &str,
     request: &Oid,
     body: &Value,
     previous: &Oid,

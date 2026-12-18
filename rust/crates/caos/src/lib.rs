@@ -2515,7 +2515,10 @@ pub fn put_over(t: &dyn Transport, args: &[String]) -> Result<(), String> {
     while let [path, source, tail @ ..] = rest {
         let change = match source.as_str() {
             "--rm" => None,
-            source => Some(hash_source(&cas_real, Path::new(source))?),
+            source => match source.strip_prefix("--object=") {
+                Some(spec) => Some(object_source(spec)?),
+                None => Some(hash_source(&cas_real, Path::new(source))?),
+            },
         };
         changes.push((tree_path(path)?, change));
         rest = tail;

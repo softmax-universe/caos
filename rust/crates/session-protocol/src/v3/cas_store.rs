@@ -27,10 +27,6 @@ use super::tree::{
     parse_tree_bytes, CommitInfo, Mode, ObjectStore, StoreError, TreeEntry,
 };
 
-/// The empty tree, which `caos put --over` takes as a base without the
-/// server holding it.
-const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
 /// Objects written while writes are deferred: not on the server yet.
 type Held = HashMap<Oid, (ObjectKind, Vec<u8>)>;
 

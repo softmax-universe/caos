@@ -829,6 +829,23 @@ mod tests {
                     server.objects.insert(oid.to_string(), stored);
                     (0, format!("{oid}\n").into_bytes(), Vec::new())
                 }
+                "put" => fake_put_over(&mut server, args),
+                "put-commit" => {
+                    let bytes = std::fs::read(&args[1])?;
+                    let oid = object_id(ObjectKind::Commit, &bytes);
+                    let commit = parse_commit_bytes(&oid, &bytes).unwrap();
+                    // As the server does: a commit only once what it names is
+                    // there.
+                    for part in std::iter::once(&commit.tree).chain(&commit.parents) {
+                        assert!(
+                            server.objects.contains_key(part.as_str())
+                                || part.as_str() == EMPTY_TREE,
+                            "commit {oid} names {part}, which the server lacks"
+                        );
+                    }
+                    keep(&mut server, ObjectKind::Commit, &bytes);
+                    (0, format!("{oid}\n").into_bytes(), Vec::new())
+                }
                 "cat-object" => match server.objects.get(&args[1]) {
                     Some(stored) => (0, stored.clone(), Vec::new()),
                     None => (1, Vec::new(), b"404 not found".to_vec()),

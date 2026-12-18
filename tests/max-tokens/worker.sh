@@ -1,5 +1,8 @@
 #!/bin/bash
 # shellcheck disable=SC1091,SC2034,SC2154
+#
+# The stub model is reached through std/model-http, with the mock key the test
+# stack grants it (tests/mock-key-readers).
 set -euo pipefail
 
 caos get /cas/args/common || { echo "FAIL: reading worker-common.sh" >&2; exit 1; }

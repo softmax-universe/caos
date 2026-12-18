@@ -361,14 +361,14 @@ the request ended `interrupted` — before it could be forked; that step is gone
   own `Agent` call records nothing. (`agent-spawn` and `run-async` are a
   different thing and ARE reachable, as `caos-std/agent-spawn` and the like.
   `tests/llm-subagent-mcp` runs spawn, wait and harvest the way the MCP
-  endpoint does. A child needs a model name to ask its model worker for, and
-  the bare step a Claude Code session names binds none (`--model`), so there
-  the call says which: `model`, and `model-request` for the worker, as the
-  hash `eval-path` gives for `caos-std/model-anthropic`, `caos-std/model-http`
-  or another. Without `model` the spawn is refused, and says so. Whether the
-  secret that worker reads is granted where a Claude Code session's child
-  runs is the secret store's business, and not checked by that test, whose
-  model is scripted.)
+  endpoint does. A child needs a model, and the bare step a Claude Code
+  session names has none for it to inherit, so there the call gives one as
+  `model-request`: the hash `eval-path` gives for a model worker with the
+  model's name bound on it, such as a directory whose `.caos-expr` is
+  `curry --base:@=caos-std/model-anthropic --model=<name>`. Without it the
+  spawn is refused, and says so. Whether the secret that worker reads is
+  granted where a Claude Code session's child runs is the secret store's
+  business, and not checked by that test, whose model is scripted.)
 - **Model attribution.** The `Stop` payload carries no model name, so assistant
   entries say `claude-code` rather than naming a model. Better than a
   plausible-looking string nothing verified.

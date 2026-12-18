@@ -165,15 +165,21 @@ curry_llm() {
   local suffix=$1 stub_port=$2 system=$3 curry_failure=${4:-currying llm-step}
   printf '%s' "$system" > /tmp/system.txt
   caos put /tmp/system.txt "/cas/system-$suffix" >/dev/null || fail "publishing the system prompt"
-  # The model's name goes with the model: a scripted one carries its own
-  # (`scripted_model`), and the worker the step binds takes the step's.
-  local model_args=(--model=test-model "--base-url=http://$stub_host:$stub_port")
-  if [ "$stub_port" = scripted ]; then model_args=("--model-request:hash=$model"); fi
+  # The step is given its model as a request with the model's name bound on
+  # it: the scripted one (`scripted_model`), or std/model-http pointed at the
+  # test's stub, which such a test binds as its `model-http` argument.
+  local request=${model:-}
+  if [ "$stub_port" != scripted ]; then
+    caos get /cas/args/model-http >/dev/null \
+      || fail "reading --model-http: a test that stubs the API binds std/model-http"
+    request=$(caos curry --base:@=/cas/args/model-http --model=test-model \
+      --base-url="http://$stub_host:$stub_port") || fail "currying the model worker"
+  fi
   # `affinity` is the session, as the client passes it: one resident llm-step
   # answers every step of a session (std/llm-step/src/main.rs, `main`).
   llm=$(caos curry --base:hash="$LLM_TEST_LLM_STEP" \
     --system:@="/cas/system-$suffix" \
-    "${model_args[@]}" --session="$conv" --affinity="$conv") \
+    --model-request:hash="$request" --session="$conv" --affinity="$conv") \
     || fail "$curry_failure"
 }
 

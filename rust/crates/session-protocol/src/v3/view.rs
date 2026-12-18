@@ -348,10 +348,7 @@ impl<'s> Session<'s> {
     }
 
     pub fn transcript_len(&self) -> Result<u64, String> {
-        let index = self.transcript_index(
-            paths::TRANSCRIPT_DIR,
-            &self.list_optional(paths::TRANSCRIPT_DIR)?,
-        )?;
+        let index = self.transcript_index()?;
         Ok(index
             .last_key_value()
             .map(|(ordinal, _)| ordinal + 1)
@@ -362,10 +359,7 @@ impl<'s> Session<'s> {
         &self,
         ordinal: u64,
     ) -> Result<Option<(String, TranscriptEntry)>, String> {
-        let index = self.transcript_index(
-            paths::TRANSCRIPT_DIR,
-            &self.list_optional(paths::TRANSCRIPT_DIR)?,
-        )?;
+        let index = self.transcript_index()?;
         index
             .get(&ordinal)
             .map(|(id, path)| self.read_transcript_entry(path, id))
@@ -377,10 +371,7 @@ impl<'s> Session<'s> {
     /// one listing and reads no entry. A caller that asks which message is
     /// where, or whether one exists, has no reason to read them all.
     pub fn transcript_ids(&self) -> Result<Vec<(u64, String)>, String> {
-        let index = self.transcript_index(
-            paths::TRANSCRIPT_DIR,
-            &self.list_optional(paths::TRANSCRIPT_DIR)?,
-        )?;
+        let index = self.transcript_index()?;
         Ok(index
             .into_iter()
             .map(|(ordinal, (message_id, _))| (ordinal, message_id))
@@ -437,10 +428,7 @@ impl<'s> Session<'s> {
         if from > to {
             return Err("invalid transcript range".into());
         }
-        let index = self.transcript_index(
-            paths::TRANSCRIPT_DIR,
-            &self.list_optional(paths::TRANSCRIPT_DIR)?,
-        )?;
+        let index = self.transcript_index()?;
         (from..to)
             .map(|ordinal| {
                 let (id, path) = index

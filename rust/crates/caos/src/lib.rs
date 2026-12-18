@@ -3032,7 +3032,8 @@ fn split_serialized_objects(mut bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, 
             .iter()
             .position(|&b| b == 0)
             .ok_or("an object header has no NUL after it")?;
-        let header = std::str::from_utf8(&bytes[..nul]).map_err(|_| "an object header is not text")?;
+        let header =
+            std::str::from_utf8(&bytes[..nul]).map_err(|_| "an object header is not text")?;
         let (kind, size) = header
             .split_once(' ')
             .ok_or_else(|| format!("object header {header:?} is not `<kind> <size>`"))?;

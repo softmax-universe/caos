@@ -2,4 +2,4 @@
 ../../std/go go
 ../../std/go-build go-build
 ../../std/image-with-worker image-with-worker
-../../std/llm-step-runtime llm-step-runtime
+../../std/git-runtime git-runtime

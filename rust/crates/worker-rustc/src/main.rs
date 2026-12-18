@@ -11,11 +11,11 @@
 //! bake) rather than recompiling. The `finish` continuation takes the built
 //! binary and emits at `/cas/out` a ready-to-run worker:
 //! `curry(runner, worker1=<the binary>)` — normally the shared, warm-pooled
-//! runner it DEPENDS on (std/rustc/DEPS). A caller may bind `output-runner` to
-//! select a more capable runtime for the finished binary without changing the
-//! runner on which rustc itself executes. `--output=binary` asks for the binary
-//! alone, a blob, with no runner. Static musl means the binary runs on
-//! any base (the glibc runner today, scratch eventually).
+//! runner it DEPENDS on (std/rustc/DEPS). `--output=binary` asks for the binary
+//! alone, a blob, with no runner: a worker that needs more around it than the
+//! runner has (git, say) is baked onto an image that has it
+//! (std/image-with-worker). Static musl means the binary runs on any base (the
+//! glibc runner today, scratch eventually).
 //!
 //! So building a worker is itself a worker — memoized end to end: this run on
 //! `(src, cargo, runner, worker-common)` — the bound `cargo`, `runner` and
@@ -105,9 +105,10 @@ fn start() -> Result<(), String> {
     let cargo = read_image("cargo")?;
     // The default runner arrives the SAME way and is not normally a caller's
     // argument: rustc DEPENDS on it and curries onto it itself. A tool that
-    // needs extra runtime capabilities can pass the distinct `output-runner`
-    // arg; do not rebind `runner`, which is already part of rustc's own
-    // curry and also determines where this factory executes.
+    // needs extra runtime capabilities asks for `--output=binary` and bakes
+    // the binary onto its own image; do not rebind `runner`, which is already
+    // part of rustc's own curry and also determines where this factory
+    // executes.
     let runner = read_image("runner")?;
 
     let proj = scratch("proj")?;
@@ -170,7 +171,6 @@ fn start() -> Result<(), String> {
     // `worker-common` deliberately don't ride — finish's cache key is just
     // (bin, runner, result).
     let bin = arg("worker1");
-    let output_runner = arg("output-runner");
     let mut kvs: Vec<(&str, Arg)> =
         vec![("stage", Arg::Lit("finish")), ("runner", runner.as_arg())];
     // `finish` reads `output` too, and it is ours to forward: a curry onto our
@@ -178,9 +178,6 @@ fn start() -> Result<(), String> {
     let output = output_kind()?;
     if output == Output::Binary {
         kvs.push(("output", Arg::Lit("binary")));
-    }
-    if Path::new(&output_runner).exists() {
-        kvs.push(("output-runner", Arg::Path(&output_runner)));
     }
     if Path::new(&bin).exists() {
         kvs.insert(0, ("worker1", Arg::Path(&bin)));
@@ -211,17 +208,9 @@ fn finish() -> Result<(), String> {
     if output_kind()? == Output::Binary {
         return forward(&bin, "/cas/out");
     }
-    // The default runner rides as a hash LITERAL (like `cargo`), while an
-    // explicit output-runner is an already-resolved ArgTree at a CAS path.
-    let output_runner = arg("output-runner");
-    let default_runner;
-    let runtime = if Path::new(&output_runner).exists() {
-        Arg::Path(&output_runner)
-    } else {
-        default_runner = read_image("runner")?;
-        default_runner.as_arg()
-    };
-    let curried = caos_curry(runtime, &[("worker1", Arg::Path(&bin))])?;
+    // The runner rides as a hash LITERAL (like `cargo`).
+    let runner = read_image("runner")?;
+    let curried = caos_curry(runner.as_arg(), &[("worker1", Arg::Path(&bin))])?;
     caos(["get-hash", &curried, "/cas/out"])
 }
 
@@ -233,8 +222,7 @@ enum Output {
     /// The binary alone, a blob. For a caller that puts it somewhere a runner
     /// does not: std/image-with-worker makes it a layer of an image, which is
     /// how a worker gets to be RESIDENT (design/flake-images.md,
-    /// "image-with-worker"). No runner is involved, so `output-runner` is not
-    /// read.
+    /// "image-with-worker"). No runner is involved.
     Binary,
 }
 

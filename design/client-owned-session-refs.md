@@ -50,17 +50,22 @@ result API.
 ## Runtime shape
 
 Git is opt-in. The existing shared, seeded `runner` image remains unchanged for
-ordinary Rust workers. A separate literal-flake `git-runner` contains a small
-interpreter plus `gitMinimal`; the ordinary flake-builder builds it lazily, so it
-does not widen the irreducible seeded core. Only these std entries ask `rustc`
-to wrap their compiled binary with it:
+ordinary Rust workers. A separate literal-flake `git-runtime` contains
+`gitMinimal` and no worker; the ordinary flake-builder builds it lazily, so it
+does not widen the irreducible seeded core. A std entry that needs git asks
+`rustc` for its binary alone (`--output=binary`) and bakes it onto that image
+with `std/image-with-worker`:
 
 - `llm-step`
 - `run-and-update-ref`
+- the history tools (`log`, `show`, `diff`)
+
+(It was first `git-runner`, an interpreter image that ran the binary its caller
+bound as `worker1`, selected with rustc's `--output-runner`; both are gone.)
 
 The Rust binaries invoke `git` directly. Small process and repository helpers
 may live in `worker-common`; they are library code and do not add Git to any
-image. Selecting `git-runner` is explicit in each consumer's `.caos-expr`, so it
+image. Selecting `git-runtime` is explicit in each consumer's `.caos-expr`, so it
 is visible in the ArgTree and therefore in the computation key.
 
 ## Session Git protocol
@@ -114,8 +119,8 @@ not read that ref and do not depend on its naming or timing.
 
 ## Delivery stack
 
-1. **Opt-in Git runtime — landed.** The flake-built `git-runner` is bound only
-   from `llm-step` and `run-and-update-ref`; shared Git command helpers do not
+1. **Opt-in Git runtime — landed.** The flake-built `git-runtime` is used only
+   by the entries listed above; shared Git command helpers do not
    add Git to the ordinary runner image.
 2. **Client-owned session operations — landed.** Production session
    ref operations use Git fetch/push, and terminal async events carry result
@@ -134,7 +139,7 @@ CAOS; administrator-owned hooks are left untouched.
 - No production client or worker calls `/ref/read`, `/ref/append`, or
   `/ref/transaction`.
 - No session path reads `refs/caos/res/*`.
-- Only `llm-step` and `run-and-update-ref` execute in `git-runner`; the ordinary
+- Only the entries listed above execute on `git-runtime`; the ordinary
   shared runner does not contain Git.
 - The server exposes no `/ref/*` routes and contains no session-aware hook,
   ref validation, or repair policy.

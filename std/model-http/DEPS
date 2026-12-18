@@ -1,9 +1,9 @@
 # model-http's dependencies (format `<path> <name>`, path relative to this dir):
 # the rustc worker factory that compiles it, the llm-client crate it links, and
 # the resident image it runs on with the tool that bakes it in
-# (image-with-worker, llm-step-runtime). LOCAL deps (mounted under DEEP-DEPS/
+# (image-with-worker, git-runtime). LOCAL deps (mounted under DEEP-DEPS/
 # by deepening) rather than /std, so std has no ambient self-reference.
 ../../caos-core/rustc rustc
 ../image-with-worker image-with-worker
-../llm-step-runtime llm-step-runtime
+../git-runtime git-runtime
 ../llm-client llm-client

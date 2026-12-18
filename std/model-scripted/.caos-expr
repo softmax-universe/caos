@@ -1,4 +1,14 @@
-# std/model-scripted: a resident image with its worker BAKED IN (see worker). This
-# directory is a flake (flake.nix + worker), so
-# its image is the flake-builder applied to the directory itself.
-run --base:@=DEEP-DEPS/flake-builder --in:@=. --lock:@=DEEP-DEPS/flake.lock
+# std/model-scripted: a scripted model for session tests, as an ACTOR
+# (std/actor) whose inner is worker.go. This evaluates to the actor wrapper with
+# the inner's image riding along as `impl`, so that one binding gives a test
+# both: it curries `impl` with its script into the `inner`, and the wrapper
+# with that inner and the model's branch into the model
+# (std/llm-test/worker-common.sh, `scripted_model`). The wrapper does not read
+# `impl`.
+#
+# The inner is a RESIDENT worker like the wrapper: compiled by std/go-build and
+# baked onto std/resident-runtime by std/image-with-worker, so the image IS the
+# program (worker.go).
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMPL=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/resident-runtime --worker=$BUILT
+curry --base:@=DEEP-DEPS/actor --impl=$IMPL

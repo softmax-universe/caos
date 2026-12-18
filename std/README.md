@@ -138,8 +138,7 @@ property of the container. A tool that has to fetch something can.
 | `cargo` | The flake that defines the cargo worker: pinned toolchain, baked dependencies, vendored registry. It builds `--offline` by choice, so a missing dep fails instead of being fetched; the container has the network. Built by the root expression and reached as `caos-core/cargo`. |
 | `flake-builder` | The flake that defines the flake-builder image (builds a flake directory into a runnable image). Only its flake lives here: the image itself is built from it by the repo's root expression and reached as `caos-core/flake-builder`. |
 | `flake-input-loader` | Splices a flake input's tree into the consumer's own, so a repo reaches caos' `std/` by path; with `--output-path=.` it replaces the consumer's tree, for an expression kept in a directory of its own. |
-| `git-runner` | An opt-in git runtime for compiled workers, for the one thing caos has no verb for. |
-| `llm-step-runtime` | The resident image `llm-step` runs on: git and CA certificates, and no worker of its own. |
+| `git-runtime` | The image a compiled worker that needs git is baked onto (`image-with-worker`): git, CA certificates, no worker of its own. It declares itself resident, so a worker baked onto it may stay for a key, as `llm-step` does for a session. Used by `llm-step`, `model-http`, `run-and-update-ref`, `merge`, `log`, `show` and `diff`. |
 | `go-build` | Compile a Go worker (one file, or a directory) inside the `go` prelude module and return the static binary alone, for `image-with-worker`. What rustc's `--output=binary` is for Rust. |
 | `image-with-worker` | Put a compiled worker into an image, as a layer of it, where a worker must not be an argument. |
 | `llm-step` | The agent harness: one turn of a session, and the registry of tools it offers a model. It calls no model itself: every round is a request to a model worker, `model-http` unless its caller binds `model-request`. |
@@ -154,5 +153,6 @@ property of the container. A tool that has to fetch something can.
 | `actor` | The actor wrapper: runs an inner `(state, message) -> (state', reply)` request against state on a Git branch, publishing by moving the branch with a compare-and-swap ([`actor/README.md`](actor/README.md)). A resident worker: a compiled Go program baked onto `resident-runtime`, one process per actor for requests that name it as `affinity`. |
 | `resident-runtime` | A minimal image that declares itself resident and has no `/worker`: what a compiled worker is baked onto (`image-with-worker`) to be resident. |
 | `hello` | The smallest possible entry, used by `tests/hello` and by hand when something is deeply broken. |
+| `model-scripted` | A scripted model for session tests, as an actor: `actor` with a compiled Go inner that answers the Nth request from a script and records each request in the actor's state. Both are resident, so a model round starts no container. |
 | `llm-stub` | A scripted stand-in for the model, so `tests/llm-*` run with no API key and never call the API. |
 | `llm-test` / `llm-test-tool` | Fixtures the llm tests drive: a test harness entry and a tool for it to call. |

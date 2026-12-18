@@ -218,8 +218,9 @@ pub(crate) fn apply_writing(
                 );
                 let len = session.transcript_len()?;
                 for (ordinal, message_id, entry) in session.transcript(0, len)? {
+                    // Re-spelled where it is: a v6 transcript is flat.
                     builder.put(
-                        &paths::transcript_entry_path(ordinal, &message_id),
+                        &paths::transcript_entry_path(paths::Format::V6, ordinal, &message_id),
                         Mode::Blob,
                         entry.encode_as(paths::Format::V7),
                     );

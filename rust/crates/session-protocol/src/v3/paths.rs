@@ -22,11 +22,12 @@ pub const V7_FORMAT_BYTES: &str = "caos-session-v7\n";
 /// makes a v7 session.
 pub const V6_FORMAT_BYTES: &str = "caos-conversation-v6\n";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Format {
     V6,
     V7,
     V8,
+    V9,
 }
 pub const IDENTITY: &str = ".caos/identity.json";
 pub const TITLE: &str = ".caos/title";

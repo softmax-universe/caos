@@ -302,6 +302,23 @@ fn validate_tree_dependencies(
 /// Split a posted serialized object into its type and content, validating the
 /// header (`<type> <size>\0`).
 fn parse_posted_object(body: &[u8]) -> Result<(gix::object::Kind, &[u8]), HttpError> {
+    let (kind, content, rest) = split_posted_object(body)?;
+    if !rest.is_empty() {
+        return Err(HttpError::new(
+            400,
+            format!(
+                "object size {} != content length {}",
+                content.len(),
+                content.len() + rest.len()
+            ),
+        ));
+    }
+    Ok((kind, content))
+}
+
+/// The first serialized object of `body` (`<type> <size>\0<content>`): its
+/// type, its content, and what follows it.
+fn split_posted_object(body: &[u8]) -> Result<(gix::object::Kind, &[u8], &[u8]), HttpError> {
     let nul = body
         .iter()
         .position(|&b| b == 0)

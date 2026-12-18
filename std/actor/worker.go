@@ -10,8 +10,10 @@
 //   - finish receives the inner's `{state, reply}`. An unchanged state returns
 //     the reply without touching the branch; otherwise it mints
 //     `{state: <new oid>}` as a commit on the observed head with
-//     `caos put-commit` and moves the branch with a compare-and-swap. A lost
-//     race fails the request, which is never cached, so the caller retries.
+//     `caos put-commit` and moves the branch with a compare-and-swap. After
+//     a lost race it starts the message again on the head as it is now (the
+//     message is idempotent), up to `--attempts` times (8 unless given); a
+//     message that loses them all fails the request, which is never cached.
 //
 // Neither position checks the state out: it travels as a tree oid.
 //
@@ -29,7 +31,8 @@
 // head commit holds. The head itself is read from the server on every start,
 // because the branch is the truth and anyone may move it; and the mailbox
 // orders JOBS, not messages (another message's start can run between this
-// one's start and its finish), so the compare-and-swap stays.
+// one's start and its finish), so the compare-and-swap stays. The message
+// that loses is applied again by this wrapper, not by its caller.
 //
 // THE BRANCH IS READ AND MOVED WITH `caos ref-get` AND `caos ref-set`, not with
 // git, and there is no git in this image. `ref-set --expected=<observed head>`
@@ -47,6 +50,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"caos/w"
@@ -56,6 +60,10 @@ const (
 	stateEntry = "state"
 	noHead     = "none"
 	absent     = "absent"
+	// defaultAttempts bounds a message that keeps losing. Each lost race means
+	// another writer published, so eight is seven other updates overtaking
+	// one message between its start and its finish.
+	defaultAttempts = 8
 )
 
 // states is the `state/` subtree oid of each head commit this process has
@@ -137,12 +145,28 @@ func main() {
 		if w.Exists("/cas/args/result") {
 			finish(stateRef)
 		} else {
-			start(stateRef)
+			// Q itself is the origin every callback of this message is built on.
+			start(stateRef, w.Hash("/cas/args"), 1)
 		}
 	})
 }
 
-func start(stateRef string) {
+// attempts is how many times one message may be applied before a lost race
+// fails the request: --attempts, or defaultAttempts.
+func attempts() int {
+	if !w.Exists("/cas/args/attempts") {
+		return defaultAttempts
+	}
+	text := readArg("attempts")
+	n, err := strconv.Atoi(text)
+	w.True(err == nil && n >= 1, "--attempts is %q, not a count of at least 1", text)
+	return n
+}
+
+// start applies the message to the branch's head as it is now. origin is the
+// hash of the request as the caller sent it and attempt counts from 1; a
+// second attempt is started by finish, after a lost race.
+func start(stateRef, origin string, attempt int) {
 	head := readRef(stateRef, at("head"))
 	statePath, stateOid := "", ""
 	if head != "" {
@@ -159,14 +183,15 @@ func start(stateRef string) {
 	request := w.Caos("prepare-request", "--base:@=/cas/args/inner",
 		"--state:@="+statePath, "--message:@=/cas/args/message")
 
-	// The callback is this same Q, carrying what finish needs to publish. It
-	// keeps Q's `affinity`, so finish is a job of the process that ran start.
-	q := w.Hash("/cas/args")
+	// The callback is the caller's Q, carrying what finish needs to publish,
+	// and Q itself so that finish can start the message again. It keeps Q's
+	// `affinity`, so finish is a job of the process that ran start.
 	headText := head
 	if headText == "" {
 		headText = noHead
 	}
-	callback := w.Caos("curry", "--base:hash="+q, "--head="+headText, "--old-state="+stateOid)
+	callback := w.Caos("curry", "--base:hash="+origin, "--origin:hash="+origin,
+		"--head="+headText, "--old-state="+stateOid, "--attempt="+strconv.Itoa(attempt))
 	w.Caos("run-request-then", request, "--then:hash="+callback)
 }
 
@@ -180,13 +205,23 @@ func finish(stateRef string) {
 		if head == noHead {
 			head = ""
 		}
-		publish(stateRef, head, newState)
+		if !publish(stateRef, head, newState) {
+			// Lost the race: another writer moved the branch between this
+			// message's start and now. The message is idempotent, so apply
+			// it again to the head as it is now, as a new attempt.
+			attempt := w.Check(strconv.Atoi(readArg("attempt")))
+			w.True(attempt < attempts(), "lost the race for %s %d times", stateRef, attempt)
+			start(stateRef, w.Hash("/cas/args/origin"), attempt+1)
+			return
+		}
 	}
 	w.Caos("forward", filepath.Join(result, "reply"), "/cas/out")
 }
 
-// publish mints the commit {state: newState} on head and moves the branch.
-func publish(stateRef, head, newState string) {
+// publish mints the commit {state: newState} on head and moves the branch. It
+// reports false if the branch was moved by someone else first (a lost race),
+// and fails the request if the branch could not be moved for another reason.
+func publish(stateRef, head, newState string) bool {
 	// The root tree {state: <newState>}: a symlink to the already-fetched
 	// result entry, which `caos put` resolves to its recorded hash.
 	root := "/tmp/actor-root"
@@ -216,10 +251,11 @@ func publish(stateRef, head, newState string) {
 		case observed == head:
 			w.True(false, "moving %s: %v: %s", stateRef, err, complaint)
 		default:
-			w.True(false, "lost the race for %s: %v: %s", stateRef, err, complaint)
+			return false
 		}
 	}
 	states[candidate] = newState
+	return true
 }
 
 // setRef moves ref from old to the commit recorded at the CAS path newPath

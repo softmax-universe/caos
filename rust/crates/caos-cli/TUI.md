@@ -88,7 +88,9 @@ changed under it:
 - Run in caos itself, `--llm-step:@=std/llm-step` evaluates the working tree,
   which no `reader:@@=` grant covers once it differs from a commit in the
   grant's range. A grant on a branch you commit to covers committed work;
-  uncommitted work needs `reader:@=std/llm-step session=<id>`.
+  uncommitted work needs `reader:@=std/llm-step session=<id>`. The model key
+  is granted to `std/model-http`, the worker the step runs for each model round,
+  so it needs a new reader only when that directory is what changed.
 
 Before submitting a chat turn, the client asks the server which secrets the
 request would be given, and refuses to send a turn whose `llm-step` would not

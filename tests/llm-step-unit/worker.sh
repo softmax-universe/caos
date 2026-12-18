@@ -26,7 +26,7 @@ tgt="$(uname -m)-unknown-linux-musl"
 mkdir ws
 cp DEEP-DEPS/llm-step/Cargo.toml ws/
 cp -rL DEEP-DEPS/llm-step/src ws/src
-for crate in llm-client session-protocol git-locator worker-common; do
+for crate in session-protocol git-locator worker-common; do
   mkdir "ws/$crate"
   cp DEEP-DEPS/"$crate"/Cargo.toml "ws/$crate/"
   cp -rL DEEP-DEPS/"$crate"/src "ws/$crate/src"
@@ -58,3 +58,32 @@ for name in \
   grep -qF "test $name ... ok" result/stdout || fail "$name did not run and pass"
 done
 echo "  ok: $(grep -Eo 'test result: ok\. [0-9]+ passed' result/stdout | head -1)" >&2
+
+# std/model-http, the model worker llm-step runs for every round, is outside the
+# workspace in the same way and laid out the same way (std/model-http/Cargo.toml).
+# Its tests are the ones of the max_tokens continuation, which was the step's
+# until the model became a worker of its own.
+mkdir http
+cp DEEP-DEPS/model-http/Cargo.toml http/
+cp -rL DEEP-DEPS/model-http/src http/src
+for crate in llm-client worker-common; do
+  mkdir "http/$crate"
+  cp DEEP-DEPS/"$crate"/Cargo.toml "http/$crate/"
+  cp -rL DEEP-DEPS/"$crate"/src "http/$crate/src"
+done
+chmod -R u+w http
+commit "model-http with its path dependencies"
+
+echo "== cargo test of std/model-http ==" >&2
+"$CAOS_CLI" run http-result --base:@=DEEP-DEPS/cargo \
+  --tree:@=http --cmd=test "--target=$tgt"
+if [ "$(cat http-result/exit)" != "0" ]; then
+  echo "---- stderr ----" >&2; tail -c 4000 http-result/stderr >&2 || true
+  echo "---- stdout ----" >&2; tail -c 4000 http-result/stdout >&2 || true
+  fail "cargo test of std/model-http exited $(cat http-result/exit)"
+fi
+grep -Eq 'test result: ok\. [1-9][0-9]* passed' http-result/stdout \
+  || fail "no passing model-http tests in the output: $(tail -c 2000 http-result/stdout)"
+grep -qF "test tests::a_capped_reply_is_continued_with_a_prefill_and_returned_whole ... ok" \
+  http-result/stdout || fail "the continuation test of model-http did not run and pass"
+echo "  ok: $(grep -Eo 'test result: ok\. [0-9]+ passed' http-result/stdout | head -1)" >&2

@@ -199,13 +199,13 @@ carried() {
 # scripted_model <suffix> <dir>: the model whose Nth reply is
 # <dir>/response-N.json, as the request template `model` for llm-step's
 # `model-request` (pass `scripted` as new_llm_session's stub port). It is the
-# resident worker std/scripted-model, named by the branch `model_ref`, which
+# resident worker std/model-scripted, named by the branch `model_ref`, which
 # is also where it records each request it answers.
 scripted_model() {
   local suffix=$1 dir=$2
   caos put "$dir" "/cas/script-$suffix" >/dev/null || fail "publishing the model script"
   model_ref="refs/heads/actors/llm-test-$(date +%s%N)-$$-$RANDOM-$suffix"
-  model=$(caos curry --base:@=/cas/args/scripted-model \
+  model=$(caos curry --base:@=/cas/args/model-scripted \
     --script:@="/cas/script-$suffix" --affinity="$model_ref") \
     || fail "currying the scripted model"
 }

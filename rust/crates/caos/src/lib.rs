@@ -5485,6 +5485,17 @@ pub fn tree_blobs(
     Ok(blobs)
 }
 
+/// What the entry `name` of tree `hash` names, as a hash, or `None` when the
+/// tree has no such entry. For a client that asks about one argument of a
+/// request it formed (an image the request binds), without reading the rest.
+pub fn tree_entry(t: &dyn Transport, hash: &str, name: &str) -> Result<Option<String>, String> {
+    let entries = fetch_tree_entries(t, hash)?.ok_or_else(|| format!("{hash} is not a tree"))?;
+    Ok(entries
+        .iter()
+        .find(|entry| &entry.filename[..] == name.as_bytes())
+        .map(|entry| entry.oid.to_string()))
+}
+
 /// Program name from `argv[0]` (`caos`/`caos-cli` in the image or build tree),
 /// for diagnostics and usage.
 pub fn prog_name(args: &[String]) -> &str {

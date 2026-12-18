@@ -4273,11 +4273,11 @@ mod tests {
         let request = Oid::parse(&"a".repeat(40), "request")?;
         let first_args = format!(
             "{}/args-first.json",
-            paths::transcript_payload_dir(1, ASSISTANT_ID)
+            paths::transcript_payload_dir(paths::Format::V9, 1, ASSISTANT_ID)
         );
         let second_args = format!(
             "{}/args-second.json",
-            paths::transcript_payload_dir(1, ASSISTANT_ID)
+            paths::transcript_payload_dir(paths::Format::V9, 1, ASSISTANT_ID)
         );
         let response = vec![
             json!({"type":"text", "text":"I will inspect it."}),

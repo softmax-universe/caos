@@ -2772,7 +2772,8 @@ pub fn put_commit(t: &dyn Transport, src: &str, dst: &str) -> Result<(), String>
     put_commit_bytes(t, &bytes, src, dst)
 }
 
-const PUT_COMMIT_FIELDS_USAGE: &str = "usage: put-commit <cas-path> (--tree=<hash> | --tree:@=<cas-path>) \
+const PUT_COMMIT_FIELDS_USAGE: &str =
+    "usage: put-commit <cas-path> (--tree=<hash> | --tree:@=<cas-path>) \
      [--parent=<hash> | --parent:@=<cas-path>]... --author=<ident> [--committer=<ident>] \
      (--message=<text> | --message-file=<file>)\n\
      where <ident> is `Name <email> <unix-seconds> <+hhmm>`";

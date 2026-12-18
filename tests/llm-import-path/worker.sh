@@ -52,6 +52,17 @@ check)
 resume_session
 model_requests /tmp/stub
 
+# The import reaches GitHub. When GitHub does not answer the test cannot check
+# anything it is for: that is an ERROR, not a FAIL. Any other refusal is a FAIL.
+import_error=$(jq -r --arg id "$import_id" '.messages[].content | select(type == "array") | .[]
+  | select(.type == "tool_result" and .tool_use_id == $id and .is_error == true)
+  | .content | if type == "array" then map(.text? // "") | join(" ") else tostring end' /tmp/stub/request-3.json)
+case "$import_error" in
+  "") ;;
+  *"reading the refs of"*" failed"* | *"importing "*" failed"*) error "GitHub did not answer the import: $import_error" ;;
+  *) fail "the import was refused: $import_error" ;;
+esac
+
 imported=$(source_tree_commit "$head" imports/hello/base)
 fetch_code "$imported" "fetching imported history"
 [ "$(git show "$imported:README")" = "Hello World!" ] || fail "wrong imported README"

@@ -422,7 +422,24 @@ op_run_tests() {
     local key
     key=$("$CLI" secrets-init --dir="$store") || fail "creating the test store"
     printf '%s' "$key" > /tmp/secret-readers.key
-    local readers=(std/llm-call std/model-http dev/worker-test std/go) reader
+    # WHO IS GRANTED IT IS THE TREE'S TO SAY: tests/mock-key-readers at the
+    # commit, one path a line. This script comes from the std the tool was run
+    # from, which is older than the tree more often than not, and which tool
+    # holds the key changes with the tree (it moved from std/llm-step to
+    # std/model-http). A list kept here granted the old holder on a tree with
+    # the new one, and every test that calls the stub failed for want of a key.
+    # A tree from before that file gets the list this script had.
+    local readers=() reader line
+    if git -C "$SRC" cat-file -e "$commit:tests/mock-key-readers" 2>/dev/null; then
+      while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%%#*}
+        line=${line//[[:space:]]/}
+        if [ -n "$line" ]; then readers+=("$line"); fi
+      done < <(git -C "$SRC" show "$commit:tests/mock-key-readers")
+      [ "${#readers[@]}" -gt 0 ] || fail "tests/mock-key-readers names no reader"
+    else
+      readers=(std/llm-call std/model-http dev/worker-test std/go)
+    fi
     {
       printf 'name=anthropic-api-key\n'
       printf 'value=mock-key-for-the-llm-call-stub\n'

@@ -207,8 +207,8 @@ pub(crate) fn apply_writing(
             // Forking a v6 session (recorded before the rename) makes a v7
             // one: the history it starts from is re-spelled the v7 way, so
             // nothing written after the fork has to know about v6.
-            if fork_format == paths::Format::V8 {
-                index_fork(&mut builder, &session, parent_head)?;
+            if fork_format >= paths::Format::V8 {
+                index_fork(&mut builder, &session, parent_head, fork_format)?;
             }
             if session.format()? == paths::Format::V6 {
                 builder.put(

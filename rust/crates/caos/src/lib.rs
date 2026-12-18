@@ -2468,7 +2468,7 @@ pub fn put(t: &dyn Transport, src: &str, dst: &str) -> Result<(), String> {
 }
 
 const PUT_OVER_USAGE: &str = "usage: put (--over=<hash> | --over:@=<cas-path>) <cas-path> \
-     (<tree-path> <src-path> | <tree-path> --rm) ...";
+     (<tree-path> <src-path> | <tree-path> --object=<kind>:<hash> | <tree-path> --rm) ...";
 
 /// `put (--over=<hash> | --over:@=<cas-path>) <cas-path> (<tree-path> <src-path>
 /// | <tree-path> --rm) ...` — the tree `--over` names, with changes laid over

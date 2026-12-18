@@ -181,10 +181,7 @@ pub fn child_request(
     if Path::new(&arg("affinity")).exists() {
         bindings.push(("affinity", Arg::Lit(child)));
     }
-    if let Some(name) = &model.name {
-        bindings.push(("model", Arg::Lit(name)));
-    }
-    if let Some(request) = &model.request {
+    if let Some(request) = model_request {
         bindings.push(("model-request", Arg::Hash(request.as_str())));
     }
     let configuration = caos_recurry(Arg::Hash(&own_args_tree()?), &unbind, &bindings)?;

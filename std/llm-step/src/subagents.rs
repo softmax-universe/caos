@@ -23,7 +23,9 @@ pub fn declarations() -> [Value; 3] {
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string", "description": "A self-contained task with the desired output and constraints."},
-                    "paths": {"type":"array", "items":{"type":"string"}, "description":"Optional session-relative paths to copy. Omit for all content. Select gitlinks as whole source trees. Protocol metadata is always excluded."}
+                    "paths": {"type":"array", "items":{"type":"string"}, "description":"Optional session-relative paths to copy. Omit for all content. Select gitlinks as whole source trees. Protocol metadata is always excluded."},
+                    "model": {"type": "string", "description": "Optional model name the child asks its model worker for. Omit to use this session's."},
+                    "model-request": {"type": "string", "description": "Optional model worker the child runs each round on, as the hash eval_path gives for its entry (such as caos-std/model-anthropic). Omit to use this session's."}
                 },
                 "required": ["prompt"]
             }

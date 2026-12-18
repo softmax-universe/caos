@@ -269,6 +269,11 @@ struct Job {
     image_ref: String,
     /// The ArgTree's top-level name → oid map, what `required` matches against.
     arg_entries: ArgTree,
+    /// Whether generic `required: {}` runners are allowed to claim or be
+    /// evicted for this job. Permanent `false` for `host://…` jobs so generic
+    /// Linux container pools never claim or get kicked by macOS host work,
+    /// including across `requeue()` and deadline boundaries.
+    allow_generic: bool,
     /// Secrets this job is entitled to (design/secrets.md): name → value pairs
     /// the runner drops at `/secret/<name>`. Ride out of band in the payload,
     /// never in the ArgTree — so out of the cache key. Recomputed per dispatch,
@@ -510,6 +515,7 @@ pub(crate) fn dispatch(
     mut start_sub_run: impl FnMut(&str) -> Result<(), HttpError>,
     mut on_note: impl FnMut(Note),
 ) -> Result<String, HttpError> {
+    let allow_generic = !image_ref.starts_with(caos_eval::HOST_SCHEME);
     let (event_tx, event_rx) = mpsc::channel();
     let id = {
         let mut st = lock();
@@ -525,6 +531,7 @@ pub(crate) fn dispatch(
                 arg_tree: arg_tree.to_string(),
                 image_ref: image_ref.to_string(),
                 arg_entries,
+                allow_generic,
                 secrets,
                 nonce,
                 phase: Phase::Pending {
@@ -586,10 +593,15 @@ pub(crate) fn dispatch(
                     Phase::Pending { deadline, .. } if Instant::now() >= deadline => {
                         let job = remove_job(&mut st, id);
                         drop(st);
+                        let host_detail = if job.image_ref.starts_with(caos_eval::HOST_SCHEME) {
+                            format!(": no host runner registered for {}", job.image_ref)
+                        } else {
+                            String::new()
+                        };
                         return Err(HttpError::new(
                             503,
                             format!(
-                                "no runner for arg_tree {} (waited {:?})",
+                                "no runner for arg_tree {} (waited {:?}){host_detail}",
                                 job.arg_tree,
                                 pending_timeout()
                             ),
@@ -790,7 +802,7 @@ fn offer_job(st: &mut State, id: u64) {
         return;
     }
     let now = Instant::now();
-    let (arg_entries, defer_generic) = {
+    let (arg_entries, block_generic) = {
         let job = &st.jobs[&id];
         let defer = match job.phase {
             Phase::Pending {
@@ -799,7 +811,7 @@ fn offer_job(st: &mut State, id: u64) {
             } => until > now,
             _ => false,
         };
-        (job.arg_entries.clone(), defer)
+        (job.arg_entries.clone(), !job.allow_generic || defer)
     };
     let live = |p: &ParkedPoll| now < p.matchable_until;
     let best = st
@@ -807,7 +819,7 @@ fn offer_job(st: &mut State, id: u64) {
         .iter()
         .enumerate()
         .filter(|(_, p)| live(p) && matches(&p.required, &arg_entries))
-        .filter(|(_, p)| !(defer_generic && p.required.is_empty()))
+        .filter(|(_, p)| !(block_generic && p.required.is_empty()))
         .max_by_key(|(_, p)| (p.required.len(), p.id))
         .map(|(i, _)| i);
     if let Some(i) = best {
@@ -821,7 +833,12 @@ fn offer_job(st: &mut State, id: u64) {
         .parked
         .iter()
         .enumerate()
-        .filter(|(_, p)| live(p) && p.lineage.iter().any(|l| matches(l, &arg_entries)))
+        .filter(|(_, p)| {
+            live(p)
+                && p.lineage
+                    .iter()
+                    .any(|l| !(block_generic && l.is_empty()) && matches(l, &arg_entries))
+        })
         .max_by_key(|(_, p)| (p.required.len(), p.id))
         .map(|(i, _)| i);
     if let Some(i) = kick {
@@ -1224,11 +1241,27 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
     // `offer_job` can only evict an owner that is parked when a job is
     // enqueued. An owner that was busy then parks here with that job still
     // pending, so it is evicted now rather than holding its slot against it.
+    let now = Instant::now();
     let waiting = st
         .jobs
         .iter()
-        .filter(|(_, job)| matches!(job.phase, Phase::Pending { .. }) && !job.kicked)
-        .filter(|(_, job)| poll.lineage.iter().any(|l| matches(l, &job.arg_entries)))
+        .filter(|(_, job)| match job.phase {
+            Phase::Pending { deadline, .. } => now < deadline && !job.kicked,
+            Phase::Inflight | Phase::Queued => false,
+        })
+        .filter(|(_, job)| {
+            let block_generic = !job.allow_generic
+                || matches!(
+                    job.phase,
+                    Phase::Pending {
+                        defer_generic_until: Some(until),
+                        ..
+                    } if until > now
+                );
+            poll.lineage
+                .iter()
+                .any(|l| !(block_generic && l.is_empty()) && matches(l, &job.arg_entries))
+        })
         .min_by_key(|(_, job)| job.enqueued)
         .map(|(&id, _)| id);
     if let Some(id) = waiting {
@@ -1255,9 +1288,14 @@ fn best_pending(st: &State, required: &ArgTree) -> Option<u64> {
         .iter()
         .filter(|(_, job)| match job.phase {
             Phase::Pending {
+                deadline,
                 defer_generic_until,
-                ..
-            } => !(required.is_empty() && defer_generic_until.is_some_and(|until| until > now)),
+            } => {
+                now < deadline
+                    && !(required.is_empty()
+                        && (!job.allow_generic
+                            || defer_generic_until.is_some_and(|until| until > now)))
+            }
             Phase::Inflight | Phase::Queued => false,
         })
         .filter(|(_, job)| matches(required, &job.arg_entries))
@@ -1585,6 +1623,7 @@ mod tests {
                 image_ref: "image".to_string(),
                 key: job_key(&entries),
                 arg_entries: entries,
+                allow_generic: true,
                 secrets: Vec::new(),
                 nonce: format!("nonce-{id}"),
                 phase: Phase::Pending {
@@ -1935,5 +1974,98 @@ mod tests {
         let b = answered_job(&first);
         assert_ne!(a["tenure"], b["tenure"]);
         assert_eq!(st.owners.len(), 2);
+    }
+
+    #[test]
+    fn host_job_blocks_generic_polls_never_evicts_warm_or_owner_and_survives_requeue() {
+        let mut st = State::default();
+        let host_base = "host://darwin-arm64/xcode";
+        let host_entries = args(&[("base", host_base)]);
+
+        // Park a generic Linux runnerd (`required: {}`) and a warm Linux container (`lineage: [{}]`).
+        let generic_rx = park_generic(&mut st);
+        let (warm_tx, warm_rx) = mpsc::channel();
+        let warm_id = st.next_id;
+        st.next_id += 1;
+        st.parked.push(ParkedPoll {
+            id: warm_id,
+            required: args(&[("base", "linux-img")]),
+            lineage: vec![ArgTree::new()],
+            matchable_until: Instant::now() + Duration::from_secs(60),
+            reply: warm_tx,
+            tenure: None,
+        });
+
+        let (events, _rx) = mpsc::channel();
+        let job_id = st.next_id;
+        st.next_id += 1;
+        let nonce = format!("nonce-{job_id}");
+        st.by_nonce.insert(nonce.clone(), job_id);
+        st.jobs.insert(
+            job_id,
+            Job {
+                arg_tree: "a".repeat(40),
+                image_ref: host_base.to_string(),
+                arg_entries: host_entries.clone(),
+                allow_generic: false,
+                secrets: Vec::new(),
+                nonce,
+                phase: Phase::Pending {
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    defer_generic_until: None,
+                },
+                enqueued: Instant::now(),
+                since: Instant::now(),
+                probe: false,
+                events,
+                key: None,
+                tenure: None,
+                kicked: false,
+            },
+        );
+        offer_job(&mut st, job_id);
+
+        // Neither generic Linux poll claims nor warm Linux container is kicked.
+        assert!(generic_rx.try_recv().is_err());
+        assert!(warm_rx.try_recv().is_err());
+        assert_eq!(best_pending(&st, &ArgTree::new()), None);
+
+        // A busy Linux affinity owner parking later must NOT be evicted by the waiting host job.
+        let owner_runner = park_generic(&mut st);
+        let (owner_job, _orx) = submit(&mut st, keyed("inst-1"), "owner-job");
+        let tenure = answered_job(&owner_runner)["tenure"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        st.jobs.remove(&owner_job);
+        settle_owner(&mut st, &tenure, true);
+        let (owner_parked, owner_rx) = owner_polls(&mut st, &tenure);
+        assert!(
+            owner_parked,
+            "Linux affinity owner must park rather than get evicted for a host:// job"
+        );
+        assert!(owner_rx.try_recv().is_err());
+
+        // Matching macOS host runner (`required: {"base": oid(host_base)}`) claims it.
+        let host_required = args(&[("base", host_base)]);
+        assert_eq!(best_pending(&st, &host_required), Some(job_id));
+        let (host_tx, host_rx) = mpsc::channel();
+        claim(&mut st, job_id, &host_tx);
+        assert!(host_rx.try_recv().is_ok());
+
+        // Requeue without defer_generic_until still preserves `allow_generic = false`.
+        requeue(&mut st, job_id, None);
+        assert!(!st.jobs[&job_id].allow_generic);
+        assert!(generic_rx.try_recv().is_err());
+        assert!(warm_rx.try_recv().is_err());
+        assert_eq!(best_pending(&st, &ArgTree::new()), None);
+        assert_eq!(best_pending(&st, &host_required), Some(job_id));
+
+        // Past deadline boundary, best_pending never hands out an expired job.
+        st.jobs.get_mut(&job_id).unwrap().phase = Phase::Pending {
+            deadline: Instant::now() - Duration::from_millis(1),
+            defer_generic_until: None,
+        };
+        assert_eq!(best_pending(&st, &host_required), None);
     }
 }

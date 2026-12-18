@@ -67,6 +67,7 @@ use std::collections::HashMap;
 use gix::objs::tree::{Entry, EntryKind, EntryMode};
 
 pub const DOCKER_SCHEME: &str = "docker://";
+pub const HOST_SCHEME: &str = "host://";
 pub const CURRY_MARKER: &str = ".caos-curry";
 /// The reserved arg naming the worker an ArgTree runs — there is no positional
 /// image in any surface, so the base is named like every other argument.
@@ -118,6 +119,10 @@ pub enum ArgType {
     /// is how a docker image is named without sniffing a bare token for a
     /// `docker://` prefix.
     Docker,
+    /// `--name:host=profile` — a native host runner profile (e.g.
+    /// `darwin-arm64/xcode`), stored as the blob `host://<profile>` and
+    /// dispatched strictly to host runners advertising that profile's blob oid.
+    Host,
     /// `--name:@@=ref` — a tree in ANOTHER repo, named by a nix-style locator
     /// and pinned by a commit sha. The CLIENT fetches it at eval time and the
     /// arg entry is the resulting oid, byte-for-byte as if it had come from a
@@ -151,6 +156,39 @@ pub fn nix_base(version: &str) -> Result<String, String> {
     }
 }
 
+/// Validate a `host://<spec>` profile suffix (`spec`, without the `host://`
+/// prefix): non-empty, no leading `-`, ASCII path-safe `[a-zA-Z0-9._/-]`, and
+/// no empty, `.`, or `..` path segments.
+pub fn validate_host_profile(spec: &str) -> Result<(), String> {
+    if spec.is_empty() || spec.starts_with('-') {
+        return Err(format!("invalid host profile: {spec:?}"));
+    }
+    if !spec
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+    {
+        return Err(format!(
+            "invalid host profile {spec:?}: only [a-zA-Z0-9._/-] allowed"
+        ));
+    }
+    if spec
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!(
+            "invalid host profile {spec:?}: empty, `.`, or `..` path segments are not allowed"
+        ));
+    }
+    Ok(())
+}
+
+/// The base ref for `--base:host=<profile>` (`host://<profile>`), validated.
+pub fn host_base(spec: &str) -> Result<String, String> {
+    let spec = spec.strip_prefix(HOST_SCHEME).unwrap_or(spec);
+    validate_host_profile(spec)?;
+    Ok(format!("{HOST_SCHEME}{spec}"))
+}
+
 /// Split a `--name[:type]=value` argument into its name, [`ArgType`] and raw
 /// value, validating that the name is a single path component (it becomes a
 /// tree-entry filename). Shared by every arg resolver so the type vocabulary and
@@ -170,12 +208,14 @@ pub fn parse_arg(kv: &str) -> Result<(&str, ArgType, &str), String> {
         Some((name, "commit")) => (name, ArgType::Commit),
         Some((name, "hash")) => (name, ArgType::Hash),
         Some((name, "docker")) => (name, ArgType::Docker),
+        Some((name, "host")) => (name, ArgType::Host),
         Some((name, "nix")) => (name, ArgType::Nix),
         Some((_, ty)) => {
             return Err(format!(
                 "unknown argument type {ty:?} in {kv:?}; use --name=value (literal), \
                  --name:@=path, --name:@@=<git ref>, --name:commit=rev, --name:hash=oid \
-                 (a tree/blob the server holds), --name:docker=ref, or --base:nix=v1"
+                 (a tree/blob the server holds), --name:docker=ref, --name:host=profile, \
+                 or --base:nix=v1"
             ))
         }
     };
@@ -868,6 +908,8 @@ fn eval_expr_base(
         // `:docker=<ref>` — a registry image, carried as the blob
         // `docker://<ref>`. The formed arg-tree carries the ref as a blob.
         ArgType::Docker => Ok(format!("{DOCKER_SCHEME}{value}")),
+        // `:host=<profile>` — a native host runner profile (`host://<profile>`).
+        ArgType::Host => host_base(value),
         // `:nix=v1` — the nix primitive: nothing to resolve here, the server
         // runs it.
         ArgType::Nix => nix_base(value),
@@ -1000,6 +1042,11 @@ fn eval_expr_args(
                 ArgType::Docker => (
                     EntryKind::Blob.into(),
                     host.post_object("blob", format!("{DOCKER_SCHEME}{value}").as_bytes())?,
+                ),
+                // `:host=<profile>` — the blob `host://<profile>`.
+                ArgType::Host => (
+                    EntryKind::Blob.into(),
+                    host.post_object("blob", host_base(value)?.as_bytes())?,
                 ),
                 // `:hash=<oid>` — an object already in the store, by oid (tree
                 // or blob).
@@ -1374,6 +1421,17 @@ mod tests {
             parse_arg("--base:nix=v1").unwrap(),
             ("base", ArgType::Nix, "v1")
         );
+        assert_eq!(
+            parse_arg("--base:host=darwin-arm64/xcode").unwrap(),
+            ("base", ArgType::Host, "darwin-arm64/xcode")
+        );
+        assert_eq!(
+            super::host_base("darwin-arm64/xcode").unwrap(),
+            "host://darwin-arm64/xcode"
+        );
+        for bad in ["", "-bad", "../bad", "a//b", "a/./b", "bad space"] {
+            assert!(super::host_base(bad).is_err(), "expected error for {bad:?}");
+        }
         assert_eq!(super::nix_base("v1").unwrap(), "nix:v1");
         assert!(super::nix_base("v2").is_err());
         assert!(parse_arg("--k:nope=v").is_err());
@@ -1650,6 +1708,24 @@ mod evaluated_tests {
             .unwrap()
             .1;
         assert_eq!(base, "nix:v1");
+    }
+
+    #[test]
+    fn host_base_curries_and_rejects_bad_profiles() {
+        let host = Memory::default();
+        let out = eval_in(
+            &host,
+            &[("run.sh", "#!/bin/sh\nexit 0\n")],
+            "curry --base:host=darwin-arm64/xcode --worker1:@=run.sh\n",
+        )
+        .unwrap();
+        let base = listing(&host, &out)
+            .into_iter()
+            .find(|(n, _)| n == "base")
+            .unwrap()
+            .1;
+        assert_eq!(base, "host://darwin-arm64/xcode");
+        assert!(eval_in(&host, &[], "curry --base:host=../escape --x=1\n").is_err());
     }
 
     #[test]

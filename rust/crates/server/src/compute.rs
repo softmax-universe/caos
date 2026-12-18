@@ -441,7 +441,7 @@ fn evaluate_locator(
 ///
 /// - `bundle`: a tree the client pushed, holding `args` (the call's entries,
 ///   ready) and, when `base` is a path, `root` (the tree it is a path in);
-/// - `base`: `{"type": "path"|"locator"|"hash"|"docker", "value": …}`;
+/// - `base`: `{"type": "path"|"locator"|"hash"|"docker"|"host"|"nix", "value": …}`;
 /// - `locators` (optional): `{name: locator}`, args evaluated here;
 /// - `salt` (optional).
 ///
@@ -522,6 +522,7 @@ fn form_bundle(
         }
         Some("hash") => base_value,
         Some("docker") => format!("docker://{base_value}"),
+        Some("host") => caos_eval::host_base(&base_value).map_err(bad)?,
         Some("nix") => caos_eval::nix_base(&base_value).map_err(bad)?,
         other => return Err(bad(format!("unknown base type {other:?}"))),
     };
@@ -659,6 +660,11 @@ fn receipt_image(image: &str, lookup: impl FnOnce(&str) -> Option<String>) -> Op
         return validate_docker_reference(reference)
             .ok()
             .map(|_| reference.to_string());
+    }
+    if let Some(spec) = image.strip_prefix(caos_eval::HOST_SCHEME) {
+        return caos_eval::validate_host_profile(spec)
+            .ok()
+            .map(|_| image.to_string());
     }
     lookup(&format!("caos:image:{image}"))
 }
@@ -2606,6 +2612,10 @@ fn resolve_image(config: &Config, image: &str) -> Result<String, HttpError> {
     if image.starts_with(caos_eval::NIX_SCHEME) {
         return resolve_image(config, &nix_image(image)?);
     }
+    if let Some(spec) = image.strip_prefix(caos_eval::HOST_SCHEME) {
+        caos_eval::validate_host_profile(spec).map_err(|e| HttpError::new(400, e))?;
+        return Ok(image.to_string());
+    }
     if let Some(reference) = image.strip_prefix(DOCKER_SCHEME) {
         validate_docker_reference(reference).map_err(|e| HttpError::new(400, e))?;
         return Ok(reference.to_string());
@@ -2613,7 +2623,10 @@ fn resolve_image(config: &Config, image: &str) -> Result<String, HttpError> {
     if !image.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(HttpError::new(
             400,
-            format!("git image must be a hex hash (or use {DOCKER_SCHEME}<ref>): {image:?}"),
+            format!(
+                "git image must be a hex hash (or use {DOCKER_SCHEME}<ref> or {}<profile>): {image:?}",
+                caos_eval::HOST_SCHEME
+            ),
         ));
     }
     // The nested test stack (tests/lib/run-test.sh) runs on images the
@@ -4958,5 +4971,58 @@ mod trace_label_tests {
         let label = trace_label("eval", [long.as_str()]);
         assert_eq!(label.chars().count(), 81);
         assert!(label.ends_with('…'));
+    }
+}
+
+#[cfg(test)]
+mod host_profile_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_image_and_receipt_validate_host_profiles_verbatim() {
+        let dir = std::env::temp_dir().join(format!("caos-host-compute-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&dir)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let repo = gix::open(&dir).unwrap();
+        let config = Config {
+            registry_push_url: "http://127.0.0.1:1".into(),
+            registry_pull_host: "unused".into(),
+            redis_addr: "127.0.0.1:1".into(),
+            cache_namespace: String::new(),
+            trace_root: String::new(),
+            git_dir: dir.display().to_string(),
+            secrets_git: dir.display().to_string(),
+            repo: repo.into_sync(),
+        };
+
+        for good in [
+            "host://darwin-arm64/xcode",
+            "host://darwin-arm64/gui",
+            "host://darwin-arm64/iphone-paired",
+        ] {
+            assert_eq!(resolve_image(&config, good).unwrap(), good);
+            assert_eq!(receipt_image(good, |_| None).as_deref(), Some(good));
+        }
+
+        for bad in [
+            "host://",
+            "host://-bad",
+            "host://../escape",
+            "host://darwin//xcode",
+            "host://darwin/./xcode",
+            "host://bad space",
+        ] {
+            let err = resolve_image(&config, bad).unwrap_err();
+            assert_eq!(err.status(), 400, "{bad:?}");
+            assert_eq!(receipt_image(bad, |_| None), None);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

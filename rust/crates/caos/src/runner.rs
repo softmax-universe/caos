@@ -35,9 +35,36 @@ use std::time::{Duration, Instant};
 
 use crate::{HttpTransport, Transport};
 
-/// The program a job always runs. Images that build off the
-/// `caos-worker-base` image supply this binary.
+/// The program a job always runs by default. Images that build off the
+/// `caos-worker-base` image supply this binary; native host runners override it
+/// with `CAOS_WORKER_BIN`.
 const DEFAULT_WORKER: &str = "/worker";
+const WORKER_BIN_ENV: &str = "CAOS_WORKER_BIN";
+
+fn worker_bin() -> String {
+    match std::env::var(WORKER_BIN_ENV) {
+        Ok(val) if !val.trim().is_empty() => val.trim().to_string(),
+        _ => DEFAULT_WORKER.to_string(),
+    }
+}
+
+fn is_root() -> bool {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() == 0 }
+}
+
+fn is_single_shot() -> bool {
+    crate::env_u32(RUNNER_TTL_ENV) == Some(0)
+}
+
+fn is_host_managed() -> bool {
+    !is_root()
+        || std::env::var(crate::CAS_DIR_ENV)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty() && v.trim() != crate::DEFAULT_CAS_DIR)
+}
 
 /// The unprivileged user a job runs `/worker` as. The container starts as
 /// root so the runner can set up — and later tear down — the root-owned
@@ -81,10 +108,6 @@ pub const LEAVE_STATUS: u8 = 10;
 
 /// How much of a worker's recent output is kept to explain a failure.
 const TAIL_BYTES: usize = 64 * 1024;
-
-/// In-container directory the runner drops granted secrets into, one file per
-/// secret, for the worker to read (design/secrets.md, `/secret/<name>`).
-const SECRET_DIR: &str = crate::SECRET_DIR;
 
 /// A job handed to this runner: the rendezvous ids (the ArgTree is fetched and
 /// unpacked from `arg_tree` itself), plus the bearer token children present back
@@ -282,6 +305,9 @@ pub fn run(job_json: &str) -> Result<(), String> {
         let Some(oid) = runner.image_oid.clone() else {
             return failure.map_or(Ok(()), Err);
         };
+        if !runner.cfg.resident && is_single_shot() {
+            return Ok(());
+        }
         if matches!(after, After::Done) {
             return Ok(());
         }
@@ -380,10 +406,11 @@ impl Runner {
     ) -> Result<(After, Option<String>), String> {
         worker.join_readers();
         let tail = self.tail();
+        let prog = worker_bin();
         let ran: Result<String, String> = match status {
             Ok(status) if status.success() => Ok(String::new()),
-            Ok(status) => Err(format!("{DEFAULT_WORKER} exited with {status}:\n{tail}")),
-            Err(error) => Err(format!("waiting for {DEFAULT_WORKER}: {error}")),
+            Ok(status) => Err(format!("{prog} exited with {status}:\n{tail}")),
+            Err(error) => Err(format!("waiting for {prog}: {error}")),
         };
         // Perf data the worker chose to leave behind, read BEFORE the failure
         // check so a run that died still reports it, and before `remove_cas`
@@ -615,7 +642,15 @@ impl Runner {
     /// exfiltrator.
     fn spawn_worker(&self) -> Result<Worker, String> {
         let (uid, gid) = (self.cfg.uid, self.cfg.gid);
-        let mut command = Command::new(DEFAULT_WORKER);
+        let prog = worker_bin();
+        // In single-shot non-resident mode (`CAOS_RUNNER_TTL_MS=0`, used by
+        // `caos-runnerd --backend=macos`), keep the worker inside `caos runner`'s
+        // own process group instead of creating a new session so `runnerd`'s
+        // `killpg` and orphan reaper sweep `caos runner`, the worker, and all
+        // grandchildren atomically.
+        let new_session = self.cfg.resident || !is_single_shot();
+        let root = is_root();
+        let mut command = Command::new(&prog);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -624,14 +659,17 @@ impl Runner {
         // async-signal-safe syscalls. We drop privileges by hand (rather than
         // `Command::uid`/`gid`) so we can also clear supplementary groups — `groups`
         // is still unstable — and in the right order: groups, then gid, then uid,
-        // each while we're still root.
+        // each while we're still root. When already non-root (native macOS host
+        // runner), skip privilege drop.
         unsafe {
             command.pre_exec(move || {
                 extern "C" {
                     fn setsid() -> i32;
                 }
-                setsid();
-                if drop_privileges(uid, gid) != 0 {
+                if new_session {
+                    setsid();
+                }
+                if root && drop_privileges(uid, gid) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
@@ -639,7 +677,7 @@ impl Runner {
         }
         let mut child = command
             .spawn()
-            .map_err(|e| format!("running {DEFAULT_WORKER}: {e}"))?;
+            .map_err(|e| format!("running {prog}: {e}"))?;
         let pid = child.id() as i32;
         let readers = vec![
             relay(child.stdout.take().expect("piped"), self.output.clone()),
@@ -1072,35 +1110,43 @@ fn stream_client(socket: UnixStream) -> Result<u8, String> {
     Ok(0)
 }
 
-/// Write `secrets` (name → value) into `/secret/<name>`, wiping any prior
-/// contents first. Written root-owned but world-readable so the unprivileged
-/// worker can read them; a name with a path separator is rejected (it must be a
-/// single file component).
+/// Write `secrets` (name → value) into `<secret_dir>/<name>`, wiping any prior
+/// contents first. When running as root inside a container, written root-owned
+/// `0755`/`0444` so the unprivileged worker can read them; when running non-root
+/// on a host runner, written owner-only `0700`/`0400`. A name with a path
+/// separator is rejected (it must be a single file component).
 fn write_secrets(secrets: &[(String, String)]) -> Result<(), String> {
     remove_secrets();
     if secrets.is_empty() {
         return Ok(());
     }
-    std::fs::create_dir_all(SECRET_DIR).map_err(|e| format!("creating {SECRET_DIR}: {e}"))?;
-    std::fs::set_permissions(SECRET_DIR, std::fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("chmod {SECRET_DIR}: {e}"))?;
+    let secret_dir = crate::secret_dir();
+    let (dir_mode, file_mode) = if is_root() {
+        (0o755, 0o444)
+    } else {
+        (0o700, 0o400)
+    };
+    std::fs::create_dir_all(&secret_dir)
+        .map_err(|e| format!("creating {}: {e}", secret_dir.display()))?;
+    std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(dir_mode))
+        .map_err(|e| format!("chmod {}: {e}", secret_dir.display()))?;
     for (name, value) in secrets {
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             return Err(format!(
                 "secret name {name:?} is not a single path component"
             ));
         }
-        let path = format!("{SECRET_DIR}/{name}");
+        let path = secret_dir.join(name);
         std::fs::write(&path, value).map_err(|e| format!("writing secret {name}: {e}"))?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(file_mode))
             .map_err(|e| format!("chmod secret {name}: {e}"))?;
     }
     Ok(())
 }
 
-/// Remove `/secret` and everything in it. Succeeds if it's already gone.
+/// Remove `<secret_dir>` and everything in it. Succeeds if it's already gone.
 fn remove_secrets() {
-    let _ = std::fs::remove_dir_all(SECRET_DIR);
+    let _ = std::fs::remove_dir_all(crate::secret_dir());
 }
 
 /// One follow-up long-poll for more work for our image. `Some(job)` to run it;
@@ -1200,6 +1246,12 @@ fn runner_post(
 /// `/cas` on each run, and here we reap strays and clear the scratch dirs
 /// (`scratch()` writes /tmp).
 fn reset_after_job(cfg: &Config) {
+    // Host-managed non-root runs (e.g. `caos-runnerd --backend=macos`) isolate
+    // per-job `TMPDIR`, `CAOS_CAS_DIR`, and PGID externally — never reap the
+    // host user's UID or wipe global `/tmp` / `/var/tmp`!
+    if is_host_managed() {
+        return;
+    }
     reap_uid(cfg.uid);
     for dir in ["/tmp", "/var/tmp", "/dev/shm"] {
         wipe_dir_contents(dir);
@@ -1380,5 +1432,46 @@ mod tests {
         assert_eq!(answer_status("leave"), Ok(LEAVE_STATUS));
         assert_eq!(answer_status("refused no way"), Err("no way".to_string()));
         assert!(answer_status("").is_err());
+    }
+
+    #[test]
+    fn write_secrets_uses_private_modes_when_non_root_and_cleans_up() {
+        if is_root() {
+            return;
+        }
+        const CHILD: &str = "CAOS_RUNNER_SEC_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = std::env::temp_dir().join(format!("caos-runner-sec-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let sec = root.join("secret");
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runner::tests::write_secrets_uses_private_modes_when_non_root_and_cleans_up",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(crate::SECRET_DIR_ENV, &sec)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success());
+            return;
+        }
+        let sec = crate::secret_dir();
+
+        write_secrets(&[("tok".to_string(), "val-123".to_string())]).unwrap();
+        let dir_mode = std::fs::metadata(&sec).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(sec.join("tok"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o400);
+        assert!(write_secrets(&[("../bad".to_string(), "x".to_string())]).is_err());
+
+        remove_secrets();
+        assert!(!sec.exists());
     }
 }

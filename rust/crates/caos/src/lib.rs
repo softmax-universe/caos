@@ -361,6 +361,13 @@ pub const SALT_ENV: &str = "CAOS_SALT";
 
 /// Image-ref scheme marking an ordinary docker reference (vs. a git-image hash).
 pub const DOCKER_SCHEME: &str = "docker://";
+/// Image-ref scheme marking a native host runner profile (`host://<profile>`).
+pub use caos_eval::HOST_SCHEME;
+
+/// Whether `s` is a scheme-prefixed non-git image ref (`docker://…` or `host://…`).
+pub fn is_scheme_image(s: &str) -> bool {
+    s.starts_with(DOCKER_SCHEME) || s.starts_with(HOST_SCHEME)
+}
 
 /// The reserved ArgTree entry naming the worker an ArgTree runs — and, since
 /// there is no positional image anywhere in the grammar, the arg name every verb
@@ -2010,8 +2017,14 @@ pub fn cas_dir() -> PathBuf {
 /// e.g., the promise placeholder a `map-then` sealed at `/cas/out`).
 fn validate_target(cas: &Path, path: &str) -> Result<PathBuf, String> {
     let target = PathBuf::from(path);
+    let same_parent = target.parent() == Some(cas)
+        || (target
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .zip(cas.canonicalize().ok())
+            .is_some_and(|(tp, cp)| tp == cp));
 
-    if target.parent() != Some(cas) || target.file_name().is_none() {
+    if !same_parent || target.file_name().is_none() {
         return Err(format!(
             "path must be a direct child of {} (e.g. {}/foo), got: {path}",
             cas.display(),
@@ -2587,7 +2600,9 @@ fn store(
     cas_real: Option<&Path>,
     path: &Path,
 ) -> Result<(gix::objs::tree::EntryMode, gix::ObjectId), String> {
-    let hashed = hash_path(cas_real, path)?;
+    let cas_canon = cas_real.and_then(|c| c.canonicalize().ok());
+    let effective_cas = cas_canon.as_deref().or(cas_real);
+    let hashed = hash_path(effective_cas, path)?;
     send(t, &hashed)?;
     Ok((hashed.mode, hashed.oid))
 }
@@ -2790,29 +2805,33 @@ fn send(t: &dyn Transport, h: &Hashed) -> Result<(), String> {
     Ok(())
 }
 
-/// The in-container directory the runner drops this run's granted secrets into,
-/// one file per secret (design/secrets.md). Shared with the container runner
-/// (`bin/caos.rs`), which writes it.
+/// The default directory the runner drops this run's granted secrets into,
+/// one file per secret (design/secrets.md). Override (e.g. for non-root macOS
+/// host runs) with `CAOS_SECRET_DIR`.
 pub const SECRET_DIR: &str = "/secret";
+pub const SECRET_DIR_ENV: &str = "CAOS_SECRET_DIR";
 
-/// The raw values of every secret injected into this run, read once from
-/// [`SECRET_DIR`]. Empty off-worker (no such dir) — so the leak scan costs
-/// nothing for the host CLI. Empty values are dropped (nothing to match).
-fn injected_secret_values() -> &'static [Vec<u8>] {
-    static VALUES: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
-    VALUES.get_or_init(|| {
-        let mut values = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(SECRET_DIR) {
-            for entry in entries.flatten() {
-                if let Ok(bytes) = std::fs::read(entry.path()) {
-                    if !bytes.is_empty() {
-                        values.push(bytes);
-                    }
+/// Effective directory holding this run's granted secrets (`/secret`, or
+/// `$CAOS_SECRET_DIR` when non-empty).
+pub fn secret_dir() -> PathBuf {
+    match std::env::var(SECRET_DIR_ENV) {
+        Ok(val) if !val.trim().is_empty() => PathBuf::from(val.trim()),
+        _ => PathBuf::from(SECRET_DIR),
+    }
+}
+
+fn read_secret_values(dir: &Path) -> Vec<Vec<u8>> {
+    let mut values = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(bytes) = std::fs::read(entry.path()) {
+                if !bytes.is_empty() {
+                    values.push(bytes);
                 }
             }
         }
-        values
-    })
+    }
+    values
 }
 
 /// Fail if `data` contains any injected secret's raw bytes — the hard output
@@ -2822,7 +2841,20 @@ fn injected_secret_values() -> &'static [Vec<u8>] {
 /// a token swept into an error file or a stray credential, not a determined
 /// exfiltrator, which is inside the trust boundary anyway).
 fn refuse_if_leaks(data: &[u8], what: &str) -> Result<(), String> {
-    for secret in injected_secret_values() {
+    static DEFAULT_VALUES: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    let custom_dir = std::env::var(SECRET_DIR_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| PathBuf::from(v.trim()));
+    let owned;
+    let secrets: &[Vec<u8>] = match custom_dir {
+        Some(dir) => {
+            owned = read_secret_values(&dir);
+            &owned
+        }
+        None => DEFAULT_VALUES.get_or_init(|| read_secret_values(Path::new(SECRET_DIR))),
+    };
+    for secret in secrets {
         if contains_subslice(data, secret) {
             return Err(format!(
                 "refusing to store {what}: it contains an injected secret value \
@@ -3114,6 +3146,17 @@ fn scratch_dir() -> Result<PathBuf, String> {
 ///   [`resolve_commit_arg`]);
 /// * `--name:tree=hash` — a tree the server already holds (an earlier run's
 ///   result), referenced directly by hash.
+fn path_is_under_cas(cas: &Path, value: &str) -> bool {
+    let p = Path::new(value);
+    if p.starts_with(cas) {
+        return true;
+    }
+    match (cas.canonicalize(), p.canonicalize()) {
+        (Ok(cas_real), Ok(p_real)) => p_real.starts_with(&cas_real),
+        _ => false,
+    }
+}
+
 fn build_arg_entries(
     t: &dyn Transport,
     cas: Option<&Path>,
@@ -3132,7 +3175,7 @@ fn build_arg_entries(
                 post_object(t, "blob", value.as_bytes())?,
             ),
             // `--name:@=path` under the CAS — reference whatever it was made from.
-            ArgType::Path if cas.is_some_and(|c| Path::new(value).starts_with(c)) => {
+            ArgType::Path if cas.is_some_and(|c| path_is_under_cas(c, value)) => {
                 let cas = cas.expect("checked is_some_and above");
                 let canon = Path::new(value)
                     .canonicalize()
@@ -3178,6 +3221,12 @@ fn build_arg_entries(
             ArgType::Docker => (
                 EntryKind::Blob.into(),
                 post_object(t, "blob", format!("{DOCKER_SCHEME}{value}").as_bytes())?,
+            ),
+            // `--name:host=profile` — a native host runner profile, stored as
+            // the blob `host://<profile>`.
+            ArgType::Host => (
+                EntryKind::Blob.into(),
+                post_object(t, "blob", caos_eval::host_base(value)?.as_bytes())?,
             ),
             // `--name:@@=ref` — a tree in another repo, fetched here (client
             // only) and reduced to its oid, so what the request carries is
@@ -3228,7 +3277,7 @@ fn resolve_commit_arg(
             return Err(format!("{value} is a {kind}, not a commit"));
         }
         parse_oid(value)?
-    } else if cas.is_some_and(|c| Path::new(value).starts_with(c)) {
+    } else if cas.is_some_and(|c| path_is_under_cas(c, value)) {
         let cas = cas.expect("checked is_some_and above");
         let canon = Path::new(value)
             .canonicalize()
@@ -3290,7 +3339,7 @@ pub(crate) fn split_base_arg<'a>(
         }
     }
     let (ty, value) = base.ok_or_else(|| {
-        format!("`{verb}` needs a --{BASE_ARG}:<type>=<image> arg (:@= a path, :docker= a registry ref, or :hash= an object)")
+        format!("`{verb}` needs a --{BASE_ARG}:<type>=<image> arg (:@= a path, :docker= a registry ref, :host= a host profile, or :hash= an object)")
     })?;
     Ok((ty, value, rest))
 }
@@ -3358,6 +3407,8 @@ fn eval_base_with(
         // server and `base_arg_entry` expect. The scheme is added here, so the
         // value a caller writes is the plain ref.
         ArgType::Docker => Ok(format!("{DOCKER_SCHEME}{value}")),
+        // `:host=<profile>` — a native host runner profile (`host://<profile>`).
+        ArgType::Host => caos_eval::host_base(value),
         // `:nix=v1` — the nix primitive, run by the server (design/nix-bootstrap.md).
         ArgType::Nix => caos_eval::nix_base(value),
         // `:hash=<oid>` — a git image or a curry node already in the store (e.g.
@@ -3388,7 +3439,7 @@ fn eval_base_with(
         }
         ArgType::Literal => Err(format!(
             "an image needs a type: use --name:@=path, --name:@@=<git ref>, \
-             --name:docker=ref or --name:hash=oid, got {value:?}"
+             --name:docker=ref, --name:host=profile or --name:hash=oid, got {value:?}"
         )),
         ArgType::Commit => Err("a commit is not an image".to_string()),
     }
@@ -3582,15 +3633,20 @@ fn bundle_request(
         oid: args,
     }];
     let base_json = match base {
-        Base::Ref(image) => match image.strip_prefix(DOCKER_SCHEME) {
-            Some(docker) => serde_json::json!({"type": "docker", "value": docker}),
-            None => {
+        Base::Ref(image) => {
+            if let Some(docker) = image.strip_prefix(DOCKER_SCHEME) {
+                serde_json::json!({"type": "docker", "value": docker})
+            } else if let Some(host) = image.strip_prefix(HOST_SCHEME) {
+                serde_json::json!({"type": "host", "value": host})
+            } else if let Some(nix) = image.strip_prefix(caos_eval::NIX_SCHEME) {
+                serde_json::json!({"type": "nix", "value": nix})
+            } else {
                 // A base curried here exists nowhere else; one the server
                 // evaluated is there already, and is not whole here.
                 t.ensure_pushed(image)?;
                 serde_json::json!({"type": "hash", "value": image})
             }
-        },
+        }
         Base::Path { root, path } => {
             bundle.push(Entry {
                 mode: EntryKind::Tree.into(),
@@ -4455,7 +4511,7 @@ fn record_continuation(
         // continuation names R directly rather than a blob that must be
         // interpreted and rebuilt.
         ContinuationSubject::Request(request) => {
-            let (mode, oid) = if Path::new(request).starts_with(&cas) {
+            let (mode, oid) = if path_is_under_cas(&cas, request) {
                 let path = validate_descendant(&cas, request)?;
                 cas_entry(&path)?
             } else {
@@ -4695,7 +4751,7 @@ pub fn resolve_ref(name: &str) -> Result<String, String> {
 /// recorded, exactly as [`base_arg_entry`] re-derives an entry from a stored
 /// ref. A path outside the CAS is rejected — a worker has no host filesystem.
 fn resolve_cas_image(t: &dyn Transport, cas: &Path, image: &str) -> Result<String, String> {
-    if !Path::new(image).starts_with(cas) {
+    if !path_is_under_cas(cas, image) {
         return Err(format!(
             "an image path must be under {} (a worker has no host filesystem), got: {image}",
             cas.display()
@@ -4718,7 +4774,7 @@ fn resolve_cas_image(t: &dyn Transport, cas: &Path, image: &str) -> Result<Strin
     if canon.is_file() {
         let hash = read_hash(&canon)?;
         if let Ok(content) = fetch_blob_string(t, &hash) {
-            if content.starts_with(DOCKER_SCHEME) {
+            if is_scheme_image(&content) {
                 return Ok(content);
             }
         }
@@ -6266,5 +6322,57 @@ mod line_result_tests {
             })
         );
         assert!(parse_line_result("sleeping").is_err());
+    }
+}
+
+#[cfg(test)]
+mod host_runner_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn secret_dir_leak_scan_and_apfs_cas_xattrs_work_non_root() {
+        const CHILD: &str = "CAOS_HOST_RUNNER_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = std::env::temp_dir().join(format!("caos-host-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let cas = root.join("cas");
+            let sec = root.join("secret");
+            std::fs::create_dir_all(&cas).unwrap();
+            std::fs::create_dir_all(&sec).unwrap();
+            std::fs::write(sec.join("api-key"), "super-secret-token-987").unwrap();
+
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "host_runner_tests::secret_dir_leak_scan_and_apfs_cas_xattrs_work_non_root",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(CAS_DIR_ENV, &cas)
+                .env(SECRET_DIR_ENV, &sec)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success());
+            return;
+        }
+
+        let cas = cas_dir();
+        let sec = secret_dir();
+        assert!(cas.ends_with("cas"));
+        assert!(sec.ends_with("secret"));
+        assert!(is_scheme_image("host://darwin-arm64/xcode"));
+        assert!(is_scheme_image("docker://alpine"));
+        assert!(!is_scheme_image("aaaa"));
+
+        // Verify xattr probe succeeds on non-root Darwin/Linux temp filesystem.
+        probe_xattr(&cas).unwrap();
+
+        // Leak scan rejects output containing secret without echoing the secret value.
+        let err = refuse_if_leaks(b"hello super-secret-token-987 world", "out").unwrap_err();
+        assert!(err.contains("injected secret value"), "{err}");
+        assert!(!err.contains("super-secret-token-987"), "{err}");
+        refuse_if_leaks(b"clean output", "out").unwrap();
     }
 }

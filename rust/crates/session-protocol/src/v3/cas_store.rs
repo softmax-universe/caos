@@ -252,11 +252,18 @@ impl CasStore {
     }
 
     fn read_ref(&self, refname: &str) -> Result<Option<Oid>, String> {
-        let at = format!(
-            "/cas/ref-{}-{}",
-            std::process::id(),
-            SCRATCH_FILES.fetch_add(1, Ordering::Relaxed)
-        );
+        let cas_root = std::env::var("CAOS_CAS_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "/cas".to_string());
+        let at = std::path::Path::new(cas_root.trim())
+            .join(format!(
+                "ref-{}-{}",
+                std::process::id(),
+                SCRATCH_FILES.fetch_add(1, Ordering::Relaxed)
+            ))
+            .to_string_lossy()
+            .into_owned();
         let output = self
             .caos(&["ref-get".to_string(), refname.to_string(), at.clone()])
             .map_err(|e| format!("running {}: {e}", self.program))?;

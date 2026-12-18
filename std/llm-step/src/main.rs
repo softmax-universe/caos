@@ -2896,7 +2896,7 @@ fn spawn_agent_call(
                 caos(["get-hash", oid.as_str(), &dir])
                     .map_err(|error| format!("agent-spawn: reading the model-request {oid}: {error}"))?;
                 let name = model_name(&dir)?.ok_or_else(|| {
-                    format!("agent-spawn: the model-request {oid} binds no `model`, so the child would not know which model to ask it for. Curry the name onto the worker (`curry --base:@=caos-std/model-anthropic --model=<name>` as a directory's .caos-expr) and pass the hash eval_path gives for that.")
+                    format!("agent-spawn: the model-request {oid} binds no `model`, so the child would not know which model to ask it for. Curry the name onto the worker (`curry --base:hash={oid} --model=<name>` as a directory's .caos-expr) and pass the hash eval_path gives for that directory.")
                 })?;
                 Ok((oid, name))
             })

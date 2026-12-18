@@ -35,6 +35,17 @@ pub trait RefStore: ObjectStore {
         expected: Option<&Oid>,
         new: Option<&Oid>,
     ) -> Result<(), String>;
+
+    /// Hold back the objects written from here on until
+    /// [`RefStore::publish_deferred`], for a store that can send them more
+    /// cheaply together. A store that cannot writes them as it always does.
+    fn defer_writes(&mut self) {}
+
+    /// Send what `heads` need of the objects held back, and drop the rest;
+    /// writes are no longer held back.
+    fn publish_deferred(&mut self, _heads: &[Oid]) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl RefStore for GitStore {

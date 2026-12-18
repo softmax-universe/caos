@@ -16,7 +16,8 @@
 #            supplies — the client under test and the salt — and run it.
 
 #   verdict  the `then` of THAT: --result is what the test returned, or
-#            --error what it failed with.
+#            --error what it failed with. PASS, FAIL, or ERROR when the test
+#            could not check what it is for (see the stage).
 #
 # WHY EVALUATION IS PURE, at the cost of this extra hop. A test's expression
 # could be `run`-valued, and then evaluating it would BE running it and `launch`

@@ -102,12 +102,11 @@ rule() {
 }
 rm -rf /tmp/stub
 mkdir -p /tmp/stub
-CHILD_SYSTEM='You are a focused subagent'
-# The parent's system prompt reaches the child too, though the tools-only parent
-# never read it for itself: both rules need it.
+# Both children are answered by these: what tells them apart is checked in the
+# requests the model recorded (the model's name, and the parent's system prompt).
 rule 01-child-reports \
   '{"content":[{"text":"child done","type":"text"}],"stop_reason":"end_turn"}' \
-  "$CHILD_SYSTEM" "$SYSTEM" '"tool_use_id":"toolu_child_write"'
+  "$CHILD_SYSTEM" '"tool_use_id":"toolu_child_write"'
 rule 02-child-writes \
   '{"content":[{"id":"toolu_child_write","input":{"content":"written by child\n","file-path":"main/child-output.txt"},"name":"write","type":"tool_use"}],"stop_reason":"tool_use"}' \
   "$CHILD_SYSTEM" "$SYSTEM"

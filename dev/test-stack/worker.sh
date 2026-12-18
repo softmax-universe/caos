@@ -588,10 +588,41 @@ op_run_tests() {
   # `report` and `results/`, and their hash is the report's last line: the host
   # path below is no use to a reader without a shell on the host, which is every
   # CI run and every cloud session. A snapshot as of the end of this suite.
-  local logs_hash
+  local logs_hash out=/tmp/suite
   logs_hash=$(stack_logs) || fail "storing the stack's logs"
   chmod u+w /tmp/suite /tmp/suite/report
-  cp -R "/tmp/stack-logs.$n" /tmp/suite/stack-logs || fail "adding the stack's logs to the result"
+
+  # A RERUN'S ANSWER is the earlier record's results with the rerun's in place
+  # of theirs, and a report of all of them, written by the tree's own
+  # dev/run-tests (`--report`) so it reads as any suite's does.
+  if [ -n "$rerun_of" ]; then
+    phase "merging the rerun into $rerun_of"
+    out=/tmp/rerun
+    if [ -e /tmp/rerun ]; then chmod -R u+w /tmp/rerun; fi
+    rm -rf /tmp/rerun /tmp/rerun-results
+    mkdir -p /tmp/rerun /tmp/rerun-results
+    for d in /cas/args/rerun-of/results/*; do
+      ln -s "$d" "/tmp/rerun-results/${d##*/}"
+    done
+    for d in /tmp/suite/results/*; do
+      rm -f "/tmp/rerun-results/${d##*/}"
+      cp -R "$d" "/tmp/rerun-results/${d##*/}"
+    done
+    caos put /tmp/rerun-results /cas/rerun-results >/dev/null || fail "storing the merged records"
+    git -C "$SRC" show "$(tested_commit):dev/run-tests/worker.sh" > /tmp/run-tests.sh \
+      || fail "reading dev/run-tests from the tree"
+    {
+      echo "rerun of $rerun_of: ran again the tests that errored there ($errored);"
+      echo "every other record is that run's."
+      echo
+      bash /tmp/run-tests.sh --report /cas/rerun-results "$rerun_start" "$errored"
+    } > /tmp/rerun/report || fail "writing the rerun's report"
+    ln -s /cas/rerun-results /tmp/rerun/results
+  fi
+
+  cp -R "/tmp/stack-logs.$n" "$out/stack-logs" || fail "adding the stack's logs to the result"
+  # The tree the records are of, so a rerun can refuse a record of another.
+  arg affinity > "$out/tree"
   {
     echo
     if [ -f "$RUN/logs/runnerd.log" ]; then

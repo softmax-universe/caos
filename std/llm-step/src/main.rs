@@ -858,10 +858,10 @@ fn context_messages(view: &Session<'_>) -> Result<Vec<Value>, String> {
                 messages.push(user_text(&text));
             }
             Role::Assistant => {
-                let response_path = format!(
-                    "{}/response.json",
-                    paths::transcript_payload_dir(ordinal, &entry.message_id)
-                );
+                let dir = view
+                    .transcript_payload_dir(ordinal)?
+                    .ok_or_else(|| format!("missing transcript ordinal {ordinal}"))?;
+                let response_path = format!("{dir}/response.json");
                 let response: Value = serde_json::from_slice(&view.payload(&response_path)?)
                     .map_err(|error| format!("parsing {response_path}: {error}"))?;
                 let blocks = response

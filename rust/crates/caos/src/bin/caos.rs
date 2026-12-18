@@ -92,6 +92,10 @@ fn run(args: &[String]) -> Result<(), String> {
         // `put-commit <src-file> <cas-path>` — store the file's bytes as a git
         // *commit* object, record it (kind-tagged) at the CAS path, and print
         // its hash. How a worker mints a turn/step commit.
+        // From fields, when any argument is a flag; see `caos::put_commit_fields`.
+        Some("put-commit") if args[2..].iter().any(|arg| arg.starts_with("--")) => {
+            caos::put_commit_fields(&http()?, &args[2..])
+        }
         Some("put-commit") => match (args.get(2), args.get(3), args.get(4)) {
             (Some(src), Some(dst), None) => caos::put_commit(&http()?, src, dst),
             _ => Err(usage(args)),

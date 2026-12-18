@@ -6397,7 +6397,10 @@ mod put_over_tests {
         )
         .unwrap();
 
-        let names: Vec<String> = listing(&t, &out).into_iter().map(|(name, _)| name).collect();
+        let names: Vec<String> = listing(&t, &out)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
         assert_eq!(names, ["keep", "made", "sub"]);
         assert_eq!(entry(&t, &out, "keep"), entry(&t, &root, "keep"));
         let sub = entry(&t, &out, "sub");
@@ -6454,7 +6457,10 @@ mod put_over_tests {
             vec![change("sub/deep/z", None), change("sub/x", None)],
         )
         .unwrap();
-        let names: Vec<String> = listing(&t, &out).into_iter().map(|(name, _)| name).collect();
+        let names: Vec<String> = listing(&t, &out)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
         assert_eq!(names, ["gone", "keep"]);
 
         let nothing = put_over_tree(

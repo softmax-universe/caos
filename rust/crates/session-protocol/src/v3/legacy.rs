@@ -248,7 +248,7 @@ fn v5_transcript(store: &dyn ObjectStore, tree: &Oid) -> Result<Vec<Entry>, Stri
         files.insert(ordinal, (message_id, path));
     }
     let mut entries = Vec::new();
-    for (ordinal, (message_id, path)) in files {
+    for (_, path) in files.into_values() {
         let bytes = snapshot
             .read(&path)?
             .ok_or_else(|| format!("v5 transcript entry {path} is absent"))?;

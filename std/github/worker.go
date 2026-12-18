@@ -245,8 +245,8 @@ func batch(text, t string) string {
 			results = append(results, result{"op": op.Op, "ok": false, "skipped": true})
 			continue
 		}
-		r, silent := perform(op, t)
-		if silent {
+		r, noReply := perform(op, t)
+		if noReply {
 			w.True(wrote, "github: operation %d of %d (%s) got no answer, so nothing is kept and the call can be run again: %s",
 				i+1, len(ops), op.Op, r["error"])
 			r["answered"] = false

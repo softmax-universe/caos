@@ -557,11 +557,71 @@ jobs:
             }
             tool="git+https://github.com/$GITHUB_REPOSITORY?rev=$rev&dir=std/caos-test"
             echo "running caos-test from the prod server's version: $tool"
-            out="$(mktemp -d)/result"
-            caos-cli run "$out" --base:@@="$tool" --root:@=.
-            # What `run-tool` does with a tool's answer: print the report, and
-            # fail on the tool's `failed` marker.
-            cat "$out/stdout"
+            dir="$(mktemp -d)"
+
+            # One caos-test call into the directory $1, with the arguments
+            # after it. What `run-tool` does with a tool's answer: print the
+            # report. Leaves the call's ticket, which `caos-cli run` prints
+            # before it blocks, in $ticket.
+            suite() {
+              local out=$1 log
+              shift
+              log="$(mktemp)"
+              caos-cli run "$out" --base:@@="$tool" --root:@=. "$@" 2>&1 | tee "$log"
+              ticket="$(sed -n 's/^ticket \([0-9a-f]\{1,\}\).*/\1/p' "$log" | tail -n 1)"
+              cat "$out/stdout"
+            }
+            # Whether the report in $1 has a test that could not run.
+            errored() { grep -qE '^SUITE ERROR|^SUITE FAILED: .*could not run' "$1/stdout"; }
+            # The report's last `suite record:` line: what `rerun-of` takes.
+            record() { sed -n 's/^suite record: \([0-9a-f]\{40\}\)$/\1/p' "$1/stdout" | tail -n 1; }
+            # Whether the call with ticket $1 was answered from the cache: the
+            # ticket's request, its child named by caos-test's help line, is
+            # marked reused, its work having ended before this call began
+            # (SPEC.md "Tracing"). No such child counts as not reused, which
+            # stops the walk below: the safe side.
+            reused() {
+              [ -n "$1" ] && caos-cli status --all "$1" | jq -e \
+                'any(.children[]?; (.name | startswith("Run the caos test suite")) and .reused == true)' >/dev/null
+            }
+
+            out="$dir/suite"
+            suite "$out"
+
+            # A RE-RUN RUNS AGAIN WHAT COULD NOT RUN. Every result is cached,
+            # so the call above answers the same on every attempt, a test that
+            # errored included. On attempt 2 and later, rerun the tests that
+            # errored: `rerun-of` the report's record runs just those, under a
+            # salt made from that record. Each attempt walks the same chain of
+            # records. A link an earlier attempt already made is a cache hit,
+            # and the walk follows it to its record. The first link nobody had
+            # made runs fresh, and that is this attempt's work, so the walk
+            # stops there. It also stops when a report has no errors left.
+            # Prod's caos-test may predate `rerun-of`, and then its report has
+            # no record. That attempt reruns the whole suite under a salt of
+            # its own.
+            if [ "$GITHUB_RUN_ATTEMPT" -gt 1 ] && errored "$out"; then
+              if [ -z "$(record "$out")" ]; then
+                echo "prod's caos-test cannot rerun just the tests that errored (its report has no \`suite record:\`), so this attempt reruns the whole suite"
+                out="$dir/salted"
+                suite "$out" --test-salt="gha-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+              else
+                n=0
+                while errored "$out"; do
+                  n=$((n + 1))
+                  [ "$n" -le 50 ] || { echo "50 reruns in a row were all cache hits; stopping" >&2; exit 1; }
+                  of="$(record "$out")"
+                  test -n "$of" || { echo "a rerun's report has no \`suite record:\`" >&2; exit 1; }
+                  echo "rerunning the tests that errored in $of"
+                  out="$dir/rerun-$n"
+                  suite "$out" --rerun-of="$of"
+                  reused "$ticket" || break
+                  echo "an earlier attempt made that rerun; following its record"
+                done
+              fi
+            fi
+
+            # Fail on the last report's `failed` marker.
             ! test -e "$out/failed"
             # The tool is prod's, which may predate the ERROR verdict and mark
             # only FAILED, so the banner is read here as well.

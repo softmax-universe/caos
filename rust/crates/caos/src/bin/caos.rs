@@ -113,6 +113,13 @@ fn run(args: &[String]) -> Result<(), String> {
             [kind, src] => caos::put_object_file(&http()?, kind, src),
             _ => Err(usage(args)),
         },
+        // `put-objects <src-file>` — store a stream of serialized objects
+        // (`<kind> <size>\0<content>`...) in one request, and print their
+        // hashes, one a line.
+        Some("put-objects") => match &args[2..] {
+            [src] => caos::put_objects_file(&http()?, src),
+            _ => Err(usage(args)),
+        },
         // `hash <cas-path>` — print the git hash recorded on a CAS path (e.g. a
         // commit-valued arg whose hash becomes the next commit's parent).
         Some("hash") => match (args.get(2), args.get(3)) {

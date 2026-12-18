@@ -110,6 +110,7 @@ pub fn child_request(
     child: &str,
     prompt_head: &Oid,
     parent_system: &str,
+    model: &ChildModel,
 ) -> Result<(Oid, Oid), String> {
     // The parent's session is bound under either name (`Config::read`): a
     // client binds `session`, the server's MCP endpoint `conversation`. Both

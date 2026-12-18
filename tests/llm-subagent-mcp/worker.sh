@@ -197,6 +197,32 @@ fetch_code "$source_tree" "fetching the parent's source tree"
 [ "$(git show "$source_tree:child-output.txt")" = "written by child" ] \
   || fail "harvest did not bring the child's file into the parent"
 [ "$(git show "$source_tree:original.txt")" = "hello" ] || fail "harvest lost the parent's own file"
+
+stage "a second child, from a step with a system prompt and a model to inherit"
+run_then "$(mcp_run "$(mcp_step)" toolu_spawn_inherit main/tools/agent-spawn \
+  "$(jq -cn --arg prompt "$PROMPT" '{prompt:$prompt}')")" inherited
+;;
+
+inherited)
+resume_call toolu_spawn_inherit complete
+spawned_child=$(jq -r '.child // empty' /tmp/toolu_spawn_inherit.observation)
+[ "$spawned_child" = "$inherited" ] \
+  || fail "spawn made child ${spawned_child:-none}, not the derived $inherited: $(cat /tmp/toolu_spawn_inherit.observation)"
+run_then "$(mcp_run "$(mcp_step)" toolu_wait_inherit main/tools/agent-wait \
+  "$(jq -cn --arg child "$inherited" '{child:$child}')")" inherited-waited
+;;
+
+inherited-waited)
+resume_call toolu_wait_inherit complete
+[ "$(jq -r '.status' /tmp/toolu_wait_inherit.observation)" = completed ] \
+  || fail "wait did not report the second child completed: $(cat /tmp/toolu_wait_inherit.observation)"
+# The parent's system prompt and model reached this child, though the
+# tools-only parent read neither for itself.
+model_requests /tmp/stub
+inheriting=$(jq -s --arg parent "$SYSTEM" --arg own "$CHILD_SYSTEM" \
+  '[.[] | select(.model == "test-model" and (.system | contains($parent)) and (.system | contains($own)))] | length' \
+  /tmp/stub/request-*.json) || fail "reading the model's recorded requests"
+[ "$inheriting" -ge 1 ] || fail "no round asked for the parent's model with the parent's system prompt and the child's"
 assert_spine "$head"
 pass llm-subagent-mcp
 ;;

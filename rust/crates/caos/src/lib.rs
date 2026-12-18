@@ -3047,7 +3047,10 @@ fn split_serialized_objects(mut bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, 
             .map_err(|_| format!("object header {header:?} has no size"))?;
         let rest = &bytes[nul + 1..];
         if rest.len() < size {
-            return Err(format!("a {kind} of {size} bytes is cut short at {}", rest.len()));
+            return Err(format!(
+                "a {kind} of {size} bytes is cut short at {}",
+                rest.len()
+            ));
         }
         objects.push((kind.to_string(), rest[..size].to_vec()));
         bytes = &rest[size..];

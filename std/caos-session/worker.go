@@ -597,8 +597,19 @@ func read() {
 		}
 		fetch("/cas/tree/.caos/transcript", true)
 	}
+	// Flat (v8 and before), and in buckets of a hundred (v9); a v9 fork of a
+	// v8 session has both. The file name starts with the zero-padded
+	// ordinal, so it alone gives the order.
 	files, _ := filepath.Glob("/cas/tree/.caos/transcript/*.json")
-	sort.Strings(files)
+	bucketed, _ := filepath.Glob("/cas/tree/.caos/transcript/[0-9]*/*.json")
+	for _, file := range bucketed {
+		if len(filepath.Base(filepath.Dir(file))) == 10 {
+			files = append(files, file)
+		}
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return filepath.Base(files[i]) < filepath.Base(files[j])
+	})
 	loadTimings(files)
 
 	if want != "" {

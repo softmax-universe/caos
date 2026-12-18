@@ -1,0 +1,46 @@
+    /// `put-objects <file>`, as the server takes it: each object only once
+    /// what it names is stored or came before it (a gitlink's commit aside),
+    /// and the hashes printed in order.
+    fn fake_put_objects(server: &mut FakeServer, args: &[String]) -> (i32, Vec<u8>, Vec<u8>) {
+        let stream = std::fs::read(&args[1]).unwrap();
+        let mut rest = stream.as_slice();
+        let mut out = String::new();
+        while !rest.is_empty() {
+            let nul = rest.iter().position(|&b| b == 0).expect("a header");
+            let header = std::str::from_utf8(&rest[..nul]).unwrap();
+            let (kind, size) = header.split_once(' ').unwrap();
+            let size: usize = size.parse().unwrap();
+            let bytes = rest[nul + 1..nul + 1 + size].to_vec();
+            rest = &rest[nul + 1 + size..];
+            let kind = match kind {
+                "blob" => ObjectKind::Blob,
+                "tree" => ObjectKind::Tree,
+                "commit" => ObjectKind::Commit,
+                other => panic!("put-objects of a {other}"),
+            };
+            let oid = object_id(kind, &bytes);
+            let named: Vec<Oid> = match kind {
+                ObjectKind::Commit => {
+                    let commit = parse_commit_bytes(&oid, &bytes).unwrap();
+                    std::iter::once(commit.tree).chain(commit.parents).collect()
+                }
+                ObjectKind::Tree => parse_tree_bytes(&oid, &bytes)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|entry| entry.mode != Mode::Commit)
+                    .map(|entry| entry.oid)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for part in named {
+                assert!(
+                    server.objects.contains_key(part.as_str()),
+                    "{oid} names {part}, which the server lacks"
+                );
+            }
+            keep(server, kind, &bytes);
+            out.push_str(&format!("{oid}\n"));
+        }
+        (0, out.into_bytes(), Vec::new())
+    }
+

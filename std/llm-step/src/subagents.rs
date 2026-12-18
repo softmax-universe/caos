@@ -65,6 +65,30 @@ pub fn required_string<'a>(call: &'a Value, name: &str, tool: &str) -> Result<&'
         .ok_or_else(|| format!("{tool} needs a non-empty string `{name}`"))
 }
 
+/// An argument a call may leave out. One that is there must be a non-empty
+/// string: a model named `7` or `""` is a mistake to report, not a default.
+pub fn optional_string(call: &Value, name: &str, tool: &str) -> Result<Option<String>, String> {
+    match call.get("input").and_then(|input| input.get(name)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| Some(value.to_string()))
+            .ok_or_else(|| format!("{tool}: `{name}` must be a non-empty string")),
+    }
+}
+
+/// The model a spawn call chose for its child, where it chose one. Each part
+/// left out is the parent's.
+#[derive(Default)]
+pub struct ChildModel {
+    /// The model's name, which the step puts in every round's request body.
+    pub name: Option<String>,
+    /// The model worker: a request template for the step's `model-request`.
+    pub request: Option<Oid>,
+}
+
 pub fn agent_title(prompt: &str) -> String {
     const MAX_CHARS: usize = 60;
     let compact = prompt.split_whitespace().collect::<Vec<_>>().join(" ");

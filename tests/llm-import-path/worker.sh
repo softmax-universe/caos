@@ -9,6 +9,14 @@ source /cas/args/common
 # the turn, and `check` reads what it did.
 llm_test_setup
 
+# Every run_tool call reaches import-source, which declares `@request-id`, so each
+# id is salted (call_id): a fixed one replayed one run's GitHub outage forever.
+import_id=$(call_id import)
+occupied_id=$(call_id occupied)
+stray_id=$(call_id stray)
+local_id=$(call_id local)
+missing_id=$(call_id missing)
+
 case "$STAGE" in
 
 start)

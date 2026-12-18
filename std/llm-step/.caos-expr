@@ -33,4 +33,4 @@ GREP=curry --base:@=DEEP-DEPS/rgrep
 ASYNC_WORKER=curry --base:@=DEEP-DEPS/run-and-update-ref
 BUILT=run --base:@=DEEP-DEPS/rustc --src:@=. --dep0:@=DEEP-DEPS/session-protocol --dep1:@=DEEP-DEPS/git-locator --output=binary
 STEP=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/git-runtime --worker=$BUILT
-curry --base=$STEP --grep-image=$GREP --run-and-update-ref-image=$ASYNC_WORKER --model-image=$MODEL
+curry --base=$STEP --grep-image=$GREP --run-and-update-ref-image=$ASYNC_WORKER

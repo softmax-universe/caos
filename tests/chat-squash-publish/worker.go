@@ -233,8 +233,12 @@ func main() {
 		conv := fmt.Sprintf("%d-%d-squash-publish", time.Now().UnixNano(), rand.Int())
 		w.Must(os.WriteFile("/tmp/system.txt", []byte("You are a coding agent."), 0o644))
 		caos("put", "/tmp/system.txt", "/cas/system")
+		// The step is given its model as a request: std/model-http with the
+		// model's name and the stub's address bound on it.
+		model := caos("curry", "--base:hash="+caos("hash", "/cas/args/model-http"),
+			"--model=test-model", fmt.Sprintf("--base-url=http://%s:%d", stubHost(), port))
 		llm := caos("curry", "--base:hash="+caos("hash", "/cas/args/llm-step"), "--system:@=/cas/system",
-			"--model=test-model", fmt.Sprintf("--base-url=http://%s:%d", stubHost(), port), "--session="+conv)
+			"--model-request:hash="+model, "--session="+conv)
 
 		// The tools, staged the way chat-tools-mixed stages its shell: a folder
 		// whose .caos-expr names the image by hash. An agent reaches the same

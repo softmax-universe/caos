@@ -20,16 +20,17 @@
 # business. Only what has no path is bound: bash-tool, caos-build, caos-test
 # and the rest of std/ are reached BY PATH (`caos-std/<name>`, std/README.md).
 #
-# THE MODEL IS BOUND HERE TOO, as `model-image`: std/model-http, the worker that
-# calls the Messages API. The step calls no API itself; it runs this for every
-# round (src/main.rs, `dispatch_model_round`). It is the image the
-# `anthropic-api-key` secret is granted to, so a secret store needs a reader
-# for std/model-http, and none for this directory. A caller that wants another
-# model binds `model-request`, which the step runs in its place.
+# THE MODEL IS NOT BOUND HERE: it is the caller's to choose. The step calls no
+# API itself; it runs its `model-request` for every round (src/main.rs,
+# `dispatch_model_round`), a model worker with the model's name bound on it as
+# `model`: std/model-api-anthropic-opus-4-8 and its neighbours, or a caller's
+# own curry of std/model-http, std/model-anthropic or std/model-openai. The
+# model key is that worker's, so a secret store needs a reader for it, and
+# none for this directory. A step that answers no model (`caos mcp`, whose
+# model is the harness's own) is given none.
 GREP=curry --base:@=DEEP-DEPS/rgrep
 
 ASYNC_WORKER=curry --base:@=DEEP-DEPS/run-and-update-ref
-MODEL=curry --base:@=DEEP-DEPS/model-http
 BUILT=run --base:@=DEEP-DEPS/rustc --src:@=. --dep0:@=DEEP-DEPS/session-protocol --dep1:@=DEEP-DEPS/git-locator --output=binary
 STEP=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/git-runtime --worker=$BUILT
-curry --base=$STEP --grep-image=$GREP --run-and-update-ref-image=$ASYNC_WORKER --model-image=$MODEL
+curry --base=$STEP --grep-image=$GREP --run-and-update-ref-image=$ASYNC_WORKER

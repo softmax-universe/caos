@@ -18,8 +18,12 @@
 // hand that caller the token.
 //
 // A response of any status is a result: the model reads a 404 as an answer.
-// Only a single call that got no response fails the job; in a batch, an
-// operation that could not be done says so in its own result.
+// In a batch, an operation that could not be done says so in its own result.
+// No answer at all is different: a result is kept for good under the
+// request's key, so a timeout kept as one would be answered again to every
+// later call with that key. A call that got no response fails the job, and so
+// does a batch operation that got none, unless an operation before it may
+// have written (batch).
 package main
 
 import (
@@ -132,6 +136,16 @@ func apiRequest(method, raw, body, token string) (*http.Request, error) {
 	return req, nil
 }
 
+// noAnswer is an operation's error when the remote did not answer at all: no
+// response, a timeout, a refused or dropped connection. It says nothing about
+// the remote, so it must not become a result, which caos would keep for good
+// (batch).
+type noAnswer struct{ error }
+
+func unanswered(format string, args ...any) error {
+	return noAnswer{fmt.Errorf(format, args...)}
+}
+
 // noResponse says that a call got no answer, and that a write may still have
 // arrived.
 func noResponse(req *http.Request, err error) string {
@@ -211,6 +225,11 @@ type result map[string]any
 
 // batch runs the operations in order, stopping at the first that is not ok,
 // and answers with one result per operation.
+//
+// AN OPERATION THAT GOT NO ANSWER FAILS THE JOB, so nothing is kept and
+// running the batch again asks again. The exception is an operation after one
+// that may have written: running the batch again would repeat that write, so
+// the batch answers, and the operation's result says answered: false.
 func batch(text, t string) string {
 	decoder := json.NewDecoder(strings.NewReader(text))
 	decoder.DisallowUnknownFields()
@@ -220,20 +239,41 @@ func batch(text, t string) string {
 	w.True(len(ops) > 0 && len(ops) <= maxOperations,
 		"github: a batch holds 1 to %d operations, not %d", maxOperations, len(ops))
 	results := make([]result, 0, len(ops))
-	stopped := false
-	for _, op := range ops {
+	stopped, wrote := false, false
+	for i, op := range ops {
 		if stopped {
 			results = append(results, result{"op": op.Op, "ok": false, "skipped": true})
 			continue
 		}
-		r := perform(op, t)
+		r, noReply := perform(op, t)
+		if noReply {
+			w.True(wrote, "github: operation %d of %d (%s) got no answer, so nothing is kept and the call can be run again: %s",
+				i+1, len(ops), op.Op, r["error"])
+			r["answered"] = false
+		}
 		results = append(results, r)
 		stopped = r["ok"] != true
+		wrote = wrote || mayHaveWritten(op, r)
 	}
 	return string(w.Check(json.MarshalIndent(results, "", "  "))) + "\n"
 }
 
-func perform(op operation, t string) result {
+// mayHaveWritten says the operation may have changed the remote, so running
+// its batch again could make the change twice.
+func mayHaveWritten(op operation, r result) bool {
+	switch op.Op {
+	case "push":
+		return r["status"] != nil && r["kind"] != "validation-rejected"
+	case "api":
+		method, _ := r["method"].(string)
+		return method != "" && method != "GET"
+	}
+	return false
+}
+
+// perform runs one operation. The bool is true when the remote did not answer
+// (noAnswer).
+func perform(op operation, t string) (result, bool) {
 	r := result{"op": op.Op}
 	var err error
 	switch op.Op {
@@ -252,7 +292,8 @@ func perform(op operation, t string) result {
 		r["ok"] = false
 		r["error"] = err.Error()
 	}
-	return r
+	var none noAnswer
+	return r, errors.As(err, &none)
 }
 
 // callAPI is ok on a 2xx status or one the operation lists in ok_status.
@@ -268,12 +309,12 @@ func callAPI(op operation, t string, r result) error {
 	r["method"], r["path"] = req.Method, req.URL.RequestURI()
 	resp, err := client.Do(req)
 	if err != nil {
-		return errors.New(noResponse(req, err))
+		return unanswered("%s", noResponse(req, err))
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBatchBody+1))
 	if err != nil {
-		return fmt.Errorf("reading the response to %s %s: %v", req.Method, req.URL.RequestURI(), err)
+		return unanswered("reading the response to %s %s: %v", req.Method, req.URL.RequestURI(), err)
 	}
 	if len(data) > maxBatchBody {
 		return fmt.Errorf("the response to %s %s is longer than %d bytes: narrow the query",
@@ -416,7 +457,15 @@ func importRevision(op operation, t string, r result) error {
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("importing %s at %s failed. Check the repository, commit and token, then retry", op.Repository, commit)
+		// The server says only that its fetch failed, so ask the remote
+		// directly whether it answers. A connection that dropped mid-fetch from
+		// a remote that answers this is still kept as a failure.
+		failed := fmt.Sprintf("importing %s at %s failed", op.Repository, commit)
+		var none noAnswer
+		if _, err := lsRemote(op.Repository, t, "HEAD"); errors.As(err, &none) {
+			return unanswered("%s: the remote did not answer (a timeout or a refused or dropped connection); nothing is kept, so run it again", failed)
+		}
+		return fmt.Errorf("%s. Check the repository, commit and token, then retry", failed)
 	}
 	if strings.TrimSpace(stdout.String()) != commit {
 		return fmt.Errorf("import-git returned %q, not %s", strings.TrimSpace(stdout.String()), commit)
@@ -545,9 +594,41 @@ func lsRemote(source string, t string, refs ...string) (string, error) {
 	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("reading the refs of %s failed: check the repository and the token", source)
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && !silent(exit) {
+			return "", fmt.Errorf("reading the refs of %s failed: check the repository and the token", source)
+		}
+		return "", unanswered("reading the refs of %s failed: the remote did not answer (a timeout or a refused or dropped connection); nothing is kept, so run it again", source)
 	}
 	return string(out), nil
+}
+
+// silent says a failed git call got no answer from the remote, as opposed to
+// one the remote, or DNS, answered with a refusal. `timeout` exits 124, or 137
+// once it has to kill. Otherwise git's stderr decides, and since the remote
+// writes it, it is only matched, never shown.
+//
+// A host that does not resolve counts as an answer: a test names `.invalid`
+// hosts to get a refusal, and curl words a DNS outage the same way.
+func silent(exit *exec.ExitError) bool {
+	if code := exit.ExitCode(); code == 124 || code == 137 {
+		return true
+	}
+	stderr := strings.ToLower(string(exit.Stderr))
+	for _, sign := range noAnswerSigns {
+		if strings.Contains(stderr, sign) {
+			return true
+		}
+	}
+	return false
+}
+
+// noAnswerSigns are what git and curl say when the remote did not answer.
+var noAnswerSigns = []string{
+	"timed out", "failed to connect", "couldn't connect", "connection refused",
+	"connection reset", "recv failure", "send failure", "empty reply from server",
+	"early eof", "rpc failed", "unexpected disconnect", "hung up unexpectedly",
+	"ssl", "tls", "http/2 stream", "returned error: 5", "returned error: 429",
 }
 
 // branchHead is the branch's commit on the remote, or "" when it does not

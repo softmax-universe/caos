@@ -171,7 +171,7 @@ pub(crate) fn usage() -> String {
     "usage: caos tui --llm-step:@=<path> --llm-call:@=<path> [--username <name>] \
      [--list-archived | --unarchive <session-id>] \
      [--new | --from <commit> | --empty] [--import <path> [<source> [<revision>]]] [--base <revspec>] [--server <url>] [--harness <path>] \
-     [--system <text> | --system-file <path>] [--model <model>] [--base-url <url>]\n\
+     [--system <text> | --system-file <path>] [--model <model>] [--base-url <url>] [--model-request:@=<path>]\n\
      \x20 imports start a new session: local sources default to clean HEAD; Git URIs require a full hash.\n\
      \x20 omit the import source to use the launching checkout (--base selects its revision).\n\
      \x20 the two image args also take :@@=<git ref>, :hash=<oid> and :docker=<ref>"

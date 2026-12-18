@@ -1,21 +1,24 @@
 //! model-http: the model, as a client of the Anthropic Messages API over HTTP.
 //!
 //! `llm-step` never calls a model itself. It runs a request for every round
-//! (`dispatch_model_round` there) and this worker is the one it runs unless
-//! its caller names another. The contract is the one every model request
-//! meets:
+//! (`dispatch_model_round` there), the `model-request` its caller gave it, and
+//! this worker with a model's name curried on is one (std/model-api-anthropic-*).
+//! The contract is the one every model request meets:
 //!
 //!   message     the request body, as JSON: what is POSTed to `/v1/messages`
 //!   request-id  what makes one round's request differ from another's. The
 //!               caller chooses it and nothing here reads it.
 //!   (result)    the API's response JSON, as a blob
 //!
-//! and two arguments of its own:
+//! and three arguments of its own:
 //!
+//!   model       the model's name. Nothing here reads it: llm-step reads it
+//!               off the request it was given and puts it in `message`. It is
+//!               bound on this worker so that one object says which model.
 //!   base-url    where the API is, when it is not `DEFAULT_BASE_URL` (a test
 //!               names its stub)
 //!   affinity    the key of a resident process (design/daemons.md). llm-step
-//!               passes its session.
+//!               adds its session.
 //!
 //! The API key is the `anthropic-api-key` secret, granted to THIS image and to
 //! nothing that calls it: the step that asks for a round never holds the key.

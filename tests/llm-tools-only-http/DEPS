@@ -2,6 +2,7 @@
 # design/caos-expr.md.
 ../../std/bash-tool bash-tool
 ../../std/llm-step llm-step
+../../std/model-http model-http
 ../../std/llm-stub llm-stub
 ../../std/llm-test llm-test
 ../../std/llm-test-tool llm-test-tool

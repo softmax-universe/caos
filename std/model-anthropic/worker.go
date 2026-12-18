@@ -235,8 +235,12 @@ func post(url, token string, payload []byte) []byte {
 	}
 }
 
+// RESIDENT: llm-step gives every round of a session the session as `affinity`,
+// and this image allows a process to stay (std/resident-runtime), so one
+// process answers them all (w.Serve). Nothing is kept between rounds: each
+// reads its own arguments and its own secret.
 func main() {
-	w.Main(func() {
+	w.Serve(func(int) {
 		body := decode([]byte(w.Read("/cas/args/message")), "message")
 		url, credential := endpoint, ""
 		if w.Exists("/cas/args/test-url") {

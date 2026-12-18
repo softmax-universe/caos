@@ -39,7 +39,11 @@ the first that is not ok. Each is one of:
   {"op":"import","repository":"...","revision":"main"}
     fetch a branch, refs/... name or full hash into caos; ok with its commit
 The result is a JSON array, one object per operation: op, ok, error when it
-could not be done, what it found, and skipped for those after a stop.
+could not be done, what it found, and skipped for those after a stop. An
+operation that got no answer at all (a timeout, a refused or dropped
+connection) fails the run instead, so nothing is kept and running it again
+asks again; after an operation that may have written, the batch answers, with
+answered: false on the one that got no answer.
 
 @param [method] GET, POST, PATCH, PUT or DELETE. With path; not with batch.
 @param [path] API path with any query string, such as /repos/owner/repo/pulls?head=owner:branch&state=open. GraphQL is POST /graphql.

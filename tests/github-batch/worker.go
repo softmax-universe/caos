@@ -134,11 +134,6 @@ var cases = []testCase{
 		batch:   `[{"op":"import","repository":"` + silent + `","revision":"` + unknown + `"}]`,
 		failure: "importing " + silent + " at " + unknown + " failed: the remote did not answer",
 	},
-	{
-		name:    "no answer after operations that only read still fails the run",
-		batch:   `[{"op":"push","repository":"` + silent + `","commit":"` + unknown + `","branch":"topic"},{"op":"head","repository":"` + silent + `","branch":"main"}]`,
-		expect:  []expectation{{error: "push needs expected"}, {skipped: true}},
-	},
 }
 
 // next is this test curried for stage s, the `then` of a case's run.

@@ -1,0 +1,2 @@
+# The worker this model request is a curry of (format `<path> <name>`).
+../model-http model-http

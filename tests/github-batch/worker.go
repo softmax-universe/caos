@@ -7,6 +7,10 @@
 // and the pushed commit is one the caos server does not hold, which its
 // /git/push refuses before anything is sent.
 //
+// A remote that refuses the connection (port 1 of this container) gets no
+// answer at all, which must fail the run rather than become a result: caos
+// keeps a result for good under its request's key.
+//
 // Every request carries --test-salt in its request-id, so a salted run really
 // runs std/github again; the server's salt does not reach a sub-run's key
 // (CLAUDE.md).
@@ -29,6 +33,9 @@ import (
 )
 
 const invalid = "https://caos-github-batch.invalid/repo.git"
+
+// Nothing listens on port 1: a connection there is refused, which is no answer.
+const silent = "https://127.0.0.1:1/repo.git"
 
 // Not stored on the server, so /git/push refuses it as a validation error.
 const unknown = "0123456789abcdef0123456789abcdef01234567"
@@ -54,11 +61,13 @@ func read(path string) string {
 }
 
 // testCase is one batch and what its results must say, operation by
-// operation: whether it is ok, and text its error must contain.
+// operation: whether it is ok, and text its error must contain. With
+// failure, the run must fail instead, saying that text.
 type testCase struct {
-	name   string
-	batch  string
-	expect []expectation
+	name    string
+	batch   string
+	expect  []expectation
+	failure string
 }
 
 type expectation struct {
@@ -115,6 +124,16 @@ var cases = []testCase{
 		batch:  `[{"op":"import","repository":"` + invalid + `","revision":"` + unknown + `"}]`,
 		expect: []expectation{{error: "importing " + invalid + " at " + unknown + " failed"}},
 	},
+	{
+		name:    "a remote that does not answer fails the run, so nothing is kept",
+		batch:   `[{"op":"head","repository":"` + silent + `","branch":"main"}]`,
+		failure: "operation 1 of 1 (head) got no answer",
+	},
+	{
+		name:    "an import from a remote that does not answer fails the run",
+		batch:   `[{"op":"import","repository":"` + silent + `","revision":"` + unknown + `"}]`,
+		failure: "importing " + silent + " at " + unknown + " failed: the remote did not answer",
+	},
 }
 
 // next is this test curried for stage s, the `then` of a case's run.
@@ -128,12 +147,22 @@ func launch(i int, salt string) {
 	w.Step(fmt.Sprintf("case %d: %s", i, c.name))
 	request := caos("prepare-request", "--base:hash="+caos("hash", "/cas/args/github"),
 		"--batch="+c.batch, fmt.Sprintf("--request-id=github-batch-%d-%s", i, salt))
-	caos("run-request-then", request, "--then:hash="+next(i))
+	// --catch: a run that fails reaches `check` as --error, so a case can
+	// require it.
+	caos("run-request-then", request, "--then:hash="+next(i), "--catch")
 }
 
 func check(i int) {
 	c := cases[i]
+	if _, err := os.Lstat("/cas/args/error"); err == nil {
+		message := read("/cas/args/error")
+		w.True(c.failure != "", "case %q: the run failed: %s", c.name, message)
+		w.True(strings.Contains(message, c.failure), "case %q: the run failed without saying %q: %s", c.name, c.failure, message)
+		fmt.Fprintf(os.Stderr, "  ok: failed: %s\n", strings.Join(strings.Fields(message), " "))
+		return
+	}
 	text := read("/cas/args/result")
+	w.True(c.failure == "", "case %q: the run answered where it must fail saying %q: %s", c.name, c.failure, text)
 	var results []map[string]any
 	w.True(json.Unmarshal([]byte(text), &results) == nil, "case %q: the result is not a JSON array: %s", c.name, text)
 	w.True(len(results) == len(c.expect), "case %q: %d results for %d expected: %s", c.name, len(results), len(c.expect), text)

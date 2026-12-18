@@ -4,8 +4,8 @@
 # The stub model is reached through std/model-http, with the mock key the test
 # stack grants it (tests/mock-key-readers).
 #
-# tests/model-http: the model worker llm-step runs when its caller names no model
-# of its own (std/model-http), seen from outside.
+# tests/model-http: std/model-http, the model worker for an Anthropic API key,
+# seen from outside, as a step runs it when given it as its `model-request`.
 #
 #   - A turn's round reaches the API named by `base-url`, through that worker:
 #     the step holds no key and calls nothing (std/llm-step/src/main.rs,
@@ -23,6 +23,19 @@ source /cas/args/common
 
 stage "stage the stub and fixtures"
 llm_test_setup
+
+stage "a ready model request is this worker with a name and an address bound"
+# std/model-api-anthropic-opus-4-8, as this test's expression reaches it by
+# path. llm-step reads `model` off a request exactly here (`model_name`).
+for bound in model base-url; do
+  caos get /cas/args/model-api >/dev/null && caos get /cas/args/model-api/args >/dev/null \
+    && caos get "/cas/args/model-api/args/$bound" >/dev/null \
+    || fail "the ready model request binds no $bound"
+done
+[ "$(cat /cas/args/model-api/args/model)" = claude-opus-4-8 ] \
+  || fail "the ready model request names $(cat /cas/args/model-api/args/model)"
+[ "$(cat /cas/args/model-api/args/base-url)" = https://api.anthropic.com ] \
+  || fail "the ready model request's address is $(cat /cas/args/model-api/args/base-url)"
 
 rm -rf /tmp/ws
 mkdir -p /tmp/ws

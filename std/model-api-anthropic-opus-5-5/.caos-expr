@@ -1,0 +1,4 @@
+# std/model-api-anthropic-opus-5-5: Claude Opus 5.5 on Anthropic's API, billed
+# to an API key. A ready model request for llm-step's `model-request`, as
+# std/model-api-anthropic-opus-4-8 is.
+curry --base:@=DEEP-DEPS/model-http --model=claude-opus-5-5 --base-url=https://api.anthropic.com

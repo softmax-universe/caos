@@ -908,9 +908,9 @@ enters a cache key. See [flake inputs](design/flake-inputs.md).
   but carries no merge (`gix-merge` is not pulled in), and its output would not
   match git's notation anyway. So `merge` is a decomposed compute tool like
   `bash`/`build`/`test`; the file tools (`read`/`ls`/`write`/`edit`) are in-process.
-- Its image is a small git worker — a `std/merge` flake
-  (`nixpkgs.gitMinimal`) run as `curry(caos-core/runner, worker1=<merge script>)`,
-  the same flake-image pattern as `std/bash`. Not `std/cargo` (which has git
+- Its image is a small git worker: `std/merge` is a Go program compiled by
+  `std/go-build` and baked onto `std/git-runtime` (`nixpkgs.gitMinimal`) by `std/image-with-worker`.
+  Not `std/cargo` (which has git
   but is a heavy image and the wrong home) and not folded into the bash-tool
   image (whose surface stays minimal). The script reconstructs a git odb from
   the `ours`/`theirs` commit closures in `/cas` (a merge is inherently a

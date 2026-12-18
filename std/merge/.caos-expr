@@ -1,10 +1,6 @@
-# std/merge's image (design/caos-expr.md, Phase 3): this directory is a flake
-# (flake.nix + flake.lock + worker), so its image is the flake-builder applied
-# to the directory itself. It names the builder by a LOCAL deep-deps mount
-# (DEEP-DEPS/flake-builder, declared in DEPS) -- the only way it CAN name it,
-# since nothing resolves a builtin by name. Resolving this entry evaluates the
-# expression, which makes the flake->image step explicit rather than leaving it
-# to the server to detect.
+# std/merge: the three-way merge tool (worker.go). The program is compiled by
+# std/go-build and baked onto std/git-runtime, the image that has git, by
+# std/image-with-worker; this entry curries the tool's `help` onto that image.
 #
 # The `help` is bound HERE so that every harness offering this tool describes it
 # the same way. It used to be a string literal inside llm-step, which meant a
@@ -28,5 +24,6 @@ Three-way merge another commit into a source tree. `root` is the source tree to 
 @writer
 @root
 END
-IMAGE=run --base:@=DEEP-DEPS/flake-builder --in:@=. --lock:@=DEEP-DEPS/flake.lock
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/git-runtime --worker=$BUILT
 curry --base=$IMAGE --help=$HELP

@@ -635,12 +635,9 @@ mod tests {
 
     #[test]
     fn a_commit_naming_a_missing_parent_refuses_the_request() {
-        use gix::object::Kind;
         let store = store("parent");
         let (body, ids) = history();
-        // The second commit alone, after the trees, without the first.
-        let first_len = serialized("commit", &[0; 0]).len(); // header shape only
-        let _ = first_len;
+        // The second commit, after the trees, without the first.
         let mut parts = Vec::new();
         let mut rest = body.as_slice();
         while !rest.is_empty() {

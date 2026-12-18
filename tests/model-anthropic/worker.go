@@ -149,8 +149,12 @@ func main() {
 			},
 		}), 0o644))
 		w.Put(staged, "/cas/message")
+		// Keyed, as llm-step runs it: the step gives a round its session as
+		// `affinity`, and on this resident image the worker then ends its job
+		// with `caos next` (w.Serve), which an image that is not resident
+		// refuses. So a reply at all is that path working.
 		request := w.Caos("prepare-request", "--base:@=/cas/args/model", "--message:@=/cas/message",
-			"--request-id="+unique, "--test-url="+url)
+			"--request-id="+unique, "--test-url="+url, "--affinity="+unique)
 		w.Caos("sub-run", request)
 
 		// A git blob's id: sha1 of `blob <size>\0` and the content.

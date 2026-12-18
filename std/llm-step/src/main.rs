@@ -174,6 +174,44 @@ enum ModelRequest {
     },
 }
 
+/// The model's name, read off a model request's arg tree at `dir`: its `model`
+/// binding. The step puts it in every round's request body and signs the
+/// model's entries with it, so the name travels with the worker that answers
+/// to it and a step is told one thing, not two.
+///
+/// It does not matter how the binding got there: a caller curried it on, or
+/// the worker's own expression binds one. Both shapes of an arg tree are read,
+/// the curry node `{base, args/model}` and the flat `{base, model}`, as a
+/// tool's `help` is (tools.rs, `std_tool`).
+fn model_name(dir: &str) -> Result<Option<String>, String> {
+    caos(["get", dir])?;
+    let args = format!("{dir}/args");
+    let file = if Path::new(&args).exists() {
+        caos(["get", &args])?;
+        format!("{args}/model")
+    } else {
+        format!("{dir}/model")
+    };
+    if !Path::new(&file).exists() {
+        return Ok(None);
+    }
+    caos(["get", &file])?;
+    let name = fs::read_to_string(&file).map_err(|error| format!("reading {file}: {error}"))?;
+    let name = name.trim();
+    Ok((!name.is_empty()).then(|| name.to_string()))
+}
+
+/// The model name this step's own arguments give: its model request's, else
+/// the `--model` that goes with the worker the step binds itself
+/// (`ModelRequest::Http`).
+fn inherited_model_name() -> Result<Option<String>, String> {
+    let request = arg("model-request");
+    if Path::new(&request).exists() {
+        return model_name(&request);
+    }
+    read_arg_opt("model")
+}
+
 fn image_arg(name: &str) -> Result<Option<String>, String> {
     let value = arg(name);
     if Path::new(&value).exists() {

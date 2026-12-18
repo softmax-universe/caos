@@ -102,11 +102,10 @@ own image):
   request to a model worker (below), and the `anthropic-api-key` secret is
   granted to that worker, `std/model-http`, at `/secret/anthropic-api-key`;
 - curried config: `system` (the system prompt), `bash-image` (the
-  tool registry — just bash for now, an image ref), `model`, `model-image`
-  (the model worker, bound by the step's own expression), `base-url` (passed on
-  to that worker; default `https://api.anthropic.com`; tests point it at a
-  stub), `model-request` (a caller's own model, run in its place, with the
-  model's name bound on it as `model` and read from there), `session`
+  tool registry — just bash for now, an image ref), `model-request` (the
+  model: a model worker with the model's name bound on it as `model`, which
+  the step reads from there, and for `std/model-http` the API's address as
+  `base-url`, which tests point at a stub), `session`
   (names the progress ref);
 - continuation state, curried by the worker itself between tool calls:
   `step:commit=` (the newest step commit), `pending` / `results` (JSON arrays

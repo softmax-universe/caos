@@ -139,7 +139,10 @@ pub const TRANSCRIPT_BUCKET: u64 = 100;
 /// buckets, like the entries in each, list in order. Earlier formats: one
 /// directory, `.caos/transcript/<ordinal>-<id>.json`.
 pub fn transcript_entry_path(format: Format, ordinal: u64, message_id: &str) -> String {
-    format!("{}.json", transcript_payload_dir(format, ordinal, message_id))
+    format!(
+        "{}.json",
+        transcript_payload_dir(format, ordinal, message_id)
+    )
 }
 
 /// Where a session of `format` writes the payloads of the entry at

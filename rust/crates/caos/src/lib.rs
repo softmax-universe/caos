@@ -512,6 +512,98 @@ pub trait Transport {
     fn server_url(&self) -> Result<String, String>;
 }
 
+/// A transport that holds back the objects written through it and stores
+/// them in one [`Transport::put_objects`] when flushed: what a command that
+/// makes a small tree of objects (`curry`, `prepare-request`) sends as one
+/// request, published by the server as one, instead of one request and two
+/// flushes to disk for each object. Reads see what is held. Anything that
+/// may make the server read the objects (a compute, a push) flushes first.
+pub struct Batching<'a> {
+    inner: &'a dyn Transport,
+    held: std::cell::RefCell<Vec<(String, Vec<u8>)>>,
+    index: std::cell::RefCell<std::collections::HashMap<gix::ObjectId, usize>>,
+}
+
+impl<'a> Batching<'a> {
+    pub fn new(inner: &'a dyn Transport) -> Self {
+        Self {
+            inner,
+            held: Default::default(),
+            index: Default::default(),
+        }
+    }
+}
+
+impl Transport for Batching<'_> {
+    fn put_object(&self, kind: &str, content: &[u8]) -> Result<gix::ObjectId, String> {
+        let id = hash_bytes(kind, content)?;
+        let mut index = self.index.borrow_mut();
+        if !index.contains_key(&id) {
+            let mut held = self.held.borrow_mut();
+            index.insert(id, held.len());
+            held.push((kind.to_string(), content.to_vec()));
+        }
+        Ok(id)
+    }
+
+    fn flush_writes(&self) -> Result<(), String> {
+        let held = std::mem::take(&mut *self.held.borrow_mut());
+        self.index.borrow_mut().clear();
+        if held.is_empty() {
+            return Ok(());
+        }
+        let stored = self.inner.put_objects(&held)?;
+        for ((kind, content), id) in held.iter().zip(&stored) {
+            let expected = hash_bytes(kind, content)?;
+            if *id != expected {
+                return Err(format!("the server stored {id} for the {kind} {expected}"));
+            }
+        }
+        self.inner.flush_writes()
+    }
+
+    fn get_object(&self, hash: &str) -> Result<(String, Vec<u8>), String> {
+        if let Ok(id) = gix::ObjectId::from_hex(hash.as_bytes()) {
+            if let Some(&at) = self.index.borrow().get(&id) {
+                return Ok(self.held.borrow()[at].clone());
+            }
+        }
+        self.inner.get_object(hash)
+    }
+
+    fn has_object(&self, hash: &str) -> Result<bool, String> {
+        if let Ok(id) = gix::ObjectId::from_hex(hash.as_bytes()) {
+            if self.index.borrow().contains_key(&id) {
+                return Ok(true);
+            }
+        }
+        self.inner.has_object(hash)
+    }
+
+    fn ensure_pushed(&self, hash: &str) -> Result<(), String> {
+        self.flush_writes()?;
+        self.inner.ensure_pushed(hash)
+    }
+
+    fn ingest_path(
+        &self,
+        value: &str,
+    ) -> Result<Option<(gix::objs::tree::EntryMode, gix::ObjectId)>, String> {
+        self.inner.ingest_path(value)
+    }
+
+    fn resolve_revspec(&self, rev: &str) -> Result<Option<gix::ObjectId>, String> {
+        self.inner.resolve_revspec(rev)
+    }
+
+    /// Asked by everything that sends the server work, which may read what is
+    /// held: so it is stored first.
+    fn server_url(&self) -> Result<String, String> {
+        self.flush_writes()?;
+        self.inner.server_url()
+    }
+}
+
 /// Transport over the server's HTTP object API (`GET`/`POST /object`). Used by
 /// the worker-side `caos`, where there's no local repo to negotiate against and
 /// the server is a low-latency hop away on the docker network.

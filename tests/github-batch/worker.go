@@ -61,11 +61,13 @@ func read(path string) string {
 }
 
 // testCase is one batch and what its results must say, operation by
-// operation: whether it is ok, and text its error must contain.
+// operation: whether it is ok, and text its error must contain. With
+// failure, the run must fail instead, saying that text.
 type testCase struct {
-	name   string
-	batch  string
-	expect []expectation
+	name    string
+	batch   string
+	expect  []expectation
+	failure string
 }
 
 type expectation struct {

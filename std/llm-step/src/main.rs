@@ -161,7 +161,9 @@ struct Config {
 enum ModelRequest {
     /// `model-request`: a template its caller built, run exactly as given. A
     /// test binds a scripted model here (std/model-scripted), with whatever
-    /// arguments of its own that takes.
+    /// arguments of its own that takes. One of them is `model`, the model's
+    /// name, which the step reads off the template (`model_name`): a step
+    /// given a model request takes no `--model` beside it.
     Given(String),
     /// `model-image`: the worker this step's own expression binds, std/model-http,
     /// a client of the Messages API over HTTP. The step completes the template:
@@ -172,6 +174,44 @@ enum ModelRequest {
         image: String,
         base_url: Option<String>,
     },
+}
+
+/// The model's name, read off a model request's arg tree at `dir`: its `model`
+/// binding. The step puts it in every round's request body and signs the
+/// model's entries with it, so the name travels with the worker that answers
+/// to it and a step is told one thing, not two.
+///
+/// It does not matter how the binding got there: a caller curried it on, or
+/// the worker's own expression binds one. Both shapes of an arg tree are read,
+/// the curry node `{base, args/model}` and the flat `{base, model}`, as a
+/// tool's `help` is (tools.rs, `std_tool`).
+fn model_name(dir: &str) -> Result<Option<String>, String> {
+    caos(["get", dir])?;
+    let args = format!("{dir}/args");
+    let file = if Path::new(&args).exists() {
+        caos(["get", &args])?;
+        format!("{args}/model")
+    } else {
+        format!("{dir}/model")
+    };
+    if !Path::new(&file).exists() {
+        return Ok(None);
+    }
+    caos(["get", &file])?;
+    let name = fs::read_to_string(&file).map_err(|error| format!("reading {file}: {error}"))?;
+    let name = name.trim();
+    Ok((!name.is_empty()).then(|| name.to_string()))
+}
+
+/// The model name this step's own arguments give: its model request's, else
+/// the `--model` that goes with the worker the step binds itself
+/// (`ModelRequest::Http`).
+fn inherited_model_name() -> Result<Option<String>, String> {
+    let request = arg("model-request");
+    if Path::new(&request).exists() {
+        return model_name(&request);
+    }
+    read_arg_opt("model")
 }
 
 fn image_arg(name: &str) -> Result<Option<String>, String> {
@@ -232,6 +272,13 @@ impl Config {
                             .to_string(),
                     );
                 }
+                if read_arg_opt("model")?.is_some() {
+                    return Err(
+                        "--model is for the model this step binds (std/model-http); \
+                         a --model-request carries its own, bound on it as `model`"
+                            .to_string(),
+                    );
+                }
                 Some(ModelRequest::Given(template))
             }
             (None, Some(image)) => Some(ModelRequest::Http {
@@ -260,9 +307,14 @@ impl Config {
             record,
             list_tools,
             merge_refs: read_arg_opt("merge-refs")?,
-            model: match answers_model {
-                true => read_arg("model")?,
-                false => String::new(),
+            model: match (answers_model, &model_request) {
+                (false, _) => String::new(),
+                (true, Some(ModelRequest::Given(_))) => model_name(&arg("model-request"))?
+                    .ok_or(
+                        "the --model-request binds no `model`: curry the model's name onto it \
+                         (`--model=<name>`), which is where the step reads it",
+                    )?,
+                (true, _) => read_arg("model")?,
             },
             model_request,
             // A listing describes tools, which no session owns.
@@ -2829,24 +2881,58 @@ fn spawn_agent_call(
             return Ok(true);
         }
     };
+    // THE CHILD'S MODEL: the model request the call chose, else the parent's.
+    // The request is the worker that answers a round, with the model's name
+    // bound on it as `model` (`model_name`), and the call names it by hash:
+    // what `eval_path` gives for a directory whose expression curries a model
+    // worker with `--model=<name>`.
+    let chosen = subagents::optional_string(&call.value(), "model-request", subagents::SPAWN_TOOL)
+        .and_then(|oid| {
+            oid.map(|oid| {
+                let oid = Oid::parse(&oid, "model-request").map_err(|error| {
+                    format!("{error}: `model-request` is the hash eval_path gives for a model worker with its `model` bound")
+                })?;
+                let dir = fresh("spawn-model-request");
+                caos(["get-hash", oid.as_str(), &dir])
+                    .map_err(|error| format!("agent-spawn: reading the model-request {oid}: {error}"))?;
+                let name = model_name(&dir)?.ok_or_else(|| {
+                    format!("agent-spawn: the model-request {oid} binds no `model`, so the child would not know which model to ask it for. Curry the name onto the worker (`curry --base:hash={oid} --model=<name>` as a directory's .caos-expr) and pass the hash eval_path gives for that directory.")
+                })?;
+                Ok((oid, name))
+            })
+            .transpose()
+        });
+    let chosen = match chosen {
+        Ok(chosen) => chosen,
+        Err(error) => {
+            site.fail(state, &error)?;
+            return Ok(true);
+        }
+    };
     // A tools-only step answers no model, so `Config::read` took neither its
-    // system prompt nor its model. The child does answer one, and inherits
-    // both from this step's arguments. The step's expression binds a model
-    // worker (`model-image`) but not which model to ask it for, and a bare
-    // step has no `--model` to give (`caos mcp`: the session's model is the
-    // harness's own). Saying so here beats a child that fails on its first
-    // step where nobody is looking.
-    let (parent_system, parent_model) = match cfg.tools_only {
-        None => (cfg.system.clone(), cfg.model.clone()),
-        Some(_) => (
-            read_arg_opt("system")?.unwrap_or_default(),
-            read_arg_opt("model")?.unwrap_or_default(),
+    // system prompt nor its model's name. The child does answer one, and
+    // inherits both from this step's arguments. A bare step has no model for a
+    // child to inherit (`caos mcp`: the session's model is the harness's own),
+    // so there the call has to give one. Saying so here beats a child that
+    // fails on its first step where nobody is looking.
+    let parent_system = match cfg.tools_only {
+        None => cfg.system.clone(),
+        Some(_) => read_arg_opt("system")?.unwrap_or_default(),
+    };
+    let (chosen, child_model) = match chosen {
+        Some((oid, name)) => (Some(oid), name),
+        None => (
+            None,
+            match cfg.tools_only {
+                None => cfg.model.clone(),
+                Some(_) => inherited_model_name()?.unwrap_or_default(),
+            },
         ),
     };
-    if parent_model.trim().is_empty() {
+    if child_model.trim().is_empty() {
         site.fail(
             state,
-            "agent-spawn needs a model name for the child to ask its model worker for, and this session's step binds none (`--model`). A session whose model is an outside harness (Claude Code through `caos mcp`) runs tools only, so there is no model name for a child to inherit.",
+            "agent-spawn needs a model for the child: pass `model-request`, the hash eval_path gives for a model worker with its `model` bound. This session's step names none for a child to inherit, as when its model is an outside harness (Claude Code through `caos mcp`), which runs tools only.",
         )?;
         return Ok(true);
     }
@@ -2926,7 +3012,7 @@ fn spawn_agent_call(
     let prompt_head = mint_detached(state, &root, &prompt_transition, &signature)?;
     state.push_code(&prompt_head)?;
     let (configuration, child_request) =
-        subagents::child_request(&child_id, &prompt_head, &parent_system)?;
+        subagents::child_request(&child_id, &prompt_head, &parent_system, chosen.as_ref())?;
 
     // The child's first commit is its prompt: the request it runs answers it.
     let initial_head = prompt_head.clone();
@@ -2956,7 +3042,7 @@ fn spawn_agent_call(
         spawn_intent: SpawnIntent {
             tool: call.id.clone(),
             prompt: prompt_path,
-            model: parent_model,
+            model: child_model,
             configuration: configuration.to_string(),
             content,
         },

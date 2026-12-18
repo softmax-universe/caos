@@ -165,13 +165,15 @@ curry_llm() {
   local suffix=$1 stub_port=$2 system=$3 curry_failure=${4:-currying llm-step}
   printf '%s' "$system" > /tmp/system.txt
   caos put /tmp/system.txt "/cas/system-$suffix" >/dev/null || fail "publishing the system prompt"
-  local model_arg="--base-url=http://$stub_host:$stub_port"
-  if [ "$stub_port" = scripted ]; then model_arg="--model-request:hash=$model"; fi
+  # The model's name goes with the model: a scripted one carries its own
+  # (`scripted_model`), and the worker the step binds takes the step's.
+  local model_args=(--model=test-model "--base-url=http://$stub_host:$stub_port")
+  if [ "$stub_port" = scripted ]; then model_args=("--model-request:hash=$model"); fi
   # `affinity` is the session, as the client passes it: one resident llm-step
   # answers every step of a session (std/llm-step/src/main.rs, `main`).
   llm=$(caos curry --base:hash="$LLM_TEST_LLM_STEP" \
-    --system:@="/cas/system-$suffix" --model=test-model \
-    "$model_arg" --session="$conv" --affinity="$conv") \
+    --system:@="/cas/system-$suffix" \
+    "${model_args[@]}" --session="$conv" --affinity="$conv") \
     || fail "$curry_failure"
 }
 
@@ -214,9 +216,18 @@ scripted_model() {
   inner=$(caos curry --base:@=/cas/args/model-scripted/args/impl \
     --script:@="/cas/script-$suffix" --affinity="$model_ref") \
     || fail "currying the scripted model's inner"
-  model=$(caos curry --base:@=/cas/args/model-scripted \
+  # `model` is the name llm-step asks it for, which the step reads off the
+  # request it is given (std/llm-step/src/main.rs, `model_name`).
+  model=$(caos curry --base:@=/cas/args/model-scripted --model=test-model \
     --state-ref="$model_ref" --affinity="$model_ref" --inner:hash="$inner") \
     || fail "currying the scripted model"
+}
+
+# renamed_model <name>: the scripted model `model` under another name: the
+# same script and the same branch of requests.
+renamed_model() {
+  caos curry --unbind=model --base:hash="$model" --model="$1" \
+    || fail "renaming the scripted model to $1"
 }
 
 # seed_model: record a first state on the model's branch before it is ever

@@ -107,6 +107,10 @@ pub struct CasStore {
     /// expectation is that value expects the v4 ref to be ABSENT instead: it
     /// is the write that creates it.
     legacy_reads: RefCell<HashMap<String, Oid>>,
+    /// While writes are deferred, the objects written since: kept here, not in
+    /// the cache, so that a cache that starts again cannot lose them, and so
+    /// that what is never published leaves no trace.
+    deferred: RefCell<Option<Held>>,
 }
 
 impl Default for CasStore {

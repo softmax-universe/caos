@@ -431,6 +431,34 @@ impl<S: RefStore> State<S> {
         self.finish_append(expected, candidate, ordinal, pushed)
     }
 
+    /// The commits of `transitions` on `expected`, one on the next: the last,
+    /// the first transcript ordinal one of them appended, and their kinds.
+    fn mint_all(
+        &mut self,
+        expected: &Oid,
+        transitions: Vec<Transition>,
+    ) -> Result<(Oid, Option<u64>, Vec<&'static str>), String> {
+        let mut candidate = expected.clone();
+        let mut ordinal = None;
+        let mut kinds = Vec::new();
+        for transition in transitions {
+            let parent = self.store.read_commit(&candidate).map_err(String::from)?;
+            let transition = retarget_transcript_transition(&self.store, &parent.tree, transition)?;
+            let applied = apply(&mut self.store, Some(&candidate), &transition)?;
+            let signature = inherited_signature(&self.store, &candidate)?;
+            candidate = mint(
+                &mut self.store,
+                &candidate,
+                &applied,
+                transition.kind(),
+                &signature,
+            )?;
+            ordinal = ordinal.or(applied.ordinal);
+            kinds.push(transition.kind().as_str());
+        }
+        Ok((candidate, ordinal, kinds))
+    }
+
     // A failed response is ambiguous: the push may have landed, and another
     // writer may already have advanced past it. Single and paired appends use
     // the same reread, validation, and ancestry check before retrying.

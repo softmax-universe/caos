@@ -128,9 +128,10 @@ grep -qF "needs a model" /tmp/toolu_no_model.observation \
 $TOOL children --repo /tmp/repo --head "$head" > /tmp/children.refused.jsonl
 [ ! -s /tmp/children.refused.jsonl ] || fail "a refused spawn recorded a child: $(cat /tmp/children.refused.jsonl)"
 
-stage "spawn as one tools-only run, the session bound as conversation"
-run_then "$(mcp_run "$(mcp_step)" toolu_spawn main/tools/agent-spawn \
-  "$(jq -cn --arg prompt "$PROMPT" '{prompt:$prompt}')")" spawned
+stage "the same bare step spawns when the call names the model"
+run_then "$(mcp_run "$LLM_TEST_LLM_STEP" toolu_spawn main/tools/agent-spawn \
+  "$(jq -cn --arg prompt "$PROMPT" --arg request "$model" \
+    '{prompt:$prompt, model:"spawn-model", "model-request":$request}')")" spawned
 ;;
 
 spawned)

@@ -130,12 +130,44 @@ pub fn source_tree_commit_path(name: &str) -> String {
     name.to_string()
 }
 
-pub fn transcript_entry_path(ordinal: u64, message_id: &str) -> String {
-    format!("{TRANSCRIPT_DIR}/{ordinal:012}-{message_id}.json")
+/// How many transcript entries a v9 session keeps to a directory.
+pub const TRANSCRIPT_BUCKET: u64 = 100;
+
+/// Where a session of `format` writes the entry at `ordinal`. v9:
+/// `.caos/transcript/<bucket>/<ordinal>-<id>.json`, the bucket being the
+/// ordinal divided by [`TRANSCRIPT_BUCKET`], in ten digits, so that the
+/// buckets, like the entries in each, list in order. Earlier formats: one
+/// directory, `.caos/transcript/<ordinal>-<id>.json`.
+pub fn transcript_entry_path(format: Format, ordinal: u64, message_id: &str) -> String {
+    format!("{}.json", transcript_payload_dir(format, ordinal, message_id))
 }
 
-pub fn transcript_payload_dir(ordinal: u64, message_id: &str) -> String {
-    format!("{TRANSCRIPT_DIR}/{ordinal:012}-{message_id}")
+/// Where a session of `format` writes the payloads of the entry at
+/// `ordinal`: beside it, under its name without `.json`
+/// ([`payload_dir_of`]).
+pub fn transcript_payload_dir(format: Format, ordinal: u64, message_id: &str) -> String {
+    if format >= Format::V9 {
+        let bucket = ordinal / TRANSCRIPT_BUCKET;
+        format!("{TRANSCRIPT_DIR}/{bucket:010}/{ordinal:012}-{message_id}")
+    } else {
+        format!("{TRANSCRIPT_DIR}/{ordinal:012}-{message_id}")
+    }
+}
+
+/// The payload directory of the transcript entry at `entry_path`, in either
+/// layout: the path without `.json`.
+pub fn payload_dir_of(entry_path: &str) -> Result<String, String> {
+    parse_transcript_entry_path(entry_path)?;
+    Ok(entry_path
+        .strip_suffix(".json")
+        .expect("an entry path ends in .json")
+        .to_string())
+}
+
+/// Whether `name`, under [`TRANSCRIPT_DIR`], is a v9 bucket of entries
+/// rather than an entry or an entry's payloads.
+pub fn is_transcript_bucket(name: &str) -> bool {
+    name.len() == 10 && name.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Where a call's payloads live: under its id alone, which is unique within a

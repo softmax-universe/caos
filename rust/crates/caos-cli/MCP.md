@@ -365,7 +365,8 @@ the request ended `interrupted` — before it could be forked; that step is gone
   session names has none for it to inherit, so there the call gives one as
   `model-request`: the hash `eval-path` gives for a model worker with the
   model's name bound on it, such as a directory whose `.caos-expr` is
-  `curry --base:@=caos-std/model-anthropic --model=<name>`. Without it the
+  `curry --base:hash=<worker> --model=<name>`, `<worker>` being the hash
+  `eval-path` gives for `caos-std/model-anthropic`. Without it the
   spawn is refused, and says so. Whether the secret that worker reads is
   granted where a Claude Code session's child runs is the secret store's
   business, and not checked by that test, whose model is scripted.)

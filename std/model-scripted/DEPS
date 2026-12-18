@@ -1,4 +1,6 @@
-# The builder for this flake, and the shared lock (one flake.lock at the repo
-# root pins every flake in the tree).
-../../caos-core/flake-builder flake-builder
-../../flake.lock flake.lock
+# The actor wrapper this model runs under, what compiles and bakes its program,
+# and the resident image it is baked onto.
+../actor actor
+../go-build go-build
+../image-with-worker image-with-worker
+../resident-runtime resident-runtime

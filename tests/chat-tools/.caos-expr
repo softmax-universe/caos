@@ -11,7 +11,7 @@
 # one thing caos gives a worker no verb for, so this needs git — and nothing
 # else the client was providing.
 #
-# THE MODEL IS SCRIPTED: std/model-scripted, a resident worker that llm-step
-# calls as a caos request. So this test starts no server and waits on nothing:
+# THE MODEL IS SCRIPTED: std/model-scripted, an actor that llm-step calls as a
+# caos request. So this test starts no server and waits on nothing:
 # it runs in stages, one per turn.
 curry --base:@=DEEP-DEPS/worker-test --worker1:@=worker.sh --bash:@=DEEP-DEPS/bash --llm-step:@=DEEP-DEPS/llm-step --model-scripted:@=DEEP-DEPS/model-scripted --tool:@=DEEP-DEPS/llm-test-tool --common:@=DEEP-DEPS/llm-test/worker-common.sh

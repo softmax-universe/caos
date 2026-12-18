@@ -154,5 +154,6 @@ property of the container. A tool that has to fetch something can.
 | `actor` | The actor wrapper: runs an inner `(state, message) -> (state', reply)` request against state on a Git branch, publishing by moving the branch with a compare-and-swap ([`actor/README.md`](actor/README.md)). A resident worker: a compiled Go program baked onto `resident-runtime`, one process per actor for requests that name it as `affinity`. |
 | `resident-runtime` | A minimal image that declares itself resident and has no `/worker`: what a compiled worker is baked onto (`image-with-worker`) to be resident. |
 | `hello` | The smallest possible entry, used by `tests/hello` and by hand when something is deeply broken. |
+| `model-scripted` | A scripted model for session tests, as an actor: `actor` with a compiled Go inner that answers the Nth request from a script and records each request in the actor's state. Both are resident, so a model round starts no container. |
 | `llm-stub` | A scripted stand-in for the model, so `tests/llm-*` run with no API key and never call the API. |
 | `llm-test` / `llm-test-tool` | Fixtures the llm tests drive: a test harness entry and a tool for it to call. |

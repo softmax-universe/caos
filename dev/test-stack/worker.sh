@@ -368,6 +368,51 @@ op_start() {
 }
 
 op_run_tests() {
+  # A RERUN (caos-test `rerun-of`): the record of an earlier suite of THIS tree,
+  # whose tests that ERRORED are run again while every other test keeps the
+  # record it has there. The answer is that record with the rerun's records
+  # merged in, so it holds every test, and a rerun of it reruns what errored in
+  # it. Read before the stack is brought up, so a refused message costs nothing.
+  #
+  # CACHED LIKE ANY SUITE. The message is keyed by `rerun-of`, so asking for the
+  # same rerun again answers from the cache; the tests run again because their
+  # salt names the record (`rerun:<hash>`), which no earlier run of them had.
+  local rerun_of="" errored="" rerun_start d
+  rerun_start=$(date +%s)
+  if have rerun-of; then
+    if have only; then fail "rerun-of and only do not go together: a rerun runs the tests that errored"; fi
+    rerun_of=$(caos hash /cas/args/rerun-of)
+    caos get /cas/args/rerun-of || fail "reading the record rerun-of names"
+    if [ ! -e /cas/args/rerun-of/tree ] || [ ! -e /cas/args/rerun-of/results ]; then
+      fail "rerun-of $rerun_of is not a suite record that can be rerun: it has no tree and results (the \`suite record:\` line of a caos-test report names one)"
+    fi
+    caos get /cas/args/rerun-of/tree
+    if [ "$(cat /cas/args/rerun-of/tree)" != "$(arg affinity)" ]; then
+      fail "rerun-of $rerun_of records tree $(cat /cas/args/rerun-of/tree), not this one ($(arg affinity)): a rerun mixes records of one tree only"
+    fi
+    caos get /cas/args/rerun-of/results
+    for d in /cas/args/rerun-of/results/*; do
+      caos get "$d"
+      caos get "$d/verdict"
+      if grep -q '^RUN-TEST: ERROR' "$d/verdict"; then errored+="${d##*/} "; fi
+    done
+    errored=${errored% }
+    if [ -z "$errored" ]; then
+      # Nothing errored: the record is the answer, as it stands.
+      rm -rf /tmp/rerun-none
+      mkdir -p /tmp/rerun-none
+      caos get /cas/args/rerun-of/report
+      { echo "rerun of $rerun_of: no test errored there, so nothing ran again."
+        echo
+        cat /cas/args/rerun-of/report
+      } > /tmp/rerun-none/report
+      ln -s /cas/args/rerun-of/results /tmp/rerun-none/results
+      cp /cas/args/rerun-of/tree /tmp/rerun-none/tree
+      reply /tmp/rerun-none
+      return 0
+    fi
+  fi
+
   ensure_stack
   cd "$WS"
   phase "handing the stack the tree and granting the mock key"
@@ -402,8 +447,16 @@ op_run_tests() {
   # request's cache key (a worker has none of its own; see the header).
   local fields=("base:@@=$at&dir=dev/run-tests" "in:@@=$at&raw=1" "cli:hash=$cli")
   if [ -n "$(salt)" ]; then fields+=("salt=$(salt)"); fi
-  if have test-salt; then fields+=("test-salt=$(arg test-salt)"); fi
-  if have only; then fields+=("only=$(arg only)"); fi
+  if [ -n "$rerun_of" ]; then
+    # Only the tests that errored, under a salt that names the record, so they
+    # run again (and a rerun of this rerun's record is a salt of its own).
+    local rerun_salt="rerun:$rerun_of"
+    if have test-salt; then rerun_salt+=" $(arg test-salt)"; fi
+    fields+=("test-salt=$rerun_salt" "only=$errored")
+  else
+    if have test-salt; then fields+=("test-salt=$(arg test-salt)"); fi
+    if have only; then fields+=("only=$(arg only)"); fi
+  fi
   # HOW MANY TESTS RUN AT ONCE, passed to the suite's `map-then`, which is the
   # only place that can bound it.
   if have max-parallel; then fields+=("max-parallel=$(arg max-parallel)"); fi
@@ -536,10 +589,42 @@ op_run_tests() {
   # `report` and `results/`, and their hash is the report's last line: the host
   # path below is no use to a reader without a shell on the host, which is every
   # CI run and every cloud session. A snapshot as of the end of this suite.
-  local logs_hash
+  local logs_hash out=/tmp/suite
   logs_hash=$(stack_logs) || fail "storing the stack's logs"
   chmod u+w /tmp/suite /tmp/suite/report
-  cp -R "/tmp/stack-logs.$n" /tmp/suite/stack-logs || fail "adding the stack's logs to the result"
+
+  # A RERUN'S ANSWER is the earlier record's results with the rerun's in place
+  # of theirs, and a report of all of them, written by the tree's own
+  # dev/run-tests (`--report`) so it reads as any suite's does.
+  if [ -n "$rerun_of" ]; then
+    phase "merging the rerun into $rerun_of"
+    out=/tmp/rerun
+    if [ -e /tmp/rerun ]; then chmod -R u+w /tmp/rerun; fi
+    rm -rf /tmp/rerun /tmp/rerun-results
+    mkdir -p /tmp/rerun /tmp/rerun-results
+    for d in /cas/args/rerun-of/results/*; do
+      ln -s "$d" "/tmp/rerun-results/${d##*/}"
+    done
+    for d in /tmp/suite/results/*; do
+      rm -f "/tmp/rerun-results/${d##*/}"
+      cp -R "$d" "/tmp/rerun-results/${d##*/}"
+    done
+    # Numbered like the stack logs: this daemon answers many messages.
+    caos put /tmp/rerun-results "/cas/rerun-results.$n" >/dev/null || fail "storing the merged records"
+    git -C "$SRC" show "$(tested_commit):dev/run-tests/worker.sh" > /tmp/run-tests.sh \
+      || fail "reading dev/run-tests from the tree"
+    {
+      echo "rerun of $rerun_of: ran again the tests that errored there ($errored);"
+      echo "every other record is that run's."
+      echo
+      bash /tmp/run-tests.sh --report "/cas/rerun-results.$n" "$rerun_start" "$errored"
+    } > /tmp/rerun/report || fail "writing the rerun's report"
+    ln -s "/cas/rerun-results.$n" /tmp/rerun/results
+  fi
+
+  cp -R "/tmp/stack-logs.$n" "$out/stack-logs" || fail "adding the stack's logs to the result"
+  # The tree the records are of, so a rerun can refuse a record of another.
+  arg affinity > "$out/tree"
   {
     echo
     if [ -f "$RUN/logs/runnerd.log" ]; then
@@ -549,14 +634,14 @@ op_run_tests() {
     fi
     echo "stack logs: $logs_hash"
     echo "  (caos-test-result hash=$logs_hash log=<name>, one of: $(stack_log_names))"
-  } >> /tmp/suite/report
+  } >> "$out/report"
 
   # THE WHOLE RESULT TREE, not just the report. A tree with a `report` file has
   # the report printed, and a FAILED banner in it marks the call a failure, while
   # `results/<test>` stays addressable, which is what lets `caos-test-result
   # <hash>` read one test's full output.
   phase_end "done"
-  reply /tmp/suite
+  reply "$out"
 }
 
 # Answer "not running" for an op that would not start a stack. True if it did.

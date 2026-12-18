@@ -3,6 +3,7 @@
 ../../std/llm-step llm-step
 # The worker itself, to ask it a batch of rounds directly.
 ../../std/model-http model-http
+../../std/model-api-anthropic-opus-4-8 model-api-anthropic-opus-4-8
 ../../std/llm-stub llm-stub
 # The image this client test runs in, with the client-repo setup as its
 # /worker: a dependency, not a harness.

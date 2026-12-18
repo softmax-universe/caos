@@ -16,9 +16,18 @@
 #   - the child must not inherit the tools-only call it was spawned by;
 #   - a tools-only parent reads no system prompt and no model for itself, and
 #     the child still gets both;
-#   - a step that names NO model (the bare step `caos mcp` names by default: it
-#     binds a model worker, but no `--model` to ask it for) refuses the spawn,
-#     saying why, rather than starting a child that cannot run.
+#   - a step that names NO model (the bare step `caos mcp` names by default)
+#     refuses the spawn, saying why, rather than starting a child that cannot
+#     run;
+#   - the same bare step spawns a child that runs when the CALL gives the
+#     model, as `model-request`: a model worker with the model's name bound on
+#     it as `model`, here the scripted model under another name. That is the
+#     whole of what a Claude Code session has to give, since its step has no
+#     system prompt and no model of its own. The step reads the name off the
+#     request, so nothing names the model a second time.
+#
+# Two children: the first from the bare step with the model in the call, the
+# second from a step that has a system prompt and a model for it to inherit.
 set -euo pipefail
 
 caos get /cas/args/common || { echo "FAIL: reading worker-common.sh" >&2; exit 1; }
@@ -27,7 +36,10 @@ source /cas/args/common
 SYSTEM="You are a coding agent operating on a git source_tree."
 PROMPT="write child-output.txt with the delegated result"
 LLM_TEST_USERNAME=Alice
-LLM_TEST_CARRY="child"
+CHILD_SYSTEM='You are a focused subagent'
+# `model` is the scripted model's template (worker-common.sh, `scripted_model`),
+# which the first spawn call passes, renamed, as `model-request`.
+LLM_TEST_CARRY="child inherited model"
 llm_test_setup
 
 # mcp_run <base> <call> <tool path> <arguments json>: the request the MCP
@@ -69,6 +81,10 @@ LLM_TEST_CONV="$(date +%s%N)-$$-$RANDOM-llm-subagent-mcp"
 child=$($TOOL child-id --parent "$LLM_TEST_CONV" --tool toolu_spawn) || fail "deriving the child id"
 child=${child#child }
 [ -n "$child" ] || fail "the child id is empty"
+inherited=$($TOOL child-id --parent "$LLM_TEST_CONV" --tool toolu_spawn_inherit) \
+  || fail "deriving the second child's id"
+inherited=${inherited#child }
+[ -n "$inherited" ] || fail "the second child's id is empty"
 
 # Only the CHILD asks the model anything: the parent is the harness. Each reply is
 # tied to what the request says (std/model-scripted, "rules").
@@ -88,15 +104,14 @@ rule() {
 }
 rm -rf /tmp/stub
 mkdir -p /tmp/stub
-CHILD_SYSTEM='You are a focused subagent'
-# The parent's system prompt reaches the child too, though the tools-only parent
-# never read it for itself: both rules need it.
+# Both children are answered by these: what tells them apart is checked in the
+# requests the model recorded (the model's name, and the parent's system prompt).
 rule 01-child-reports \
   '{"content":[{"text":"child done","type":"text"}],"stop_reason":"end_turn"}' \
-  "$CHILD_SYSTEM" "$SYSTEM" '"tool_use_id":"toolu_child_write"'
+  "$CHILD_SYSTEM" '"tool_use_id":"toolu_child_write"'
 rule 02-child-writes \
   '{"content":[{"id":"toolu_child_write","input":{"content":"written by child\n","file-path":"main/child-output.txt"},"name":"write","type":"tool_use"}],"stop_reason":"tool_use"}' \
-  "$CHILD_SYSTEM" "$SYSTEM"
+  "$CHILD_SYSTEM"
 scripted_model llm-subagent-mcp /tmp/stub
 
 new_llm_session llm-subagent-mcp scripted "$ws" "$SYSTEM"
@@ -115,9 +130,10 @@ grep -qF "needs a model" /tmp/toolu_no_model.observation \
 $TOOL children --repo /tmp/repo --head "$head" > /tmp/children.refused.jsonl
 [ ! -s /tmp/children.refused.jsonl ] || fail "a refused spawn recorded a child: $(cat /tmp/children.refused.jsonl)"
 
-stage "spawn as one tools-only run, the session bound as conversation"
-run_then "$(mcp_run "$(mcp_step)" toolu_spawn main/tools/agent-spawn \
-  "$(jq -cn --arg prompt "$PROMPT" '{prompt:$prompt}')")" spawned
+stage "the same bare step spawns when the call gives a model request"
+run_then "$(mcp_run "$LLM_TEST_LLM_STEP" toolu_spawn main/tools/agent-spawn \
+  "$(jq -cn --arg prompt "$PROMPT" --arg request "$(renamed_model spawn-model)" \
+    '{prompt:$prompt, "model-request":$request}')")" spawned
 ;;
 
 spawned)
@@ -147,6 +163,13 @@ for name in 01-child-reports 02-child-writes; do
   used=$(grep -cF "rule $name" /tmp/stub/log || true)
   [ "$used" -ge 1 ] || fail "rule $name answered no request"
 done
+# Every round so far is this child's, and each asked the worker the call named
+# for the model the call named, with no system prompt but the child's own: the
+# bare step had none to hand down.
+strays=$(jq -s --arg parent "$SYSTEM" \
+  '[.[] | select(.model != "spawn-model" or (.system | contains($parent)))] | length' \
+  /tmp/stub/request-*.json) || fail "reading the model's recorded requests"
+[ "$strays" -eq 0 ] || fail "$strays of the child's rounds did not ask for spawn-model, or carried a parent's system prompt"
 terminal_head=$($TOOL children --repo /tmp/repo --head "$head" \
   | jq -r --arg child "$child" 'select(.id == $child) | .terminal_head')
 assert_oid "$terminal_head" "child terminal head"
@@ -176,6 +199,32 @@ fetch_code "$source_tree" "fetching the parent's source tree"
 [ "$(git show "$source_tree:child-output.txt")" = "written by child" ] \
   || fail "harvest did not bring the child's file into the parent"
 [ "$(git show "$source_tree:original.txt")" = "hello" ] || fail "harvest lost the parent's own file"
+
+stage "a second child, from a step with a system prompt and a model to inherit"
+run_then "$(mcp_run "$(mcp_step)" toolu_spawn_inherit main/tools/agent-spawn \
+  "$(jq -cn --arg prompt "$PROMPT" '{prompt:$prompt}')")" inherited
+;;
+
+inherited)
+resume_call toolu_spawn_inherit complete
+spawned_child=$(jq -r '.child // empty' /tmp/toolu_spawn_inherit.observation)
+[ "$spawned_child" = "$inherited" ] \
+  || fail "spawn made child ${spawned_child:-none}, not the derived $inherited: $(cat /tmp/toolu_spawn_inherit.observation)"
+run_then "$(mcp_run "$(mcp_step)" toolu_wait_inherit main/tools/agent-wait \
+  "$(jq -cn --arg child "$inherited" '{child:$child}')")" inherited-waited
+;;
+
+inherited-waited)
+resume_call toolu_wait_inherit complete
+[ "$(jq -r '.status' /tmp/toolu_wait_inherit.observation)" = completed ] \
+  || fail "wait did not report the second child completed: $(cat /tmp/toolu_wait_inherit.observation)"
+# The parent's system prompt and model reached this child, though the
+# tools-only parent read neither for itself.
+model_requests /tmp/stub
+inheriting=$(jq -s --arg parent "$SYSTEM" --arg own "$CHILD_SYSTEM" \
+  '[.[] | select(.model == "test-model" and (.system | contains($parent)) and (.system | contains($own)))] | length' \
+  /tmp/stub/request-*.json) || fail "reading the model's recorded requests"
+[ "$inheriting" -ge 1 ] || fail "no round asked for the parent's model with the parent's system prompt and the child's"
 assert_spine "$head"
 pass llm-subagent-mcp
 ;;

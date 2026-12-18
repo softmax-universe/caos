@@ -269,8 +269,8 @@ if grep -qx 'api-key' <<<"$request_args"; then
   fail "session request still contains a curried API key"
 fi
 # THE KEY IS THE MODEL WORKER'S, NOT THE STEP'S. The step calls no API: it runs
-# the worker its expression binds as `model-image` (std/model-http), and that
-# image is what the grant marked. So the step's own ArgTree carries no
+# the model request the client gave it, std/model-http with the model's name
+# curried on, and that worker's image is what the grant marked. So the step's own ArgTree carries no
 # `secret-hash`, and is still isolated by the secret, because it names the
 # marked image by hash. A curry node keeps its bindings under `args/`.
 if grep -qx 'secret-hash' <<<"$request_args"; then

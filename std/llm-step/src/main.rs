@@ -1107,8 +1107,7 @@ fn model_transition_by(
         Some(message_id) => message_id,
         None => client_key()?,
     };
-    let ordinal = state.session()?.transcript_len()?;
-    let dir = paths::transcript_payload_dir(ordinal, &message_id);
+    let dir = state.session()?.next_payload_dir(&message_id)?;
     let mut payloads = vec![(
         "response.json".to_string(),
         canonical_payload_bytes(&Value::Array(blocks.to_vec()))?,

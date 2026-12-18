@@ -985,8 +985,8 @@ mod tests {
         // Both commits, and all their new trees and blobs: one command. (The
         // base commit went out before writes were held back.)
         assert_eq!(commands.get("put-objects"), Some(&1), "{commands:?}");
-        let before = commands["put-object"];
-        assert_eq!(before, 9, "the base: 6 blobs, 4 trees... {commands:?}");
+        // The base's 6 blobs, 4 trees and commit, one at a time.
+        assert_eq!(commands.get("put-object"), Some(&11), "{commands:?}");
 
         let reader = CasStore::with_runner("caos", fake_caos(&server));
         let tree = reader

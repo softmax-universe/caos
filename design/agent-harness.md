@@ -454,12 +454,15 @@ or refs. It links the HTTP/retry library (`std/llm-client`) directly.
 **The model is a worker.** `llm-step` does not call the API: for every round
 it runs a request that takes the request body as `message` (and a `request-id`,
 the head the reply will be appended to) and returns the API's response JSON,
-with itself as the callback. That request is `std/model-http` unless the caller
-binds `model-request` (a test binds `std/model-scripted`). A `model-request`
-carries the model's name as its own `model` argument, whether a caller curried
-it on or the worker's expression binds it, and the step reads it there for the
-request body and the transcript: `--model` on the step goes only with the
-worker the step binds itself. `std/model-http`
+with itself as the callback. That request is the `model-request` its caller
+binds: `std/model-http` with a model curried on (`std/model-api-anthropic-*`
+are ready ones, and the client makes one from `--model` and `--base-url`),
+`std/model-anthropic` or `std/model-openai` for a subscription, or in a test
+`std/model-scripted`. The step binds no model of its own and takes no `--model`
+or `--base-url`. A `model-request` carries the model's name as its own `model`
+argument, whether a caller curried it on or the worker's expression binds it,
+and the step reads it there for the request body and the transcript. The step
+adds its session as the request's `affinity`. `std/model-http`
 links the same library, owns the retry and the `max_tokens` continuation, and
 is the only image of a session granted the model key. A round therefore costs
 a dispatch and a second leg of the step, which is why both are resident

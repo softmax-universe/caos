@@ -551,11 +551,7 @@ impl CasStore {
     }
 
     fn read_ref(&self, refname: &str) -> Result<Option<Oid>, String> {
-        let at = format!(
-            "/cas/ref-{}-{}",
-            std::process::id(),
-            SCRATCH_FILES.fetch_add(1, Ordering::Relaxed)
-        );
+        let at = scratch_cas_path("ref");
         let output = self
             .caos(&["ref-get".to_string(), refname.to_string(), at.clone()])
             .map_err(|e| format!("running {}: {e}", self.program))?;

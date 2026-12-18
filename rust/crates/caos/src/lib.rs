@@ -582,10 +582,7 @@ impl Transport for HttpTransport {
         };
         let text = std::str::from_utf8(&answer)
             .map_err(|e| format!("POST /objects: invalid response: {e}"))?;
-        let ids = text
-            .lines()
-            .map(parse_oid)
-            .collect::<Result<Vec<_>, _>>()?;
+        let ids = text.lines().map(parse_oid).collect::<Result<Vec<_>, _>>()?;
         if ids.len() != objects.len() {
             return Err(format!(
                 "POST /objects: sent {} objects, the server answered {} ids",

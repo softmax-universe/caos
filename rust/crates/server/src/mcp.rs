@@ -640,7 +640,10 @@ mod tests {
         );
         assert!(by_hash.contains("tools-only=t1"), "{by_hash}");
         // The session, as the resident step's key: what it checks its own against.
-        assert!(by_hash.contains("conversation=cc%2Fs&affinity=cc%2Fs&"), "{by_hash}");
+        assert!(
+            by_hash.contains("conversation=cc%2Fs&affinity=cc%2Fs&"),
+            "{by_hash}"
+        );
         assert!(!by_hash.contains("caos_session"), "{by_hash}");
         let by_locator = step_params(
             &Caller {

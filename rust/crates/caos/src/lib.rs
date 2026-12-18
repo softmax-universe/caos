@@ -3038,7 +3038,9 @@ fn split_serialized_objects(mut bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, 
             .split_once(' ')
             .ok_or_else(|| format!("object header {header:?} is not `<kind> <size>`"))?;
         if !matches!(kind, "blob" | "tree" | "commit") {
-            return Err(format!("put-objects stores blobs, trees and commits, not {kind:?}"));
+            return Err(format!(
+                "put-objects stores blobs, trees and commits, not {kind:?}"
+            ));
         }
         let size: usize = size
             .parse()

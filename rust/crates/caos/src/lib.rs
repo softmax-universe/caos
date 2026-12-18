@@ -453,12 +453,6 @@ pub trait Transport {
             .collect()
     }
 
-    /// Store what this transport has held back ([`Batching`]). Nothing to do
-    /// for one that writes as it goes.
-    fn flush_writes(&self) -> Result<(), String> {
-        Ok(())
-    }
-
     /// Fetch a git object's `(kind, content)` by hex hash.
     fn get_object(&self, hash: &str) -> Result<(String, Vec<u8>), String>;
 

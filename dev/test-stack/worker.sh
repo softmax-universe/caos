@@ -399,6 +399,7 @@ op_run_tests() {
     errored=${errored% }
     if [ -z "$errored" ]; then
       # Nothing errored: the record is the answer, as it stands.
+      rm -rf /tmp/rerun-none
       mkdir -p /tmp/rerun-none
       caos get /cas/args/rerun-of/report
       { echo "rerun of $rerun_of: no test errored there, so nothing ran again."

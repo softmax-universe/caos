@@ -578,12 +578,12 @@ mod tests {
         let root = tree(&[("40000", "d", inner_id)]);
         let root_id = id(Kind::Tree, &root);
         let sig = "T <t@example.com> 1700000000 +0000";
-        let first = format!("tree {root_id}\nauthor {sig}\ncommitter {sig}\n\nfirst\n").into_bytes();
+        let first =
+            format!("tree {root_id}\nauthor {sig}\ncommitter {sig}\n\nfirst\n").into_bytes();
         let first_id = id(Kind::Commit, &first);
-        let second = format!(
-            "tree {root_id}\nparent {first_id}\nauthor {sig}\ncommitter {sig}\n\nsecond\n"
-        )
-        .into_bytes();
+        let second =
+            format!("tree {root_id}\nparent {first_id}\nauthor {sig}\ncommitter {sig}\n\nsecond\n")
+                .into_bytes();
         let second_id = id(Kind::Commit, &second);
         let mut body = Vec::new();
         for (kind, content) in [

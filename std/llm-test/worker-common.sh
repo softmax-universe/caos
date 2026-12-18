@@ -216,9 +216,18 @@ scripted_model() {
   inner=$(caos curry --base:@=/cas/args/model-scripted/args/impl \
     --script:@="/cas/script-$suffix" --affinity="$model_ref") \
     || fail "currying the scripted model's inner"
-  model=$(caos curry --base:@=/cas/args/model-scripted \
+  # `model` is the name llm-step asks it for, which the step reads off the
+  # request it is given (std/llm-step/src/main.rs, `model_name`).
+  model=$(caos curry --base:@=/cas/args/model-scripted --model=test-model \
     --state-ref="$model_ref" --affinity="$model_ref" --inner:hash="$inner") \
     || fail "currying the scripted model"
+}
+
+# renamed_model <name>: the scripted model `model` under another name: the
+# same script and the same branch of requests.
+renamed_model() {
+  caos curry --unbind=model --base:hash="$model" --model="$1" \
+    || fail "renaming the scripted model to $1"
 }
 
 # seed_model: record a first state on the model's branch before it is ever

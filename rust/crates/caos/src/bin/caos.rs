@@ -221,6 +221,7 @@ fn usage(args: &[String]) -> String {
         "usage:\n  {prog} import-git <https-url> <commit> [--github-token-file=<path>]\n  {prog} push-git <https-url> <commit> <branch> --expected=<hash|absent> [--force] [--allow-ignored] [--github-token-file=<path>]\n  {prog} resolve <hash> <relative-path> <cas-path>\n  {prog} kind <cas-path>\n  {prog} get-hash <hash> <path>\n  \
          {prog} get [-r | --recursive[=<depth>]] <path>\n  \
          {prog} put <src-path> <cas-path>\n  \
+         {prog} put (--over=<hash> | --over:@=<cas-path>) <cas-path>\n      (<tree-path> <src-path> | <tree-path> --rm) ...\n  \
          {prog} put-commit <src-file> <cas-path>\n  \
          {prog} cat-object <hash>\n  \
          {prog} put-object <blob|tree|commit> <src-file>\n  \

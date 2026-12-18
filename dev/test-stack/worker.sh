@@ -617,9 +617,9 @@ op_run_tests() {
       echo "rerun of $rerun_of: ran again the tests that errored there ($errored);"
       echo "every other record is that run's."
       echo
-      bash /tmp/run-tests.sh --report /cas/rerun-results "$rerun_start" "$errored"
+      bash /tmp/run-tests.sh --report "/cas/rerun-results.$n" "$rerun_start" "$errored"
     } > /tmp/rerun/report || fail "writing the rerun's report"
-    ln -s /cas/rerun-results /tmp/rerun/results
+    ln -s "/cas/rerun-results.$n" /tmp/rerun/results
   fi
 
   cp -R "/tmp/stack-logs.$n" "$out/stack-logs" || fail "adding the stack's logs to the result"

@@ -309,12 +309,12 @@ func callAPI(op operation, t string, r result) error {
 	r["method"], r["path"] = req.Method, req.URL.RequestURI()
 	resp, err := client.Do(req)
 	if err != nil {
-		return errors.New(noResponse(req, err))
+		return unanswered("%s", noResponse(req, err))
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBatchBody+1))
 	if err != nil {
-		return fmt.Errorf("reading the response to %s %s: %v", req.Method, req.URL.RequestURI(), err)
+		return unanswered("reading the response to %s %s: %v", req.Method, req.URL.RequestURI(), err)
 	}
 	if len(data) > maxBatchBody {
 		return fmt.Errorf("the response to %s %s is longer than %d bytes: narrow the query",

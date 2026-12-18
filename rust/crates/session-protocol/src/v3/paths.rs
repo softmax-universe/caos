@@ -2,7 +2,15 @@ use super::oid::hex_lower;
 
 pub const FORMAT: &str = ".caos/format";
 /// The format this build writes into every new session.
-pub const FORMAT_BYTES: &str = "caos-session-v8\n";
+pub const FORMAT_BYTES: &str = "caos-session-v9\n";
+/// v8 is v9 with every transcript entry in one directory. Each new message
+/// rewrites that directory's listing, so an append costs more the longer the
+/// session is, in bytes stored and sent (a thousand entries are a listing of
+/// some 90 KB). v9 keeps a hundred entries to a directory
+/// ([`transcript_entry_path`]). A v8 session is read and appended to as v8;
+/// forking one makes a v9 session whose inherited entries stay where they
+/// are, so a v9 reader takes both layouts.
+pub const V8_FORMAT_BYTES: &str = "caos-session-v8\n";
 /// v7 is v8 without the records in the tree: what a call, a task, a subagent
 /// or a publication last was is found only by reading the commit messages of
 /// the session's whole history. A v7 session is read and appended to as v7;

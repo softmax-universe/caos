@@ -982,10 +982,11 @@ mod tests {
             .unwrap();
         assert_complete(&server.borrow(), &second);
         let commands = server.borrow().commands.clone();
-        // One for each commit, and one for the directory where a file was,
-        // which is made on its own and then named by its hash.
-        assert_eq!(commands.get("put"), Some(&3), "{commands:?}");
-        assert_eq!(commands.get("put-commit"), Some(&2), "{commands:?}");
+        // Both commits, and all their new trees and blobs: one command. (The
+        // base commit went out before writes were held back.)
+        assert_eq!(commands.get("put-objects"), Some(&1), "{commands:?}");
+        let before = commands["put-object"];
+        assert_eq!(before, 9, "the base: 6 blobs, 4 trees... {commands:?}");
 
         let reader = CasStore::with_runner("caos", fake_caos(&server));
         let tree = reader

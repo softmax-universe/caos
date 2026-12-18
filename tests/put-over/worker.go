@@ -110,7 +110,7 @@ func main() {
 		w.True(!w.Exists("/cas/bad-commit"), "a refused put-commit recorded a result")
 
 		w.Step("a mistake is refused, by name, and records nothing")
-		said := refused("put", "--over:@=/cas/base", "/cas/bad", "sub/nope", "--rm")
+		said = refused("put", "--over:@=/cas/base", "/cas/bad", "sub/nope", "--rm")
 		w.True(strings.Contains(said, "--rm sub/nope"), "the wrong refusal: "+said)
 		said = refused("put", "--over:@=/cas/base", "/cas/bad", "keep.txt/under", "/tmp/new.txt")
 		w.True(strings.Contains(said, "keep.txt is not a directory"), "the wrong refusal: "+said)

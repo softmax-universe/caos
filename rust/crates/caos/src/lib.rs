@@ -2619,7 +2619,14 @@ fn put_over_tree(
     base: &str,
     changes: Vec<TreeChange>,
 ) -> Result<gix::ObjectId, String> {
-    let entries = match fetch_tree_entries(t, base)? {
+    let empty = hash_bytes("tree", &[])?.to_string();
+    // The empty tree needs no reading, and a store need not hold it.
+    let fetched = if base.eq_ignore_ascii_case(&empty) {
+        Some(Vec::new())
+    } else {
+        fetch_tree_entries(t, base)?
+    };
+    let entries = match fetched {
         Some(entries) => entries,
         None => {
             let (kind, content) = t.get_object(base)?;

@@ -143,6 +143,7 @@ impl CasStore {
             program: program.to_string(),
             cache: Rc::default(),
             legacy_reads: RefCell::new(HashMap::new()),
+            deferred: RefCell::new(None),
         }
     }
 

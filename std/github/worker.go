@@ -225,6 +225,11 @@ type result map[string]any
 
 // batch runs the operations in order, stopping at the first that is not ok,
 // and answers with one result per operation.
+//
+// AN OPERATION THAT GOT NO ANSWER FAILS THE JOB, so nothing is kept and
+// running the batch again asks again. The exception is an operation after one
+// that may have written: running the batch again would repeat that write, so
+// the batch answers, and the operation's result says answered: false.
 func batch(text, t string) string {
 	decoder := json.NewDecoder(strings.NewReader(text))
 	decoder.DisallowUnknownFields()

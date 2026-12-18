@@ -109,7 +109,7 @@ rule 01-child-reports \
   "$CHILD_SYSTEM" '"tool_use_id":"toolu_child_write"'
 rule 02-child-writes \
   '{"content":[{"id":"toolu_child_write","input":{"content":"written by child\n","file-path":"main/child-output.txt"},"name":"write","type":"tool_use"}],"stop_reason":"tool_use"}' \
-  "$CHILD_SYSTEM" "$SYSTEM"
+  "$CHILD_SYSTEM"
 scripted_model llm-subagent-mcp /tmp/stub
 
 new_llm_session llm-subagent-mcp scripted "$ws" "$SYSTEM"

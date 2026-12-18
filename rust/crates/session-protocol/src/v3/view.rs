@@ -387,20 +387,30 @@ impl<'s> Session<'s> {
             .map(|(ordinal, _)| ordinal))
     }
 
-    fn transcript_index(
-        &self,
-        dir: &str,
-        entries: &[TreeEntry],
-    ) -> Result<BTreeMap<u64, (String, String)>, String> {
+    /// Every transcript entry by ordinal: its message id and its path. Read
+    /// from the names alone, in either layout (`paths::transcript_entry_path`):
+    /// the entries directly in the transcript directory, and those in its
+    /// buckets. A v9 fork of a v8 session has both. Other directories hold
+    /// payloads.
+    fn transcript_index(&self) -> Result<BTreeMap<u64, (String, String)>, String> {
         let mut index = BTreeMap::new();
-        for entry in entries {
-            if entry.mode == Mode::Tree {
-                continue;
-            }
-            let path = format!("{dir}/{}", entry.name);
+        let mut add = |path: String| -> Result<(), String> {
             let (ordinal, message_id) = paths::parse_transcript_entry_path(&path)?;
             if index.insert(ordinal, (message_id, path)).is_some() {
                 return Err(format!("multiple transcript entries for ordinal {ordinal}"));
+            }
+            Ok(())
+        };
+        for entry in self.list_optional(paths::TRANSCRIPT_DIR)? {
+            let path = format!("{}/{}", paths::TRANSCRIPT_DIR, entry.name);
+            if entry.mode != Mode::Tree {
+                add(path)?;
+            } else if paths::is_transcript_bucket(&entry.name) {
+                for inner in self.list_optional(&path)? {
+                    if inner.mode != Mode::Tree {
+                        add(format!("{path}/{}", inner.name))?;
+                    }
+                }
             }
         }
         Ok(index)

@@ -133,11 +133,8 @@ pub fn child_request(
         "result",
         "error",
     ];
-    // The model request the call chose replaces the parent's. It carries its
-    // own name and takes its own arguments, so the `model` and `base-url` a
-    // parent gave the worker its step binds (std/model-http) go too: the step
-    // refuses either beside a `model-request` (`Config::read`).
-    const MODEL: &[&str] = &["model-request", "model", "base-url"];
+    // The model request the call chose replaces the parent's.
+    const MODEL: &[&str] = &["model-request"];
     let replaced = match model_request {
         Some(_) => MODEL,
         None => &[],

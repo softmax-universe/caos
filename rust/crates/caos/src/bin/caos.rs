@@ -206,8 +206,7 @@ fn run(args: &[String]) -> Result<(), String> {
         // args tree like `own_args_tree`), printing a ref to the resulting curried
         // ArgTree (run/curry it like any other). `--unbind` releases a bound arg
         // so it can be rebound.
-        // The curried tree's objects go to the server in one request.
-        Some("curry") => caos::caos_curry(&caos::Batching::new(&http()?), &args[2..]),
+        Some("curry") => caos::caos_curry(&http()?, &args[2..]),
         // `runner --job=<json>` — run the handed-in job, then poll for more; see
         // `caos::runner::run`.
         Some("runner") => match &args[2..] {

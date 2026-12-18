@@ -4,8 +4,8 @@
 # The stub model is reached through std/model-http, with the mock key the test
 # stack grants it (tests/mock-key-readers).
 #
-# tests/model-http: the model worker llm-step runs when its caller names no model
-# of its own (std/model-http), seen from outside.
+# tests/model-http: std/model-http, the model worker for an Anthropic API key,
+# seen from outside, as a step runs it when given it as its `model-request`.
 #
 #   - A turn's round reaches the API named by `base-url`, through that worker:
 #     the step holds no key and calls nothing (std/llm-step/src/main.rs,

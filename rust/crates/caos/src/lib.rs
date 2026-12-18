@@ -2751,7 +2751,7 @@ pub fn put_commit_fields(t: &dyn Transport, args: &[String]) -> Result<(), Strin
         } else {
             value.to_string()
         };
-        if !is_hash(&hash) {
+        if !is_hex_hash(&hash) {
             return Err(format!("--{flag} is not a hash: {hash:?}"));
         }
         Ok(hash.to_ascii_lowercase())

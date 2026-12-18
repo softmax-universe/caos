@@ -48,11 +48,12 @@ pub fn validate_format(bytes: &[u8]) -> Result<(), String> {
 
 pub fn parse_format(bytes: &[u8]) -> Result<Format, String> {
     match bytes {
-        bytes if bytes == FORMAT_BYTES.as_bytes() => Ok(Format::V8),
+        bytes if bytes == FORMAT_BYTES.as_bytes() => Ok(Format::V9),
+        bytes if bytes == V8_FORMAT_BYTES.as_bytes() => Ok(Format::V8),
         bytes if bytes == V7_FORMAT_BYTES.as_bytes() => Ok(Format::V7),
         bytes if bytes == V6_FORMAT_BYTES.as_bytes() => Ok(Format::V6),
-        b"caos-conversation-v5\n" => Err("unsupported session format v5 (turn records); this build reads v6, v7 and v8, a flat transcript. Open it with an earlier v5 build".into()),
-        b"caos-conversation-v4\n" => Err("unsupported session format v4; this build reads v6, v7 and v8. Open it with the earlier v4 build".into()),
+        b"caos-conversation-v5\n" => Err("unsupported session format v5 (turn records); this build reads v6 to v9. Open it with an earlier v5 build".into()),
+        b"caos-conversation-v4\n" => Err("unsupported session format v4; this build reads v6 to v9. Open it with the earlier v4 build".into()),
         _ => Err("session format is invalid".into()),
     }
 }

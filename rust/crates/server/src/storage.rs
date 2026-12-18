@@ -199,11 +199,15 @@ fn validate_commits_with_git(config: &Config, contents: &[&[u8]]) -> Result<(), 
             format!("creating commit validation repository: {error}"),
         )
     })?;
-    // Stage the candidate before attaching the live store. Only Git needs
-    // the alternate for validation; this one-object gix handle must not try
-    // to load all of the server's packs into its startup-sized slot table.
-    let id = gix::objs::Write::write_buf(&repo.objects, gix::object::Kind::Commit, content)
-        .map_err(|error| HttpError::new(500, format!("staging commit: {error}")))?;
+    // Stage the candidates before attaching the live store. Only Git needs
+    // the alternate for validation; this small gix handle must not try to
+    // load all of the server's packs into its startup-sized slot table.
+    let mut ids = String::new();
+    for content in contents {
+        let id = gix::objs::Write::write_buf(&repo.objects, gix::object::Kind::Commit, content)
+            .map_err(|error| HttpError::new(500, format!("staging commit: {error}")))?;
+        ids.push_str(&format!("{id}\n"));
+    }
     let objects = std::fs::canonicalize(std::path::Path::new(&config.git_dir).join("objects"))?;
     std::fs::create_dir_all(staged.0.join("objects/info"))?;
     std::fs::write(

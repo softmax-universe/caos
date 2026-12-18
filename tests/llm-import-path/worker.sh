@@ -86,9 +86,10 @@ jq -e '.tools | any(.name == "import_source") | not' /tmp/stub/request-1.json >/
 # Mistakes are values the model can act on: a taken path, an argument the operation
 # does not declare, a source that is not an HTTPS repository, and a revision the
 # remote does not have, each a single error result.
-for call in occupied stray local missing; do
+for call in "$occupied_id" "$stray_id" "$local_id" "$missing_id"; do
   jq -e --arg id "$call" '[.messages[].content | select(type == "array") | .[] | select(.type == "tool_result" and .tool_use_id == $id)] | length == 1 and .[0].is_error == true' /tmp/stub/request-4.json >/dev/null \
-    || fail "$call did not yield one error result"
+    || fail "$call did not yield one error result; the tool results were:
+$(tool_results /tmp/stub/request-4.json)"
 done
 [ "$(source_tree_commit "$head" imports/hello/base)" = "$imported" ] || fail "the occupied import changed existing code"
 assert_spine "$head"

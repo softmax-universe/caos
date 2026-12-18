@@ -35,8 +35,8 @@ mkdir -p /tmp/stub
 jq -n --arg entry "$entry" '{content:[{type:"tool_use",id:"stage",name:"write",
   input:{"file-path":"tools/import-source/.caos-expr",content:("curry --base:hash=" + $entry + "\n")}}],
   stop_reason:"tool_use"}' > /tmp/stub/response-1.json
-cat > /tmp/stub/response-2.json <<'JSON'
-{"content":[{"type":"tool_use","id":"help","name":"tool_help","input":{"path":"tools/import-source"}},{"type":"tool_use","id":"import","name":"run_tool","input":{"path":"tools/import-source","arguments":{"root":"imports/hello","source":"https://github.com/octocat/Hello-World.git","into":"base"}}}],"stop_reason":"tool_use"}
+cat > /tmp/stub/response-2.json <<JSON
+{"content":[{"type":"tool_use","id":"help","name":"tool_help","input":{"path":"tools/import-source"}},{"type":"tool_use","id":"$import_id","name":"run_tool","input":{"path":"tools/import-source","arguments":{"root":"imports/hello","source":"https://github.com/octocat/Hello-World.git","into":"base"}}}],"stop_reason":"tool_use"}
 JSON
 cat > /tmp/stub/response-3.json <<'JSON'
 {"content":[{"type":"tool_use","id":"read","name":"read","input":{"file-path":"imports/hello/base/README"}},{"type":"tool_use","id":"occupied","name":"run_tool","input":{"path":"tools/import-source","arguments":{"root":"imports/hello","source":"https://github.com/octocat/Hello-World.git","into":"base"}}},{"type":"tool_use","id":"stray","name":"run_tool","input":{"path":"tools/import-source","arguments":{"root":"imports","source":"https://github.com/octocat/Hello-World.git","into":"other","branch":"main"}}},{"type":"tool_use","id":"local","name":"run_tool","input":{"path":"tools/import-source","arguments":{"root":"imports","source":"/tmp/repo","into":"local"}}},{"type":"tool_use","id":"missing","name":"run_tool","input":{"path":"tools/import-source","arguments":{"root":"imports","source":"https://github.com/octocat/Hello-World.git","revision":"refs/heads/caos-nonexistent-import-fixture","into":"missing"}}}],"stop_reason":"tool_use"}

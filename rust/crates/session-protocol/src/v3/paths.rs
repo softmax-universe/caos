@@ -180,12 +180,23 @@ pub fn files_path(relative: &str) -> String {
     relative.to_string()
 }
 
+/// The ordinal and message id of the transcript entry at `path`, in either
+/// layout. A bucketed entry must be in its ordinal's bucket.
 pub fn parse_transcript_entry_path(path: &str) -> Result<(u64, String), String> {
     let invalid = || format!("invalid transcript entry path {path:?}");
     let rest = path
         .strip_prefix(&format!("{TRANSCRIPT_DIR}/"))
         .ok_or_else(invalid)?;
-    let filename = rest;
+    let (bucket, filename) = match rest.split_once('/') {
+        Some((bucket, filename)) if is_transcript_bucket(bucket) => {
+            (Some(bucket.parse::<u64>().map_err(|_| invalid())?), filename)
+        }
+        Some(_) => return Err(invalid()),
+        None => (None, rest),
+    };
+    if filename.contains('/') {
+        return Err(invalid());
+    }
     let stem = filename.strip_suffix(".json").ok_or_else(invalid)?;
     let (ordinal, message_id) = stem.split_once('-').ok_or_else(invalid)?;
     if ordinal.len() != 12

@@ -237,6 +237,7 @@ fn usage(args: &[String]) -> String {
          {prog} put-commit <cas-path> (--tree=<hash> | --tree:@=<cas-path>)\n      [--parent=<hash> | --parent:@=<cas-path>]... --author=<ident> [--committer=<ident>]\n      (--message=<text> | --message-file=<file>)\n  \
          {prog} cat-object <hash>\n  \
          {prog} put-object <blob|tree|commit> <src-file>\n  \
+         {prog} put-objects <src-file>\n  \
          {prog} hash <cas-path>\n  \
          {prog} forward <src-cas-path> <dst-cas-path>\n  \
          {prog} map-then <in-cas-path> [--map:<type>=<image>] [--then:<type>=<image>]\n      [--max-parallel=<n>]\n  \

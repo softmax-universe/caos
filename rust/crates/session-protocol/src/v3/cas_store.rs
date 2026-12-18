@@ -1100,6 +1100,148 @@ mod tests {
     }
 
     #[test]
+    fn a_session_written_with_writes_held_back_is_the_same_session_for_fewer_commands() {
+        use super::super::fixtures::golden;
+        use super::super::tree::MemoryStore;
+        use super::super::view::Session;
+
+        let direct: Server = Rc::default();
+        let expected = golden(&mut CasStore::with_runner("caos", fake_caos(&direct)));
+
+        let server: Server = Rc::default();
+        let mut writer = CasStore::with_runner("caos", fake_caos(&server));
+        writer.defer_writes();
+        let head = golden(&mut writer);
+        assert_eq!(head, expected);
+        // Nothing has reached the server, yet the writer reads what it wrote.
+        assert!(server.borrow().objects.is_empty());
+        Session::open(&writer, &head).unwrap();
+
+        writer.publish_deferred(&[head.clone()]).unwrap();
+        assert_complete(&server.borrow(), &head);
+        let sent: usize = server.borrow().commands.values().sum();
+        let sent_directly: usize = direct.borrow().commands.values().sum();
+        assert!(
+            sent * 2 < sent_directly,
+            "{:?} against {:?}",
+            server.borrow().commands,
+            direct.borrow().commands
+        );
+
+        // A reader with nothing cached opens it as the one built in memory.
+        let reader = CasStore::with_runner("caos", fake_caos(&server));
+        let session = Session::open(&reader, &head).unwrap();
+        let mut memory = MemoryStore::new();
+        let reference_head = golden(&mut memory);
+        let reference = Session::open(&memory, &reference_head).unwrap();
+        assert_eq!(session.tree(), reference.tree());
+
+        // Writes are no longer held back: the next goes straight out.
+        writer.write_blob(b"after").unwrap();
+        assert_eq!(server.borrow().commands.get("put-object").copied(), Some(1).max(
+            server.borrow().commands.get("put-object").copied()
+        ));
+        let after = object_id(ObjectKind::Blob, b"after");
+        assert!(server.borrow().objects.contains_key(after.as_str()));
+    }
+
+    #[test]
+    fn what_no_published_head_needs_is_dropped() {
+        let server: Server = Rc::default();
+        let mut store = CasStore::with_runner("caos", fake_caos(&server));
+        store.defer_writes();
+        let blob = store.write_blob(b"never sent").unwrap();
+        assert_eq!(store.read_blob(&blob).unwrap(), b"never sent");
+        store.publish_deferred(&[]).unwrap();
+        assert!(server.borrow().objects.is_empty());
+        // Not cached either, so not taken for stored: a read misses, and a
+        // write sends it.
+        assert_eq!(store.read_blob(&blob), Err(StoreError::Missing(blob.clone())));
+        store.write_blob(b"never sent").unwrap();
+        assert!(server.borrow().objects.contains_key(blob.as_str()));
+    }
+
+    #[test]
+    fn every_kind_of_change_is_laid_over_the_parent_tree() {
+        use super::super::tree::{Signature, TreeBuilder};
+
+        let server: Server = Rc::default();
+        let mut store = CasStore::with_runner("caos", fake_caos(&server));
+        let signature = Signature {
+            name: "T".to_string(),
+            email: "t@example.com".to_string(),
+            time: 1_700_000_000,
+            offset: "+0000".to_string(),
+        };
+        let commit = |store: &mut CasStore, tree: Oid, parents: Vec<Oid>| {
+            store
+                .write_commit(&CommitInfo {
+                    tree,
+                    parents,
+                    author: signature.clone(),
+                    committer: signature.clone(),
+                    extra_headers: Vec::new(),
+                    message: b"m\n".to_vec(),
+                })
+                .unwrap()
+        };
+
+        let mut old = TreeBuilder::from(None);
+        old.put("a", Mode::Blob, b"a".to_vec());
+        old.put("d/x", Mode::Blob, b"x".to_vec());
+        old.put("f", Mode::Blob, b"f".to_vec());
+        old.put("gone", Mode::Blob, b"gone".to_vec());
+        old.put("keep/deep/k", Mode::Blob, b"k".to_vec());
+        old.put("keep/deep/old", Mode::Blob, b"old".to_vec());
+        let old = old.build(&mut store).unwrap();
+        let base = commit(&mut store, old, Vec::new());
+
+        store.defer_writes();
+        let mut new = TreeBuilder::from(None);
+        // The same blob made executable; a directory become a file and a file
+        // a directory; a link; a file gone; a change deep in a tree, beside
+        // what stays.
+        new.put("a", Mode::Executable, b"a".to_vec());
+        new.put("d", Mode::Blob, b"was a directory".to_vec());
+        new.put("f/y", Mode::Blob, b"was a file".to_vec());
+        new.put("l", Mode::Link, b"a".to_vec());
+        new.put("keep/deep/k", Mode::Blob, b"k".to_vec());
+        new.put("keep/deep/new", Mode::Blob, b"new".to_vec());
+        new.put("fresh/z", Mode::Executable, b"z".to_vec());
+        let new = new.build(&mut store).unwrap();
+        let first = commit(&mut store, new.clone(), vec![base.clone()]);
+        // And a second commit on the first, both held back.
+        let mut next = TreeBuilder::from(Some(new));
+        next.put("keep/deep/k", Mode::Blob, b"k2".to_vec());
+        let next = next.build(&mut store).unwrap();
+        let second = commit(&mut store, next, vec![first.clone()]);
+
+        store.publish_deferred(&[second.clone()]).unwrap();
+        assert_complete(&server.borrow(), &second);
+        let commands = server.borrow().commands.clone();
+        assert_eq!(commands.get("put"), Some(&2), "{commands:?}");
+        assert_eq!(commands.get("put-commit"), Some(&2), "{commands:?}");
+
+        let reader = CasStore::with_runner("caos", fake_caos(&server));
+        let tree = reader.read_tree(&reader.read_commit(&first).unwrap().tree).unwrap();
+        let modes: Vec<(&str, Mode)> = tree
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.mode))
+            .collect();
+        assert_eq!(
+            modes,
+            [
+                ("a", Mode::Executable),
+                ("d", Mode::Blob),
+                ("f", Mode::Tree),
+                ("fresh", Mode::Tree),
+                ("keep", Mode::Tree),
+                ("l", Mode::Link),
+            ]
+        );
+    }
+
+    #[test]
     fn refs_are_read_and_moved_together_through_the_ref_commands() {
         let server: Server = Rc::default();
         let store = CasStore::with_runner("caos", fake_caos(&server));

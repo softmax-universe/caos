@@ -477,7 +477,9 @@ jobs:
   # compiles and tests it in its workers. Results are cached by content, so a
   # push that changes nothing a test reads is a cache hit. The command prints
   # the report and exits non-zero on a FAILED banner, which fails this job; a
-  # SUITE ERROR banner (a test could not run) fails it too.
+  # SUITE ERROR banner (a test could not run) fails it too. Re-running the job
+  # (attempt 2 and later) reruns only the tests that could not run, from the
+  # cached results of the attempts before it; see the step.
   #
   # `CAOS_TICKET` is the iroh ticket of the prod server
   # (`sudo cat /data/caos/stack/iroh/ticket`, prod/README.md). It is the

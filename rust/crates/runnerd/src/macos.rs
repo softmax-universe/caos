@@ -11,17 +11,21 @@
 
 #[cfg(any(target_os = "macos", test))]
 mod imp {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
     use std::time::Duration;
 
     const ENV_HOST_PROFILES: &str = "CAOS_HOST_PROFILES";
     const ENV_PREFLIGHT_PREFIX: &str = "CAOS_MACOS_PREFLIGHT_CMD";
+    const ENV_HMAC_KEY_FILE_PREFIX: &str = "CAOS_MACOS_HMAC_KEY_FILE";
+    const ENV_WORKER1_OID_PREFIX: &str = "CAOS_MACOS_WORKER1_OID";
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) const ENV_MACOS_PATH: &str = "CAOS_MACOS_PATH";
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) const ENV_MACOS_PASSTHROUGH: &str = "CAOS_MACOS_PASSTHROUGH_ENV";
     const DEFAULT_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    const MAX_HOST_AUTH_FUTURE_SECS: u64 = 360;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(crate) struct HostProfile {
@@ -31,6 +35,8 @@ mod imp {
         pub(crate) slots: u32,
         pub(crate) preserve_home: bool,
         pub(crate) preflight_cmd: Option<String>,
+        pub(crate) hmac_key: Option<Vec<u8>>,
+        pub(crate) pinned_worker1_oid: Option<String>,
     }
 
     pub(crate) struct MacosConfig {
@@ -52,6 +58,8 @@ mod imp {
         pub(crate) developer_dir: Option<String>,
         pub(crate) custom_path: Option<String>,
         pub(crate) passthrough_env: Vec<(String, String)>,
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        pub(crate) used_auth_tags: Mutex<HashMap<[u8; 32], u64>>,
     }
 
     pub(crate) struct MacosJob {
@@ -151,12 +159,16 @@ mod imp {
             .collect()
     }
 
-    pub(crate) fn profile_preflight_keys(profile: &str) -> (String, String) {
+    pub(crate) fn profile_scoped_keys(prefix: &str, profile: &str) -> (String, String) {
         let spec = profile.strip_prefix("host://").unwrap_or(profile);
-        let full = format!("{ENV_PREFLIGHT_PREFIX}_{}", env_slug(spec));
+        let full = format!("{prefix}_{}", env_slug(spec));
         let leaf = spec.rsplit('/').next().unwrap_or(spec);
-        let leaf_key = format!("{ENV_PREFLIGHT_PREFIX}_{}", env_slug(leaf));
+        let leaf_key = format!("{prefix}_{}", env_slug(leaf));
         (full, leaf_key)
+    }
+
+    pub(crate) fn profile_preflight_keys(profile: &str) -> (String, String) {
+        profile_scoped_keys(ENV_PREFLIGHT_PREFIX, profile)
     }
 
     fn resolve_preflight_cmd<F>(profile: &str, lookup_env: &F) -> Option<String>
@@ -175,13 +187,74 @@ mod imp {
             .filter(|v| !v.is_empty())
     }
 
+    fn is_valid_git_oid_hex(s: &str) -> bool {
+        s.len() == 40
+            && s.bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    fn resolve_profile_hmac_key<F, R>(
+        profile: &str,
+        lookup_env: &F,
+        read_secret: &R,
+    ) -> Result<Option<Vec<u8>>, String>
+    where
+        F: Fn(&str) -> Option<String>,
+        R: Fn(&Path) -> Result<String, String>,
+    {
+        let (full_key, leaf_key) = profile_scoped_keys(ENV_HMAC_KEY_FILE_PREFIX, profile);
+        for key in [&full_key, &leaf_key] {
+            if let Some(raw_path) = lookup_env(key) {
+                let trimmed = raw_path.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let secret = read_secret(Path::new(trimmed))
+                    .map_err(|e| format!("{key} ({trimmed}): {e}"))?;
+                if secret.len() < 32 {
+                    return Err(format!(
+                        "{key} ({trimmed}) must contain at least 32 bytes (got {})",
+                        secret.len()
+                    ));
+                }
+                return Ok(Some(secret.into_bytes()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn resolve_profile_worker1_oid<F>(profile: &str, lookup_env: &F) -> Result<Option<String>, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let (full_key, leaf_key) = profile_scoped_keys(ENV_WORKER1_OID_PREFIX, profile);
+        for key in [&full_key, &leaf_key] {
+            if let Some(raw_oid) = lookup_env(key) {
+                let trimmed = raw_oid.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                if !is_valid_git_oid_hex(&lower) {
+                    return Err(format!(
+                        "invalid {key}={trimmed:?}: expected 40-char hex git blob SHA-1"
+                    ));
+                }
+                return Ok(Some(lower));
+            }
+        }
+        Ok(None)
+    }
+
     /// Parse `CAOS_HOST_PROFILES` (`<profile>=<slots>[:preserve_home],...`).
-    pub(crate) fn parse_host_profiles_with<F>(
+    pub(crate) fn parse_host_profiles_with_readers<F, R>(
         raw: &str,
         lookup_env: F,
+        read_secret: R,
     ) -> Result<Vec<HostProfile>, String>
     where
         F: Fn(&str) -> Option<String>,
+        R: Fn(&Path) -> Result<String, String>,
     {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -241,14 +314,52 @@ mod imp {
                 slots,
                 preserve_home,
                 preflight_cmd: resolve_preflight_cmd(profile, &lookup_env),
+                hmac_key: resolve_profile_hmac_key(profile, &lookup_env, &read_secret)?,
+                pinned_worker1_oid: resolve_profile_worker1_oid(profile, &lookup_env)?,
             });
         }
         Ok(profiles)
     }
 
+    #[cfg(test)]
+    pub(crate) fn parse_host_profiles_with<F>(
+        raw: &str,
+        lookup_env: F,
+    ) -> Result<Vec<HostProfile>, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        parse_host_profiles_with_readers(raw, lookup_env, crate::read_secret_file)
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn parse_host_profiles(raw: &str) -> Result<Vec<HostProfile>, String> {
-        parse_host_profiles_with(raw, |k| std::env::var(k).ok())
+        parse_host_profiles_with_readers(
+            raw,
+            |k| std::env::var(k).ok(),
+            crate::read_secret_file,
+        )
+    }
+
+    pub(crate) fn resolve_bin_path_from(
+        env_val: Option<&str>,
+        exe_path: Option<&Path>,
+        sibling_names: &[&str],
+        fallback: &str,
+    ) -> String {
+        if let Some(val) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
+            return val.to_string();
+        }
+        if let Some(dir) = exe_path.and_then(Path::parent) {
+            for sibling_name in sibling_names {
+                let candidate = dir.join(sibling_name);
+                if candidate.is_file() {
+                    let normalized = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                    return normalized.to_string_lossy().into_owned();
+                }
+            }
+        }
+        fallback.to_string()
     }
 
     pub(crate) fn child_path_env(
@@ -514,6 +625,449 @@ mod imp {
             .map(|(job, raw)| macos_job_from_poll(job, raw))
             .transpose()
     }
+
+    const SHA256_K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        ];
+        let bit_len = (data.len() as u64) * 8;
+        let rem = (data.len() + 9) % 64;
+        let pad_zeros = if rem == 0 { 0 } else { 64 - rem };
+        let mut padded = Vec::with_capacity(data.len() + 1 + pad_zeros + 8);
+        padded.extend_from_slice(data);
+        padded.push(0x80);
+        padded.resize(padded.len() + pad_zeros, 0);
+        padded.extend_from_slice(&bit_len.to_be_bytes());
+
+        for block in padded.chunks_exact(64) {
+            let mut w = [0u32; 64];
+            for (i, word) in block.chunks_exact(4).enumerate() {
+                w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let temp1 = hh
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(SHA256_K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let temp2 = s0.wrapping_add(maj);
+
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(temp1);
+                d = c;
+                c = b;
+                b = a;
+                a = temp1.wrapping_add(temp2);
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+            h[5] = h[5].wrapping_add(f);
+            h[6] = h[6].wrapping_add(g);
+            h[7] = h[7].wrapping_add(hh);
+        }
+
+        let mut out = [0u8; 32];
+        for (i, word) in h.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    pub(crate) fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+        let mut k_block = [0u8; 64];
+        if key.len() > 64 {
+            let hashed = sha256(key);
+            k_block[..32].copy_from_slice(&hashed);
+        } else {
+            k_block[..key.len()].copy_from_slice(key);
+        }
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5cu8; 64];
+        for i in 0..64 {
+            ipad[i] ^= k_block[i];
+            opad[i] ^= k_block[i];
+        }
+        let mut inner = Vec::with_capacity(64 + msg.len());
+        inner.extend_from_slice(&ipad);
+        inner.extend_from_slice(msg);
+        let inner_hash = sha256(&inner);
+
+        let mut outer = [0u8; 96];
+        outer[..64].copy_from_slice(&opad);
+        outer[64..].copy_from_slice(&inner_hash);
+        sha256(&outer)
+    }
+
+    fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+        let mut diff = 0u8;
+        for i in 0..32 {
+            diff |= a[i] ^ b[i];
+        }
+        diff == 0
+    }
+
+    fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+        if hex.len() != 64 {
+            return None;
+        }
+        let bytes = hex.as_bytes();
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            let hi = (bytes[i * 2] as char).to_digit(16)? as u8;
+            let lo = (bytes[i * 2 + 1] as char).to_digit(16)? as u8;
+            out[i] = (hi << 4) | lo;
+        }
+        Some(out)
+    }
+
+    fn sha1_hex(raw: &[u8]) -> String {
+        use sha1::{Digest, Sha1};
+        let mut hasher = Sha1::new();
+        hasher.update(raw);
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    pub(crate) fn verify_and_unpack_git_object<'a>(
+        expected_oid: &str,
+        raw: &'a [u8],
+    ) -> Result<(&'a str, &'a [u8]), String> {
+        let expected_lower = expected_oid.to_ascii_lowercase();
+        if !is_valid_git_oid_hex(&expected_lower) {
+            return Err(format!("invalid git object id {expected_oid:?}"));
+        }
+        let actual = sha1_hex(raw);
+        if actual != expected_lower {
+            return Err(format!(
+                "git object hash mismatch: expected {expected_lower}, got {actual}"
+            ));
+        }
+        let nul = raw
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| format!("malformed git object {expected_lower}: missing NUL header"))?;
+        let header = std::str::from_utf8(&raw[..nul])
+            .map_err(|_| format!("malformed git object {expected_lower}: non-UTF8 header"))?;
+        let (kind, len_str) = header.split_once(' ').ok_or_else(|| {
+            format!("malformed git object {expected_lower}: invalid header {header:?}")
+        })?;
+        let expected_len: usize = len_str.parse().map_err(|_| {
+            format!("malformed git object {expected_lower}: invalid size {len_str:?}")
+        })?;
+        let body = &raw[nul + 1..];
+        if body.len() != expected_len {
+            return Err(format!(
+                "malformed git object {expected_lower}: header size {expected_len} != body {}",
+                body.len()
+            ));
+        }
+        Ok((kind, body))
+    }
+
+    pub(crate) struct ParsedTreeEntry<'a> {
+        pub(crate) raw_entry: &'a [u8],
+        pub(crate) mode: &'a [u8],
+        pub(crate) name: &'a [u8],
+        pub(crate) oid_hex: String,
+    }
+
+    pub(crate) fn parse_git_tree_entries(body: &[u8]) -> Result<Vec<ParsedTreeEntry<'_>>, String> {
+        let mut entries = Vec::new();
+        let mut pos = 0usize;
+        while pos < body.len() {
+            let start = pos;
+            let sp_rel = body[pos..]
+                .iter()
+                .position(|&b| b == b' ')
+                .ok_or_else(|| "malformed git tree: missing mode separator".to_string())?;
+            let mode = &body[pos..pos + sp_rel];
+            if mode.is_empty() {
+                return Err("malformed git tree: empty mode".to_string());
+            }
+            pos += sp_rel + 1;
+            let nul_rel = body[pos..]
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or_else(|| "malformed git tree: missing filename NUL".to_string())?;
+            let name = &body[pos..pos + nul_rel];
+            if name.is_empty() || name.contains(&b'/') {
+                return Err("malformed git tree: invalid entry filename".to_string());
+            }
+            pos += nul_rel + 1;
+            if pos + 20 > body.len() {
+                return Err("malformed git tree: truncated 20-byte entry oid".to_string());
+            }
+            let oid_bytes = &body[pos..pos + 20];
+            let oid_hex: String = oid_bytes.iter().map(|b| format!("{b:02x}")).collect();
+            pos += 20;
+            entries.push(ParsedTreeEntry {
+                raw_entry: &body[start..pos],
+                mode,
+                name,
+                oid_hex,
+            });
+        }
+        Ok(entries)
+    }
+
+    #[derive(Debug)]
+    pub(crate) enum HostAuthError {
+        Fetch(String),
+        Rejected(String),
+    }
+
+    impl HostAuthError {
+        pub(crate) fn message(&self) -> &str {
+            match self {
+                Self::Fetch(m) | Self::Rejected(m) => m,
+            }
+        }
+    }
+
+    pub(crate) fn verify_job_host_auth_with<F>(
+        profile: &HostProfile,
+        arg_tree_oid: &str,
+        now_secs: u64,
+        used_tags: &Mutex<HashMap<[u8; 32], u64>>,
+        mut fetch_obj: F,
+    ) -> Result<Option<[u8; 32]>, HostAuthError>
+    where
+        F: FnMut(&str) -> Result<Vec<u8>, String>,
+    {
+        if profile.hmac_key.is_none() && profile.pinned_worker1_oid.is_none() {
+            return Ok(None);
+        }
+
+        let raw_tree = fetch_obj(arg_tree_oid).map_err(HostAuthError::Fetch)?;
+        let (kind, tree_body) =
+            verify_and_unpack_git_object(arg_tree_oid, &raw_tree).map_err(HostAuthError::Rejected)?;
+        if kind != "tree" {
+            return Err(HostAuthError::Rejected(format!(
+                "arg_tree {arg_tree_oid} is {kind:?}, expected \"tree\""
+            )));
+        }
+        let entries = parse_git_tree_entries(tree_body).map_err(HostAuthError::Rejected)?;
+
+        if let Some(pinned_oid) = &profile.pinned_worker1_oid {
+            let worker1 = entries
+                .iter()
+                .find(|e| e.name == b"worker1")
+                .ok_or_else(|| {
+                    HostAuthError::Rejected(format!(
+                        "profile {} requires pinned worker1 entry, but worker1 is missing",
+                        profile.name
+                    ))
+                })?;
+            if !matches!(worker1.mode, b"100644" | b"100755") {
+                return Err(HostAuthError::Rejected(format!(
+                    "profile {} worker1 entry has non-regular-file mode {:?}",
+                    profile.name,
+                    String::from_utf8_lossy(worker1.mode)
+                )));
+            }
+            if worker1.oid_hex != *pinned_oid {
+                return Err(HostAuthError::Rejected(format!(
+                    "profile {} worker1 oid {} does not match pinned {}",
+                    profile.name, worker1.oid_hex, pinned_oid
+                )));
+            }
+        }
+
+        let Some(hmac_key) = &profile.hmac_key else {
+            return Ok(None);
+        };
+
+        let auth_entry = entries
+            .iter()
+            .find(|e| e.name == b"host-auth")
+            .ok_or_else(|| {
+                HostAuthError::Rejected(format!(
+                    "profile {} rejected unauthenticated job (missing host-auth)",
+                    profile.name
+                ))
+            })?;
+        if auth_entry.mode != b"100644" {
+            return Err(HostAuthError::Rejected(
+                "host-auth tree entry must have blob mode 100644".to_string(),
+            ));
+        }
+        let raw_auth_blob = fetch_obj(&auth_entry.oid_hex).map_err(HostAuthError::Fetch)?;
+        let (auth_kind, auth_bytes) =
+            verify_and_unpack_git_object(&auth_entry.oid_hex, &raw_auth_blob)
+                .map_err(HostAuthError::Rejected)?;
+        if auth_kind != "blob" {
+            return Err(HostAuthError::Rejected(format!(
+                "host-auth object {} is {auth_kind:?}, expected \"blob\"",
+                auth_entry.oid_hex
+            )));
+        }
+        let auth_str = std::str::from_utf8(auth_bytes)
+            .map_err(|_| HostAuthError::Rejected("host-auth blob is not valid UTF-8".to_string()))?
+            .trim();
+        let parts: Vec<&str> = auth_str.split(':').collect();
+        let (scheme, deadline_str, nonce_opt, sig_hex) = match parts.as_slice() {
+            ["v1", dl, sig] => ("v1", *dl, None, *sig),
+            ["cmd1", dl, nonce, sig] => ("cmd1", *dl, Some(*nonce), *sig),
+            _ => {
+                return Err(HostAuthError::Rejected(
+                    "malformed host-auth token format".to_string(),
+                ))
+            }
+        };
+
+        let deadline_secs: u64 = deadline_str.parse().map_err(|_| {
+            HostAuthError::Rejected(format!("invalid host-auth deadline {deadline_str:?}"))
+        })?;
+        if now_secs >= deadline_secs {
+            return Err(HostAuthError::Rejected(format!(
+                "expired host-auth token (now={now_secs} >= deadline={deadline_secs})"
+            )));
+        }
+        if deadline_secs > now_secs.saturating_add(MAX_HOST_AUTH_FUTURE_SECS) {
+            return Err(HostAuthError::Rejected(format!(
+                "host-auth deadline {deadline_secs} exceeds max future window from now={now_secs}"
+            )));
+        }
+        let provided_tag = decode_hex_32(sig_hex)
+            .ok_or_else(|| HostAuthError::Rejected("invalid host-auth signature hex".to_string()))?;
+
+        let expected_tag = match scheme {
+            "v1" => {
+                let mut msg = Vec::with_capacity(tree_body.len() + 96);
+                msg.extend_from_slice(b"caos-host-auth-v1\0");
+                msg.extend_from_slice(profile.name.as_bytes());
+                msg.push(0);
+                msg.extend_from_slice(deadline_str.as_bytes());
+                msg.push(0);
+                for entry in &entries {
+                    if entry.name != b"host-auth" {
+                        msg.extend_from_slice(entry.raw_entry);
+                    }
+                }
+                hmac_sha256(hmac_key, &msg)
+            }
+            "cmd1" => {
+                let nonce = nonce_opt.unwrap_or("");
+                if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(HostAuthError::Rejected(
+                        "invalid cmd1 host-auth 32-hex nonce".to_string(),
+                    ));
+                }
+                let cmd_entry = entries.iter().find(|e| e.name == b"cmd").ok_or_else(|| {
+                    HostAuthError::Rejected("cmd1 host-auth requires cmd blob in arg_tree".to_string())
+                })?;
+                if !matches!(cmd_entry.mode, b"100644" | b"100755") {
+                    return Err(HostAuthError::Rejected(
+                        "cmd entry in arg_tree must be a regular blob".to_string(),
+                    ));
+                }
+                let raw_cmd = fetch_obj(&cmd_entry.oid_hex).map_err(HostAuthError::Fetch)?;
+                let (cmd_kind, cmd_bytes) =
+                    verify_and_unpack_git_object(&cmd_entry.oid_hex, &raw_cmd)
+                        .map_err(HostAuthError::Rejected)?;
+                if cmd_kind != "blob" || cmd_bytes.contains(&0) {
+                    return Err(HostAuthError::Rejected(
+                        "cmd object in arg_tree must be a non-NUL blob".to_string(),
+                    ));
+                }
+                let cwd_raw_opt = if let Some(cwd_entry) = entries.iter().find(|e| e.name == b"cwd")
+                {
+                    if !matches!(cwd_entry.mode, b"100644" | b"100755") {
+                        return Err(HostAuthError::Rejected(
+                            "cwd entry in arg_tree must be a regular blob".to_string(),
+                        ));
+                    }
+                    Some((
+                        cwd_entry.oid_hex.clone(),
+                        fetch_obj(&cwd_entry.oid_hex).map_err(HostAuthError::Fetch)?,
+                    ))
+                } else {
+                    None
+                };
+                let cwd_bytes: &[u8] = if let Some((ref oid, ref raw_cwd)) = cwd_raw_opt {
+                    let (cwd_kind, bytes) =
+                        verify_and_unpack_git_object(oid, raw_cwd).map_err(HostAuthError::Rejected)?;
+                    if cwd_kind != "blob" || bytes.contains(&0) {
+                        return Err(HostAuthError::Rejected(
+                            "cwd object in arg_tree must be a non-NUL blob".to_string(),
+                        ));
+                    }
+                    bytes
+                } else {
+                    &[]
+                };
+
+                let mut msg =
+                    Vec::with_capacity(128 + cmd_bytes.len() + cwd_bytes.len() + profile.name.len());
+                msg.extend_from_slice(b"caos-host-cmd-v1\0");
+                msg.extend_from_slice(profile.name.as_bytes());
+                msg.push(0);
+                msg.extend_from_slice(deadline_str.as_bytes());
+                msg.push(0);
+                msg.extend_from_slice(nonce.as_bytes());
+                msg.push(0);
+                msg.extend_from_slice(format!("{}:", cmd_bytes.len()).as_bytes());
+                msg.extend_from_slice(cmd_bytes);
+                msg.push(0);
+                msg.extend_from_slice(format!("{}:", cwd_bytes.len()).as_bytes());
+                msg.extend_from_slice(cwd_bytes);
+                hmac_sha256(hmac_key, &msg)
+            }
+            _ => unreachable!(),
+        };
+
+        if !ct_eq_32(&expected_tag, &provided_tag) {
+            return Err(HostAuthError::Rejected(format!(
+                "invalid host-auth HMAC signature for {}",
+                profile.name
+            )));
+        }
+
+        let mut guard = used_tags.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, &mut exp| exp > now_secs);
+        if guard.contains_key(&provided_tag) {
+            return Err(HostAuthError::Rejected(
+                "replayed host-auth token rejected".to_string(),
+            ));
+        }
+        guard.insert(provided_tag, deadline_secs);
+        Ok(Some(provided_tag))
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -557,23 +1111,9 @@ mod darwin {
     const SLOT_CACHE_SUBDIRS: [&str; 4] = ["spm", "cargo-registry", "cargo-git", "workspaces"];
 
     fn default_bin_path(env_key: &str, sibling_names: &[&str], fallback: &str) -> String {
-        if let Ok(val) = std::env::var(env_key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                for sibling_name in sibling_names {
-                    let candidate = dir.join(sibling_name);
-                    if candidate.is_file() {
-                        return candidate.to_string_lossy().into_owned();
-                    }
-                }
-            }
-        }
-        fallback.to_string()
+        let env_val = std::env::var(env_key).ok();
+        let exe_path = std::env::current_exe().ok();
+        resolve_bin_path_from(env_val.as_deref(), exe_path.as_deref(), sibling_names, fallback)
     }
 
     pub(super) fn resolve_and_init_roots(
@@ -670,10 +1210,15 @@ mod darwin {
             }
             _ => DEFAULT_JOB_TIMEOUT,
         };
-        let caos_bin = default_bin_path(ENV_CAOS_BIN, &["caos"], "caos");
+        let caos_bin = default_bin_path(ENV_CAOS_BIN, &["caos", "../Helpers/caos"], "caos");
         let worker_bin = default_bin_path(
             ENV_WORKER_BIN,
-            &["caos-worker-runner", "worker-runner"],
+            &[
+                "caos-worker-runner",
+                "worker-runner",
+                "../Helpers/caos-worker-runner",
+                "../Helpers/worker-runner",
+            ],
             "caos-worker-runner",
         );
         let developer_dir = std::env::var(ENV_DEVELOPER_DIR)
@@ -710,7 +1255,31 @@ mod darwin {
             developer_dir,
             custom_path,
             passthrough_env,
+            used_auth_tags: Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    fn fetch_server_object(config: &MacosConfig, oid: &str) -> Result<Vec<u8>, String> {
+        let url = format!("{}/object/{oid}", config.server_url.trim_end_matches('/'));
+        let mut req = minreq::get(&url).with_timeout(15);
+        if let Some(token) = config.token.as_deref() {
+            req = req.with_header("Authorization", format!("Bearer {token}"));
+        }
+        let resp = req.send().map_err(|e| format!("GET {url}: {e}"))?;
+        if resp.status_code != 200 {
+            return Err(format!("GET {url}: status {}", resp.status_code));
+        }
+        Ok(resp.into_bytes())
+    }
+
+    fn unrecord_auth_tag(config: &MacosConfig, tag: Option<[u8; 32]>) {
+        if let Some(t) = tag {
+            let mut guard = config
+                .used_auth_tags
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.remove(&t);
+        }
     }
 
     fn post_requeue(config: &MacosConfig, req: &str, nonce: &str) -> Result<(), String> {
@@ -1797,6 +2366,35 @@ mod darwin {
             profile.name, job.arg_tree, job.image_ref, job.nonce
         );
 
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let consumed_auth_tag = match verify_job_host_auth_with(
+            profile,
+            &job.arg_tree,
+            now_secs,
+            &config.used_auth_tags,
+            |oid| fetch_server_object(config, oid),
+        ) {
+            Ok(tag) => tag,
+            Err(HostAuthError::Fetch(err)) if SHUTTING_DOWN.load(Ordering::Acquire) => {
+                eprintln!("runnerd slot {slot_id}: shutdown during auth object fetch ({err}); requeuing");
+                if let Err(rq_err) = post_requeue(config, &job.arg_tree, &job.nonce) {
+                    eprintln!("runnerd slot {slot_id}: shutdown requeue failed: {rq_err}");
+                }
+                registry.remove_slot(slot_id);
+                return false;
+            }
+            Err(err) => {
+                let msg = format!("host-auth verification failed: {}", err.message());
+                eprintln!("runnerd slot {slot_id} ({}): {msg}", profile.name);
+                registry.remove_slot(slot_id);
+                let _ = post_macos_failure(config, job, &msg, "");
+                return true;
+            }
+        };
+
         let slot_cache_dir = if profile.preserve_home {
             None
         } else {
@@ -1809,6 +2407,7 @@ mod darwin {
                 Ok(dir) => Some(dir),
                 Err(e) => {
                     if SHUTTING_DOWN.load(Ordering::Acquire) {
+                        unrecord_auth_tag(config, consumed_auth_tag);
                         if let Err(rq_err) = post_requeue(config, &job.arg_tree, &job.nonce) {
                             eprintln!("runnerd slot {slot_id}: shutdown requeue failed: {rq_err}");
                         }
@@ -1828,6 +2427,7 @@ mod darwin {
                 Ok(dir) => dir,
                 Err(e) => {
                     if SHUTTING_DOWN.load(Ordering::Acquire) {
+                        unrecord_auth_tag(config, consumed_auth_tag);
                         if let Err(rq_err) = post_requeue(config, &job.arg_tree, &job.nonce) {
                             eprintln!("runnerd slot {slot_id}: shutdown requeue failed: {rq_err}");
                         }
@@ -1851,6 +2451,7 @@ mod darwin {
                     eprint!("{masked}");
                 }
             }
+            unrecord_auth_tag(config, consumed_auth_tag);
             if let Err(e) = post_requeue(config, &job.arg_tree, &job.nonce) {
                 eprintln!("runnerd slot {slot_id}: shutdown requeue failed: {e}");
             }
@@ -2119,6 +2720,7 @@ mod darwin {
                 developer_dir: None,
                 custom_path: None,
                 passthrough_env: Vec::new(),
+                used_auth_tags: Mutex::new(std::collections::HashMap::new()),
             };
 
             reap_orphans(&config);
@@ -2346,6 +2948,7 @@ mod darwin {
                 developer_dir: None,
                 custom_path: None,
                 passthrough_env: Vec::new(),
+                used_auth_tags: Mutex::new(std::collections::HashMap::new()),
             };
             let prof = HostProfile {
                 name: "host://darwin-arm64/xcode".to_string(),
@@ -2353,6 +2956,8 @@ mod darwin {
                 slots: 1,
                 preserve_home: false,
                 preflight_cmd: None,
+                hmac_key: None,
+                pinned_worker1_oid: None,
             };
             let job = MacosJob {
                 arg_tree: "b".repeat(40),
@@ -2477,6 +3082,7 @@ mod tests {
             developer_dir: Some("/Applications/Xcode.app/Contents/Developer".to_string()),
             custom_path: None,
             passthrough_env: passthrough,
+            used_auth_tags: std::sync::Mutex::new(HashMap::new()),
         };
         let job_dir = PathBuf::from("/Users/ci/Library/Caches/caos-runnerd/runs/n1");
 
@@ -2486,6 +3092,8 @@ mod tests {
             slots: 2,
             preserve_home: false,
             preflight_cmd: None,
+            hmac_key: None,
+            pinned_worker1_oid: None,
         };
         let env_iso: HashMap<String, String> = child_env_vars(&config, &isolated, &job_dir, 3)
             .unwrap()
@@ -2579,5 +3187,191 @@ mod tests {
             nonce: "n-1".to_string(),
         };
         assert_eq!(JobMeta::from_json(&meta.to_json()), Some(meta));
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_and_host_auth_enforces_v1_cmd1_and_replay() {
+        let hex_of = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        // RFC 4231 Test Case 1 & 2
+        assert_eq!(
+            hex_of(&hmac_sha256(&[0x0bu8; 20], b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        assert_eq!(
+            hex_of(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        let mut store: HashMap<String, Vec<u8>> = HashMap::new();
+        let put_blob = |store: &mut HashMap<String, Vec<u8>>, content: &[u8]| -> String {
+            let mut raw = format!("blob {}\0", content.len()).into_bytes();
+            raw.extend_from_slice(content);
+            let oid = git_blob_oid(content);
+            store.insert(oid.clone(), raw);
+            oid
+        };
+        let put_tree = |store: &mut HashMap<String, Vec<u8>>,
+                        mut items: Vec<(&str, &str, String)>|
+         -> (String, Vec<u8>) {
+            items.sort_by(|a, b| a.1.cmp(b.1));
+            let mut body = Vec::new();
+            for (mode, name, oid_hex) in items {
+                body.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+                for i in 0..20 {
+                    let byte = u8::from_str_radix(&oid_hex[i * 2..i * 2 + 2], 16).unwrap();
+                    body.push(byte);
+                }
+            }
+            let mut raw = format!("tree {}\0", body.len()).into_bytes();
+            raw.extend_from_slice(&body);
+            let oid = {
+                use sha1::{Digest, Sha1};
+                let mut h = Sha1::new();
+                h.update(&raw);
+                h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
+            };
+            store.insert(oid.clone(), raw);
+            (oid, body)
+        };
+
+        let key = b"0123456789abcdef0123456789abcdef-macbook-secret-key".to_vec();
+        let base_oid = put_blob(&mut store, b"host://darwin-arm64/macbook");
+        let worker1_oid = put_blob(&mut store, b"#!/bin/sh\necho ok\n");
+        let cmd_oid = put_blob(&mut store, b"caos-ax status");
+        let cwd_oid = put_blob(&mut store, b"~");
+        let now = 1_800_000_000u64;
+        let dl = "1800000120";
+
+        let (_, unsigned_body) = put_tree(
+            &mut store,
+            vec![
+                ("100644", "base", base_oid.clone()),
+                ("100644", "cmd", cmd_oid.clone()),
+                ("100644", "cwd", cwd_oid.clone()),
+                ("100644", "worker1", worker1_oid.clone()),
+            ],
+        );
+        let mut v1_msg = Vec::new();
+        v1_msg.extend_from_slice(b"caos-host-auth-v1\0host://darwin-arm64/macbook\01800000120\0");
+        v1_msg.extend_from_slice(&unsigned_body);
+        let v1_sig = hex_of(&hmac_sha256(&key, &v1_msg));
+        let auth_oid = put_blob(&mut store, format!("v1:{dl}:{v1_sig}").as_bytes());
+        let (signed_tree_oid, _) = put_tree(
+            &mut store,
+            vec![
+                ("100644", "base", base_oid.clone()),
+                ("100644", "cmd", cmd_oid.clone()),
+                ("100644", "cwd", cwd_oid.clone()),
+                ("100644", "host-auth", auth_oid.clone()),
+                ("100644", "worker1", worker1_oid.clone()),
+            ],
+        );
+
+        let macbook_prof = HostProfile {
+            name: "host://darwin-arm64/macbook".to_string(),
+            image_oid: base_oid.clone(),
+            slots: 1,
+            preserve_home: true,
+            preflight_cmd: None,
+            hmac_key: Some(key.clone()),
+            pinned_worker1_oid: None,
+        };
+        let used = std::sync::Mutex::new(HashMap::new());
+        assert!(verify_job_host_auth_with(&macbook_prof, &signed_tree_oid, now, &used, |o| {
+            store.get(o).cloned().ok_or_else(|| "missing".to_string())
+        })
+        .is_ok());
+        // Replay of the exact same v1 token fails closed.
+        assert!(verify_job_host_auth_with(&macbook_prof, &signed_tree_oid, now, &used, |o| {
+            store.get(o).cloned().ok_or_else(|| "missing".to_string())
+        })
+        .is_err());
+
+        // cmd1 with executable 100755 worker1 + pinned_worker1_oid + root-swap replay protection
+        let iphone_key = b"fedcba9876543210fedcba9876543210-iphone-secret-key".to_vec();
+        let iphone_base = put_blob(&mut store, b"host://darwin-arm64/iphone-paired");
+        let root1 = put_blob(&mut store, b"commit-1");
+        let root2 = put_blob(&mut store, b"commit-2-malicious");
+        let nonce = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let cmd_bytes = b"xcrun devicectl list devices";
+        let iphone_cmd_oid = put_blob(&mut store, cmd_bytes);
+        let mut cmd1_msg = Vec::new();
+        cmd1_msg.extend_from_slice(
+            format!(
+                "caos-host-cmd-v1\0host://darwin-arm64/iphone-paired\0{dl}\0{nonce}\0{}:",
+                cmd_bytes.len()
+            )
+            .as_bytes(),
+        );
+        cmd1_msg.extend_from_slice(cmd_bytes);
+        cmd1_msg.extend_from_slice(b"\00:");
+        let cmd1_sig = hex_of(&hmac_sha256(&iphone_key, &cmd1_msg));
+        let cmd1_auth_oid = put_blob(&mut store, format!("cmd1:{dl}:{nonce}:{cmd1_sig}").as_bytes());
+
+        let (iphone_tree1, _) = put_tree(
+            &mut store,
+            vec![
+                ("100644", "base", iphone_base.clone()),
+                ("100644", "cmd", iphone_cmd_oid.clone()),
+                ("100644", "host-auth", cmd1_auth_oid.clone()),
+                ("160000", "root", root1),
+                ("100755", "worker1", worker1_oid.clone()),
+            ],
+        );
+        let (iphone_tree2_swapped_root, _) = put_tree(
+            &mut store,
+            vec![
+                ("100644", "base", iphone_base.clone()),
+                ("100644", "cmd", iphone_cmd_oid),
+                ("100644", "host-auth", cmd1_auth_oid),
+                ("160000", "root", root2),
+                ("100755", "worker1", worker1_oid.clone()),
+            ],
+        );
+        let iphone_prof = HostProfile {
+            name: "host://darwin-arm64/iphone-paired".to_string(),
+            image_oid: iphone_base,
+            slots: 1,
+            preserve_home: true,
+            preflight_cmd: None,
+            hmac_key: Some(iphone_key),
+            pinned_worker1_oid: Some(worker1_oid),
+        };
+        assert!(verify_job_host_auth_with(&iphone_prof, &iphone_tree1, now, &used, |o| {
+            store.get(o).cloned().ok_or_else(|| "missing".to_string())
+        })
+        .is_ok());
+        // Replay with swapped `root` commit is rejected by single-use tag tracking.
+        assert!(
+            verify_job_host_auth_with(&iphone_prof, &iphone_tree2_swapped_root, now, &used, |o| {
+                store.get(o).cloned().ok_or_else(|| "missing".to_string())
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_bin_path_discovers_app_bundle_helpers() {
+        let base = std::env::temp_dir().join(format!("runnerd-bundle-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let macos_dir = base.join("CAOS Runner.app/Contents/MacOS");
+        let helpers_dir = base.join("CAOS Runner.app/Contents/Helpers");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+        std::fs::create_dir_all(&helpers_dir).unwrap();
+        let exe = macos_dir.join("CAOSRunner");
+        let helper_caos = helpers_dir.join("caos");
+        std::fs::write(&exe, b"bin").unwrap();
+        std::fs::write(&helper_caos, b"bin").unwrap();
+
+        let resolved = resolve_bin_path_from(None, Some(&exe), &["caos", "../Helpers/caos"], "caos");
+        assert_eq!(
+            PathBuf::from(resolved),
+            std::fs::canonicalize(&helper_caos).unwrap()
+        );
+        assert_eq!(
+            resolve_bin_path_from(Some("/custom/caos"), Some(&exe), &["caos", "../Helpers/caos"], "caos"),
+            "/custom/caos"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

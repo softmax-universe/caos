@@ -4,36 +4,42 @@
 <dict>
   <key>Label</key>
   <string>com.athena.caos-runnerd</string>
-
-  <!-- Must run in the user's Aqua GUI session so child jobs have WindowServer,
-       login keychain, USB device pairing trust records, and TCC grants. -->
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>com.athena.caos-runner</string>
+  </array>
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <key>LimitLoadToSessionType</key>
-  <string>Aqua</string>
-
+  <array>
+    <string>Aqua</string>
+  </array>
   <key>ProgramArguments</key>
   <array>
-    <string>__HOME__/.local/bin/caos-runnerd</string>
+    <string>__HOME__/Applications/CAOS Runner.app/Contents/MacOS/CAOSRunner</string>
     <string>--backend=macos</string>
   </array>
-
   <key>EnvironmentVariables</key>
   <dict>
+    <key>HOME</key>
+    <string>__HOME__</string>
     <key>CAOS_RUNNER_BACKEND</key>
     <string>macos</string>
     <key>CAOS_SERVER_URL</key>
-    <string>http://__CAOS_SERVER_TAILSCALE_IP__:__CAOS_SERVER_PORT__</string>
-    <key>CAOS_RUNNER_TOKEN</key>
-    <string>__CAOS_RUNNER_TOKEN__</string>
+    <string>http://127.0.0.1:19090</string>
+    <key>CAOS_RUNNER_TOKEN_FILE</key>
+    <string>__HOME__/Library/Application Support/caos-runnerd/runner-token</string>
     <key>CAOS_HOST_PROFILES</key>
-    <string>host://darwin-arm64/iphone-paired=1:preserve_home,host://darwin-arm64/gui=1:preserve_home</string>
+    <string>host://darwin-arm64/iphone-paired=1:preserve_home,host://darwin-arm64/macbook=1:preserve_home</string>
     <key>CAOS_MACOS_PREFLIGHT_CMD_IPHONE_PAIRED</key>
     <string>xcrun devicectl list devices --quiet --timeout 10 --json-output - | /usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if any(x.get("hardwareProperties",{}).get("reality")=="physical" and x.get("hardwareProperties",{}).get("deviceType")=="iPhone" and x.get("connectionProperties",{}).get("pairingState")=="paired" and (x.get("connectionProperties",{}).get("transportType")=="wired" or x.get("connectionProperties",{}).get("tunnelState") in ("connected","connecting")) for x in d.get("result",{}).get("devices",[])) else 1)'</string>
-    <key>CAOS_BIN</key>
-    <string>__HOME__/.local/bin/caos</string>
-    <key>CAOS_WORKER_BIN</key>
-    <string>__HOME__/.local/bin/caos-worker-runner</string>
+    <key>CAOS_MACOS_HMAC_KEY_FILE_MACBOOK</key>
+    <string>__HOME__/Library/Application Support/caos-runnerd/macbook-hmac-key</string>
+    <key>CAOS_MACOS_HMAC_KEY_FILE_IPHONE_PAIRED</key>
+    <string>__HOME__/Library/Application Support/caos-runnerd/iphone-paired-hmac-key</string>
+    <key>CAOS_MACOS_WORKER1_OID_IPHONE_PAIRED</key>
+    <string>__IPHONE_PAIRED_WORKER1_OID__</string>
   </dict>
-
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -42,7 +48,6 @@
   <integer>5</integer>
   <key>ExitTimeOut</key>
   <integer>15</integer>
-
   <key>StandardOutPath</key>
   <string>__HOME__/Library/Logs/caos-runnerd.out.log</string>
   <key>StandardErrorPath</key>

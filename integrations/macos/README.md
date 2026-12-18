@@ -1,37 +1,42 @@
-# Native macOS CAOS Runner (`caos-runnerd --backend=macos`)
+# Native macOS CAOS Runner (`CAOS Runner.app`)
 
-LaunchAgent plist templates for native macOS hosts running `caos-runnerd` in the
-logged-in user's `Aqua` GUI session:
+Signed Apple Silicon `.app` bundle (`~/Applications/CAOS Runner.app`,
+`CFBundleIdentifier = com.athena.caos-runner`) and LaunchAgent templates for
+running `CAOSRunner --backend=macos` directly inside the logged-in user's
+`Aqua` GUI session — without an intermediate `/bin/bash` wrapper — so macOS TCC
+(`Accessibility`, `Automation`, `Screen Recording`) permanently remembers grants
+across rebuilds via Apple's Developer ID designated requirement.
 
-- `com.athena.caos-runnerd.athena-mac-mini.plist`:
-  `host://darwin-arm64/xcode=2,host://darwin-arm64/macos=2,host://darwin-arm64/gui=1:preserve_home`
-- `com.athena.caos-runnerd.athena-macbook.plist`:
-  `host://darwin-arm64/iphone-paired=1:preserve_home,host://darwin-arm64/gui=1:preserve_home`
-  with `CAOS_MACOS_PREFLIGHT_CMD_IPHONE_PAIRED` gating polls until a paired
-  physical iPhone is reachable via `xcrun devicectl`.
+## Profiles
+
+- **Mac Mini (`--role mini`, `com.athena.caos-runnerd.athena-mac-mini.plist`):**
+  `host://darwin-arm64/xcode=4,host://darwin-arm64/macos=4,host://darwin-arm64/gui=1:preserve_home`
+- **MacBook Pro (`--role macbook`, `com.athena.caos-runnerd.athena-macbook.plist`):**
+  `host://darwin-arm64/iphone-paired=1:preserve_home,host://darwin-arm64/macbook=1:preserve_home`
+  with per-profile HMAC-SHA256 + single-use replay protection
+  (`CAOS_MACOS_HMAC_KEY_FILE_MACBOOK`, `CAOS_MACOS_HMAC_KEY_FILE_IPHONE_PAIRED`,
+  `CAOS_MACOS_WORKER1_OID_IPHONE_PAIRED`) and
+  `CAOS_MACOS_PREFLIGHT_CMD_IPHONE_PAIRED` gating paired-device polls.
+
+## Bundle Contents & Helpers
+
+- `Contents/MacOS/CAOSRunner` (`runnerd --backend=macos`, reads `0600` `CAOS_RUNNER_TOKEN_FILE`)
+- `Contents/Helpers/caos` (`caos runner`)
+- `Contents/Helpers/caos-worker-runner` (`worker-runner`)
+- `Contents/Helpers/caos-ax` (native Swift Accessibility & browser helper CLI:
+  `status [--prompt]`, `open-url`, `windows`, `move-window`, `tree`, `press` —
+  automatically first on child `PATH`)
 
 ## Installation
 
-1. Build native macOS binaries (`caos`, `caos-runnerd`, `caos-worker-runner`):
-   ```sh
-   cargo build --manifest-path rust/Cargo.toml --release -p caos --bin caos -p runnerd --bin runnerd -p worker-runner --bin worker-runner
-   install -m 0755 rust/target/release/caos ~/.local/bin/caos
-   install -m 0755 rust/target/release/runnerd ~/.local/bin/caos-runnerd
-   install -m 0755 rust/target/release/worker-runner ~/.local/bin/caos-worker-runner
-   ```
-2. Copy the host's template to `~/Library/LaunchAgents/com.athena.caos-runnerd.plist`
-   and substitute `__HOME__`, `__CAOS_SERVER_TAILSCALE_IP__`,
-   `__CAOS_SERVER_PORT__`, and `__CAOS_RUNNER_TOKEN__` (remove `CAOS_RUNNER_TOKEN`
-   if the server has token auth disabled).
-3. Load into the user's `Aqua` GUI session (never a headless `LaunchDaemon`):
-   ```sh
-   launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.athena.caos-runnerd.plist
-   ```
-4. For `gui` / `iphone-paired`, grant **Screen Recording**, **Accessibility**,
-   and **Automation** in System Settings -> Privacy & Security once to the
-   signed `caos-runnerd` binary.
-5. Job isolation & Xcode/Simulator jobs: each run sets `CAOS_DERIVED_DATA`
-   (pass `-derivedDataPath "$CAOS_DERIVED_DATA"` to `xcodebuild`) and
-   `CAOS_SIM_SET` (pass `--set "$CAOS_SIM_SET"` to `xcrun simctl`); any
-   simulators created inside `$CAOS_SIM_SET` are shut down cleanly on job exit
-   or interruption.
+```sh
+# Mac Mini
+./scripts/install-macos-runner-app.sh --role mini
+
+# MacBook Pro (after provisioning 0600 macbook-hmac-key and iphone-paired-hmac-key)
+./scripts/install-macos-runner-app.sh --role macbook --iphone-paired-worker1-oid <40-hex-sha1>
+```
+
+Grant **Accessibility**, **Automation**, and **Screen Recording** once to
+**`CAOS Runner`** in System Settings -> Privacy & Security (`caos-ax status --prompt`
+surfaces the native Accessibility prompt).

@@ -4,34 +4,36 @@
 <dict>
   <key>Label</key>
   <string>com.athena.caos-runnerd</string>
-
-  <!-- Must run in the user's Aqua GUI session so child jobs have WindowServer,
-       login keychain, Screen Recording, Accessibility, and Automation TCC access. -->
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>com.athena.caos-runner</string>
+  </array>
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <key>LimitLoadToSessionType</key>
-  <string>Aqua</string>
-
+  <array>
+    <string>Aqua</string>
+  </array>
   <key>ProgramArguments</key>
   <array>
-    <string>__HOME__/.local/bin/caos-runnerd</string>
+    <string>__HOME__/Applications/CAOS Runner.app/Contents/MacOS/CAOSRunner</string>
     <string>--backend=macos</string>
   </array>
-
   <key>EnvironmentVariables</key>
   <dict>
+    <key>HOME</key>
+    <string>__HOME__</string>
     <key>CAOS_RUNNER_BACKEND</key>
     <string>macos</string>
     <key>CAOS_SERVER_URL</key>
-    <string>http://__CAOS_SERVER_TAILSCALE_IP__:__CAOS_SERVER_PORT__</string>
-    <key>CAOS_RUNNER_TOKEN</key>
-    <string>__CAOS_RUNNER_TOKEN__</string>
+    <string>http://127.0.0.1:19090</string>
+    <key>CAOS_RUNNER_TOKEN_FILE</key>
+    <string>__HOME__/Library/Application Support/caos-runnerd/runner-token</string>
     <key>CAOS_HOST_PROFILES</key>
-    <string>host://darwin-arm64/xcode=2,host://darwin-arm64/macos=2,host://darwin-arm64/gui=1:preserve_home</string>
-    <key>CAOS_BIN</key>
-    <string>__HOME__/.local/bin/caos</string>
-    <key>CAOS_WORKER_BIN</key>
-    <string>__HOME__/.local/bin/caos-worker-runner</string>
+    <string>host://darwin-arm64/xcode=4,host://darwin-arm64/macos=4,host://darwin-arm64/gui=1:preserve_home</string>
+    <key>CAOS_MACOS_PREFLIGHT_CMD_GUI</key>
+    <string>launchctl print "gui/$(id -u)" &gt;/dev/null 2&gt;&amp;1</string>
   </dict>
-
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -40,7 +42,6 @@
   <integer>5</integer>
   <key>ExitTimeOut</key>
   <integer>15</integer>
-
   <key>StandardOutPath</key>
   <string>__HOME__/Library/Logs/caos-runnerd.out.log</string>
   <key>StandardErrorPath</key>

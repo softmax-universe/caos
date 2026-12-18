@@ -371,9 +371,15 @@ fn main() {
     };
     let raw_server_url = env_or("CAOS_SERVER_URL", "http://caos-server");
     let server_url = resolve_server_url(&raw_server_url, backend);
-    let token = std::env::var("CAOS_RUNNER_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty());
+    let env_token = std::env::var("CAOS_RUNNER_TOKEN").ok();
+    let env_token_file = std::env::var("CAOS_RUNNER_TOKEN_FILE").ok();
+    let token = match resolve_runner_token(env_token.as_deref(), env_token_file.as_deref()) {
+        Ok(tok) => tok,
+        Err(e) => {
+            eprintln!("caos-runnerd: {e}");
+            std::process::exit(1);
+        }
+    };
 
     if backend == Backend::Macos {
         if let Err(e) = macos::run(server_url, token) {
@@ -921,6 +927,109 @@ pub(crate) fn post_result_json(
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn read_secret_file(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+
+    #[cfg(target_os = "macos")]
+    const O_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const O_NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_NOFOLLOW_NONBLOCK: i32 = 0o100000 | 0o4000;
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+        )
+    )))]
+    compile_error!("unsupported unix target_arch for O_NOFOLLOW");
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("opening secret file {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat secret file {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "secret file {} is not a regular file",
+            path.display()
+        ));
+    }
+    let euid = unsafe { geteuid() };
+    if meta.uid() != euid {
+        return Err(format!(
+            "secret file {} uid {} does not match current euid {euid}",
+            path.display(),
+            meta.uid()
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(format!(
+            "secret file {} has mode {:04o}; group/other permissions must be 0",
+            path.display(),
+            meta.mode() & 0o777
+        ));
+    }
+    if meta.len() == 0 || meta.len() > 4096 {
+        return Err(format!(
+            "secret file {} size {} out of range (1..=4096 bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(4097)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("reading secret file {}: {e}", path.display()))?;
+    if buf.len() > 4096 {
+        return Err(format!(
+            "secret file {} exceeds 4096 bytes",
+            path.display()
+        ));
+    }
+    let text = std::str::from_utf8(&buf)
+        .map_err(|e| format!("secret file {} is not valid UTF-8: {e}", path.display()))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "secret file {} is empty after trimming whitespace",
+            path.display()
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_secret_file(path: &std::path::Path) -> Result<String, String> {
+    Err(format!(
+        "secret file {} is only supported on unix",
+        path.display()
+    ))
+}
+
+fn resolve_runner_token(
+    env_token: Option<&str>,
+    env_token_file: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(tok) = env_token.filter(|t| !t.is_empty()) {
+        return Ok(Some(tok.to_string()));
+    }
+    if let Some(file_path) = env_token_file.map(str::trim).filter(|p| !p.is_empty()) {
+        return read_secret_file(std::path::Path::new(file_path)).map(Some);
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -977,5 +1086,49 @@ mod tests {
             resolve_server_url("https://caos.example.com:8443", Backend::Macos),
             "https://caos.example.com:8443"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_secret_file_enforces_0600_no_symlink_and_bounds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("runnerd-secret-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let good = dir.join("token");
+        std::fs::write(&good, "  secret-token-value \n").unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_secret_file(&good).unwrap(), "secret-token-value");
+        assert_eq!(
+            resolve_runner_token(None, Some(good.to_str().unwrap())).unwrap(),
+            Some("secret-token-value".to_string())
+        );
+        assert_eq!(
+            resolve_runner_token(Some("env-wins"), Some(good.to_str().unwrap())).unwrap(),
+            Some("env-wins".to_string())
+        );
+
+        let open_perms = dir.join("token-0644");
+        std::fs::write(&open_perms, "secret\n").unwrap();
+        std::fs::set_permissions(&open_perms, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_secret_file(&open_perms).is_err());
+
+        let symlink = dir.join("token-link");
+        std::os::unix::fs::symlink(&good, &symlink).unwrap();
+        assert!(read_secret_file(&symlink).is_err());
+
+        let empty = dir.join("token-empty");
+        std::fs::write(&empty, "   \n").unwrap();
+        std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_secret_file(&empty).is_err());
+
+        let huge = dir.join("token-huge");
+        std::fs::write(&huge, "x".repeat(4097)).unwrap();
+        std::fs::set_permissions(&huge, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_secret_file(&huge).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

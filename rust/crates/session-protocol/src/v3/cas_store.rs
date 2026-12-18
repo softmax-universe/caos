@@ -652,6 +652,10 @@ mod tests {
     }
 
     fn fake_tree(server: &FakeServer, hash: &str) -> Vec<TreeEntry> {
+        // Git holds the empty tree whether it was stored or not.
+        if hash == "4b825dc642cb6eb9a060e54bf8d69288fbee4904" {
+            return Vec::new();
+        }
         let oid = Oid::parse(hash, "tree").unwrap();
         let stored = server
             .objects

@@ -7,6 +7,10 @@
 // and the pushed commit is one the caos server does not hold, which its
 // /git/push refuses before anything is sent.
 //
+// A remote that refuses the connection (port 1 of this container) gets no
+// answer at all, which must fail the run rather than become a result: caos
+// keeps a result for good under its request's key.
+//
 // Every request carries --test-salt in its request-id, so a salted run really
 // runs std/github again; the server's salt does not reach a sub-run's key
 // (CLAUDE.md).

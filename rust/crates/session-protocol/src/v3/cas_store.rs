@@ -24,8 +24,15 @@ use super::oid::{object_id, ObjectKind, Oid};
 use super::refs::{legacy_ref, RefUpdate};
 use super::tree::{
     encode_commit_bytes, encode_tree_bytes, is_canonical_tree_order, parse_commit_bytes,
-    parse_tree_bytes, CommitInfo, ObjectStore, StoreError, TreeEntry,
+    parse_tree_bytes, CommitInfo, Mode, ObjectStore, StoreError, TreeEntry,
 };
+
+/// The empty tree, which `caos put --over` takes as a base without the
+/// server holding it.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Objects written while writes are deferred: not on the server yet.
+type Held = HashMap<Oid, (ObjectKind, Vec<u8>)>;
 
 static SCRATCH_FILES: AtomicU64 = AtomicU64::new(0);
 

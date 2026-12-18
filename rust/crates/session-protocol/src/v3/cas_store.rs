@@ -665,101 +665,50 @@ mod tests {
         parse_tree_bytes(&oid, &content).unwrap()
     }
 
-    type FakeChange = (Vec<String>, Option<(Mode, Oid)>);
-
-    /// `put --over=<base> <cas-path> (<path> <source>)...`, as `caos` lays it
-    /// out; an `--object` must name an object the server holds, as a tree
-    /// naming it would be refused otherwise (a gitlink's commit excepted).
-    fn fake_put_over(server: &mut FakeServer, args: &[String]) -> (i32, Vec<u8>, Vec<u8>) {
-        use std::os::unix::fs::PermissionsExt;
-        let base = args[1].strip_prefix("--over=").expect("--over=<hash>");
-        let mut changes: Vec<FakeChange> = Vec::new();
-        for pair in args[3..].chunks(2) {
-            let path = pair[0].split('/').map(str::to_string).collect();
-            let change = if pair[1] == "--rm" {
-                None
-            } else if let Some(spec) = pair[1].strip_prefix("--object=") {
-                let (kind, hash) = spec.split_once(':').unwrap();
-                let mode = match kind {
-                    "blob" => Mode::Blob,
-                    "exec" => Mode::Executable,
-                    "link" => Mode::Link,
-                    "tree" => Mode::Tree,
-                    "commit" => Mode::Commit,
-                    other => panic!("--object of kind {other}"),
-                };
-                assert!(
-                    mode == Mode::Commit || hash == EMPTY_TREE || server.objects.contains_key(hash),
-                    "--object={spec} names what the server lacks"
-                );
-                Some((mode, Oid::parse(hash, "object").unwrap()))
-            } else {
-                let bytes = std::fs::read(&pair[1]).unwrap();
-                let bits = std::fs::metadata(&pair[1]).unwrap().permissions().mode();
-                let mode = if bits & 0o111 != 0 {
-                    Mode::Executable
-                } else {
-                    Mode::Blob
-                };
-                Some((mode, keep(server, ObjectKind::Blob, &bytes)))
+    /// `put-objects <file>`, as the server takes it: each object only once
+    /// what it names is stored or came before it (a gitlink's commit aside),
+    /// and the hashes printed in order.
+    fn fake_put_objects(server: &mut FakeServer, args: &[String]) -> (i32, Vec<u8>, Vec<u8>) {
+        let stream = std::fs::read(&args[1]).unwrap();
+        let mut rest = stream.as_slice();
+        let mut out = String::new();
+        while !rest.is_empty() {
+            let nul = rest.iter().position(|&b| b == 0).expect("a header");
+            let header = std::str::from_utf8(&rest[..nul]).unwrap();
+            let (kind, size) = header.split_once(' ').unwrap();
+            let size: usize = size.parse().unwrap();
+            let bytes = rest[nul + 1..nul + 1 + size].to_vec();
+            rest = &rest[nul + 1 + size..];
+            let kind = match kind {
+                "blob" => ObjectKind::Blob,
+                "tree" => ObjectKind::Tree,
+                "commit" => ObjectKind::Commit,
+                other => panic!("put-objects of a {other}"),
             };
-            changes.push((path, change));
-        }
-        let entries = fake_tree(server, base);
-        let root = fake_lay(server, entries, changes)
-            .unwrap_or_else(|| keep(server, ObjectKind::Tree, &[]));
-        (0, format!("{root}\n").into_bytes(), Vec::new())
-    }
-
-    fn fake_lay(
-        server: &mut FakeServer,
-        mut entries: Vec<TreeEntry>,
-        changes: Vec<FakeChange>,
-    ) -> Option<Oid> {
-        let mut below: std::collections::BTreeMap<String, Vec<FakeChange>> = Default::default();
-        for (mut path, change) in changes {
-            let name = path.remove(0);
-            if !path.is_empty() {
-                below.entry(name).or_default().push((path, change));
-                continue;
-            }
-            let before = entries.len();
-            entries.retain(|entry| entry.name != name);
-            match change {
-                Some((mode, oid)) => entries.push(TreeEntry { name, mode, oid }),
-                None => assert!(entries.len() < before, "--rm {name}: no such path"),
-            }
-        }
-        for (name, changes) in below {
-            let inner = match entries.iter().find(|entry| entry.name == name) {
-                Some(entry) => {
-                    assert_eq!(entry.mode, Mode::Tree, "{name} is not a directory");
-                    fake_tree(server, entry.oid.as_str())
+            let oid = object_id(kind, &bytes);
+            let named: Vec<Oid> = match kind {
+                ObjectKind::Commit => {
+                    let commit = parse_commit_bytes(&oid, &bytes).unwrap();
+                    std::iter::once(commit.tree).chain(commit.parents).collect()
                 }
-                None => Vec::new(),
+                ObjectKind::Tree => parse_tree_bytes(&oid, &bytes)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|entry| entry.mode != Mode::Commit)
+                    .map(|entry| entry.oid)
+                    .collect(),
+                _ => Vec::new(),
             };
-            entries.retain(|entry| entry.name != name);
-            if let Some(oid) = fake_lay(server, inner, changes) {
-                entries.push(TreeEntry {
-                    name,
-                    mode: Mode::Tree,
-                    oid,
-                });
+            for part in named {
+                assert!(
+                    server.objects.contains_key(part.as_str()),
+                    "{oid} names {part}, which the server lacks"
+                );
             }
+            keep(server, kind, &bytes);
+            out.push_str(&format!("{oid}\n"));
         }
-        if entries.is_empty() {
-            return None;
-        }
-        // Git's order: a tree sorts as if its name ended in `/`.
-        let key = |entry: &TreeEntry| {
-            let mut key = entry.name.clone().into_bytes();
-            if entry.mode == Mode::Tree {
-                key.push(b'/');
-            }
-            key
-        };
-        entries.sort_by_key(key);
-        Some(keep(server, ObjectKind::Tree, &encode_tree_bytes(&entries)))
+        (0, out.into_bytes(), Vec::new())
     }
 
     /// Every object `head` reaches, gitlinked commits aside: all must be on

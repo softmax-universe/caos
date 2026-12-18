@@ -2527,7 +2527,39 @@ pub fn put_over(t: &dyn Transport, args: &[String]) -> Result<(), String> {
         return Err(PUT_OVER_USAGE.to_string());
     }
     let oid = put_over_tree(t, &base, changes)?;
-    fetch_and_materialize(t, &target, &oid.to_string())
+    fetch_and_materialize(t, &target, &oid.to_string())?;
+    // The tree's hash, as `put-commit` prints the commit's: the caller's handle.
+    println!("{oid}");
+    Ok(())
+}
+
+/// `--object=<kind>:<hash>`: an object the store holds, named by its hash, for
+/// a caller that has the hash and no CAS path for it. The kind is the tree
+/// entry's: `blob`, `exec` (an executable blob), `link` (a symlink), `tree` or
+/// `commit` (a gitlink). It is taken as given and not looked up; an object the
+/// store lacks is refused when the tree naming it is stored.
+fn object_source(spec: &str) -> Result<Hashed, String> {
+    use gix::objs::tree::EntryKind;
+    let wrong = || {
+        format!("--object={spec}: want <kind>:<hash>, the kind one of blob, exec, link, tree, commit")
+    };
+    let (kind, hash) = spec.split_once(':').ok_or_else(wrong)?;
+    let kind = match kind {
+        "blob" => EntryKind::Blob,
+        "exec" => EntryKind::BlobExecutable,
+        "link" => EntryKind::Link,
+        "tree" => EntryKind::Tree,
+        "commit" => EntryKind::Commit,
+        _ => return Err(wrong()),
+    };
+    if !is_hex_hash(hash) {
+        return Err(wrong());
+    }
+    Ok(Hashed {
+        mode: kind.into(),
+        oid: parse_oid(hash)?,
+        body: Body::Stored,
+    })
 }
 
 /// One change of [`put_over`]: the components of a path inside the tree, and

@@ -292,7 +292,8 @@ func perform(op operation, t string) (result, bool) {
 		r["ok"] = false
 		r["error"] = err.Error()
 	}
-	return r
+	var none noAnswer
+	return r, errors.As(err, &none)
 }
 
 // callAPI is ok on a 2xx status or one the operation lists in ok_status.

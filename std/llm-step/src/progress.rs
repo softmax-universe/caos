@@ -189,18 +189,16 @@ impl State<CasGit> {
             return Ok(TryAppend::HeadChanged(self.head.clone()));
         }
         let kind = transition.kind();
-        let applied = apply(&mut self.store, Some(expected), &transition)?;
-        if applied.ordinal.is_some() {
-            return Err("subagent.spawn unexpectedly appended a transcript entry".to_string());
-        }
-        let signature = inherited_signature(&self.store, expected)?;
-        let candidate = mint(
-            &mut self.store,
-            expected,
-            &applied,
-            transition.kind(),
-            &signature,
-        )?;
+        // As for any append: the objects go just before the refs move.
+        self.store.defer_writes();
+        let minted = self.mint_spawn(expected, &transition);
+        let heads = match &minted {
+            Ok(candidate) => vec![candidate.clone()],
+            Err(_) => Vec::new(),
+        };
+        let published = self.store.publish_deferred(&heads);
+        let candidate = minted?;
+        published?;
         let child_ref = session_protocol::v3::refs::head_ref(&child.id)?;
         let updates = [
             RefUpdate {

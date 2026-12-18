@@ -75,6 +75,19 @@ impl Cache {
     }
 }
 
+/// One [`CasStore::publish_deferred`]: what was held back, and which of it the
+/// server has been sent so far.
+struct Publication<'a> {
+    held: &'a Held,
+    sent: HashSet<Oid>,
+}
+
+impl Publication<'_> {
+    fn unsent(&self, oid: &Oid) -> bool {
+        self.held.contains_key(oid) && !self.sent.contains(oid)
+    }
+}
+
 thread_local! {
     /// The objects every [`CasStore::new`] of this thread shares. A worker that
     /// stays for its session's next step (a resident llm-step) opens a new

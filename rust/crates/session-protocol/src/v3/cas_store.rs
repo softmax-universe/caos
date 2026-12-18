@@ -406,7 +406,8 @@ impl CasStore {
         covered: &mut Vec<Oid>,
     ) -> Result<(), String> {
         covered.push(new.clone());
-        let before: HashMap<String, TreeEntry> = match old {
+        // The empty tree is read as what it is: the server need not hold it.
+        let before: HashMap<String, TreeEntry> = match old.filter(|old| old.as_str() != EMPTY_TREE) {
             Some(old) => self
                 .tree_in(publication, old)?
                 .into_iter()

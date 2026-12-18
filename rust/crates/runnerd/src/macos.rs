@@ -13,6 +13,7 @@
 mod imp {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     const ENV_HOST_PROFILES: &str = "CAOS_HOST_PROFILES";
     const ENV_PREFLIGHT_PREFIX: &str = "CAOS_MACOS_PREFLIGHT_CMD";
@@ -40,6 +41,10 @@ mod imp {
         pub(crate) profiles: Vec<HostProfile>,
         #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
         pub(crate) work_root: PathBuf,
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        pub(crate) cache_root: PathBuf,
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        pub(crate) job_timeout: Duration,
         pub(crate) caos_bin: String,
         pub(crate) worker_bin: String,
         pub(crate) user_home: Option<String>,
@@ -300,9 +305,7 @@ mod imp {
             if key.is_empty() {
                 continue;
             }
-            if !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 || key.as_bytes()[0].is_ascii_digit()
             {
                 return Err(format!(
@@ -323,10 +326,28 @@ mod imp {
         Ok(out)
     }
 
+    pub(crate) fn validate_roots_disjoint(
+        work_root: &Path,
+        cache_root: &Path,
+    ) -> Result<(), String> {
+        if cache_root == work_root
+            || cache_root.starts_with(work_root)
+            || work_root.starts_with(cache_root)
+        {
+            return Err(format!(
+                "cache_root ({}) and work_root ({}) must not overlap",
+                cache_root.display(),
+                work_root.display()
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn child_env_vars(
         config: &MacosConfig,
         profile: &HostProfile,
         job_dir: &Path,
+        slot_id: u32,
     ) -> Result<Vec<(String, String)>, String> {
         let home = if profile.preserve_home {
             config
@@ -348,6 +369,7 @@ mod imp {
             ),
             ("CAOS_WORKER_BIN".to_string(), config.worker_bin.clone()),
             ("CAOS_RUNNER_TTL_MS".to_string(), "0".to_string()),
+            ("CAOS_SLOT_ID".to_string(), slot_id.to_string()),
             (
                 "TMPDIR".to_string(),
                 job_dir.join("tmp").to_string_lossy().into_owned(),
@@ -372,6 +394,24 @@ mod imp {
             ("LANG".to_string(), "en_US.UTF-8".to_string()),
             ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
         ];
+        if !profile.preserve_home {
+            let slot_cache_dir = config
+                .cache_root
+                .join("slots")
+                .join(format!("slot-{slot_id}"));
+            vars.push((
+                "CAOS_CACHE_DIR".to_string(),
+                config.cache_root.to_string_lossy().into_owned(),
+            ));
+            vars.push((
+                "CAOS_SLOT_CACHE_DIR".to_string(),
+                slot_cache_dir.to_string_lossy().into_owned(),
+            ));
+            vars.push((
+                "CAOS_SPM_CACHE_DIR".to_string(),
+                slot_cache_dir.join("spm").to_string_lossy().into_owned(),
+            ));
+        }
         let resolved_user = config
             .user_name
             .as_deref()
@@ -498,6 +538,8 @@ mod darwin {
 
     const ENV_HOST_PROFILES: &str = "CAOS_HOST_PROFILES";
     const ENV_WORK_ROOT: &str = "CAOS_MACOS_WORK_ROOT";
+    const ENV_CACHE_ROOT: &str = "CAOS_MACOS_CACHE_ROOT";
+    const ENV_JOB_TIMEOUT_SECS: &str = "CAOS_MACOS_JOB_TIMEOUT_SECS";
     const ENV_CAOS_BIN: &str = "CAOS_BIN";
     const ENV_WORKER_BIN: &str = "CAOS_WORKER_BIN";
     const ENV_DEVELOPER_DIR: &str = "DEVELOPER_DIR";
@@ -508,6 +550,11 @@ mod darwin {
     const ORPHAN_STALE_AGE: Duration = Duration::from_secs(10);
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
     const DEFAULT_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
+    const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(1800);
+    const MAX_WORKSPACES_PER_SLOT: usize = 2;
+    const LOW_DISK_EVICT_WORKSPACES_BYTES: u64 = 15 * 1024 * 1024 * 1024;
+    const LOW_DISK_PURGE_ALL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+    const SLOT_CACHE_SUBDIRS: [&str; 4] = ["spm", "cargo-registry", "cargo-git", "workspaces"];
 
     fn default_bin_path(env_key: &str, sibling_names: &[&str], fallback: &str) -> String {
         if let Ok(val) = std::env::var(env_key) {
@@ -529,6 +576,59 @@ mod darwin {
         fallback.to_string()
     }
 
+    pub(super) fn resolve_and_init_roots(
+        raw_work_root: &Path,
+        raw_cache_root: Option<&Path>,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        create_private_dir(raw_work_root)?;
+        let work_root = std::fs::canonicalize(raw_work_root)
+            .map_err(|e| format!("canonicalizing {}: {e}", raw_work_root.display()))?;
+
+        let cache_candidate = match raw_cache_root {
+            Some(p) => p.to_path_buf(),
+            None => {
+                let parent = work_root
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty() && *p != Path::new("/"))
+                    .ok_or_else(|| {
+                        format!(
+                            "{ENV_CACHE_ROOT} must be set when work_root ({}) has no non-root parent",
+                            work_root.display()
+                        )
+                    })?;
+                parent.join("cache")
+            }
+        };
+
+        // Pre-check nearest existing ancestor before mkdir so an invalid overlapping
+        // CAOS_MACOS_CACHE_ROOT inside work_root does not create a stray directory in work_root.
+        let mut probe = cache_candidate.as_path();
+        let mut tail_components = Vec::new();
+        while !probe.exists() {
+            if let (Some(parent), Some(name)) = (probe.parent(), probe.file_name()) {
+                tail_components.push(name.to_os_string());
+                probe = parent;
+            } else {
+                break;
+            }
+        }
+        if probe.exists() {
+            if let Ok(mut resolved) = std::fs::canonicalize(probe) {
+                for comp in tail_components.iter().rev() {
+                    resolved.push(comp);
+                }
+                validate_roots_disjoint(&work_root, &resolved)?;
+            }
+        }
+
+        create_private_dir(&cache_candidate)?;
+        let cache_root = std::fs::canonicalize(&cache_candidate)
+            .map_err(|e| format!("canonicalizing {}: {e}", cache_candidate.display()))?;
+        validate_roots_disjoint(&work_root, &cache_root)?;
+        create_private_dir(&cache_root.join("slots"))?;
+        Ok((work_root, cache_root))
+    }
+
     fn config_from_env(server_url: String, token: Option<String>) -> Result<MacosConfig, String> {
         let raw_profiles = std::env::var(ENV_HOST_PROFILES)
             .map_err(|_| format!("{ENV_HOST_PROFILES} is required for --backend=macos"))?;
@@ -540,7 +640,7 @@ mod darwin {
         if profiles.iter().any(|p| p.preserve_home) && user_home.is_none() {
             return Err("HOME must be set when a profile uses :preserve_home".to_string());
         }
-        let work_root = match std::env::var(ENV_WORK_ROOT) {
+        let raw_work_root = match std::env::var(ENV_WORK_ROOT) {
             Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
             _ => {
                 let home = user_home.as_deref().ok_or_else(|| {
@@ -548,6 +648,27 @@ mod darwin {
                 })?;
                 PathBuf::from(home).join("Library/Caches/caos-runnerd/runs")
             }
+        };
+        let raw_cache_root = std::env::var(ENV_CACHE_ROOT)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let (work_root, cache_root) =
+            resolve_and_init_roots(&raw_work_root, raw_cache_root.as_deref())?;
+        let job_timeout = match std::env::var(ENV_JOB_TIMEOUT_SECS) {
+            Ok(v) if !v.trim().is_empty() => {
+                let secs = v
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&s| s > 0)
+                    .ok_or_else(|| {
+                        format!("invalid {ENV_JOB_TIMEOUT_SECS}={v:?}: expected integer > 0")
+                    })?;
+                Duration::from_secs(secs)
+            }
+            _ => DEFAULT_JOB_TIMEOUT,
         };
         let caos_bin = default_bin_path(ENV_CAOS_BIN, &["caos"], "caos");
         let worker_bin = default_bin_path(
@@ -580,6 +701,8 @@ mod darwin {
             token,
             profiles,
             work_root,
+            cache_root,
+            job_timeout,
             caos_bin,
             worker_bin,
             user_home,
@@ -681,6 +804,11 @@ mod darwin {
             .output();
     }
 
+    fn shutdown_all_job_simulators(job_dir: &Path) {
+        shutdown_job_simulators(&job_dir.join("sim"));
+        shutdown_job_simulators(&job_dir.join("home/Library/Developer/CoreSimulator/Devices"));
+    }
+
     const SIGINT: i32 = 2;
     const SIGKILL: i32 = 9;
     const SIGTERM: i32 = 15;
@@ -739,8 +867,24 @@ mod darwin {
         sa_flags: i32,
     }
 
+    #[repr(C)]
+    struct Statvfs {
+        f_bsize: u64,
+        f_frsize: u64,
+        f_blocks: u32,
+        f_bfree: u32,
+        f_bavail: u32,
+        f_files: u32,
+        f_ffree: u32,
+        f_favail: u32,
+        f_fsid: u64,
+        f_flag: u64,
+        f_namemax: u64,
+    }
+
     extern "C" {
         fn __error() -> *mut i32;
+        fn statvfs(path: *const std::ffi::c_char, buf: *mut Statvfs) -> i32;
         fn sysctl(
             name: *const i32,
             namelen: u32,
@@ -989,16 +1133,14 @@ mod darwin {
                             "caos-runnerd: reaping orphan pgid {} for nonce {}",
                             meta.worker_pgid, meta.nonce
                         );
-                        unsafe {
-                            let _ = killpg(meta.worker_pgid, SIGKILL);
-                        }
+                        kill_and_drain_pgid(meta.worker_pgid);
                     } else {
                         eprintln!(
                             "caos-runnerd: cleaning orphaned job dir for nonce {}",
                             meta.nonce
                         );
                     }
-                    shutdown_job_simulators(&job_dir.join("sim"));
+                    shutdown_all_job_simulators(&job_dir);
                     if let Err(e) = post_requeue(config, &meta.req, &meta.nonce) {
                         eprintln!("caos-runnerd: orphan requeue for nonce {}: {e}", meta.nonce);
                     }
@@ -1019,20 +1161,28 @@ mod darwin {
         requeueing: usize,
     }
 
-    struct SlotRegistry {
+    pub(super) struct SlotRegistry {
+        // Strict lock order: `cache_gc_lock` -> `state` (never `state` -> `cache_gc_lock`).
+        cache_gc_lock: Mutex<()>,
         state: Mutex<SlotsState>,
         cv: Condvar,
     }
 
     impl SlotRegistry {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
+                cache_gc_lock: Mutex::new(()),
                 state: Mutex::new(SlotsState::default()),
                 cv: Condvar::new(),
             }
         }
 
-        fn register_or_requeue(&self, slot_id: u32) -> bool {
+        pub(super) fn active_slot_ids(&self) -> std::collections::HashSet<u32> {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.slots.iter().map(|s| s.slot_id).collect()
+        }
+
+        pub(super) fn register_or_requeue(&self, slot_id: u32) -> bool {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if SHUTTING_DOWN.load(Ordering::Acquire) {
                 st.requeueing += 1;
@@ -1058,7 +1208,7 @@ mod darwin {
             }
         }
 
-        fn remove_slot(&self, slot_id: u32) {
+        pub(super) fn remove_slot(&self, slot_id: u32) {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.slots.retain(|s| s.slot_id != slot_id);
             self.cv.notify_all();
@@ -1143,7 +1293,226 @@ mod darwin {
             .map_err(|e| format!("chmod {}: {e}", path.display()))
     }
 
-    fn prepare_job_dir(work_root: &Path, nonce: &str) -> Result<PathBuf, String> {
+    fn available_disk_bytes(path: &Path) -> Option<u64> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut buf: Statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { statvfs(c_path.as_ptr(), &mut buf) } == 0 {
+            Some(u64::from(buf.f_bavail).saturating_mul(buf.f_frsize))
+        } else {
+            None
+        }
+    }
+
+    fn kill_and_drain_pgid(pgid: i32) {
+        if pgid > 1 {
+            unsafe {
+                let _ = killpg(pgid, SIGKILL);
+            }
+            for _ in 0..50 {
+                if list_pgrp_pids(pgid).is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    fn slot_cache_dir_for(cache_root: &Path, slot_id: u32) -> PathBuf {
+        cache_root.join("slots").join(format!("slot-{slot_id}"))
+    }
+
+    fn ensure_slot_cache_dirs(slot_dir: &Path) -> Result<(), String> {
+        create_private_dir(slot_dir)?;
+        for sub in SLOT_CACHE_SUBDIRS {
+            create_private_dir(&slot_dir.join(sub))?;
+        }
+        Ok(())
+    }
+
+    fn is_exact_git_lock_filename(name: &str) -> bool {
+        matches!(
+            name,
+            "index.lock"
+                | "HEAD.lock"
+                | "config.lock"
+                | "shallow.lock"
+                | "packed-refs.lock"
+                | "FETCH_HEAD.lock"
+                | "ORIG_HEAD.lock"
+                | "gc.pid.lock"
+        )
+    }
+
+    pub(super) fn sweep_slot_lockfiles(slot_dir: &Path) {
+        fn walk(dir: &Path, in_lock_root: bool, in_git_lock_tree: bool) {
+            let Ok(meta) = std::fs::symlink_metadata(dir) else {
+                return;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(child_meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if child_meta.file_type().is_symlink() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if child_meta.is_dir() {
+                    let next_lock_root =
+                        in_lock_root || matches!(name, "spm" | "cargo-git" | ".build");
+                    let next_git_tree =
+                        in_git_lock_tree || matches!(name, "refs" | "objects" | ".git");
+                    walk(&path, next_lock_root, next_git_tree);
+                } else if child_meta.is_file() {
+                    let remove = (name == ".lock" && in_lock_root)
+                        || is_exact_git_lock_filename(name)
+                        || (in_git_lock_tree && name.ends_with(".lock"));
+                    if remove {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+
+        for top in ["spm", "cargo-git", "workspaces"] {
+            let top_path = slot_dir.join(top);
+            let in_lock_root = matches!(top, "spm" | "cargo-git");
+            walk(&top_path, in_lock_root, false);
+        }
+    }
+
+    fn workspace_last_used(ws_dir: &Path) -> std::time::SystemTime {
+        std::fs::metadata(ws_dir.join(".last_used"))
+            .or_else(|_| std::fs::symlink_metadata(ws_dir))
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    }
+
+    fn list_slot_workspaces(slot_dir: &Path) -> Vec<(std::time::SystemTime, PathBuf)> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir(slot_dir.join("workspaces")) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                out.push((workspace_last_used(&p), p));
+            }
+        }
+        out
+    }
+
+    pub(super) fn prepare_slot_cache_with_free_fn<F>(
+        cache_root: &Path,
+        slot_id: u32,
+        registry: &SlotRegistry,
+        mut free_bytes_fn: F,
+    ) -> Result<PathBuf, String>
+    where
+        F: FnMut(&Path) -> Option<u64>,
+    {
+        let _gc_guard = registry
+            .cache_gc_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let slots_root = cache_root.join("slots");
+        create_private_dir(&slots_root)?;
+
+        let active = registry.active_slot_ids();
+        let mut idle_slot_dirs = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&slots_root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if !meta.is_dir() || meta.file_type().is_symlink() {
+                    continue;
+                }
+                let Some(k) = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_prefix("slot-"))
+                    .and_then(|s| s.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                if k != slot_id && !active.contains(&k) {
+                    idle_slot_dirs.push(p);
+                }
+            }
+        }
+
+        let slot_dir = slot_cache_dir_for(cache_root, slot_id);
+        ensure_slot_cache_dirs(&slot_dir)?;
+
+        // 1. Per-slot workspace LRU cap (max 2 workspaces per slot).
+        let mut own_ws = list_slot_workspaces(&slot_dir);
+        own_ws.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, ws_path) in own_ws.into_iter().skip(MAX_WORKSPACES_PER_SLOT) {
+            remove_dir_all_force(&ws_path);
+        }
+
+        // 2. Cross-slot workspace eviction when free disk < 15 GiB.
+        if free_bytes_fn(cache_root).is_some_and(|b| b < LOW_DISK_EVICT_WORKSPACES_BYTES) {
+            let mut candidates = Vec::new();
+            for idle_dir in &idle_slot_dirs {
+                for (ts, ws_path) in list_slot_workspaces(idle_dir) {
+                    candidates.push((0u8, ts, ws_path));
+                }
+            }
+            for (ts, ws_path) in list_slot_workspaces(&slot_dir) {
+                candidates.push((1u8, ts, ws_path));
+            }
+            candidates.sort_by_key(|a| (a.0, a.1));
+            for (_, _, ws_path) in candidates {
+                remove_dir_all_force(&ws_path);
+                if free_bytes_fn(cache_root).is_none_or(|b| b >= LOW_DISK_EVICT_WORKSPACES_BYTES) {
+                    break;
+                }
+            }
+        }
+
+        // 3. Emergency full cache purge when free disk < 8 GiB, immediately recreating
+        //    0700 subdirectories in every purged idle slot and current slot.
+        if free_bytes_fn(cache_root).is_some_and(|b| b < LOW_DISK_PURGE_ALL_BYTES) {
+            for idle_dir in &idle_slot_dirs {
+                for sub in SLOT_CACHE_SUBDIRS {
+                    remove_dir_all_force(&idle_dir.join(sub));
+                }
+                ensure_slot_cache_dirs(idle_dir)?;
+            }
+            if free_bytes_fn(cache_root).is_some_and(|b| b < LOW_DISK_PURGE_ALL_BYTES) {
+                for sub in SLOT_CACHE_SUBDIRS {
+                    remove_dir_all_force(&slot_dir.join(sub));
+                }
+            }
+        }
+
+        ensure_slot_cache_dirs(&slot_dir)?;
+        sweep_slot_lockfiles(&slot_dir);
+        Ok(slot_dir)
+    }
+
+    pub(super) fn prepare_job_dir(
+        work_root: &Path,
+        nonce: &str,
+        slot_cache_dir: Option<&Path>,
+    ) -> Result<PathBuf, String> {
         create_private_dir(work_root)?;
         let job_dir = work_root.join(nonce);
         std::fs::DirBuilder::new()
@@ -1154,6 +1523,21 @@ mod darwin {
             .map_err(|e| format!("chmod {}: {e}", job_dir.display()))?;
         for sub in ["cas", "secret", "tmp", "home", "derived_data", "sim"] {
             create_private_dir(&job_dir.join(sub))?;
+        }
+        if let Some(slot_dir) = slot_cache_dir {
+            let home_caches = job_dir.join("home/Library/Caches");
+            create_private_dir(&home_caches)?;
+            let home_cargo = job_dir.join("home/.cargo");
+            create_private_dir(&home_cargo)?;
+            std::os::unix::fs::symlink(slot_dir.join("spm"), home_caches.join("org.swift.swiftpm"))
+                .map_err(|e| format!("symlinking swiftpm cache: {e}"))?;
+            std::os::unix::fs::symlink(
+                slot_dir.join("cargo-registry"),
+                home_cargo.join("registry"),
+            )
+            .map_err(|e| format!("symlinking cargo registry cache: {e}"))?;
+            std::os::unix::fs::symlink(slot_dir.join("cargo-git"), home_cargo.join("git"))
+                .map_err(|e| format!("symlinking cargo git cache: {e}"))?;
         }
         Ok(job_dir)
     }
@@ -1268,8 +1652,8 @@ mod darwin {
         job: &MacosJob,
         slot_id: u32,
         registry: &SlotRegistry,
-    ) -> Result<(ExitStatus, String), String> {
-        let envs = child_env_vars(config, profile, job_dir)?;
+    ) -> Result<(ExitStatus, String, bool), String> {
+        let envs = child_env_vars(config, profile, job_dir, slot_id)?;
         let mut cmd = Command::new(&config.caos_bin);
         cmd.args(["runner", "--job=-"])
             .env_clear()
@@ -1330,7 +1714,7 @@ mod darwin {
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
-        let (status, captured) = std::thread::scope(|scope| {
+        let (status, captured, timed_out) = std::thread::scope(|scope| {
             let drain_out = scope.spawn(move || {
                 let mut buf = Vec::new();
                 if let Some(mut out) = stdout_pipe {
@@ -1347,21 +1731,50 @@ mod darwin {
             });
 
             // Sole owner of `Child::wait()`: coordinator never calls waitpid.
-            let status = child.wait();
-            // Sweep any remaining descendants in `pgid` immediately so inherited
-            // pipe FDs close and reader threads never hang waiting on EOF.
-            unsafe {
-                let _ = killpg(pgid, SIGKILL);
-            }
+            let deadline = Instant::now() + config.job_timeout;
+            let mut timed_out = false;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break Ok(st),
+                    Ok(None) => {
+                        if SHUTTING_DOWN.load(Ordering::Acquire) {
+                            if pgid > 1 {
+                                unsafe {
+                                    let _ = killpg(pgid, SIGKILL);
+                                }
+                            } else {
+                                let _ = child.kill();
+                            }
+                            break child.wait();
+                        }
+                        if Instant::now() >= deadline {
+                            timed_out = true;
+                            if pgid > 1 {
+                                unsafe {
+                                    let _ = killpg(pgid, SIGKILL);
+                                }
+                            } else {
+                                let _ = child.kill();
+                            }
+                            break child.wait();
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+            // Sweep and drain any remaining descendants in `pgid` immediately so inherited
+            // pipe FDs and SQLite/build.db vnodes close before slot release.
+            kill_and_drain_pgid(pgid);
             let out_bytes = drain_out.join().unwrap_or_default();
             let err_bytes = drain_err.join().unwrap_or_default();
             let mut combined = String::from_utf8_lossy(&out_bytes).into_owned();
             combined.push_str(&String::from_utf8_lossy(&err_bytes));
-            (status, combined)
+            (status, combined, timed_out)
         });
 
         let status = status.map_err(|e| format!("waiting for {}: {e}", config.caos_bin))?;
-        Ok((status, captured))
+        Ok((status, captured, timed_out))
     }
 
     fn execute_job(
@@ -1384,28 +1797,55 @@ mod darwin {
             profile.name, job.arg_tree, job.image_ref, job.nonce
         );
 
-        let job_dir = match prepare_job_dir(&config.work_root, &job.nonce) {
-            Ok(dir) => dir,
-            Err(e) => {
-                if SHUTTING_DOWN.load(Ordering::Acquire) {
-                    if let Err(rq_err) = post_requeue(config, &job.arg_tree, &job.nonce) {
-                        eprintln!("runnerd slot {slot_id}: shutdown requeue failed: {rq_err}");
+        let slot_cache_dir = if profile.preserve_home {
+            None
+        } else {
+            match prepare_slot_cache_with_free_fn(
+                &config.cache_root,
+                slot_id,
+                registry,
+                available_disk_bytes,
+            ) {
+                Ok(dir) => Some(dir),
+                Err(e) => {
+                    if SHUTTING_DOWN.load(Ordering::Acquire) {
+                        if let Err(rq_err) = post_requeue(config, &job.arg_tree, &job.nonce) {
+                            eprintln!("runnerd slot {slot_id}: shutdown requeue failed: {rq_err}");
+                        }
+                        registry.remove_slot(slot_id);
+                        return false;
                     }
                     registry.remove_slot(slot_id);
-                    return false;
+                    let _ =
+                        post_macos_failure(config, job, &format!("preparing slot cache: {e}"), "");
+                    return true;
                 }
-                registry.remove_slot(slot_id);
-                let _ = post_macos_failure(config, job, &format!("preparing job dir: {e}"), "");
-                return true;
             }
         };
 
+        let job_dir =
+            match prepare_job_dir(&config.work_root, &job.nonce, slot_cache_dir.as_deref()) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    if SHUTTING_DOWN.load(Ordering::Acquire) {
+                        if let Err(rq_err) = post_requeue(config, &job.arg_tree, &job.nonce) {
+                            eprintln!("runnerd slot {slot_id}: shutdown requeue failed: {rq_err}");
+                        }
+                        registry.remove_slot(slot_id);
+                        return false;
+                    }
+                    registry.remove_slot(slot_id);
+                    let _ = post_macos_failure(config, job, &format!("preparing job dir: {e}"), "");
+                    return true;
+                }
+            };
+
         let outcome = spawn_and_wait_child(config, profile, &job_dir, job, slot_id, registry);
-        shutdown_job_simulators(&job_dir.join("sim"));
+        shutdown_all_job_simulators(&job_dir);
         remove_dir_all_force(&job_dir);
 
         if SHUTTING_DOWN.load(Ordering::Acquire) {
-            if let Ok((_, raw_log)) = &outcome {
+            if let Ok((_, raw_log, _)) = &outcome {
                 let masked = mask_secrets(raw_log.clone(), &job.secret_values);
                 if !masked.is_empty() {
                     eprint!("{masked}");
@@ -1421,10 +1861,19 @@ mod darwin {
         registry.remove_slot(slot_id);
 
         match outcome {
-            Ok((status, raw_log)) => {
+            Ok((status, raw_log, timed_out)) => {
                 let masked = mask_secrets(raw_log, &job.secret_values);
                 eprint!("{masked}");
-                if !status.success() {
+                if timed_out {
+                    let error = format!(
+                        "host worker timed out after {}s",
+                        config.job_timeout.as_secs()
+                    );
+                    eprintln!("runnerd slot {slot_id}: arg_tree {}: {error}", job.arg_tree);
+                    if let Err(e) = post_macos_failure(config, job, &error, &masked) {
+                        eprintln!("runnerd slot {slot_id}: reporting failure: {e}");
+                    }
+                } else if !status.success() {
                     let error = format!("host worker exited with {status}");
                     eprintln!("runnerd slot {slot_id}: arg_tree {}: {error}", job.arg_tree);
                     if let Err(e) = post_macos_failure(config, job, &error, &masked) {
@@ -1496,10 +1945,12 @@ mod darwin {
         let config = Arc::new(config_from_env(server_url, token)?);
         let wake_read_fd = install_signal_handlers()?;
         create_private_dir(&config.work_root)?;
+        create_private_dir(&config.cache_root)?;
         eprintln!(
-            "caos-runnerd (macos): server {}, work_root {}, profiles: {}",
+            "caos-runnerd (macos): server {}, work_root {}, cache_root {}, profiles: {}",
             config.server_url,
             config.work_root.display(),
+            config.cache_root.display(),
             config
                 .profiles
                 .iter()
@@ -1561,6 +2012,9 @@ mod darwin {
             assert_eq!(std::mem::offset_of!(SigAction, sa_handler), 0);
             assert_eq!(std::mem::offset_of!(SigAction, sa_mask), 8);
             assert_eq!(std::mem::offset_of!(SigAction, sa_flags), 12);
+            assert_eq!(std::mem::size_of::<Statvfs>(), 64);
+            assert_eq!(std::mem::offset_of!(Statvfs, f_frsize), 8);
+            assert_eq!(std::mem::offset_of!(Statvfs, f_bavail), 24);
         }
 
         fn spawn_leader_in_new_pgrp(script: &str) -> (Child, i32, ProcBsdInfo) {
@@ -1655,6 +2109,9 @@ mod darwin {
                 token: None,
                 profiles: Vec::new(),
                 work_root: work_root.clone(),
+                cache_root: work_root
+                    .with_file_name(format!("runnerd-reap-cache-{}", std::process::id())),
+                job_timeout: DEFAULT_JOB_TIMEOUT,
                 caos_bin: "caos".to_string(),
                 worker_bin: "caos-worker-runner".to_string(),
                 user_home: None,
@@ -1734,6 +2191,182 @@ mod darwin {
 
             let _ = live.kill();
             let _ = live.wait();
+        }
+
+        #[test]
+        fn slot_cache_canonicalization_symlinks_lock_sweep_eviction_and_timeout() {
+            let base =
+                std::env::temp_dir().join(format!("runnerd-cache-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+
+            // 1. Canonicalization & overlap rejection (without creating stray dirs inside work_root).
+            let raw_work = base.join("nested/../runs");
+            let (canon_work, canon_cache) = resolve_and_init_roots(&raw_work, None).unwrap();
+            assert!(canon_work.is_absolute());
+            assert!(canon_cache.is_absolute());
+            assert_eq!(canon_cache.file_name().unwrap(), "cache");
+            assert!(resolve_and_init_roots(&raw_work, Some(&canon_work)).is_err());
+            let inside_work = canon_work.join("illegal-sub-cache");
+            assert!(resolve_and_init_roots(&raw_work, Some(&inside_work)).is_err());
+            assert!(!inside_work.exists());
+
+            // 2. Pre-job LRU cap, lockfile sweep (sparing Cargo.lock/flake.lock), and symlink survival
+            //    across `remove_dir_all_force(&job_dir)`.
+            let registry = SlotRegistry::new();
+            assert!(registry.register_or_requeue(0));
+            let slot0 = prepare_slot_cache_with_free_fn(&canon_cache, 0, &registry, |_| {
+                Some(50 * 1024 * 1024 * 1024)
+            })
+            .unwrap();
+
+            // Populate 3 workspaces + lockfiles + tracked lockfiles.
+            for (idx, name) in ["ws-old", "ws-mid", "ws-new"].iter().enumerate() {
+                let ws = slot0.join("workspaces").join(name);
+                std::fs::create_dir_all(ws.join("work/.build")).unwrap();
+                let marker = ws.join(".last_used");
+                std::fs::write(&marker, "x").unwrap();
+                std::thread::sleep(Duration::from_millis(15));
+                if idx > 0 {
+                    std::fs::write(&marker, "y").unwrap();
+                }
+            }
+            std::fs::create_dir_all(slot0.join("spm/repositories/foo.git/refs/heads")).unwrap();
+            std::fs::create_dir_all(slot0.join("cargo-git/db/bar/objects/pack")).unwrap();
+            std::fs::write(slot0.join("spm/.lock"), "stale").unwrap();
+            std::fs::write(slot0.join("spm/repositories/foo.git/HEAD.lock"), "stale").unwrap();
+            std::fs::write(
+                slot0.join("spm/repositories/foo.git/refs/heads/main.lock"),
+                "stale",
+            )
+            .unwrap();
+            std::fs::write(
+                slot0.join("cargo-git/db/bar/objects/pack/pack-1.lock"),
+                "stale",
+            )
+            .unwrap();
+            std::fs::write(slot0.join("workspaces/ws-new/work/.build/.lock"), "stale").unwrap();
+            std::fs::write(slot0.join("workspaces/ws-new/work/Cargo.lock"), "keep").unwrap();
+            std::fs::write(slot0.join("workspaces/ws-new/work/flake.lock"), "keep").unwrap();
+            std::fs::write(slot0.join("spm/sentinel.txt"), "persist-me").unwrap();
+
+            let slot0 = prepare_slot_cache_with_free_fn(&canon_cache, 0, &registry, |_| {
+                Some(50 * 1024 * 1024 * 1024)
+            })
+            .unwrap();
+            assert!(!slot0.join("workspaces/ws-old").exists());
+            assert!(slot0.join("workspaces/ws-mid").exists());
+            assert!(slot0.join("workspaces/ws-new").exists());
+            assert!(!slot0.join("spm/.lock").exists());
+            assert!(!slot0.join("spm/repositories/foo.git/HEAD.lock").exists());
+            assert!(!slot0
+                .join("spm/repositories/foo.git/refs/heads/main.lock")
+                .exists());
+            assert!(!slot0
+                .join("cargo-git/db/bar/objects/pack/pack-1.lock")
+                .exists());
+            assert!(!slot0.join("workspaces/ws-new/work/.build/.lock").exists());
+            assert!(slot0.join("workspaces/ws-new/work/Cargo.lock").exists());
+            assert!(slot0.join("workspaces/ws-new/work/flake.lock").exists());
+
+            // Verify `$HOME` symlinks resolve and survive `remove_dir_all_force(&job_dir)`.
+            let job_dir = prepare_job_dir(&canon_work, "nonce-sym-1", Some(&slot0)).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(
+                    job_dir.join("home/Library/Caches/org.swift.swiftpm/sentinel.txt")
+                )
+                .unwrap(),
+                "persist-me"
+            );
+            assert!(job_dir.join("home/.cargo/registry").is_dir());
+            assert!(job_dir.join("home/.cargo/git").is_dir());
+            remove_dir_all_force(&job_dir);
+            assert!(!job_dir.exists());
+            assert_eq!(
+                std::fs::read_to_string(slot0.join("spm/sentinel.txt")).unwrap(),
+                "persist-me"
+            );
+
+            // 3. Cross-slot `< 8 GiB` purge evicts idle slot-1 (not active slot-2) and recreates
+            //    0700 subdirectories in slot-1 so symlinks never dangle.
+            assert!(registry.register_or_requeue(2));
+            let slot1 = slot_cache_dir_for(&canon_cache, 1);
+            let slot2 = slot_cache_dir_for(&canon_cache, 2);
+            ensure_slot_cache_dirs(&slot1).unwrap();
+            ensure_slot_cache_dirs(&slot2).unwrap();
+            std::fs::write(slot1.join("spm/idle.txt"), "evict").unwrap();
+            std::fs::write(slot2.join("spm/active.txt"), "protect").unwrap();
+
+            let mut calls = 0usize;
+            prepare_slot_cache_with_free_fn(&canon_cache, 0, &registry, |_| {
+                calls += 1;
+                if calls <= 4 {
+                    Some(5 * 1024 * 1024 * 1024) // < 8 GiB triggers workspace eviction + idle-slot purge
+                } else {
+                    Some(20 * 1024 * 1024 * 1024) // recovers after idle-slot purge before purging slot-0
+                }
+            })
+            .unwrap();
+            assert!(!slot1.join("spm/idle.txt").exists());
+            for sub in SLOT_CACHE_SUBDIRS {
+                assert!(
+                    slot1.join(sub).is_dir(),
+                    "missing recreated {sub} in idle slot1"
+                );
+            }
+            assert!(
+                slot0.join("spm/sentinel.txt").exists(),
+                "current slot0 spm survives when idle-slot purge frees enough disk"
+            );
+            assert!(
+                slot2.join("spm/active.txt").exists(),
+                "active slot2 must never be purged while running"
+            );
+            registry.remove_slot(2);
+            registry.remove_slot(0);
+
+            // 4. Bounded job timeout kills hung child PGID and returns `timed_out = true`.
+            assert!(registry.register_or_requeue(0));
+            let timeout_job_dir =
+                prepare_job_dir(&canon_work, "nonce-timeout-1", Some(&slot0)).unwrap();
+            let slow_script = base.join("slow-caos.sh");
+            std::fs::write(&slow_script, "#!/bin/sh\nsleep 30\n").unwrap();
+            std::fs::set_permissions(&slow_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let cfg = MacosConfig {
+                server_url: "http://127.0.0.1:9".to_string(),
+                token: None,
+                profiles: Vec::new(),
+                work_root: canon_work.clone(),
+                cache_root: canon_cache.clone(),
+                job_timeout: Duration::from_millis(350),
+                caos_bin: slow_script.to_string_lossy().into_owned(),
+                worker_bin: "caos-worker-runner".to_string(),
+                user_home: Some(base.to_string_lossy().into_owned()),
+                user_name: Some("ci".to_string()),
+                developer_dir: None,
+                custom_path: None,
+                passthrough_env: Vec::new(),
+            };
+            let prof = HostProfile {
+                name: "host://darwin-arm64/xcode".to_string(),
+                image_oid: "0".repeat(40),
+                slots: 1,
+                preserve_home: false,
+                preflight_cmd: None,
+            };
+            let job = MacosJob {
+                arg_tree: "b".repeat(40),
+                nonce: "nonce-timeout-1".to_string(),
+                image_ref: prof.name.clone(),
+                payload: "{}".to_string(),
+                secret_values: Vec::new(),
+            };
+            let (_st, _out, timed_out) =
+                spawn_and_wait_child(&cfg, &prof, &timeout_job_dir, &job, 0, &registry).unwrap();
+            assert!(timed_out, "expected child watchdog timeout");
+            registry.remove_slot(0);
+
+            let _ = std::fs::remove_dir_all(&base);
         }
     }
 }
@@ -1835,6 +2468,8 @@ mod tests {
             token: Some("tok".to_string()),
             profiles: Vec::new(),
             work_root: PathBuf::from("/Users/ci/Library/Caches/caos-runnerd/runs"),
+            cache_root: PathBuf::from("/Users/ci/Library/Caches/caos-runnerd/cache"),
+            job_timeout: std::time::Duration::from_secs(1800),
             caos_bin: "/Users/ci/bin/caos".to_string(),
             worker_bin: "/Users/ci/bin/caos-worker-runner".to_string(),
             user_home: Some("/Users/ci".to_string()),
@@ -1852,10 +2487,23 @@ mod tests {
             preserve_home: false,
             preflight_cmd: None,
         };
-        let env_iso: HashMap<String, String> = child_env_vars(&config, &isolated, &job_dir)
+        let env_iso: HashMap<String, String> = child_env_vars(&config, &isolated, &job_dir, 3)
             .unwrap()
             .into_iter()
             .collect();
+        assert_eq!(env_iso["CAOS_SLOT_ID"], "3");
+        assert_eq!(
+            env_iso["CAOS_CACHE_DIR"],
+            "/Users/ci/Library/Caches/caos-runnerd/cache"
+        );
+        assert_eq!(
+            env_iso["CAOS_SLOT_CACHE_DIR"],
+            "/Users/ci/Library/Caches/caos-runnerd/cache/slots/slot-3"
+        );
+        assert_eq!(
+            env_iso["CAOS_SPM_CACHE_DIR"],
+            "/Users/ci/Library/Caches/caos-runnerd/cache/slots/slot-3/spm"
+        );
         assert_eq!(
             env_iso["HOME"],
             "/Users/ci/Library/Caches/caos-runnerd/runs/n1/home"
@@ -1897,11 +2545,14 @@ mod tests {
             preserve_home: true,
             ..isolated
         };
-        let env_pres: HashMap<String, String> = child_env_vars(&config, &preserved, &job_dir)
+        let env_pres: HashMap<String, String> = child_env_vars(&config, &preserved, &job_dir, 4)
             .unwrap()
             .into_iter()
             .collect();
         assert_eq!(env_pres["HOME"], "/Users/ci");
+        assert_eq!(env_pres["CAOS_SLOT_ID"], "4");
+        assert!(!env_pres.contains_key("CAOS_SLOT_CACHE_DIR"));
+        assert!(!env_pres.contains_key("CAOS_SPM_CACHE_DIR"));
         assert!(!env_pres.contains_key("RUSTUP_HOME"));
 
         let parsed = parse_job_reply(

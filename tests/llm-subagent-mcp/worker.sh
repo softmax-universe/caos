@@ -16,13 +16,15 @@
 #   - the child must not inherit the tools-only call it was spawned by;
 #   - a tools-only parent reads no system prompt and no model for itself, and
 #     the child still gets both;
-#   - a step that names NO model (the bare step `caos mcp` names by default: it
-#     binds a model worker, but no `--model` to ask it for) refuses the spawn,
-#     saying why, rather than starting a child that cannot run;
-#   - the same bare step spawns a child that runs when the CALL names the
-#     model: `model` for the name and `model-request` for the worker, here the
-#     scripted model. That is the whole of what a Claude Code session has to
-#     give, since its step has no system prompt and no model of its own.
+#   - a step that names NO model (the bare step `caos mcp` names by default)
+#     refuses the spawn, saying why, rather than starting a child that cannot
+#     run;
+#   - the same bare step spawns a child that runs when the CALL gives the
+#     model, as `model-request`: a model worker with the model's name bound on
+#     it as `model`, here the scripted model under another name. That is the
+#     whole of what a Claude Code session has to give, since its step has no
+#     system prompt and no model of its own. The step reads the name off the
+#     request, so nothing names the model a second time.
 #
 # Two children: the first from the bare step with the model in the call, the
 # second from a step that has a system prompt and a model for it to inherit.

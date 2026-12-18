@@ -503,3 +503,161 @@ pub(crate) fn fetch_object(config: &Config, hash: &str) -> Result<(String, Vec<u
         .map_err(|e| format!("object {hash} not found: {e}"))?;
     Ok((object.kind.to_string(), object.data.clone()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Store {
+        dir: std::path::PathBuf,
+        config: Config,
+    }
+
+    impl Drop for Store {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn store(name: &str) -> Store {
+        let dir = std::env::temp_dir().join(format!("caos-objects-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::process::Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&dir)
+            .status()
+            .unwrap()
+            .success());
+        let repo = gix::open(&dir).unwrap();
+        let config = Config {
+            registry_push_url: String::new(),
+            registry_pull_host: String::new(),
+            redis_addr: String::new(),
+            cache_namespace: String::new(),
+            trace_root: String::new(),
+            git_dir: dir.to_str().unwrap().into(),
+            secrets_git: dir.to_str().unwrap().into(),
+            repo: repo.into_sync(),
+        };
+        Store { dir, config }
+    }
+
+    fn serialized(kind: &str, content: &[u8]) -> Vec<u8> {
+        let mut out = format!("{kind} {}\0", content.len()).into_bytes();
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn tree(entries: &[(&str, &str, gix::ObjectId)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (mode, name, oid) in entries {
+            out.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+            out.extend_from_slice(oid.as_bytes());
+        }
+        out
+    }
+
+    fn id(kind: gix::object::Kind, content: &[u8]) -> gix::ObjectId {
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, kind, content).unwrap()
+    }
+
+    fn stored(store: &Store, oid: &gix::ObjectId) -> bool {
+        head_object(&store.config, &oid.to_string()).is_ok()
+    }
+
+    /// Two commits, the second on the first, with a nested tree: everything
+    /// names only what came before it in the request.
+    fn history() -> (Vec<u8>, Vec<gix::ObjectId>) {
+        use gix::object::Kind;
+        let blob = b"hello\n".to_vec();
+        let blob_id = id(Kind::Blob, &blob);
+        let inner = tree(&[("100644", "f", blob_id)]);
+        let inner_id = id(Kind::Tree, &inner);
+        let root = tree(&[("40000", "d", inner_id)]);
+        let root_id = id(Kind::Tree, &root);
+        let sig = "T <t@example.com> 1700000000 +0000";
+        let first = format!("tree {root_id}\nauthor {sig}\ncommitter {sig}\n\nfirst\n").into_bytes();
+        let first_id = id(Kind::Commit, &first);
+        let second = format!(
+            "tree {root_id}\nparent {first_id}\nauthor {sig}\ncommitter {sig}\n\nsecond\n"
+        )
+        .into_bytes();
+        let second_id = id(Kind::Commit, &second);
+        let mut body = Vec::new();
+        for (kind, content) in [
+            ("blob", &blob),
+            ("tree", &inner),
+            ("tree", &root),
+            ("commit", &first),
+            ("commit", &second),
+        ] {
+            body.extend(serialized(kind, content));
+        }
+        (body, vec![blob_id, inner_id, root_id, first_id, second_id])
+    }
+
+    #[test]
+    fn objects_naming_each_other_are_stored_in_one_request() {
+        let store = store("batch");
+        let (body, ids) = history();
+        let answer = post_objects(&store.config, &body).unwrap();
+        let expected: String = ids.iter().map(|id| format!("{id}\n")).collect();
+        assert_eq!(String::from_utf8(answer).unwrap(), expected);
+        for id in &ids {
+            assert!(stored(&store, id), "{id} is not stored");
+        }
+        // Nothing is left behind but the store.
+        let batches = store.dir.join("caos-batches");
+        assert_eq!(std::fs::read_dir(batches).unwrap().count(), 0);
+        // Again: what is stored already is stored again, harmlessly.
+        post_objects(&store.config, &body).unwrap();
+        let fsck = std::process::Command::new("git")
+            .args(["--git-dir"])
+            .arg(&store.dir)
+            .args(["fsck", "--strict", "--no-dangling"])
+            .output()
+            .unwrap();
+        assert!(fsck.status.success(), "{}", String::from_utf8_lossy(&fsck.stderr));
+    }
+
+    #[test]
+    fn a_request_with_a_missing_dependency_stores_nothing() {
+        let store = store("missing");
+        let (body, ids) = history();
+        // Without the blob, the tree that names it is refused, and so is the
+        // whole request.
+        let without_blob = &body[serialized("blob", b"hello\n").len()..];
+        assert!(post_objects(&store.config, without_blob).is_err());
+        for id in &ids {
+            assert!(!stored(&store, id), "{id} was stored");
+        }
+    }
+
+    #[test]
+    fn a_commit_naming_a_missing_parent_refuses_the_request() {
+        use gix::object::Kind;
+        let store = store("parent");
+        let (body, ids) = history();
+        // The second commit alone, after the trees, without the first.
+        let first_len = serialized("commit", &[0; 0]).len(); // header shape only
+        let _ = first_len;
+        let mut parts = Vec::new();
+        let mut rest = body.as_slice();
+        while !rest.is_empty() {
+            let (kind, content, tail) = split_posted_object(rest).unwrap();
+            parts.push((kind, content.to_vec()));
+            rest = tail;
+        }
+        let mut body = Vec::new();
+        for (index, (kind, content)) in parts.iter().enumerate() {
+            if index != 3 {
+                body.extend(serialized(&kind.to_string(), content));
+            }
+        }
+        assert!(post_objects(&store.config, &body).is_err());
+        for id in &ids {
+            assert!(!stored(&store, id), "{id} was stored");
+        }
+        let _ = Kind::Commit;
+    }
+}

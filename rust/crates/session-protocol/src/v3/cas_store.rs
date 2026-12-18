@@ -923,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn every_kind_of_change_is_laid_over_the_parent_tree() {
+    fn every_kind_of_change_in_held_back_commits_is_sent_in_one_command() {
         use super::super::tree::{Signature, TreeBuilder};
 
         let server: Server = Rc::default();

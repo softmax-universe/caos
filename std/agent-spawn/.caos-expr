@@ -6,6 +6,8 @@ HELP=<<END
 Start a focused coding agent in a durable child session. The child receives an isolated copy of the session files and source trees (excluding protocol metadata) and can be joined with agent-wait, then selected content can be applied with agent-harvest. Returns the child id.
 @param prompt A self-contained task with the desired output and constraints.
 @param {array} [paths] Session-relative paths to copy. Omit for all content. Select code references as whole source trees. Protocol metadata is always excluded.
+@param [model] The model name the child asks its model worker for, such as claude-opus-4-5. Omit to use this session's. Required when this session's step names none, as under Claude Code.
+@param [model-request] The model worker the child runs each round on, as the hash eval-path gives for its entry: caos-std/model-anthropic (a Claude subscription), caos-std/model-openai (a ChatGPT one), or your own. Omit to use this session's, which is caos-std/model-http (an Anthropic API key) unless it was given another.
 @op agent-spawn
 END
 curry --base:@=DEEP-DEPS/llm-step --help=$HELP

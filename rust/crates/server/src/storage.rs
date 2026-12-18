@@ -293,10 +293,11 @@ fn validate_commits_with_git(
     }
     let objects = std::fs::canonicalize(std::path::Path::new(&config.git_dir).join("objects"))?;
     std::fs::create_dir_all(staged.0.join("objects/info"))?;
-    std::fs::write(
-        staged.0.join("objects/info/alternates"),
-        format!("{}\n", objects.display()),
-    )?;
+    let mut alternates = format!("{}\n", objects.display());
+    if let Some(pending) = pending {
+        alternates.push_str(&format!("{}\n", std::fs::canonicalize(pending)?.display()));
+    }
+    std::fs::write(staged.0.join("objects/info/alternates"), alternates)?;
     let git = || {
         let mut command = std::process::Command::new("git");
         command.env_clear();

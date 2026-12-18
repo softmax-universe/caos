@@ -16,7 +16,9 @@ mod imp {
 
     const ENV_HOST_PROFILES: &str = "CAOS_HOST_PROFILES";
     const ENV_PREFLIGHT_PREFIX: &str = "CAOS_MACOS_PREFLIGHT_CMD";
-    const DEFAULT_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin";
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) const ENV_MACOS_PATH: &str = "CAOS_MACOS_PATH";
+    const DEFAULT_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(crate) struct HostProfile {
@@ -40,6 +42,7 @@ mod imp {
         pub(crate) worker_bin: String,
         pub(crate) user_home: Option<String>,
         pub(crate) developer_dir: Option<String>,
+        pub(crate) custom_path: Option<String>,
     }
 
     pub(crate) struct MacosJob {
@@ -239,13 +242,27 @@ mod imp {
         parse_host_profiles_with(raw, |k| std::env::var(k).ok())
     }
 
-    pub(crate) fn child_path_env(caos_bin: &str) -> String {
-        match Path::new(caos_bin).parent() {
-            Some(dir) if !dir.as_os_str().is_empty() => {
-                format!("{}:{DEFAULT_PATH}", dir.display())
+    pub(crate) fn child_path_env(
+        caos_bin: &str,
+        user_home: Option<&str>,
+        custom_path: Option<&str>,
+    ) -> String {
+        let mut entries = Vec::new();
+        if let Some(dir) = Path::new(caos_bin).parent() {
+            if !dir.as_os_str().is_empty() {
+                entries.push(dir.display().to_string());
             }
-            _ => DEFAULT_PATH.to_string(),
         }
+        if let Some(custom) = custom_path.map(str::trim).filter(|s| !s.is_empty()) {
+            entries.push(custom.to_string());
+        } else {
+            if let Some(home) = user_home.map(str::trim).filter(|s| !s.is_empty()) {
+                entries.push(format!("{home}/.cargo/bin"));
+                entries.push(format!("{home}/.local/bin"));
+            }
+            entries.push(DEFAULT_PATH.to_string());
+        }
+        entries.join(":")
     }
 
     pub(crate) fn child_env_vars(
@@ -283,9 +300,30 @@ mod imp {
                 job_dir.join("sim").to_string_lossy().into_owned(),
             ),
             ("HOME", home),
-            ("PATH", child_path_env(&config.caos_bin)),
+            (
+                "PATH",
+                child_path_env(
+                    &config.caos_bin,
+                    config.user_home.as_deref(),
+                    config.custom_path.as_deref(),
+                ),
+            ),
             ("LANG", "en_US.UTF-8".to_string()),
         ];
+        if !profile.preserve_home {
+            if let Some(host_home) = config
+                .user_home
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                vars.push(("RUSTUP_HOME", format!("{host_home}/.rustup")));
+                vars.push((
+                    "CARGO_HOME",
+                    job_dir.join("home/.cargo").to_string_lossy().into_owned(),
+                ));
+            }
+        }
         if let Some(dev_dir) = &config.developer_dir {
             vars.push(("DEVELOPER_DIR", dev_dir.clone()));
         }
@@ -436,6 +474,10 @@ mod darwin {
             .ok()
             .map(|d| d.trim().to_string())
             .filter(|d| !d.is_empty());
+        let custom_path = std::env::var(ENV_MACOS_PATH)
+            .ok()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
 
         Ok(MacosConfig {
             server_url,
@@ -446,6 +488,7 @@ mod darwin {
             worker_bin,
             user_home,
             developer_dir,
+            custom_path,
         })
     }
 
@@ -1518,6 +1561,7 @@ mod darwin {
                 worker_bin: "caos-worker-runner".to_string(),
                 user_home: None,
                 developer_dir: None,
+                custom_path: None,
             };
 
             reap_orphans(&config);
@@ -1679,10 +1723,11 @@ mod tests {
             token: Some("tok".to_string()),
             profiles: Vec::new(),
             work_root: PathBuf::from("/Users/ci/Library/Caches/caos-runnerd/runs"),
-            caos_bin: "/Users/ci/.local/bin/caos".to_string(),
-            worker_bin: "/Users/ci/.local/bin/caos-worker-runner".to_string(),
+            caos_bin: "/Users/ci/bin/caos".to_string(),
+            worker_bin: "/Users/ci/bin/caos-worker-runner".to_string(),
             user_home: Some("/Users/ci".to_string()),
             developer_dir: Some("/Applications/Xcode.app/Contents/Developer".to_string()),
+            custom_path: None,
         };
         let job_dir = PathBuf::from("/Users/ci/Library/Caches/caos-runnerd/runs/n1");
 
@@ -1716,7 +1761,12 @@ mod tests {
         assert_eq!(env_iso["CAOS_RUNNER_TTL_MS"], "0");
         assert_eq!(
             env_iso["PATH"],
-            "/Users/ci/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+            "/Users/ci/bin:/Users/ci/.cargo/bin:/Users/ci/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
+        assert_eq!(env_iso["RUSTUP_HOME"], "/Users/ci/.rustup");
+        assert_eq!(
+            env_iso["CARGO_HOME"],
+            "/Users/ci/Library/Caches/caos-runnerd/runs/n1/home/.cargo"
         );
         assert_eq!(
             env_iso["DEVELOPER_DIR"],
@@ -1732,6 +1782,7 @@ mod tests {
             .into_iter()
             .collect();
         assert_eq!(env_pres["HOME"], "/Users/ci");
+        assert!(!env_pres.contains_key("RUSTUP_HOME"));
 
         let parsed = parse_job_reply(
             r#"{"job":{"req":"aaaa","nonce":"n-1","image_ref":"host://darwin-arm64/xcode","secrets":{"A":"secret-long","B":"secret"}}}"#,

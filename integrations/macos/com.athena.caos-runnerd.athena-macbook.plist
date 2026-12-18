@@ -27,7 +27,7 @@
     <key>CAOS_HOST_PROFILES</key>
     <string>host://darwin-arm64/iphone-paired=1:preserve_home,host://darwin-arm64/gui=1:preserve_home</string>
     <key>CAOS_MACOS_PREFLIGHT_CMD_IPHONE_PAIRED</key>
-    <string>xcrun devicectl list devices --quiet --timeout 10 --json-output - | /usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if any(x.get("hardwareProperties",{}).get("reality")=="physical" and x.get("hardwareProperties",{}).get("deviceType")=="iPhone" and x.get("connectionProperties",{}).get("pairingState")=="paired" and x.get("connectionProperties",{}).get("tunnelState") in ("connected","disconnected") for x in d.get("result",{}).get("devices",[])) else 1)'</string>
+    <string>xcrun devicectl list devices --quiet --timeout 10 --json-output - | /usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if any(x.get("hardwareProperties",{}).get("reality")=="physical" and x.get("hardwareProperties",{}).get("deviceType")=="iPhone" and x.get("connectionProperties",{}).get("pairingState")=="paired" and (x.get("connectionProperties",{}).get("transportType")=="wired" or x.get("connectionProperties",{}).get("tunnelState") in ("connected","connecting")) for x in d.get("result",{}).get("devices",[])) else 1)'</string>
     <key>CAOS_BIN</key>
     <string>__HOME__/.local/bin/caos</string>
     <key>CAOS_WORKER_BIN</key>

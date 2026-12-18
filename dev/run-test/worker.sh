@@ -149,7 +149,7 @@ verdict)
     # FAIL OR ERROR. A test that checked and found the code wrong ends on a
     # `FAIL: ` line; one that could not check what it is for, because something
     # outside caos did not answer, ends on an `ERROR: ` line (std/llm-test's
-    # `error`). The last line that is either decides. Neither is FAIL.
+    # `error`). The last line that is either decides; with neither, FAIL.
     last=$(grep -E '^(ERROR|FAIL): ' /cas/args/error | tail -n 1 || true)
     case "$last" in
       "ERROR: "*) publish "RUN-TEST: ERROR" /cas/args/error ;;

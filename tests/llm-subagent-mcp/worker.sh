@@ -79,6 +79,10 @@ LLM_TEST_CONV="$(date +%s%N)-$$-$RANDOM-llm-subagent-mcp"
 child=$($TOOL child-id --parent "$LLM_TEST_CONV" --tool toolu_spawn) || fail "deriving the child id"
 child=${child#child }
 [ -n "$child" ] || fail "the child id is empty"
+inherited=$($TOOL child-id --parent "$LLM_TEST_CONV" --tool toolu_spawn_inherit) \
+  || fail "deriving the second child's id"
+inherited=${inherited#child }
+[ -n "$inherited" ] || fail "the second child's id is empty"
 
 # Only the CHILD asks the model anything: the parent is the harness. Each reply is
 # tied to what the request says (std/model-scripted, "rules").

@@ -872,7 +872,8 @@ fn require_child(session: &Session<'_>, child: &str) -> Result<ChildRecord, Stri
 /// format keeps the marker it has.
 fn fork_format_bytes(format: paths::Format) -> &'static [u8] {
     match format {
-        paths::Format::V8 => paths::FORMAT_BYTES.as_bytes(),
+        paths::Format::V9 => paths::FORMAT_BYTES.as_bytes(),
+        paths::Format::V8 => paths::V8_FORMAT_BYTES.as_bytes(),
         _ => paths::V7_FORMAT_BYTES.as_bytes(),
     }
 }

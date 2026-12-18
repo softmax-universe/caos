@@ -44,8 +44,81 @@ pub(crate) fn head_object(config: &Config, hash: &str) -> Result<Vec<u8>, HttpEr
 /// `POST /object/` — store a serialized object (`<type> <size>\0<content>`) and
 /// return its hash (hex + `\n`). The type and size come from the body's header.
 pub(crate) fn post_object(config: &Config, body: &[u8]) -> Result<Vec<u8>, HttpError> {
-    let repo = config.repo.to_thread_local();
     let (kind, content) = parse_posted_object(body)?;
+    let id = match kind {
+        gix::object::Kind::Commit => store_commits(config, &[content])?.remove(0),
+        kind => store_part(config, kind, content)?,
+    };
+    Ok(format!("{id}\n").into_bytes())
+}
+
+/// `POST /objects` — store several serialized objects, one after another in
+/// the body, and return their hashes, one line each, in the order given. One
+/// request for everything a client made at once (an append to a session: its
+/// blobs, the trees on its path, its commits), not one or two for each.
+///
+/// Each object's dependencies must be in the store or earlier in the body,
+/// as for one object at a time. Blobs and trees are checked and written as
+/// they come; then the commits are checked by git together, once, and
+/// written. A refused object stops the request: what was written before it is
+/// complete in itself, and nothing after it is written.
+pub(crate) fn post_objects(config: &Config, body: &[u8]) -> Result<Vec<u8>, HttpError> {
+    let mut objects = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        let (kind, content, tail) = split_posted_object(rest)?;
+        objects.push((kind, content));
+        rest = tail;
+    }
+    let mut ids = vec![None; objects.len()];
+    let mut commits = Vec::new();
+    for (index, (kind, content)) in objects.iter().enumerate() {
+        if *kind == gix::object::Kind::Commit {
+            commits.push(index);
+        } else {
+            ids[index] = Some(store_part(config, *kind, content)?);
+        }
+    }
+    let contents: Vec<&[u8]> = commits.iter().map(|&index| objects[index].1).collect();
+    for (index, id) in commits.iter().zip(store_commits(config, &contents)?) {
+        ids[*index] = Some(id);
+    }
+    let mut out = String::new();
+    for id in ids.into_iter().flatten() {
+        out.push_str(&format!("{id}\n"));
+    }
+    Ok(out.into_bytes())
+}
+
+/// Check and store commits whose trees and parents are stored, or are among
+/// them: one git check for all of them, then each written as sent, byte for
+/// byte, so its hash is exactly what the client computed.
+fn store_commits(config: &Config, contents: &[&[u8]]) -> Result<Vec<gix::ObjectId>, HttpError> {
+    if contents.is_empty() {
+        return Ok(Vec::new());
+    }
+    let repo = config.repo.to_thread_local();
+    for content in contents {
+        gix::objs::CommitRef::from_bytes(content, repo.object_hash())
+            .map_err(|err| HttpError::new(400, format!("invalid commit: {err}")))?;
+    }
+    validate_commits_with_git(config, contents)?;
+    contents
+        .iter()
+        .map(|content| {
+            write(config, gix::object::Kind::Commit, content)
+                .map_err(|err| HttpError::new(500, format!("failed to write commit: {err}")))
+        })
+        .collect()
+}
+
+/// Check and store a blob or a tree whose dependencies are stored.
+fn store_part(
+    config: &Config,
+    kind: gix::object::Kind,
+    content: &[u8],
+) -> Result<gix::ObjectId, HttpError> {
+    let repo = config.repo.to_thread_local();
     let id = match kind {
         gix::object::Kind::Blob => write(config, kind, content)
             .map_err(|err| HttpError::new(500, format!("failed to write blob: {err}")))?,

@@ -2830,7 +2830,9 @@ pub fn put_commit_fields(t: &dyn Transport, args: &[String]) -> Result<(), Strin
             let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
             once(&mut message, bytes, "message")?;
         } else {
-            return Err(format!("put-commit does not take {flag:?}\n{PUT_COMMIT_FIELDS_USAGE}"));
+            return Err(format!(
+                "put-commit does not take {flag:?}\n{PUT_COMMIT_FIELDS_USAGE}"
+            ));
         }
     }
     let missing = |name: &str| format!("put-commit needs --{name}\n{PUT_COMMIT_FIELDS_USAGE}");

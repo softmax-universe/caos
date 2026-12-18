@@ -956,16 +956,18 @@ fn index_fork(
     builder: &mut TreeBuilder,
     session: &Session<'_>,
     source: Option<&Oid>,
+    format: paths::Format,
 ) -> Result<(), String> {
     let source = source.ok_or("a fork has a source")?;
+    // A v6 source is re-spelled and marked by the caller.
+    if !matches!(session.format()?, paths::Format::V6) && session.format()? != format {
+        builder.put(
+            paths::FORMAT,
+            Mode::Blob,
+            fork_format_bytes(format).to_vec(),
+        );
+    }
     if !session.indexed()? {
-        if session.format()? == paths::Format::V7 {
-            builder.put(
-                paths::FORMAT,
-                Mode::Blob,
-                paths::FORMAT_BYTES.as_bytes().to_vec(),
-            );
-        }
         for record in session.tools()? {
             builder.put(
                 &paths::call_record_path(&record.id),

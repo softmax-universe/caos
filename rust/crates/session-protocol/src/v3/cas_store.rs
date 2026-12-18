@@ -882,14 +882,12 @@ mod tests {
             .publish_deferred(std::slice::from_ref(&head))
             .unwrap();
         assert_complete(&server.borrow(), &head);
-        let sent: usize = server.borrow().commands.values().sum();
-        let sent_directly: usize = direct.borrow().commands.values().sum();
-        assert!(
-            sent * 2 < sent_directly,
-            "{:?} against {:?}",
-            server.borrow().commands,
-            direct.borrow().commands
-        );
+        // Every object in one command, where writing them as they were made
+        // took one each.
+        let commands = server.borrow().commands.clone();
+        assert_eq!(commands.get("put-objects"), Some(&1), "{commands:?}");
+        assert_eq!(commands.get("put-object"), None, "{commands:?}");
+        assert!(direct.borrow().commands["put-object"] > 10);
 
         // A reader with nothing cached opens it as the one built in memory.
         let reader = CasStore::with_runner("caos", fake_caos(&server));

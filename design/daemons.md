@@ -113,10 +113,9 @@ Where the code differs from, or settles, what the sections below say:
   and its own secret. A session that is talking to its model therefore holds
   two resident containers, the step's and the model's, until they are
   evicted. A model request that binds an `affinity` of its own keeps it (an
-  actor's is the branch its state lives on), and a worker whose image is not
-  resident (`std/model-anthropic`, `std/model-openai`) is given one all the
-  same: a keyed message is an ordinary job (Principles, 1), though no test
-  runs one of those two under a step.
+  actor's is the branch its state lives on), `std/model-anthropic` and
+  `std/model-openai` are resident the same way: Go programs compiled by
+  `std/go-build`, baked onto `std/resident-runtime`, serving with `w.Serve`.
 - **Tests:** `tests/resident` (a resident image under `dev/resident-test`: one
   process for three concurrent messages, serialized, `/cas` content kept; an
   explicit stop; a new container after it; a killed worker fails only its job;

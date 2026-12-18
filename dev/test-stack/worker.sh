@@ -368,6 +368,50 @@ op_start() {
 }
 
 op_run_tests() {
+  # A RERUN (caos-test `rerun-of`): the record of an earlier suite of THIS tree,
+  # whose tests that ERRORED are run again while every other test keeps the
+  # record it has there. The answer is that record with the rerun's records
+  # merged in, so it holds every test, and a rerun of it reruns what errored in
+  # it. Read before the stack is brought up, so a refused message costs nothing.
+  #
+  # CACHED LIKE ANY SUITE. The message is keyed by `rerun-of`, so asking for the
+  # same rerun again answers from the cache; the tests run again because their
+  # salt names the record (`rerun:<hash>`), which no earlier run of them had.
+  local rerun_of="" errored="" rerun_start d
+  rerun_start=$(date +%s)
+  if have rerun-of; then
+    if have only; then fail "rerun-of and only do not go together: a rerun runs the tests that errored"; fi
+    rerun_of=$(caos hash /cas/args/rerun-of)
+    caos get /cas/args/rerun-of || fail "reading the record rerun-of names"
+    if [ ! -e /cas/args/rerun-of/tree ] || [ ! -e /cas/args/rerun-of/results ]; then
+      fail "rerun-of $rerun_of is not a suite record that can be rerun: it has no tree and results (the \`suite record:\` line of a caos-test report names one)"
+    fi
+    caos get /cas/args/rerun-of/tree
+    if [ "$(cat /cas/args/rerun-of/tree)" != "$(arg affinity)" ]; then
+      fail "rerun-of $rerun_of records tree $(cat /cas/args/rerun-of/tree), not this one ($(arg affinity)): a rerun mixes records of one tree only"
+    fi
+    caos get /cas/args/rerun-of/results
+    for d in /cas/args/rerun-of/results/*; do
+      caos get "$d"
+      caos get "$d/verdict"
+      if grep -q '^RUN-TEST: ERROR' "$d/verdict"; then errored+="${d##*/} "; fi
+    done
+    errored=${errored% }
+    if [ -z "$errored" ]; then
+      # Nothing errored: the record is the answer, as it stands.
+      mkdir -p /tmp/rerun-none
+      caos get /cas/args/rerun-of/report
+      { echo "rerun of $rerun_of: no test errored there, so nothing ran again."
+        echo
+        cat /cas/args/rerun-of/report
+      } > /tmp/rerun-none/report
+      ln -s /cas/args/rerun-of/results /tmp/rerun-none/results
+      cp /cas/args/rerun-of/tree /tmp/rerun-none/tree
+      reply /tmp/rerun-none
+      return 0
+    fi
+  fi
+
   ensure_stack
   cd "$WS"
   phase "handing the stack the tree and granting the mock key"

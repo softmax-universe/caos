@@ -144,7 +144,16 @@ verdict)
     # The error text is the failing worker's stderr, relayed by the runner — so
     # the report's excerpt is the diagnostic from wherever in the test's chain
     # it actually broke, not this job's view of it.
-    publish "RUN-TEST: FAIL" /cas/args/error
+    #
+    # FAIL OR ERROR. A test that checked and found the code wrong ends on a
+    # `FAIL: ` line; one that could not check what it is for, because something
+    # outside caos did not answer, ends on an `ERROR: ` line (std/llm-test's
+    # `error`). The last line that is either decides. Neither is FAIL.
+    last=$(grep -E '^(ERROR|FAIL): ' /cas/args/error | tail -n 1 || true)
+    case "$last" in
+      "ERROR: "*) publish "RUN-TEST: ERROR" /cas/args/error ;;
+      *) publish "RUN-TEST: FAIL" /cas/args/error ;;
+    esac
   else
     caos get /cas/args/result || fail "reading --result"
     # A test's result is conventionally a BLOB of its own narration, which is

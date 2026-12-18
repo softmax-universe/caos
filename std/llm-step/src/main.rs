@@ -192,15 +192,14 @@ fn model_name(dir: &str) -> Result<Option<String>, String> {
     Ok((!name.is_empty()).then(|| name.to_string()))
 }
 
-/// The model name this step's own arguments give: its model request's, else
-/// the `--model` that goes with the worker the step binds itself
-/// (`ModelRequest::Http`).
+/// The model name this step's own arguments give: its model request's, when
+/// it was given one.
 fn inherited_model_name() -> Result<Option<String>, String> {
     let request = arg("model-request");
     if Path::new(&request).exists() {
         return model_name(&request);
     }
-    read_arg_opt("model")
+    Ok(None)
 }
 
 fn image_arg(name: &str) -> Result<Option<String>, String> {

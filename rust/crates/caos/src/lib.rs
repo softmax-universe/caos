@@ -453,6 +453,12 @@ pub trait Transport {
             .collect()
     }
 
+    /// Store what this transport has held back ([`Batching`]). Nothing to do
+    /// for one that writes as it goes.
+    fn flush_writes(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Fetch a git object's `(kind, content)` by hex hash.
     fn get_object(&self, hash: &str) -> Result<(String, Vec<u8>), String>;
 
@@ -504,6 +510,98 @@ pub trait Transport {
     /// the `caos` remote's URL — the same place the CLI already points, so a
     /// person never sets [`SERVER_ENV`] themselves.
     fn server_url(&self) -> Result<String, String>;
+}
+
+/// A transport that holds back the objects written through it and stores
+/// them in one [`Transport::put_objects`] when flushed: what a command that
+/// makes a small tree of objects (`curry`, `prepare-request`) sends as one
+/// request, published by the server as one, instead of one request and two
+/// flushes to disk for each object. Reads see what is held. Anything that
+/// may make the server read the objects (a compute, a push) flushes first.
+pub struct Batching<'a> {
+    inner: &'a dyn Transport,
+    held: std::cell::RefCell<Vec<(String, Vec<u8>)>>,
+    index: std::cell::RefCell<std::collections::HashMap<gix::ObjectId, usize>>,
+}
+
+impl<'a> Batching<'a> {
+    pub fn new(inner: &'a dyn Transport) -> Self {
+        Self {
+            inner,
+            held: Default::default(),
+            index: Default::default(),
+        }
+    }
+}
+
+impl Transport for Batching<'_> {
+    fn put_object(&self, kind: &str, content: &[u8]) -> Result<gix::ObjectId, String> {
+        let id = hash_bytes(kind, content)?;
+        let mut index = self.index.borrow_mut();
+        if !index.contains_key(&id) {
+            let mut held = self.held.borrow_mut();
+            index.insert(id, held.len());
+            held.push((kind.to_string(), content.to_vec()));
+        }
+        Ok(id)
+    }
+
+    fn flush_writes(&self) -> Result<(), String> {
+        let held = std::mem::take(&mut *self.held.borrow_mut());
+        self.index.borrow_mut().clear();
+        if held.is_empty() {
+            return Ok(());
+        }
+        let stored = self.inner.put_objects(&held)?;
+        for ((kind, content), id) in held.iter().zip(&stored) {
+            let expected = hash_bytes(kind, content)?;
+            if *id != expected {
+                return Err(format!("the server stored {id} for the {kind} {expected}"));
+            }
+        }
+        self.inner.flush_writes()
+    }
+
+    fn get_object(&self, hash: &str) -> Result<(String, Vec<u8>), String> {
+        if let Ok(id) = gix::ObjectId::from_hex(hash.as_bytes()) {
+            if let Some(&at) = self.index.borrow().get(&id) {
+                return Ok(self.held.borrow()[at].clone());
+            }
+        }
+        self.inner.get_object(hash)
+    }
+
+    fn has_object(&self, hash: &str) -> Result<bool, String> {
+        if let Ok(id) = gix::ObjectId::from_hex(hash.as_bytes()) {
+            if self.index.borrow().contains_key(&id) {
+                return Ok(true);
+            }
+        }
+        self.inner.has_object(hash)
+    }
+
+    fn ensure_pushed(&self, hash: &str) -> Result<(), String> {
+        self.flush_writes()?;
+        self.inner.ensure_pushed(hash)
+    }
+
+    fn ingest_path(
+        &self,
+        value: &str,
+    ) -> Result<Option<(gix::objs::tree::EntryMode, gix::ObjectId)>, String> {
+        self.inner.ingest_path(value)
+    }
+
+    fn resolve_revspec(&self, rev: &str) -> Result<Option<gix::ObjectId>, String> {
+        self.inner.resolve_revspec(rev)
+    }
+
+    /// Asked by everything that sends the server work, which may read what is
+    /// held: so it is stored first.
+    fn server_url(&self) -> Result<String, String> {
+        self.flush_writes()?;
+        self.inner.server_url()
+    }
 }
 
 /// Transport over the server's HTTP object API (`GET`/`POST /object`). Used by
@@ -4272,6 +4370,7 @@ pub fn caos_prepare_request(t: &dyn Transport, kvs: &[String]) -> Result<(), Str
     let (bty, bval, kvs) = split_base_arg("prepare-request", kvs)?;
     let image = eval_base(t, Some(&cas), bty, bval)?;
     let request = prepare_request(t, &Base::Ref(image), Some(&cas), &kvs, &Secrets::default())?;
+    t.flush_writes()?;
     println!("{request}");
     Ok(())
 }
@@ -5376,7 +5475,9 @@ pub fn caos_curry(t: &dyn Transport, rest: &[String]) -> Result<(), String> {
     let (unbind, kvs) = split_curry_args(rest);
     let (bty, bval, kvs) = split_base_arg("curry", &kvs)?;
     let arg_tree = eval_base(t, Some(&cas), bty, bval)?;
-    println!("{}", curry_object(t, &arg_tree, Some(&cas), &unbind, &kvs)?);
+    let curried = curry_object(t, &arg_tree, Some(&cas), &unbind, &kvs)?;
+    t.flush_writes()?;
+    println!("{curried}");
     Ok(())
 }
 
@@ -7103,5 +7204,104 @@ mod line_result_tests {
             })
         );
         assert!(parse_line_result("sleeping").is_err());
+    }
+}
+
+#[cfg(test)]
+mod batching_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    /// A server that counts its requests, and takes a batch only when what
+    /// each object names is stored or earlier in it.
+    #[derive(Default)]
+    struct Server {
+        objects: RefCell<HashMap<String, (String, Vec<u8>)>>,
+        requests: RefCell<Vec<usize>>,
+    }
+    impl Transport for Server {
+        fn put_object(&self, kind: &str, bytes: &[u8]) -> Result<gix::ObjectId, String> {
+            self.put_objects(&[(kind.to_string(), bytes.to_vec())]).map(|ids| ids[0])
+        }
+        fn put_objects(&self, objects: &[(String, Vec<u8>)]) -> Result<Vec<gix::ObjectId>, String> {
+            self.requests.borrow_mut().push(objects.len());
+            let mut ids = Vec::new();
+            for (kind, bytes) in objects {
+                if kind == "tree" {
+                    let tree = gix::objs::TreeRef::from_bytes(bytes, gix::hash::Kind::Sha1)
+                        .map_err(|e| e.to_string())?;
+                    for entry in &tree.entries {
+                        if !self.objects.borrow().contains_key(&entry.oid.to_string()) {
+                            return Err(format!("{} is not stored yet", entry.oid));
+                        }
+                    }
+                }
+                let oid = hash_bytes(kind, bytes)?;
+                self.objects
+                    .borrow_mut()
+                    .insert(oid.to_string(), (kind.clone(), bytes.clone()));
+                ids.push(oid);
+            }
+            Ok(ids)
+        }
+        fn get_object(&self, oid: &str) -> Result<(String, Vec<u8>), String> {
+            self.objects
+                .borrow()
+                .get(oid)
+                .cloned()
+                .ok_or_else(|| format!("missing {oid}"))
+        }
+        fn has_object(&self, oid: &str) -> Result<bool, String> {
+            Ok(self.objects.borrow().contains_key(oid))
+        }
+        fn server_url(&self) -> Result<String, String> {
+            Ok("http://server".into())
+        }
+    }
+
+    fn entry(
+        name: &str,
+        kind: gix::objs::tree::EntryKind,
+        oid: gix::ObjectId,
+    ) -> gix::objs::tree::Entry {
+        gix::objs::tree::Entry {
+            mode: kind.into(),
+            filename: name.as_bytes().into(),
+            oid,
+        }
+    }
+
+    #[test]
+    fn what_is_written_is_held_readable_and_stored_in_one_request() {
+        use gix::objs::tree::EntryKind;
+        let server = Server::default();
+        let batching = Batching::new(&server);
+        let a = batching.put_object("blob", b"a").unwrap();
+        // The same object twice is held once.
+        assert_eq!(batching.put_object("blob", b"a").unwrap(), a);
+        let inner = post_tree(&batching, vec![entry("a", EntryKind::Blob, a)]).unwrap();
+        let root = post_tree(&batching, vec![entry("d", EntryKind::Tree, inner)]).unwrap();
+        // Nothing has gone out, and what is held reads back.
+        assert!(server.requests.borrow().is_empty());
+        assert!(batching.has_object(&root.to_string()).unwrap());
+        assert_eq!(batching.get_object(&a.to_string()).unwrap().1, b"a");
+
+        batching.flush_writes().unwrap();
+        assert_eq!(*server.requests.borrow(), [3]);
+        assert!(server.has_object(&root.to_string()).unwrap());
+        // Flushed, nothing more goes out.
+        batching.flush_writes().unwrap();
+        assert_eq!(*server.requests.borrow(), [3]);
+    }
+
+    #[test]
+    fn asking_for_the_server_stores_what_is_held_first() {
+        let server = Server::default();
+        let batching = Batching::new(&server);
+        let a = batching.put_object("blob", b"a").unwrap();
+        batching.server_url().unwrap();
+        assert!(server.has_object(&a.to_string()).unwrap());
+        assert_eq!(*server.requests.borrow(), [1]);
     }
 }

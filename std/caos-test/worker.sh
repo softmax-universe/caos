@@ -88,11 +88,10 @@ if [ -e /cas/args/rerun-of ]; then
   caos get /cas/args/rerun-of
   rerun_of=$(cat /cas/args/rerun-of)
   rerun_of=${rerun_of//[[:space:]]/}
-  case "$rerun_of" in
-    *[!0-9a-f]* | "") echo "caos-test: rerun-of must be the 40-hex hash of a \`suite record:\` line, not '$rerun_of'" | answer ;;
-  esac
-  [ "${#rerun_of}" -eq 40 ] \
-    || echo "caos-test: rerun-of must be the 40-hex hash of a \`suite record:\` line, not '$rerun_of'" | answer
+  if [[ ! "$rerun_of" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "caos-test: rerun-of must be the 40-hex hash of a \`suite record:\` line, not '$rerun_of'" >&2
+    exit 1
+  fi
   forward+=("--rerun-of:hash=$rerun_of")
 fi
 

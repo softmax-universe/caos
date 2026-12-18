@@ -300,7 +300,11 @@ impl CasStore {
             None => self.fetch(oid).map_err(String::from)?,
         };
         if kind != want {
-            return Err(format!("{oid} is a {}, not a {}", kind.as_str(), want.as_str()));
+            return Err(format!(
+                "{oid} is a {}, not a {}",
+                kind.as_str(),
+                want.as_str()
+            ));
         }
         Ok(bytes)
     }

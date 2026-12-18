@@ -210,7 +210,7 @@ summarize)
   # Its own assignment, not inline: `set -e` sees a failed `$( )` here, not in a word.
   start_time=$(cat /cas/args/start-time)
   mkdir -p /tmp/rep
-  passn=0 failn=0
+  passn=0 failn=0 errn=0
   {
     names=() marks=() times=() hashes=() excerpts=()
     width=0

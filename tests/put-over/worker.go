@@ -84,6 +84,31 @@ func main() {
 		w.True(!w.Exists("/cas/of-commit/sub"), "--rm left sub")
 		w.True(w.Read("/cas/of-commit/keep.txt") == "keep\n", "the commit's tree was not the base")
 
+		w.Step("an object by hash, and the tree's hash printed")
+		sub := w.Hash("/cas/base/sub")
+		printed := w.Caos("put", "--over:@=/cas/base", "/cas/by-hash", "again", "--object=tree:"+sub)
+		w.True(printed == w.Hash("/cas/by-hash"), "put --over printed "+printed+", not the tree it recorded")
+		w.GetAll("/cas/by-hash")
+		w.True(w.Hash("/cas/by-hash/again") == sub, "--object did not put the object named")
+
+		w.Step("a commit from its fields")
+		who := "caos <test@caos> 1700000000 +0000"
+		minted := w.Caos("put-commit", "/cas/minted", "--tree="+printed, "--parent:@=/cas/commit",
+			"--author="+who, "--message=from fields\n")
+		w.True(minted == w.Hash("/cas/minted"), "put-commit printed "+minted+", not the commit it recorded")
+		w.Get("/cas/minted")
+		raw := string(w.Check(os.ReadFile("/cas/minted")))
+		want := "tree " + printed + "\nparent " + commit + "\nauthor " + who + "\ncommitter " + who + "\n\nfrom fields\n"
+		w.True(raw == want, "the commit is not laid out as git does:\n"+raw)
+		// The same commit as the raw form would make: the two spellings agree.
+		write("/tmp/raw-commit", want)
+		w.True(w.Caos("put-commit", "/tmp/raw-commit", "/cas/raw") == minted, "the raw form minted another commit")
+		said := refused("put-commit", "/cas/bad-commit", "--tree="+printed, "--author=nobody", "--message=x")
+		w.True(strings.Contains(said, "--author is not"), "the wrong refusal: "+said)
+		said = refused("put-commit", "/cas/bad-commit", "--author="+who, "--message=x")
+		w.True(strings.Contains(said, "needs --tree"), "the wrong refusal: "+said)
+		w.True(!w.Exists("/cas/bad-commit"), "a refused put-commit recorded a result")
+
 		w.Step("a mistake is refused, by name, and records nothing")
 		said := refused("put", "--over:@=/cas/base", "/cas/bad", "sub/nope", "--rm")
 		w.True(strings.Contains(said, "--rm sub/nope"), "the wrong refusal: "+said)

@@ -18,8 +18,12 @@
 // hand that caller the token.
 //
 // A response of any status is a result: the model reads a 404 as an answer.
-// Only a single call that got no response fails the job; in a batch, an
-// operation that could not be done says so in its own result.
+// In a batch, an operation that could not be done says so in its own result.
+// No answer at all is different: a result is kept for good under the
+// request's key, so a timeout kept as one would be answered again to every
+// later call with that key. A call that got no response fails the job, and so
+// does a batch operation that got none, unless an operation before it may
+// have written (batch).
 package main
 
 import (

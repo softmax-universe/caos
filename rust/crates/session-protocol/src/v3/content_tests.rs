@@ -614,6 +614,16 @@ fn a_v9_transcript_is_kept_in_buckets_of_a_hundred() {
         view.transcript_payload_dir(200).unwrap().as_deref(),
         Some(".caos/transcript/0000000002/000000000200-m-200")
     );
+    // An entry is only ever in its own ordinal's bucket, and a payload is
+    // never taken for an entry.
+    for path in [
+        ".caos/transcript/0000000001/000000000005-m-5.json",
+        ".caos/transcript/000000000005-m-5/x.json",
+        ".caos/transcript/0000000000/000000000005-m-5/x.json",
+        ".caos/transcript/000000000/000000000005-m-5.json",
+    ] {
+        assert!(paths::parse_transcript_entry_path(path).is_err(), "{path}");
+    }
 }
 
 /// A v8 session is appended to as v8, flat. Forked, it makes a v9 session

@@ -566,12 +566,12 @@ fn put_transcript(
     paths::validate_protocol_id_component(&entry.message_id)?;
     let payload_paths = put_payloads(
         builder,
-        &paths::transcript_payload_dir(ordinal, &entry.message_id),
+        &paths::transcript_payload_dir(format, ordinal, &entry.message_id),
         payloads,
     )?;
     validate_entry_payloads(entry, &payload_paths)?;
     builder.put(
-        &paths::transcript_entry_path(ordinal, &entry.message_id),
+        &paths::transcript_entry_path(format, ordinal, &entry.message_id),
         Mode::Blob,
         entry.encode_as(format),
     );

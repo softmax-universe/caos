@@ -71,6 +71,15 @@ only pinned it writes
 `:hash=<oid>` and `:docker=<ref>` work too — it is the same arg vocabulary
 `caos run` and `caos curry` take.
 
+The MODEL is a third image arg, and optional: `--model-request:@=<path>` names
+a model worker with the model's name bound on it, which is all the step is told
+about its model. `std/model-api-anthropic-opus-4-8` and its neighbours are ready
+ones on Anthropic's API; a directory whose `.caos-expr` curries
+`std/model-anthropic` or `std/model-openai` with `--model=<name>` runs a
+subscription. Without it the client makes one itself, from the `model-http`
+directory beside the step, `--model` (and `/model`) and `--base-url`; with it,
+those two no longer choose the step's model.
+
 During development, launch it with
 `cargo run -p caos-cli --bin caos-cli -- tui --llm-step:@=std/llm-step --llm-call:@=std/llm-call`.
 The TUI checks the configured server before entering the alternate screen. If

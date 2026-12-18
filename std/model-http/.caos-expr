@@ -1,6 +1,8 @@
 # std/model-http's image: the model as a worker, a client of the Messages API
-# over HTTP (src/main.rs). std/llm-step binds it as the model it runs a round
-# on, and it is what the `anthropic-api-key` secret is granted to.
+# over HTTP (src/main.rs). A caller of std/llm-step curries a model's name
+# onto it (`--model`, and `--base-url` for another address) and gives the step
+# that as its `model-request`; std/model-api-anthropic-* are such curries, ready
+# made. It is what the `anthropic-api-key` secret is granted to.
 #
 # Built as std/llm-step is, and for the same reason. `--output=binary` asks
 # rustc for the binary alone, not bound to a runner as `worker1`, and

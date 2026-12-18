@@ -1,6 +1,11 @@
 # std/model-openai: a model for llm-step's `model-request` that calls the Codex
 # backend with a ChatGPT subscription's access token, so usage is charged to
 # the subscription, translating llm-step's Messages request to a Responses one
-# and back (worker.go says how). The std/go image with this directory's program
-# curried onto it. The `openai-oauth-token` secret is granted to this image.
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go
+# and back (worker.go says how). The `openai-oauth-token` secret is granted to
+# this image.
+#
+# A RESIDENT worker, built as std/model-anthropic is and for the same reason:
+# compiled by std/go-build and baked onto std/resident-runtime, so one process
+# answers every round of a session.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/resident-runtime --worker=$BUILT

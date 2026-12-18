@@ -105,7 +105,8 @@ own image):
   tool registry — just bash for now, an image ref), `model`, `model-image`
   (the model worker, bound by the step's own expression), `base-url` (passed on
   to that worker; default `https://api.anthropic.com`; tests point it at a
-  stub), `model-request` (a caller's own model, run in its place), `session`
+  stub), `model-request` (a caller's own model, run in its place, with the
+  model's name bound on it as `model` and read from there), `session`
   (names the progress ref);
 - continuation state, curried by the worker itself between tool calls:
   `step:commit=` (the newest step commit), `pending` / `results` (JSON arrays

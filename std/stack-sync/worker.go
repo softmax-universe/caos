@@ -1,15 +1,12 @@
 // The `stack-sync` tool's worker. Its docs live in the sibling `.caos-expr`
 // here-string, not in this header (SPEC, "CaosTools").
 //
-// Bring a stack directory up to date with its remote, the way `gt sync` does
-// (design/stack-publish.md, "stack-sync"), as an ordinary WRITER
-// (design/tool-contract.md): its root is the stack directory, and it returns
-// that directory with the layers' gitlinks moved, which the harness applies
-// as one change. It holds no token: reads and imports go through its
-// neighbour `DEEP-DEPS/github`. Merges are git's three-way `merge-tree`,
-// done here, as std/merge does them, and minted into caos. A restack is a
-// REPLAY of the layer's own change (restackBase): its merge base is the layer
-// below as it was, not the commit git would find.
+// The harness applies the updated stack directory as one change
+// (design/stack-publish.md, "stack-sync"). This worker holds no token.
+// Reads and imports go through `DEEP-DEPS/github`. Like std/merge, this
+// worker uses git's three-way `merge-tree` and mints the commits in caos.
+// To replay just the layer's own change, restackBase uses the previous
+// tip of the layer below as the merge base.
 //
 // Stages, by --stage:
 //

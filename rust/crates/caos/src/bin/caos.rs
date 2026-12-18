@@ -197,7 +197,10 @@ fn run(args: &[String]) -> Result<(), String> {
         // `prepare-request --base:<type>=<image> [...]` — construct and store the
         // exact flat runnable ArgTree without executing it. This is the durable
         // identity accepted by sub-run.
-        Some("prepare-request") => caos::caos_prepare_request(&http()?, &args[2..]),
+        // The request's objects go to the server in one request.
+        Some("prepare-request") => {
+            caos::caos_prepare_request(&caos::Batching::new(&http()?), &args[2..])
+        }
         // `resolve-image <hash|docker://ref>` — the reference a runner would
         // pull. Converts (and caches) a git-docker tree exactly as a run would.
         Some("resolve-image") => caos::caos_resolve_image(&args[2..]),

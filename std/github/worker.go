@@ -239,20 +239,41 @@ func batch(text, t string) string {
 	w.True(len(ops) > 0 && len(ops) <= maxOperations,
 		"github: a batch holds 1 to %d operations, not %d", maxOperations, len(ops))
 	results := make([]result, 0, len(ops))
-	stopped := false
-	for _, op := range ops {
+	stopped, wrote := false, false
+	for i, op := range ops {
 		if stopped {
 			results = append(results, result{"op": op.Op, "ok": false, "skipped": true})
 			continue
 		}
-		r := perform(op, t)
+		r, silent := perform(op, t)
+		if silent {
+			w.True(wrote, "github: operation %d of %d (%s) got no answer, so nothing is kept and the call can be run again: %s",
+				i+1, len(ops), op.Op, r["error"])
+			r["answered"] = false
+		}
 		results = append(results, r)
 		stopped = r["ok"] != true
+		wrote = wrote || mayHaveWritten(op, r)
 	}
 	return string(w.Check(json.MarshalIndent(results, "", "  "))) + "\n"
 }
 
-func perform(op operation, t string) result {
+// mayHaveWritten says the operation may have changed the remote, so running
+// its batch again could make the change twice.
+func mayHaveWritten(op operation, r result) bool {
+	switch op.Op {
+	case "push":
+		return r["status"] != nil && r["kind"] != "validation-rejected"
+	case "api":
+		method, _ := r["method"].(string)
+		return method != "" && method != "GET"
+	}
+	return false
+}
+
+// perform runs one operation. The bool is true when the remote did not answer
+// (noAnswer).
+func perform(op operation, t string) (result, bool) {
 	r := result{"op": op.Op}
 	var err error
 	switch op.Op {

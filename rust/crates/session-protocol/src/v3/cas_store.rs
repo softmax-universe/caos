@@ -447,6 +447,40 @@ fn scratch_file(bytes: &[u8], executable: bool) -> Result<PathBuf, String> {
     Ok(file)
 }
 
+/// Add to `order` what of `held` the object `oid` needs, itself included, each
+/// after everything it names that is held too: the order `caos put-objects`
+/// takes them in. What is not held is on the server already.
+fn needed(
+    held: &Held,
+    oid: &Oid,
+    seen: &mut HashSet<Oid>,
+    order: &mut Vec<Oid>,
+) -> Result<(), String> {
+    let Some((kind, bytes)) = held.get(oid) else {
+        return Ok(());
+    };
+    if !seen.insert(oid.clone()) {
+        return Ok(());
+    }
+    let named: Vec<Oid> = match kind {
+        ObjectKind::Commit => {
+            let commit = parse_commit_bytes(oid, bytes).map_err(String::from)?;
+            std::iter::once(commit.tree).chain(commit.parents).collect()
+        }
+        ObjectKind::Tree => parse_tree_bytes(oid, bytes)
+            .map_err(String::from)?
+            .into_iter()
+            .map(|entry| entry.oid)
+            .collect(),
+        _ => Vec::new(),
+    };
+    for child in &named {
+        needed(held, child, seen, order)?;
+    }
+    order.push(oid.clone());
+    Ok(())
+}
+
 /// A CAS path no other command of this process has used, for a command that
 /// must record what it made somewhere.
 fn scratch_cas_path(what: &str) -> String {

@@ -266,7 +266,7 @@ fn v5_transcript(store: &dyn ObjectStore, tree: &Oid) -> Result<Vec<Entry>, Stri
         }
         let entry = TranscriptEntry::from_value(&value)
             .map_err(|error| format!("v5 transcript entry {path}: {error}"))?;
-        let dir = paths::transcript_payload_dir(ordinal, &message_id);
+        let dir = paths::payload_dir_of(&path)?;
         let mut payloads = Vec::new();
         if snapshot.entry(&dir)?.is_some() {
             for file in snapshot.list(&dir)? {

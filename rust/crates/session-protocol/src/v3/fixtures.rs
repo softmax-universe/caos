@@ -462,7 +462,7 @@ pub(super) fn assistant_message_in(
             name: tool.to_string(),
             arguments: format!(
                 "{}/{name}",
-                paths::transcript_payload_dir(paths::Format::V9, ordinal, message_id)
+                paths::transcript_payload_dir(format, ordinal, message_id)
             ),
         });
         payloads.push((name, b"{}".to_vec()));

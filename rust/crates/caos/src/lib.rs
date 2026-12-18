@@ -538,9 +538,9 @@ impl Transport for Batching<'_> {
     fn put_object(&self, kind: &str, content: &[u8]) -> Result<gix::ObjectId, String> {
         let id = hash_bytes(kind, content)?;
         let mut index = self.index.borrow_mut();
-        if !index.contains_key(&id) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(id) {
             let mut held = self.held.borrow_mut();
-            index.insert(id, held.len());
+            slot.insert(held.len());
             held.push((kind.to_string(), content.to_vec()));
         }
         Ok(id)

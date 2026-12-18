@@ -300,76 +300,7 @@ summarize)
   # Its own assignment, not inline: `set -e` sees a failed `$( )` here, not in a word.
   start_time=$(cat /cas/args/start-time)
   mkdir -p /tmp/rep
-  passn=0 failn=0 errn=0
-  {
-    names=() marks=() times=() hashes=() excerpts=()
-    width=0
-    for c in /cas/args/children/*; do
-      t=$(basename "$c")
-      caos get "/cas/args/children/$t"
-      caos get "/cas/args/children/$t/verdict"
-      caos get "/cas/args/children/$t/seconds"
-      s=$(cat "$c/seconds")
-      excerpt=""
-      if grep -q "^RUN-TEST: PASS" "$c/verdict"; then
-        mark="✓"; passn=$((passn + 1))
-      else
-        # ERROR (!): the test could not check what it is for, because
-        # something outside caos did not answer (dev/run-test, "verdict").
-        # Not a regression, so counted apart from the failures.
-        if grep -q "^RUN-TEST: ERROR" "$c/verdict"; then
-          mark="!"; errn=$((errn + 1))
-        else
-          mark="✗"; failn=$((failn + 1))
-        fi
-        # THE LAST LINES, NOT THE FIRST: a test narrates its way down and
-          # ends at `fail`, so the tail is the assertion that broke with its stage
-        # heading right above it.
-        caos get "/cas/args/children/$t/output"
-        excerpt=$(tail -n "$EXCERPT_LINES" "$c/output")
-      fi
-      names+=("$t"); marks+=("$mark"); times+=("$s"); excerpts+=("$excerpt")
-      hashes+=("$(caos hash "/cas/args/children/$t")")
-      if [ ${#t} -gt "$width" ]; then width=${#t}; fi
-    done
-
-    echo "tests ($(($(date +%s) - start_time))s)"
-    # A mark rather than a word, and no color: this report is a VALUE in a git
-    # tree, so a worker cannot know whether whoever reads it is a terminal, and
-    # ANSI escapes would be baked into the artifact and every log that shows it.
-    for i in "${!names[@]}"; do
-      printf '  %s %-*s %4s  %s\n' \
-        "${marks[$i]}" "$width" "${names[$i]}" "${times[$i]}s" "${hashes[$i]}"
-    done
-    echo
-    total=$((passn + failn + errn))
-    errors=""
-    if [ "$errn" -gt 0 ]; then
-      errors=", $errn could not run (!: something outside caos did not answer; run again with a fresh --test-salt)"
-    fi
-    if [ "$failn" -gt 0 ]; then
-      echo "SUITE FAILED: $passn/$total passed, $failn failed$errors"
-    elif [ "$errn" -gt 0 ]; then
-      echo "SUITE ERROR: $passn/$total passed$errors"
-    else
-      echo "SUITE OK: $passn/$total passed"
-    fi
-    echo "(times are each test's LAST ACTUAL RUN; an unchanged test is a cache"
-    echo " hit and replays the time it recorded then."
-    echo " Pass \`--test-salt=\$(date --iso=s)\` to rerun all tests.)"
-
-    # The excerpts go LAST, after the banner: both readers of this report
-    # truncate by keeping the TAIL, so a suite where half the tests fail must
-    # not spend its budget on the passing table and lose every diagnostic.
-    for i in "${!names[@]}"; do
-      if [ -z "${excerpts[$i]}" ]; then continue; fi
-      echo
-      echo "---- ${names[$i]}: last $EXCERPT_LINES lines ----"
-      # A bash loop, not `sed`: std/bash has no gnused, and this path only runs
-      # when a test FAILS — which is exactly when the report must not break.
-      while IFS= read -r line; do printf '  %s\n' "$line"; done <<< "${excerpts[$i]}"
-    done
-  } > /tmp/rep/report
+  write_report /cas/args/children "$start_time" > /tmp/rep/report
   ln -s /cas/args/children /tmp/rep/results
   caos put /tmp/rep /cas/out
   ;;

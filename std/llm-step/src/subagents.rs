@@ -66,7 +66,7 @@ pub fn required_string<'a>(call: &'a Value, name: &str, tool: &str) -> Result<&'
 }
 
 /// An argument a call may leave out. One that is there must be a non-empty
-/// string: a model named `7` or `""` is a mistake to report, not a default.
+/// string: `7` or `""` is a mistake to report, not a default.
 pub fn optional_string(call: &Value, name: &str, tool: &str) -> Result<Option<String>, String> {
     match call.get("input").and_then(|input| input.get(name)) {
         None | Some(Value::Null) => Ok(None),

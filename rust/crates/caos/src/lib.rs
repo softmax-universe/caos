@@ -2543,7 +2543,9 @@ pub fn put_over(t: &dyn Transport, args: &[String]) -> Result<(), String> {
 fn object_source(spec: &str) -> Result<Hashed, String> {
     use gix::objs::tree::EntryKind;
     let wrong = || {
-        format!("--object={spec}: want <kind>:<hash>, the kind one of blob, exec, link, tree, commit")
+        format!(
+            "--object={spec}: want <kind>:<hash>, the kind one of blob, exec, link, tree, commit"
+        )
     };
     let (kind, hash) = spec.split_once(':').ok_or_else(wrong)?;
     let kind = match kind {

@@ -559,7 +559,6 @@ jobs:
             }
             tool="git+https://github.com/$GITHUB_REPOSITORY?rev=$rev&dir=std/caos-test"
             echo "running caos-test from the prod server's version: $tool"
-<<<<<<< 3637b489ea91e4eff2a9fc111b60beb6e0951472
             dir="$(mktemp -d)"
 
             # One caos-test call into the directory $1, with the arguments

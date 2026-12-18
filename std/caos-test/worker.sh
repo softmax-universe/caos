@@ -84,7 +84,8 @@ done
 # `rerun-of` is a hash in text; the daemon is handed the record itself.
 if [ -e /cas/args/rerun-of ]; then
   caos get /cas/args/rerun-of
-  rerun_of=$(tr -d '[:space:]' < /cas/args/rerun-of)
+  rerun_of=$(cat /cas/args/rerun-of)
+  rerun_of=${rerun_of//[[:space:]]/}
   case "$rerun_of" in
     *[!0-9a-f]* | "") echo "caos-test: rerun-of must be the 40-hex hash of a \`suite record:\` line, not '$rerun_of'" | answer ;;
   esac

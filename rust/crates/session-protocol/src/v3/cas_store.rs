@@ -9,9 +9,9 @@
 //!
 //! A caller about to make several objects and then move a ref to the last can
 //! have them held back ([`CasStore::defer_writes`]) and sent together
-//! ([`CasStore::publish_deferred`]): a commit and its new tree in two commands
-//! (`caos put --over` and `caos put-commit`), whatever the depth of the
-//! change, in place of one `put-object` for every object on its path.
+//! ([`CasStore::publish_deferred`]): every object of the change in one
+//! `caos put-objects`, which the server stores as one publication, in place
+//! of one `put-object` (and two flushes to disk) for every object on its path.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};

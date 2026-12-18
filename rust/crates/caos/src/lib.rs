@@ -6725,7 +6725,7 @@ mod put_over_tests {
         assert_eq!(parents, [p1, p2]);
         assert_eq!(parsed.message, "two\n\nlines\n");
         assert_eq!(
-            String::from_utf8(bytes).unwrap(),
+            String::from_utf8(bytes.clone()).unwrap(),
             format!(
                 "tree {tree}\nparent {}\nparent {}\nauthor {who}\ncommitter {who}\n\ntwo\n\nlines\n",
                 "a".repeat(40),

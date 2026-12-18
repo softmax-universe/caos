@@ -32,6 +32,8 @@ if [ -e /cas/args/stage ]; then
     caos get /cas/args/result/report
     cp /cas/args/result/report "$res/stdout"
     # The whole result's hash, last: what `rerun-of` takes (dev/test-stack).
+    # The copy keeps the checkout's read-only mode.
+    chmod u+w "$res/stdout"
     printf 'suite record: %s\n' "$(caos hash /cas/args/result)" >> "$res/stdout"
   else
     cp /cas/args/result "$res/stdout"

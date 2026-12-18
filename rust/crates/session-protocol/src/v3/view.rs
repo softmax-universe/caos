@@ -387,6 +387,25 @@ impl<'s> Session<'s> {
             .map(|(ordinal, _)| ordinal))
     }
 
+    /// Where the payloads of the entry at `ordinal` are: beside it, in
+    /// whichever layout it was written. `None` when there is no such entry.
+    pub fn transcript_payload_dir(&self, ordinal: u64) -> Result<Option<String>, String> {
+        self.transcript_index()?
+            .get(&ordinal)
+            .map(|(_, path)| paths::payload_dir_of(path))
+            .transpose()
+    }
+
+    /// Where a message appended to this session as `message_id` will keep its
+    /// payloads: what its entry's payload paths must name.
+    pub fn next_payload_dir(&self, message_id: &str) -> Result<String, String> {
+        Ok(paths::transcript_payload_dir(
+            self.format()?,
+            self.transcript_len()?,
+            message_id,
+        ))
+    }
+
     /// Every transcript entry by ordinal: its message id and its path. Read
     /// from the names alone, in either layout (`paths::transcript_entry_path`):
     /// the entries directly in the transcript directory, and those in its

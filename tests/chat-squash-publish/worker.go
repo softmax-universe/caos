@@ -9,6 +9,9 @@
 // host, so no push happens: the call must get past the source-tree check and
 // fail reading the remote. The same call on publish/mystack, a plain folder,
 // must be refused at that check.
+//
+// The stub model is reached through std/model-http, with the mock key the test
+// stack grants it (tests/mock-key-readers).
 package main
 
 import (

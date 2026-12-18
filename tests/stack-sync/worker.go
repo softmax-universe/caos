@@ -8,6 +8,9 @@
 // nothing. The refusals (no trunk, no such directory, an unknown argument)
 // must come before the remote is read. The merge logic itself is tested
 // over real commits by tests/stack-sync-merge.
+//
+// The stub model is reached through std/model-http, with the mock key the test
+// stack grants it (tests/mock-key-readers).
 package main
 
 import (

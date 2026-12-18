@@ -11,6 +11,9 @@
 // undescribed one, a layer that does not contain the one below it, a
 // description with no layer, a stack with no descriptions, no trunk, no such
 // directory) must come before the remote is read.
+//
+// The stub model is reached through std/model-http, with the mock key the test
+// stack grants it (tests/mock-key-readers).
 package main
 
 import (

@@ -1216,7 +1216,9 @@ mod tests {
         store.publish_deferred(&[second.clone()]).unwrap();
         assert_complete(&server.borrow(), &second);
         let commands = server.borrow().commands.clone();
-        assert_eq!(commands.get("put"), Some(&2), "{commands:?}");
+        // One for each commit, and one for the directory where a file was,
+        // which is made on its own and then named by its hash.
+        assert_eq!(commands.get("put"), Some(&3), "{commands:?}");
         assert_eq!(commands.get("put-commit"), Some(&2), "{commands:?}");
 
         let reader = CasStore::with_runner("caos", fake_caos(&server));

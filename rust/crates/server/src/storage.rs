@@ -230,10 +230,10 @@ fn validate_commits_with_git(config: &Config, contents: &[&[u8]]) -> Result<(), 
             .arg(&staged.0);
         command
     };
-    // Without --revs, pack-objects packs exactly the supplied OID, not its
+    // Without --revs, pack-objects packs exactly the supplied OIDs, not their
     // ancestry. Keep both the pack and its index private until validation ends.
     let roots = staged.0.join("roots");
-    std::fs::write(&roots, format!("{id}\n"))?;
+    std::fs::write(&roots, ids)?;
     let pack = staged.0.join("commit.pack");
     let packed = git()
         .args(["pack-objects", "--stdout", "--threads=1"])

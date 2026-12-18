@@ -34,7 +34,10 @@ source /cas/args/common
 SYSTEM="You are a coding agent operating on a git source_tree."
 PROMPT="write child-output.txt with the delegated result"
 LLM_TEST_USERNAME=Alice
-LLM_TEST_CARRY="child"
+CHILD_SYSTEM='You are a focused subagent'
+# `model` is the scripted model's template (worker-common.sh, `scripted_model`),
+# which the first spawn call passes as `model-request`.
+LLM_TEST_CARRY="child inherited model"
 llm_test_setup
 
 # mcp_run <base> <call> <tool path> <arguments json>: the request the MCP

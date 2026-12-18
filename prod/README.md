@@ -173,6 +173,16 @@ new caosd starts with no claims.
    for commits before #496). Only a warning that names a branch's newest
    commit means a tool is broken.
 
+   **If the holder is not at hand, do not wait on step 7.** Run its `drive`
+   from the previous rollout's worktree (`../rollout-<previous REV>`), with the
+   client built at `REV`. That tree's `drive` was granted by the last push and
+   stays granted, and `env-show`, `env-update`, `start`, `conv` and `archive`
+   are calls to the Claude Code API, the same from either tree. On 2026-12-18
+   `drive` at `REV` failed as above while the same command from the previous
+   tree ran, and the pin, the bump and the fresh-session check were done that
+   way. The push is still owed: a tool at `REV` is granted no secret
+   until it happens, and `drive` at `REV` running is the check that it did.
+
    `drive` answering `OAuth access token has expired` is a different fault:
    the token lasts 30 days. Mint one with `integrations/claude-code/drive/authorize.go`,
    put it in `claude-oauth-token` and no other secret, and push again.
@@ -188,7 +198,8 @@ new caosd starts with no claims.
    only that line. `drive env-show` and `env-update` print the setup line, which
    holds the server ticket and the reader key: redact the output.
 
-   Run `drive` from a scratch worktree of `REV` that can reach the server,
+   Run `drive` from a scratch worktree of `REV` that can reach the server
+   (or of the previous `REV`, when step 6 has not been done: see there),
    with a locally built client. Do not mint a ticket for this (`caosd ticket`
    over SSM writes a bearer credential into SSM command history):
 
@@ -247,8 +258,8 @@ script"). Read the reply at the session's `view:` URL, or without a browser:
 `.caos/transcript/` in that ref's tree, fetched into a scratch bare repository.
 Archive it after (`drive archive`).
 
-Run on one runner, and on 2026-12-08 and 2026-12-17 on two runners and
-`nix-prod`. A revision whose runner protocol changed has not been tried.
+Run on one runner, and on 2026-12-08, 2026-12-17 and 2026-12-18 on two runners
+and `nix-prod`. A revision whose runner protocol changed has not been tried.
 
 ### Do not use `nixos-rebuild` directly
 

@@ -75,19 +75,6 @@ impl Cache {
     }
 }
 
-/// One [`CasStore::publish_deferred`]: what was held back, and which of it the
-/// server has been sent so far.
-struct Publication<'a> {
-    held: &'a Held,
-    sent: HashSet<Oid>,
-}
-
-impl Publication<'_> {
-    fn unsent(&self, oid: &Oid) -> bool {
-        self.held.contains_key(oid) && !self.sent.contains(oid)
-    }
-}
-
 thread_local! {
     /// The objects every [`CasStore::new`] of this thread shares. A worker that
     /// stays for its session's next step (a resident llm-step) opens a new
@@ -265,236 +252,58 @@ impl CasStore {
 
     /// Send the server what `heads` (commits) need of the objects held back,
     /// and stop holding writes back. What none of them needs is dropped, as
-    /// if never written: with no heads, everything held back is. Each new
-    /// commit costs two commands, its tree laid over its first parent's
-    /// (`caos put --over`) and the commit itself (`caos put-commit`).
+    /// if never written: with no heads, everything held back is. However many
+    /// commits, trees and blobs that is, it is ONE command (`caos
+    /// put-objects`) and one request, which the server publishes as one, with
+    /// one flush to disk for the lot.
     pub fn publish_deferred(&self, heads: &[Oid]) -> Result<(), String> {
         let Some(held) = self.deferred.borrow_mut().take() else {
             return Ok(());
         };
-        let mut publication = Publication {
-            held: &held,
-            sent: HashSet::new(),
-        };
-        let result = heads
-            .iter()
-            .try_for_each(|head| self.send_commit(&mut publication, head));
+        let mut order = Vec::new();
+        let mut seen = HashSet::new();
+        for head in heads {
+            needed(&held, head, &mut seen, &mut order)?;
+        }
+        if order.is_empty() {
+            return Ok(());
+        }
+        self.post_all(&held, &order)?;
         let mut cache = self.cache.borrow_mut();
-        for oid in publication.sent {
+        for oid in order {
             if let Some((kind, bytes)) = held.get(&oid) {
                 cache.insert(oid.clone(), *kind, bytes.clone());
             }
         }
-        result
+        Ok(())
     }
 
-    /// A held-back object, or one the server has.
-    fn object_in(
-        &self,
-        publication: &Publication,
-        oid: &Oid,
-        want: ObjectKind,
-    ) -> Result<Vec<u8>, String> {
-        let (kind, bytes) = match publication.held.get(oid) {
-            Some(held) => held.clone(),
-            None => self.fetch(oid).map_err(String::from)?,
-        };
-        if kind != want {
+    /// `caos put-objects`: `order` (held-back objects, each after what it
+    /// names) in one command.
+    fn post_all(&self, held: &Held, order: &[Oid]) -> Result<(), String> {
+        let mut stream = Vec::new();
+        for oid in order {
+            let (kind, bytes) = &held[oid];
+            stream.extend_from_slice(format!("{} {}\0", kind.as_str(), bytes.len()).as_bytes());
+            stream.extend_from_slice(bytes);
+        }
+        let file = scratch_file(&stream, false)?;
+        let output = self.caos(&["put-objects".to_string(), file.display().to_string()]);
+        let _ = std::fs::remove_file(&file);
+        let output = output.map_err(|e| format!("running {}: {e}", self.program))?;
+        if !output.status.success() {
             return Err(format!(
-                "{oid} is a {}, not a {}",
-                kind.as_str(),
-                want.as_str()
+                "caos put-objects: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
-        Ok(bytes)
-    }
-
-    fn tree_in(&self, publication: &Publication, oid: &Oid) -> Result<Vec<TreeEntry>, String> {
-        let bytes = self.object_in(publication, oid, ObjectKind::Tree)?;
-        parse_tree_bytes(oid, &bytes).map_err(String::from)
-    }
-
-    fn commit_in(&self, publication: &Publication, oid: &Oid) -> Result<CommitInfo, String> {
-        let bytes = self.object_in(publication, oid, ObjectKind::Commit)?;
-        parse_commit_bytes(oid, &bytes).map_err(String::from)
-    }
-
-    /// A held-back commit, after its parents: its tree over its first
-    /// parent's, then the commit, byte for byte as it was written.
-    fn send_commit(&self, publication: &mut Publication, oid: &Oid) -> Result<(), String> {
-        if !publication.unsent(oid) {
-            return Ok(());
-        }
-        let commit = self.commit_in(publication, oid)?;
-        for parent in &commit.parents {
-            self.send_commit(publication, parent)?;
-        }
-        let base = match commit.parents.first() {
-            Some(parent) => Some(self.commit_in(publication, parent)?.tree),
-            None => None,
-        };
-        self.send_tree(publication, base.as_ref(), &commit.tree)?;
-        let bytes = self.object_in(publication, oid, ObjectKind::Commit)?;
-        let file = scratch_file(&bytes, false)?;
-        let args = [
-            "put-commit".to_string(),
-            file.display().to_string(),
-            scratch_cas_path("commit"),
-        ];
-        let sent = self.run_for_hash(&args, oid);
-        let _ = std::fs::remove_file(&file);
-        sent?;
-        publication.sent.insert(oid.clone());
-        Ok(())
-    }
-
-    /// A held-back tree, as the changes that make it from `base` (a tree the
-    /// server has; none for the empty tree), in one `caos put --over`.
-    fn send_tree(
-        &self,
-        publication: &mut Publication,
-        base: Option<&Oid>,
-        tree: &Oid,
-    ) -> Result<(), String> {
-        if !publication.unsent(tree) {
-            return Ok(());
-        }
-        let over = base.map_or(EMPTY_TREE.to_string(), Oid::to_string);
-        let mut args = vec![
-            "put".to_string(),
-            format!("--over={over}"),
-            scratch_cas_path("tree"),
-        ];
-        let mut files = Vec::new();
-        let mut covered = Vec::new();
-        let changed = self.tree_changes(
-            publication,
-            base,
-            tree,
-            "",
-            &mut args,
-            &mut files,
-            &mut covered,
-        );
-        let sent = changed.and_then(|()| {
-            if args.len() == 3 {
-                // No change from the base: the empty tree, which is no change
-                // from nothing. Nothing to lay over, so as it is.
-                let bytes = self.object_in(publication, tree, ObjectKind::Tree)?;
-                self.post(ObjectKind::Tree, &bytes, tree)
-            } else {
-                self.run_for_hash(&args, tree)
-            }
-        });
-        for file in files {
-            let _ = std::fs::remove_file(file);
-        }
-        sent?;
-        publication.sent.extend(covered);
-        Ok(())
-    }
-
-    /// The `<path> <source>` pairs of `caos put --over` that make `new` from
-    /// `old` under `prefix`, onto `args`. Held-back trees on the way are
-    /// walked into and held-back blobs written to `files`; both go on
-    /// `covered`, sent once the command is. Anything else is named by hash.
-    #[allow(clippy::too_many_arguments)]
-    fn tree_changes(
-        &self,
-        publication: &mut Publication,
-        old: Option<&Oid>,
-        new: &Oid,
-        prefix: &str,
-        args: &mut Vec<String>,
-        files: &mut Vec<PathBuf>,
-        covered: &mut Vec<Oid>,
-    ) -> Result<(), String> {
-        covered.push(new.clone());
-        // The empty tree is read as what it is: the server need not hold it.
-        let old = old.filter(|old| old.as_str() != EMPTY_TREE);
-        let before: HashMap<String, TreeEntry> = match old {
-            Some(old) => self
-                .tree_in(publication, old)?
-                .into_iter()
-                .map(|entry| (entry.name.clone(), entry))
-                .collect(),
-            None => HashMap::new(),
-        };
-        let after = self.tree_in(publication, new)?;
-        for entry in &after {
-            let path = format!("{prefix}{}", entry.name);
-            let was = before.get(&entry.name);
-            if was.is_some_and(|was| was.oid == entry.oid && was.mode == entry.mode) {
-                continue;
-            }
-            let by_hash = |kind: &str| format!("--object={kind}:{}", entry.oid);
-            let source = if !publication.unsent(&entry.oid) {
-                by_hash(entry_kind(entry.mode))
-            } else {
-                match entry.mode {
-                    Mode::Tree => match was {
-                        Some(was) if was.mode == Mode::Tree => {
-                            let under = format!("{path}/");
-                            self.tree_changes(
-                                publication,
-                                Some(&was.oid),
-                                &entry.oid,
-                                &under,
-                                args,
-                                files,
-                                covered,
-                            )?;
-                            continue;
-                        }
-                        None if entry.oid.as_str() != EMPTY_TREE => {
-                            let under = format!("{path}/");
-                            self.tree_changes(
-                                publication,
-                                None,
-                                &entry.oid,
-                                &under,
-                                args,
-                                files,
-                                covered,
-                            )?;
-                            continue;
-                        }
-                        // In place of a file, nothing can go under it in the
-                        // same command, and an empty tree has nothing to lay:
-                        // the tree on its own, then by its hash.
-                        _ => {
-                            self.send_tree(publication, None, &entry.oid)?;
-                            by_hash("tree")
-                        }
-                    },
-                    Mode::Commit => {
-                        self.send_commit(publication, &entry.oid)?;
-                        by_hash("commit")
-                    }
-                    Mode::Link => {
-                        let target = self.object_in(publication, &entry.oid, ObjectKind::Blob)?;
-                        self.post(ObjectKind::Blob, &target, &entry.oid)?;
-                        publication.sent.insert(entry.oid.clone());
-                        by_hash("link")
-                    }
-                    Mode::Blob | Mode::Executable => {
-                        let bytes = self.object_in(publication, &entry.oid, ObjectKind::Blob)?;
-                        let file = scratch_file(&bytes, entry.mode == Mode::Executable)?;
-                        let source = file.display().to_string();
-                        files.push(file);
-                        covered.push(entry.oid.clone());
-                        source
-                    }
-                }
-            };
-            args.push(path);
-            args.push(source);
-        }
-        for name in before.keys() {
-            if !after.iter().any(|entry| &entry.name == name) {
-                args.push(format!("{prefix}{name}"));
-                args.push("--rm".to_string());
-            }
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let stored: Vec<&str> = printed.lines().map(str::trim).collect();
+        let expected: Vec<&str> = order.iter().map(Oid::as_str).collect();
+        if stored != expected {
+            return Err(format!(
+                "caos put-objects stored {stored:?}, expected {expected:?}"
+            ));
         }
         Ok(())
     }
@@ -646,17 +455,6 @@ fn scratch_cas_path(what: &str) -> String {
         std::process::id(),
         SCRATCH_FILES.fetch_add(1, Ordering::Relaxed)
     )
-}
-
-/// A tree entry's kind as `caos put --over=... --object=<kind>:<hash>` spells it.
-fn entry_kind(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Blob => "blob",
-        Mode::Executable => "exec",
-        Mode::Link => "link",
-        Mode::Tree => "tree",
-        Mode::Commit => "commit",
-    }
 }
 
 fn looks_missing(stderr: &str) -> bool {

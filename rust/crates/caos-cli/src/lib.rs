@@ -82,6 +82,10 @@ pub struct TurnOptions {
     pub llm_step: Option<String>,
     /// The `--llm-call:<type>=<value>` argument, verbatim (title generation).
     pub llm_call: Option<String>,
+    /// The `--model-request:<type>=<value>` argument, verbatim: the model the
+    /// step runs, in place of the one this client makes from `model` and
+    /// `base_url`.
+    pub model_request: Option<String>,
 }
 
 impl TurnOptions {

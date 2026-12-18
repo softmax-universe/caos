@@ -7264,7 +7264,11 @@ mod batching_tests {
         }
     }
 
-    fn entry(name: &str, kind: gix::objs::tree::EntryKind, oid: gix::ObjectId) -> gix::objs::tree::Entry {
+    fn entry(
+        name: &str,
+        kind: gix::objs::tree::EntryKind,
+        oid: gix::ObjectId,
+    ) -> gix::objs::tree::Entry {
         gix::objs::tree::Entry {
             mode: kind.into(),
             filename: name.as_bytes().into(),

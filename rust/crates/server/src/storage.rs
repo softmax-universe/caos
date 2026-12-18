@@ -184,7 +184,7 @@ fn validate_tree_in_batch(
         match staged.get(&id) {
             Some(kind) if *kind == expected => {}
             // Git holds the empty tree whether it was stored or not.
-            None if id.is_empty_tree() => {}
+            None if id == gix::ObjectId::empty_tree(id.kind()) => {}
             Some(kind) => {
                 return Err(HttpError::new(
                     400,

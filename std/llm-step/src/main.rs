@@ -248,40 +248,31 @@ impl Config {
         // tools for a session whose model is Claude Code's own, and requiring
         // an Anthropic key of it would refuse a turn over a call nothing makes.
         let answers_model = tools_only.is_none() && !list_tools && record.is_none();
-        // The model is a request (see `dispatch_model_round`): the one a caller
-        // gives, else the worker this step's expression binds. The step calls
-        // no API itself, so it reads no key: the model request holds its own.
-        let model_request = match (image_arg("model-request")?, image_arg("model-image")?) {
-            (Some(template), _) => {
-                if read_arg_opt("base-url")?.is_some() {
-                    return Err(
-                        "--base-url is for the model this step binds (std/model-http); \
-                         a --model-request takes its own arguments"
-                            .to_string(),
-                    );
-                }
-                if read_arg_opt("model")?.is_some() {
-                    return Err(
-                        "--model is for the model this step binds (std/model-http); \
-                         a --model-request carries its own, bound on it as `model`"
-                            .to_string(),
-                    );
-                }
-                Some(ModelRequest::Given(template))
+        // The model is a request (see `dispatch_model_round`), and the caller
+        // gives it. The step calls no API itself, so it reads no key: the model
+        // request holds its own. What configures a model goes on that request
+        // and nowhere else, so the two arguments the step once took for the
+        // worker it bound itself are refused by name, not ignored. (`model` is
+        // still what a harness's recorded event names its model with: see
+        // `record`.)
+        for (name, gone) in [("base-url", true), ("model", record.is_none())] {
+            if gone && read_arg_opt(name)?.is_some() {
+                return Err(format!(
+                    "llm-step takes no --{name}: bind it on the --model-request, the model \
+                     worker this step runs (std/model-api-anthropic-opus-4-8, or a curry \
+                     of std/model-http with --model and --base-url)"
+                ));
             }
-            (None, Some(image)) => Some(ModelRequest::Http {
-                image,
-                base_url: read_arg_opt("base-url")?,
-            }),
-            (None, None) if answers_model => {
-                return Err(
-                    "llm-step has no model to run: neither --model-request nor the \
-                     --model-image its expression binds (std/llm-step/.caos-expr)"
-                        .to_string(),
-                )
-            }
-            (None, None) => None,
-        };
+        }
+        let model_request = image_arg("model-request")?;
+        if answers_model && model_request.is_none() {
+            return Err(
+                "llm-step has no model to run: pass --model-request, a model worker with \
+                 the model's name bound on it as `model` (std/model-api-anthropic-opus-4-8, \
+                 or a curry of std/model-http, std/model-anthropic or std/model-openai)"
+                    .to_string(),
+            );
+        }
         Ok(Self {
             system: match answers_model {
                 true => read_arg("system")?,

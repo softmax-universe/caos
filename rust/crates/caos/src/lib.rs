@@ -5474,7 +5474,9 @@ pub fn caos_curry(t: &dyn Transport, rest: &[String]) -> Result<(), String> {
     let (unbind, kvs) = split_curry_args(rest);
     let (bty, bval, kvs) = split_base_arg("curry", &kvs)?;
     let arg_tree = eval_base(t, Some(&cas), bty, bval)?;
-    println!("{}", curry_object(t, &arg_tree, Some(&cas), &unbind, &kvs)?);
+    let curried = curry_object(t, &arg_tree, Some(&cas), &unbind, &kvs)?;
+    t.flush_writes()?;
+    println!("{curried}");
     Ok(())
 }
 

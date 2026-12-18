@@ -446,8 +446,16 @@ op_run_tests() {
   # request's cache key (a worker has none of its own; see the header).
   local fields=("base:@@=$at&dir=dev/run-tests" "in:@@=$at&raw=1" "cli:hash=$cli")
   if [ -n "$(salt)" ]; then fields+=("salt=$(salt)"); fi
-  if have test-salt; then fields+=("test-salt=$(arg test-salt)"); fi
-  if have only; then fields+=("only=$(arg only)"); fi
+  if [ -n "$rerun_of" ]; then
+    # Only the tests that errored, under a salt that names the record, so they
+    # run again (and a rerun of this rerun's record is a salt of its own).
+    local rerun_salt="rerun:$rerun_of"
+    if have test-salt; then rerun_salt+=" $(arg test-salt)"; fi
+    fields+=("test-salt=$rerun_salt" "only=$errored")
+  else
+    if have test-salt; then fields+=("test-salt=$(arg test-salt)"); fi
+    if have only; then fields+=("only=$(arg only)"); fi
+  fi
   # HOW MANY TESTS RUN AT ONCE, passed to the suite's `map-then`, which is the
   # only place that can bound it.
   if have max-parallel; then fields+=("max-parallel=$(arg max-parallel)"); fi

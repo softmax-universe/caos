@@ -1,6 +1,13 @@
 # std/model-anthropic: a model for llm-step's `model-request` that calls the
 # Anthropic Messages API with a Claude subscription's OAuth token, so usage is
-# charged to the subscription (worker.go says how). The std/go image with this
-# directory's program curried onto it. The `anthropic-oauth-token` secret is
-# granted to this image.
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go
+# charged to the subscription (worker.go says how). The `anthropic-oauth-token`
+# secret is granted to this image.
+#
+# A RESIDENT worker, as std/model-http is: llm-step gives every round of a
+# session the session as `affinity`, and one process answers them all. So the
+# program is compiled by std/go-build and baked onto std/resident-runtime by
+# std/image-with-worker, and the image IS the program: a resident image must
+# not run a program its caller binds (design/flake-images.md,
+# "image-with-worker").
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/resident-runtime --worker=$BUILT

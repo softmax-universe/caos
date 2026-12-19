@@ -191,11 +191,15 @@ fn run(args: &[String]) -> Result<(), String> {
         // ArgTree (run/curry it like any other). `--unbind` releases a bound arg
         // so it can be rebound.
         Some("curry") => caos::caos_curry(&http()?, &args[2..]),
-        // `runner --job=<json>` — run the handed-in job, then poll for more; see
-        // `caos::runner::run`.
+        // `runner --job=<json|->` — run the handed-in job (`-` reads job JSON
+        // from stdin so tokens/secrets never appear in argv), then poll for more;
+        // see `caos::runner::run`.
         Some("runner") => match &args[2..] {
             [flag] => match flag.strip_prefix("--job=") {
-                Some(json) => caos::runner::run(json),
+                Some(job_arg) => {
+                    let json = read_job_arg(job_arg, std::io::stdin().lock())?;
+                    caos::runner::run(&json)
+                }
                 None => Err(usage(args)),
             },
             _ => Err(usage(args)),
@@ -207,6 +211,23 @@ fn run(args: &[String]) -> Result<(), String> {
 /// The worker talks to the server over HTTP.
 fn http() -> Result<HttpTransport, String> {
     HttpTransport::from_env()
+}
+
+fn read_job_arg(arg: &str, mut stdin: impl std::io::Read) -> Result<String, String> {
+    if arg == "-" {
+        let mut buf = String::new();
+        stdin
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("reading job json from stdin: {e}"))?;
+        if buf.trim().is_empty() {
+            return Err("runner --job=- received empty job json on stdin".to_string());
+        }
+        Ok(buf)
+    } else if arg.trim().is_empty() {
+        Err("runner --job=<json> received empty job json".to_string())
+    } else {
+        Ok(arg.to_string())
+    }
 }
 
 // import-git <https-url> <commit> [--github-token-file=<path>]
@@ -236,6 +257,26 @@ fn usage(args: &[String]) -> String {
          {prog} curry [--unbind=<name> ...] --base:<type>=<arg tree> [--name=value | --name:@=path ...]\n    \
          (an image is :@=<cas path>, :docker=<ref> or :hash=<oid>)\n  \
          {prog} next [--error <text> | --stream]\n  \
-         {prog} runner --job=<json>"
+         {prog} runner --job=<json|->"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_job_arg;
+
+    #[test]
+    fn job_stdin_parsing_handles_valid_and_invalid_payloads() {
+        let payload = r#"{"req":"abc","nonce":"123"}"#;
+        assert_eq!(
+            read_job_arg("-", std::io::Cursor::new(payload)).unwrap(),
+            payload
+        );
+        assert_eq!(
+            read_job_arg(payload, std::io::Cursor::new("")).unwrap(),
+            payload
+        );
+        assert!(read_job_arg("-", std::io::Cursor::new("   \n")).is_err());
+        assert!(read_job_arg("", std::io::Cursor::new(payload)).is_err());
+    }
 }

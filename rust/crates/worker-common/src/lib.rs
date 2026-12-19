@@ -35,12 +35,40 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-/// Where the `caos` runner materializes this run's arguments.
+/// Default CAS root when `CAOS_CAS_DIR` is unset.
+pub const DEFAULT_CAS_DIR: &str = "/cas";
+/// Environment override for the CAS directory (e.g. per-job macOS host runs).
+pub const CAS_DIR_ENV: &str = "CAOS_CAS_DIR";
+/// Where the `caos` runner materializes this run's arguments by default.
 pub const ARGS: &str = "/cas/args";
 
-/// Where the `caos` runner drops the secrets this job was granted, one file per
-/// secret (design/secrets.md). Read one with [`secret`].
+/// Default secrets directory when `CAOS_SECRET_DIR` is unset.
 pub const SECRETS: &str = "/secret";
+/// Environment override for the granted secrets directory.
+pub const SECRET_DIR_ENV: &str = "CAOS_SECRET_DIR";
+
+/// Effective CAS directory (`$CAOS_CAS_DIR` if non-empty, else `/cas`), without
+/// trailing slash.
+pub fn cas_dir() -> String {
+    match std::env::var(CAS_DIR_ENV) {
+        Ok(val) if !val.trim().is_empty() => val.trim().trim_end_matches('/').to_string(),
+        _ => DEFAULT_CAS_DIR.to_string(),
+    }
+}
+
+/// Effective arguments directory (`<cas_dir>/args`).
+pub fn args_dir() -> String {
+    format!("{}/args", cas_dir())
+}
+
+/// Effective secrets directory (`$CAOS_SECRET_DIR` if non-empty, else `/secret`),
+/// without trailing slash.
+pub fn secrets_dir() -> String {
+    match std::env::var(SECRET_DIR_ENV) {
+        Ok(val) if !val.trim().is_empty() => val.trim().trim_end_matches('/').to_string(),
+        _ => SECRETS.to_string(),
+    }
+}
 
 /// The target triple a produced binary is built for: musl, so it is static and
 /// runs on ANY base — the runner pool's image today, a scratch image tomorrow,
@@ -57,19 +85,19 @@ pub const MUSL_TARGET: &str = if cfg!(target_arch = "aarch64") {
     "x86_64-unknown-linux-musl"
 };
 
-/// Absolute path of an argument under `/cas/args`.
+/// Absolute path of an argument under `<cas_dir>/args`.
 pub fn arg(name: &str) -> String {
-    format!("{ARGS}/{name}")
+    format!("{}/{name}", args_dir())
 }
 
-/// Read the granted secret `name` from `/secret/<name>` (design/secrets.md).
+/// Read the granted secret `name` from `<secrets_dir>/<name>` (design/secrets.md).
 /// The server injects it out of band only when this worker's ArgTree is a
 /// superset of one of the secret's readers, so a worker that isn't entitled
 /// (or a rotated-away secret) gets a plain not-found error — which a tool that
 /// needs the secret should surface as a failure, never a silent no-op. The
 /// bytes are returned verbatim (no trimming): a token is used as-is.
 pub fn secret(name: &str) -> Result<String, String> {
-    let path = format!("{SECRETS}/{name}");
+    let path = format!("{}/{name}", secrets_dir());
     fs::read_to_string(&path).map_err(|e| format!("reading secret {name}: {e}"))
 }
 
@@ -99,7 +127,7 @@ pub fn own_image() -> String {
 ///
 /// It is a git HASH, so it is curried as `Arg::Hash(&own_args_tree()?)`.
 pub fn own_args_tree() -> Result<String, String> {
-    cas_hash(ARGS)
+    cas_hash(&args_dir())
 }
 
 /// A worker's `main`: run `run`, map its `Result` to an exit code, and prefix any
@@ -138,6 +166,8 @@ pub enum Arg<'a> {
     Hash(&'a str),
     /// A registry image, by docker ref (stored as the blob `docker://<ref>`).
     Docker(&'a str),
+    /// A native host runner profile (stored as the blob `host://<profile>`).
+    Host(&'a str),
 }
 
 impl Arg<'_> {
@@ -148,6 +178,7 @@ impl Arg<'_> {
             Arg::Path(s) => format!("--{name}:@={s}"),
             Arg::Hash(s) => format!("--{name}:hash={s}"),
             Arg::Docker(s) => format!("--{name}:docker={s}"),
+            Arg::Host(s) => format!("--{name}:host={s}"),
         }
     }
 }
@@ -504,9 +535,11 @@ pub fn read_arg_opt(name: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// (Re)create an empty scratch directory under `/tmp` and return its path.
+/// (Re)create an empty scratch directory under `std::env::temp_dir()` (`/tmp`
+/// inside Linux containers, `$TMPDIR` on macOS per-job host runs) and return
+/// its path.
 pub fn scratch(name: &str) -> Result<PathBuf, String> {
-    let dir = PathBuf::from(format!("/tmp/{name}"));
+    let dir = std::env::temp_dir().join(name);
     if let Err(e) = fs::remove_dir_all(&dir) {
         if e.kind() != std::io::ErrorKind::NotFound {
             return Err(format!("clearing {}: {e}", dir.display()));
@@ -549,4 +582,54 @@ pub fn file_name(p: &Path) -> String {
 /// `&Path` as a `&str` for passing to `caos` (CAS paths are UTF-8).
 pub fn path(p: &Path) -> &str {
     p.to_str().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_dirs_and_scratch_honor_overrides_and_defaults() {
+        let root = std::env::temp_dir().join(format!("worker-common-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cas = root.join("cas");
+        let sec = root.join("secret");
+        let tmp = root.join("tmp");
+        fs::create_dir_all(&cas).unwrap();
+        fs::create_dir_all(&sec).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(sec.join("tok"), "s3cr3t").unwrap();
+
+        let prev_cas = std::env::var_os(CAS_DIR_ENV);
+        let prev_sec = std::env::var_os(SECRET_DIR_ENV);
+        let prev_tmp = std::env::var_os("TMPDIR");
+
+        std::env::set_var(CAS_DIR_ENV, &cas);
+        std::env::set_var(SECRET_DIR_ENV, &sec);
+        std::env::set_var("TMPDIR", &tmp);
+
+        assert_eq!(args_dir(), format!("{}/args", cas.display()));
+        assert_eq!(arg("worker1"), format!("{}/args/worker1", cas.display()));
+        assert_eq!(secret("tok").unwrap(), "s3cr3t");
+        let s = scratch("run").unwrap();
+        assert!(s.starts_with(&tmp), "scratch {s:?} not under {tmp:?}");
+        assert_eq!(
+            Arg::Host("darwin-arm64/xcode").token("base"),
+            "--base:host=darwin-arm64/xcode"
+        );
+
+        match prev_cas {
+            Some(v) => std::env::set_var(CAS_DIR_ENV, v),
+            None => std::env::remove_var(CAS_DIR_ENV),
+        }
+        match prev_sec {
+            Some(v) => std::env::set_var(SECRET_DIR_ENV, v),
+            None => std::env::remove_var(SECRET_DIR_ENV),
+        }
+        match prev_tmp {
+            Some(v) => std::env::set_var("TMPDIR", v),
+            None => std::env::remove_var("TMPDIR"),
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 }

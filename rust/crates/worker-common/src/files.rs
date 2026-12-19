@@ -51,7 +51,8 @@ fn copy(
     {
         let oid = cas_hash(path(source))?;
         // Keep the original commit in the protected CAS for put's validation.
-        let original = format!("/cas/checkout-{oid}");
+        let cas = crate::cas_dir();
+        let original = format!("{cas}/checkout-{oid}");
         fetch(&oid, &original)?;
         // Only the tree header is text; imported commit messages may use
         // another encoding.
@@ -63,7 +64,7 @@ fn copy(
                 .ok_or("commit has no tree header")?,
         )
         .map_err(|e| e.to_string())?;
-        let tree = format!("/cas/checkout-{tree_oid}");
+        let tree = format!("{cas}/checkout-{tree_oid}");
         fetch(tree_oid, &tree)?;
         if !Path::new(&tree).is_dir() {
             return Err("commit does not reference a tree".into());

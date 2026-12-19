@@ -234,8 +234,23 @@ try:
             os.chmod(local_bin / "caos-ax", 0o755)
 
         gui_domain = f"gui/{uid}"
+        svc_target = f"{gui_domain}/com.athena.caos-runnerd"
         if not skip_launchctl:
-            subprocess.run(["launchctl", "bootout", f"{gui_domain}/com.athena.caos-runnerd"], stderr=subprocess.DEVNULL)
+            subprocess.run(["launchctl", "bootout", svc_target], stderr=subprocess.DEVNULL)
+            # launchctl bootout tears down asynchronously while CAOSRunner drains/requeues
+            # active slots (up to ExitTimeOut=15s); wait until the label is unloaded so
+            # subsequent `launchctl bootstrap` never races with EIO (exit 5).
+            import time
+            deadline = time.monotonic() + 18.0
+            while time.monotonic() < deadline:
+                probe = subprocess.run(
+                    ["launchctl", "print", svc_target],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if probe.returncode != 0:
+                    break
+                time.sleep(0.25)
 
         prev = app_parent / "CAOS Runner.app.prev"
         shutil.rmtree(prev, ignore_errors=True)
@@ -322,9 +337,24 @@ try:
     os.replace(tmp, plist_path)
 
     if not skip_launchctl:
+        import time
         gui_domain = f"gui/{uid}"
-        subprocess.run(["launchctl", "bootstrap", gui_domain, str(plist_path)], check=True)
-        subprocess.run(["launchctl", "kickstart", "-k", f"{gui_domain}/com.athena.caos-runnerd"], stderr=subprocess.DEVNULL)
+        svc_target = f"{gui_domain}/com.athena.caos-runnerd"
+        for attempt in range(10):
+            res = subprocess.run(["launchctl", "bootstrap", gui_domain, str(plist_path)])
+            if res.returncode == 0:
+                break
+            probe = subprocess.run(
+                ["launchctl", "print", svc_target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if probe.returncode == 0:
+                break
+            if attempt == 9:
+                res.check_returncode()
+            time.sleep(0.5)
+        subprocess.run(["launchctl", "kickstart", "-k", svc_target], stderr=subprocess.DEVNULL)
 
     print(f"==> Installed signed {app_dest} (--role {role})")
 finally:

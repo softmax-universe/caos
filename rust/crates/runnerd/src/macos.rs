@@ -16,7 +16,7 @@ mod imp {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    const ENV_HOST_PROFILES: &str = "CAOS_HOST_PROFILES";
+    pub(crate) const ENV_HOST_PROFILES: &str = "CAOS_HOST_PROFILES";
     const ENV_PREFLIGHT_PREFIX: &str = "CAOS_MACOS_PREFLIGHT_CMD";
     const ENV_HMAC_KEY_FILE_PREFIX: &str = "CAOS_MACOS_HMAC_KEY_FILE";
     const ENV_WORKER1_OID_PREFIX: &str = "CAOS_MACOS_WORKER1_OID";
@@ -116,18 +116,7 @@ mod imp {
         }
     }
 
-    /// Exact git blob SHA-1 hex digest: `sha1("blob <len>\0<content>")`.
-    pub(crate) fn git_blob_oid(content: &[u8]) -> String {
-        use sha1::{Digest, Sha1};
-        let mut hasher = Sha1::new();
-        hasher.update(format!("blob {}\0", content.len()).as_bytes());
-        hasher.update(content);
-        hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    }
+    pub(crate) use crate::{git_blob_oid, sha1_hex};
 
     fn is_valid_host_spec(spec: &str) -> bool {
         !spec.is_empty()
@@ -752,17 +741,6 @@ mod imp {
         Some(out)
     }
 
-    fn sha1_hex(raw: &[u8]) -> String {
-        use sha1::{Digest, Sha1};
-        let mut hasher = Sha1::new();
-        hasher.update(raw);
-        hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    }
-
     pub(crate) fn verify_and_unpack_git_object<'a>(
         expected_oid: &str,
         raw: &'a [u8],
@@ -1090,7 +1068,6 @@ mod darwin {
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
-    const ENV_HOST_PROFILES: &str = "CAOS_HOST_PROFILES";
     const ENV_WORK_ROOT: &str = "CAOS_MACOS_WORK_ROOT";
     const ENV_CACHE_ROOT: &str = "CAOS_MACOS_CACHE_ROOT";
     const ENV_JOB_TIMEOUT_SECS: &str = "CAOS_MACOS_JOB_TIMEOUT_SECS";
@@ -1098,12 +1075,14 @@ mod darwin {
     const ENV_WORKER_BIN: &str = "CAOS_WORKER_BIN";
     const ENV_DEVELOPER_DIR: &str = "DEVELOPER_DIR";
     const ENV_PREFLIGHT_TIMEOUT_SECS: &str = "CAOS_MACOS_PREFLIGHT_TIMEOUT_SECS";
+    const ENV_PREFLIGHT_RETRY_SECS: &str = "CAOS_MACOS_PREFLIGHT_RETRY_SECS";
 
     const META_FILE: &str = ".meta.json";
     const REQUEUE_TIMEOUT_SECS: u64 = 5;
     const ORPHAN_STALE_AGE: Duration = Duration::from_secs(10);
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
     const DEFAULT_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
+    const DEFAULT_PREFLIGHT_RETRY: Duration = Duration::from_secs(15);
     const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(1800);
     const MAX_WORKSPACES_PER_SLOT: usize = 2;
     const LOW_DISK_EVICT_WORKSPACES_BYTES: u64 = 15 * 1024 * 1024 * 1024;
@@ -2132,13 +2111,21 @@ mod darwin {
         .transpose()
     }
 
-    fn preflight_timeout() -> Duration {
-        std::env::var(ENV_PREFLIGHT_TIMEOUT_SECS)
+    fn env_positive_duration_secs(key: &str, default: Duration) -> Duration {
+        std::env::var(key)
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&secs| secs > 0)
             .map(Duration::from_secs)
-            .unwrap_or(DEFAULT_PREFLIGHT_TIMEOUT)
+            .unwrap_or(default)
+    }
+
+    fn preflight_timeout() -> Duration {
+        env_positive_duration_secs(ENV_PREFLIGHT_TIMEOUT_SECS, DEFAULT_PREFLIGHT_TIMEOUT)
+    }
+
+    fn preflight_retry_interval() -> Duration {
+        env_positive_duration_secs(ENV_PREFLIGHT_RETRY_SECS, DEFAULT_PREFLIGHT_RETRY)
     }
 
     fn run_preflight(cmd: &str) -> bool {
@@ -2306,18 +2293,9 @@ mod darwin {
                 match child.try_wait() {
                     Ok(Some(st)) => break Ok(st),
                     Ok(None) => {
-                        if SHUTTING_DOWN.load(Ordering::Acquire) {
-                            if pgid > 1 {
-                                unsafe {
-                                    let _ = killpg(pgid, SIGKILL);
-                                }
-                            } else {
-                                let _ = child.kill();
-                            }
-                            break child.wait();
-                        }
-                        if Instant::now() >= deadline {
-                            timed_out = true;
+                        let shutting_down = SHUTTING_DOWN.load(Ordering::Acquire);
+                        if shutting_down || Instant::now() >= deadline {
+                            timed_out = !shutting_down;
                             if pgid > 1 {
                                 unsafe {
                                     let _ = killpg(pgid, SIGKILL);
@@ -2366,6 +2344,15 @@ mod darwin {
             profile.name, job.arg_tree, job.image_ref, job.nonce
         );
 
+        let requeue_for_shutdown = |consumed_tag: Option<[u8; 32]>| -> bool {
+            unrecord_auth_tag(config, consumed_tag);
+            if let Err(rq_err) = post_requeue(config, &job.arg_tree, &job.nonce) {
+                eprintln!("runnerd slot {slot_id}: shutdown requeue failed: {rq_err}");
+            }
+            registry.remove_slot(slot_id);
+            false
+        };
+
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -2380,11 +2367,7 @@ mod darwin {
             Ok(tag) => tag,
             Err(HostAuthError::Fetch(err)) if SHUTTING_DOWN.load(Ordering::Acquire) => {
                 eprintln!("runnerd slot {slot_id}: shutdown during auth object fetch ({err}); requeuing");
-                if let Err(rq_err) = post_requeue(config, &job.arg_tree, &job.nonce) {
-                    eprintln!("runnerd slot {slot_id}: shutdown requeue failed: {rq_err}");
-                }
-                registry.remove_slot(slot_id);
-                return false;
+                return requeue_for_shutdown(None);
             }
             Err(err) => {
                 let msg = format!("host-auth verification failed: {}", err.message());
@@ -2407,12 +2390,7 @@ mod darwin {
                 Ok(dir) => Some(dir),
                 Err(e) => {
                     if SHUTTING_DOWN.load(Ordering::Acquire) {
-                        unrecord_auth_tag(config, consumed_auth_tag);
-                        if let Err(rq_err) = post_requeue(config, &job.arg_tree, &job.nonce) {
-                            eprintln!("runnerd slot {slot_id}: shutdown requeue failed: {rq_err}");
-                        }
-                        registry.remove_slot(slot_id);
-                        return false;
+                        return requeue_for_shutdown(consumed_auth_tag);
                     }
                     registry.remove_slot(slot_id);
                     let _ =
@@ -2427,12 +2405,7 @@ mod darwin {
                 Ok(dir) => dir,
                 Err(e) => {
                     if SHUTTING_DOWN.load(Ordering::Acquire) {
-                        unrecord_auth_tag(config, consumed_auth_tag);
-                        if let Err(rq_err) = post_requeue(config, &job.arg_tree, &job.nonce) {
-                            eprintln!("runnerd slot {slot_id}: shutdown requeue failed: {rq_err}");
-                        }
-                        registry.remove_slot(slot_id);
-                        return false;
+                        return requeue_for_shutdown(consumed_auth_tag);
                     }
                     registry.remove_slot(slot_id);
                     let _ = post_macos_failure(config, job, &format!("preparing job dir: {e}"), "");
@@ -2451,12 +2424,7 @@ mod darwin {
                     eprint!("{masked}");
                 }
             }
-            unrecord_auth_tag(config, consumed_auth_tag);
-            if let Err(e) = post_requeue(config, &job.arg_tree, &job.nonce) {
-                eprintln!("runnerd slot {slot_id}: shutdown requeue failed: {e}");
-            }
-            registry.remove_slot(slot_id);
-            return false;
+            return requeue_for_shutdown(consumed_auth_tag);
         }
 
         registry.remove_slot(slot_id);
@@ -2509,7 +2477,7 @@ mod darwin {
                         );
                         preflight_failing = true;
                     }
-                    sleep_interruptible(POLL_RETRY);
+                    sleep_interruptible(preflight_retry_interval());
                     continue;
                 }
                 if preflight_failing {

@@ -3,9 +3,12 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROLE=""
+REMOTE_HOST=""
 SERVER_URL="${CAOS_SERVER_URL:-http://127.0.0.1:19090}"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-Developer ID Application: DAVID ORAGINSKY BLOOHIN (Z7589R323Y)}"
 IPHONE_WORKER1_OID="${CAOS_MACOS_WORKER1_OID_IPHONE_PAIRED:-}"
+IPHONE_UDID="${CAOS_MACOS_IPHONE_UDID:-}"
+OVERRIDE_IPHONE_PREFLIGHT="${CAOS_MACOS_PREFLIGHT_CMD_IPHONE_PAIRED:-}"
 SKIP_LAUNCHCTL=0
 
 while [ $# -gt 0 ]; do
@@ -16,6 +19,14 @@ while [ $# -gt 0 ]; do
       ;;
     --role=*)
       ROLE="${1#*=}"
+      shift
+      ;;
+    --remote)
+      REMOTE_HOST="${2:-}"
+      shift 2
+      ;;
+    --remote=*)
+      REMOTE_HOST="${1#*=}"
       shift
       ;;
     --server-url)
@@ -34,12 +45,20 @@ while [ $# -gt 0 ]; do
       IPHONE_WORKER1_OID="${1#*=}"
       shift
       ;;
+    --iphone-udid)
+      IPHONE_UDID="${2:-}"
+      shift 2
+      ;;
+    --iphone-udid=*)
+      IPHONE_UDID="${1#*=}"
+      shift
+      ;;
     --skip-launchctl)
       SKIP_LAUNCHCTL=1
       shift
       ;;
     *)
-      echo "usage: $0 --role <mini|macbook> [--iphone-paired-worker1-oid <40-hex>] [--server-url <url>] [--identity <codesign-id>] [--skip-launchctl]" >&2
+      echo "usage: $0 --role <mini|macbook> [--remote <ssh-host>] [--iphone-paired-worker1-oid <40-hex>] [--iphone-udid <udid>] [--server-url <url>] [--identity <codesign-id>] [--skip-launchctl]" >&2
       exit 2
       ;;
   esac
@@ -58,63 +77,7 @@ case "$ROLE" in
     ;;
 esac
 
-SUPPORT_DIR="$HOME/Library/Application Support/caos-runnerd"
-TOKEN_FILE="$SUPPORT_DIR/runner-token"
-LEGACY_WRAPPER="$SUPPORT_DIR/bin/run-caos-runnerd.sh"
-PLIST_PATH="$HOME/Library/LaunchAgents/com.athena.caos-runnerd.plist"
-APP_PARENT="$HOME/Applications"
-APP_DEST="$APP_PARENT/CAOS Runner.app"
 ENTITLEMENTS="$REPO_ROOT/integrations/macos/CAOSRunner.entitlements"
-
-mkdir -p "$SUPPORT_DIR" "$APP_PARENT" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
-chmod 700 "$SUPPORT_DIR"
-
-# Migrate CAOS_RUNNER_TOKEN from legacy run-caos-runnerd.sh if runner-token does not exist yet.
-if [ ! -s "$TOKEN_FILE" ] && [ -f "$LEGACY_WRAPPER" ]; then
-  /usr/bin/python3 - "$LEGACY_WRAPPER" "$TOKEN_FILE" <<'PY'
-import os, pathlib, re, sys
-wrapper = pathlib.Path(sys.argv[1]).read_text()
-dst = pathlib.Path(sys.argv[2])
-m = re.search(r'^export\s+CAOS_RUNNER_TOKEN=["\']?([^"\'\r\n]+)["\']?\s*$', wrapper, re.M)
-if m and m.group(1).strip():
-    fd = os.open(str(dst), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(m.group(1).strip() + "\n")
-    os.chmod(dst, 0o600)
-PY
-fi
-
-if [ ! -s "$TOKEN_FILE" ]; then
-  echo "error: missing non-empty 0600 runner token at $TOKEN_FILE" >&2
-  exit 1
-fi
-chmod 600 "$TOKEN_FILE"
-
-if [ "$ROLE" = "macbook" ]; then
-  MACBOOK_HMAC_FILE="$SUPPORT_DIR/macbook-hmac-key"
-  IPHONE_HMAC_FILE="$SUPPORT_DIR/iphone-paired-hmac-key"
-  for kf in "$MACBOOK_HMAC_FILE" "$IPHONE_HMAC_FILE"; do
-    if [ ! -s "$kf" ]; then
-      echo "error: --role macbook requires 0600 HMAC key file at $kf (>= 32 bytes)" >&2
-      exit 1
-    fi
-    chmod 600 "$kf"
-  done
-  if [ -z "$IPHONE_WORKER1_OID" ] && [ -f "$PLIST_PATH" ]; then
-    IPHONE_WORKER1_OID="$(/usr/bin/python3 - "$PLIST_PATH" <<'PY'
-import plistlib, sys
-with open(sys.argv[1], "rb") as f:
-    pl = plistlib.load(f)
-print((pl.get("EnvironmentVariables") or {}).get("CAOS_MACOS_WORKER1_OID_IPHONE_PAIRED", "").strip())
-PY
-)"
-  fi
-  if ! printf '%s' "$IPHONE_WORKER1_OID" | grep -Eq '^[0-9a-fA-F]{40}$'; then
-    echo "error: --role macbook requires --iphone-paired-worker1-oid <40-hex-sha1>" >&2
-    exit 1
-  fi
-  IPHONE_WORKER1_OID="$(printf '%s' "$IPHONE_WORKER1_OID" | tr 'A-F' 'a-f')"
-fi
 
 echo "==> Building native macOS CAOS binaries (runnerd, caos, worker-runner)..."
 cargo build --manifest-path "$REPO_ROOT/rust/Cargo.toml" --release --locked \
@@ -133,11 +96,6 @@ swiftc -O "$REPO_ROOT/tools/macos-ax/caos-ax.swift" -o "$STAGE_APP/Contents/Help
 install -m 0755 "$REPO_ROOT/rust/target/release/runnerd" "$STAGE_APP/Contents/MacOS/CAOSRunner"
 install -m 0755 "$REPO_ROOT/rust/target/release/caos" "$STAGE_APP/Contents/Helpers/caos"
 install -m 0755 "$REPO_ROOT/rust/target/release/worker-runner" "$STAGE_APP/Contents/Helpers/caos-worker-runner"
-
-# Also refresh ~/.local/bin convenience copies if ~/.local/bin exists.
-if [ -d "$HOME/.local/bin" ]; then
-  install -m 0755 "$STAGE_APP/Contents/Helpers/caos-ax" "$HOME/.local/bin/caos-ax"
-fi
 
 cat > "$STAGE_APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -200,110 +158,192 @@ sign_with_timestamp_fallback \
 
 codesign --verify --deep --strict --verbose=2 "$STAGE_APP"
 
-GUI_DOMAIN="gui/$(id -u)"
-if [ "$SKIP_LAUNCHCTL" -eq 0 ]; then
-  launchctl bootout "$GUI_DOMAIN/com.athena.caos-runnerd" 2>/dev/null || true
-fi
+run_target_installer_py() {
+  cat <<'PY'
+import os, pathlib, plistlib, pwd, re, shutil, subprocess, sys, tempfile
 
-rm -rf "${APP_DEST}.prev"
-if [ -d "$APP_DEST" ]; then
-  mv "$APP_DEST" "${APP_DEST}.prev"
-fi
-mv "$STAGE_APP" "$APP_DEST"
-rm -rf "${APP_DEST}.prev"
-rm -f "$LEGACY_WRAPPER"
+role, server_url, iphone_oid, iphone_udid, override_preflight, skip_launchctl_s, tar_file, remove_tar_s = sys.argv[1:9]
+skip_launchctl = skip_launchctl_s == "1"
+tar_path = pathlib.Path(tar_file)
+try:
+    home = pathlib.Path.home()
+    user = pwd.getpwuid(os.getuid()).pw_name
+    uid = os.getuid()
 
-/usr/bin/python3 - "$ROLE" "$PLIST_PATH" "$APP_DEST" "$SERVER_URL" "$TOKEN_FILE" "$IPHONE_WORKER1_OID" <<'PY'
-import os, pathlib, plistlib, pwd, sys
+    support_dir = home / "Library/Application Support/caos-runnerd"
+    token_file = support_dir / "runner-token"
+    legacy_wrapper = support_dir / "bin/run-caos-runnerd.sh"
+    plist_path = home / "Library/LaunchAgents/com.athena.caos-runnerd.plist"
+    app_parent = home / "Applications"
+    app_dest = app_parent / "CAOS Runner.app"
 
-role, plist_path, app_dest, server_url, token_file, iphone_oid = sys.argv[1:7]
-home = str(pathlib.Path.home())
-user = pwd.getpwuid(os.getuid()).pw_name
-support_dir = f"{home}/Library/Application Support/caos-runnerd"
+    for d in (support_dir, app_parent, home / "Library/LaunchAgents", home / "Library/Logs"):
+        d.mkdir(parents=True, exist_ok=True)
+    os.chmod(support_dir, 0o700)
 
-existing_env = {}
-p = pathlib.Path(plist_path)
-if p.exists():
-    try:
-        with p.open("rb") as f:
-            existing_env = (plistlib.load(f).get("EnvironmentVariables") or {})
-    except Exception:
-        existing_env = {}
+    if (not token_file.is_file() or token_file.stat().st_size == 0) and legacy_wrapper.is_file():
+        m = re.search(r'^export\s+CAOS_RUNNER_TOKEN=["\']?([^"\'\r\n]+)["\']?\s*$', legacy_wrapper.read_text(), re.M)
+        if m and m.group(1).strip():
+            fd = os.open(str(token_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(m.group(1).strip() + "\n")
 
-default_iphone_preflight = (
-    "xcrun devicectl list devices --quiet --timeout 10 --json-output - | "
-    "/usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); "
-    "sys.exit(0 if any(x.get(\"hardwareProperties\",{}).get(\"reality\")==\"physical\" "
-    "and x.get(\"hardwareProperties\",{}).get(\"deviceType\")==\"iPhone\" "
-    "and x.get(\"connectionProperties\",{}).get(\"pairingState\")==\"paired\" "
-    "and (x.get(\"connectionProperties\",{}).get(\"transportType\")==\"wired\" "
-    "or x.get(\"connectionProperties\",{}).get(\"tunnelState\") in (\"connected\",\"connecting\")) "
-    "for x in d.get(\"result\",{}).get(\"devices\",[])) else 1)'"
-)
+    if not token_file.is_file() or token_file.stat().st_size == 0:
+        sys.stderr.write(f"error: missing non-empty 0600 runner token at {token_file}\n")
+        sys.exit(1)
+    os.chmod(token_file, 0o600)
 
-env = {
-    "HOME": home,
-    "USER": user,
-    "LOGNAME": user,
-    "CAOS_RUNNER_BACKEND": "macos",
-    "CAOS_SERVER_URL": server_url,
-    "CAOS_RUNNER_TOKEN_FILE": token_file,
-    "HERMES_GH_INSTALLATION_REQUIRED": "1",
-    "GIT_CONFIG_COUNT": "3",
-    "GIT_CONFIG_KEY_0": "credential.useHttpPath",
-    "GIT_CONFIG_VALUE_0": "true",
-    "GIT_CONFIG_KEY_1": "credential.https://github.com.helper",
-    "GIT_CONFIG_VALUE_1": "",
-    "GIT_CONFIG_KEY_2": "credential.https://github.com.helper",
-    "GIT_CONFIG_VALUE_2": f"!/usr/bin/env HOME={home} /usr/bin/python3 {home}/.hermes/bin/gh-installation.py --git-credential {home}/.local/bin/token-broker /opt/homebrew/bin/gh",
-    "CAOS_MACOS_PASSTHROUGH_ENV": "HERMES_GH_INSTALLATION_REQUIRED,GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_VALUE_0,GIT_CONFIG_KEY_1,GIT_CONFIG_VALUE_1,GIT_CONFIG_KEY_2,GIT_CONFIG_VALUE_2",
-}
+    existing_env = {}
+    if plist_path.is_file():
+        try:
+            with plist_path.open("rb") as f:
+                existing_env = plistlib.load(f).get("EnvironmentVariables") or {}
+        except Exception:
+            existing_env = {}
 
-if role == "mini":
-    env["CAOS_HOST_PROFILES"] = "host://darwin-arm64/xcode=4,host://darwin-arm64/macos=4,host://darwin-arm64/gui=1:preserve_home"
-    env["CAOS_MACOS_PREFLIGHT_CMD_GUI"] = existing_env.get(
-        "CAOS_MACOS_PREFLIGHT_CMD_GUI",
-        'launchctl print "gui/$(id -u)" >/dev/null 2>&1',
+    if role == "macbook":
+        for name in ("macbook-hmac-key", "iphone-paired-hmac-key"):
+            kf = support_dir / name
+            if not kf.is_file() or kf.stat().st_size < 32:
+                sys.stderr.write(f"error: --role macbook requires 0600 HMAC key file at {kf} (>= 32 bytes)\n")
+                sys.exit(1)
+            os.chmod(kf, 0o600)
+        if not iphone_oid:
+            iphone_oid = existing_env.get("CAOS_MACOS_WORKER1_OID_IPHONE_PAIRED", "").strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", iphone_oid):
+            sys.stderr.write("error: --role macbook requires --iphone-paired-worker1-oid <40-hex-sha1>\n")
+            sys.exit(1)
+        iphone_oid = iphone_oid.lower()
+        if not iphone_udid:
+            old_pf = existing_env.get("CAOS_MACOS_PREFLIGHT_CMD_IPHONE_PAIRED", "")
+            m = re.search(r'udid["\')\s.=]+([0-9A-Fa-f]{8}-[0-9A-Fa-f]{16})', old_pf)
+            if m:
+                iphone_udid = m.group(1).upper()
+        if iphone_udid and not re.fullmatch(r"[0-9A-Za-z-]{8,64}", iphone_udid):
+            sys.stderr.write(f"error: invalid --iphone-udid {iphone_udid!r}\n")
+            sys.exit(1)
+
+    with tempfile.TemporaryDirectory(prefix="caos-app-unpack-") as td:
+        subprocess.run(["tar", "-xzf", str(tar_path), "-C", td], check=True)
+        unpacked_app = pathlib.Path(td) / "CAOS Runner.app"
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(unpacked_app)], check=True)
+
+        local_bin = home / ".local/bin"
+        if local_bin.is_dir():
+            shutil.copy2(unpacked_app / "Contents/Helpers/caos-ax", local_bin / "caos-ax")
+            os.chmod(local_bin / "caos-ax", 0o755)
+
+        gui_domain = f"gui/{uid}"
+        if not skip_launchctl:
+            subprocess.run(["launchctl", "bootout", f"{gui_domain}/com.athena.caos-runnerd"], stderr=subprocess.DEVNULL)
+
+        prev = app_parent / "CAOS Runner.app.prev"
+        shutil.rmtree(prev, ignore_errors=True)
+        if app_dest.exists():
+            app_dest.rename(prev)
+        shutil.move(str(unpacked_app), str(app_dest))
+        shutil.rmtree(prev, ignore_errors=True)
+        if legacy_wrapper.exists():
+            legacy_wrapper.unlink()
+
+    if iphone_udid:
+        dev_match = f'(hw.get("udid")=={iphone_udid!r})'
+    else:
+        dev_match = '((hw.get("fidelity") or hw.get("reality"))=="physical" and (hw.get("productFamily") or hw.get("deviceType"))=="iPhone")'
+
+    # Exclude transient Wi-Fi mDNS "connecting" state so unplugged phones never flap preflight;
+    # accept only wired USB or an established CoreDevice tunnel ("connected").
+    default_iphone_preflight = (
+        "xcrun devicectl list devices --quiet --timeout 10 --json-output - | "
+        "/usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); "
+        "ok=any("
+        f"{dev_match} and cp.get(\"pairingState\")==\"paired\" "
+        "and (cp.get(\"transportType\")==\"wired\" or (cp.get(\"state\") or cp.get(\"tunnelState\"))==\"connected\") "
+        "for x in d.get(\"result\",{}).get(\"devices\",[]) "
+        "for p in [x.get(\"properties\") or {}] "
+        "for hw in [p.get(\"hardware\") or x.get(\"hardwareProperties\") or {}] "
+        "for cp in [p.get(\"connection\") or x.get(\"connectionProperties\") or {}]); "
+        "sys.exit(0 if ok else 1)'"
     )
-else:
-    env["CAOS_HOST_PROFILES"] = "host://darwin-arm64/iphone-paired=1:preserve_home,host://darwin-arm64/macbook=1:preserve_home"
-    env["CAOS_MACOS_PREFLIGHT_CMD_IPHONE_PAIRED"] = existing_env.get(
-        "CAOS_MACOS_PREFLIGHT_CMD_IPHONE_PAIRED",
-        default_iphone_preflight,
-    )
-    env["CAOS_MACOS_HMAC_KEY_FILE_MACBOOK"] = f"{support_dir}/macbook-hmac-key"
-    env["CAOS_MACOS_HMAC_KEY_FILE_IPHONE_PAIRED"] = f"{support_dir}/iphone-paired-hmac-key"
-    env["CAOS_MACOS_WORKER1_OID_IPHONE_PAIRED"] = iphone_oid
 
-plist_obj = {
-    "Label": "com.athena.caos-runnerd",
-    "AssociatedBundleIdentifiers": ["com.athena.caos-runner"],
-    "ProcessType": "Interactive",
-    "LimitLoadToSessionType": ["Aqua"],
-    "ProgramArguments": [
-        f"{app_dest}/Contents/MacOS/CAOSRunner",
-        "--backend=macos",
-    ],
-    "EnvironmentVariables": env,
-    "RunAtLoad": True,
-    "KeepAlive": True,
-    "ThrottleInterval": 5,
-    "ExitTimeOut": 15,
-    "StandardOutPath": f"{home}/Library/Logs/caos-runnerd.out.log",
-    "StandardErrorPath": f"{home}/Library/Logs/caos-runnerd.err.log",
-}
+    env = {
+        "HOME": str(home),
+        "USER": user,
+        "LOGNAME": user,
+        "CAOS_RUNNER_BACKEND": "macos",
+        "CAOS_SERVER_URL": server_url,
+        "CAOS_RUNNER_TOKEN_FILE": str(token_file),
+        "HERMES_GH_INSTALLATION_REQUIRED": "1",
+        "GIT_CONFIG_COUNT": "3",
+        "GIT_CONFIG_KEY_0": "credential.useHttpPath",
+        "GIT_CONFIG_VALUE_0": "true",
+        "GIT_CONFIG_KEY_1": "credential.https://github.com.helper",
+        "GIT_CONFIG_VALUE_1": "",
+        "GIT_CONFIG_KEY_2": "credential.https://github.com.helper",
+        "GIT_CONFIG_VALUE_2": f"!/usr/bin/env HOME={home} /usr/bin/python3 {home}/.hermes/bin/gh-installation.py --git-credential {home}/.local/bin/token-broker /opt/homebrew/bin/gh",
+        "CAOS_MACOS_PASSTHROUGH_ENV": "HERMES_GH_INSTALLATION_REQUIRED,GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_VALUE_0,GIT_CONFIG_KEY_1,GIT_CONFIG_VALUE_1,GIT_CONFIG_KEY_2,GIT_CONFIG_VALUE_2",
+    }
 
-tmp = p.with_suffix(".plist.tmp")
-with tmp.open("wb") as f:
-    plistlib.dump(plist_obj, f, sort_keys=True)
-os.chmod(tmp, 0o644)
-os.replace(tmp, p)
+    if role == "mini":
+        env["CAOS_HOST_PROFILES"] = "host://darwin-arm64/xcode=6,host://darwin-arm64/gui=1:preserve_home"
+        env["CAOS_MACOS_PREFLIGHT_CMD_GUI"] = existing_env.get(
+            "CAOS_MACOS_PREFLIGHT_CMD_GUI",
+            'launchctl print "gui/$(id -u)" >/dev/null 2>&1',
+        )
+    else:
+        env["CAOS_HOST_PROFILES"] = "host://darwin-arm64/iphone-paired=1:preserve_home,host://darwin-arm64/macbook=1:preserve_home"
+        env["CAOS_MACOS_PREFLIGHT_CMD_IPHONE_PAIRED"] = override_preflight or default_iphone_preflight
+        env["CAOS_MACOS_HMAC_KEY_FILE_MACBOOK"] = f"{support_dir}/macbook-hmac-key"
+        env["CAOS_MACOS_HMAC_KEY_FILE_IPHONE_PAIRED"] = f"{support_dir}/iphone-paired-hmac-key"
+        env["CAOS_MACOS_WORKER1_OID_IPHONE_PAIRED"] = iphone_oid
+
+    plist_obj = {
+        "Label": "com.athena.caos-runnerd",
+        "AssociatedBundleIdentifiers": ["com.athena.caos-runner"],
+        "ProcessType": "Interactive",
+        "LimitLoadToSessionType": ["Aqua"],
+        "ProgramArguments": [
+            f"{app_dest}/Contents/MacOS/CAOSRunner",
+            "--backend=macos",
+        ],
+        "EnvironmentVariables": env,
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ThrottleInterval": 5,
+        "ExitTimeOut": 15,
+        "StandardOutPath": f"{home}/Library/Logs/caos-runnerd.out.log",
+        "StandardErrorPath": f"{home}/Library/Logs/caos-runnerd.err.log",
+    }
+
+    tmp = plist_path.with_suffix(".plist.tmp")
+    with tmp.open("wb") as f:
+        plistlib.dump(plist_obj, f, sort_keys=True)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, plist_path)
+
+    if not skip_launchctl:
+        gui_domain = f"gui/{uid}"
+        subprocess.run(["launchctl", "bootstrap", gui_domain, str(plist_path)], check=True)
+        subprocess.run(["launchctl", "kickstart", "-k", f"{gui_domain}/com.athena.caos-runnerd"], stderr=subprocess.DEVNULL)
+
+    print(f"==> Installed signed {app_dest} (--role {role})")
+finally:
+    if remove_tar_s == "1":
+        tar_path.unlink(missing_ok=True)
 PY
+}
 
-if [ "$SKIP_LAUNCHCTL" -eq 0 ]; then
-  launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH"
-  launchctl kickstart -k "$GUI_DOMAIN/com.athena.caos-runnerd" 2>/dev/null || true
+STAGE_TAR="$STAGE_ROOT/caos-runner-app.tar.gz"
+COPYFILE_DISABLE=1 tar -czf "$STAGE_TAR" -C "$STAGE_ROOT" "CAOS Runner.app"
+
+if [ -n "$REMOTE_HOST" ]; then
+  echo "==> Deploying signed CAOS Runner.app to remote host '$REMOTE_HOST' (--role $ROLE)..."
+  REMOTE_TAR="/tmp/caos-runner-app.$$.tar.gz"
+  scp -q "$STAGE_TAR" "${REMOTE_HOST}:${REMOTE_TAR}"
+  REMOTE_CMD="/usr/bin/python3 - $(printf '%q ' "$ROLE" "$SERVER_URL" "$IPHONE_WORKER1_OID" "$IPHONE_UDID" "$OVERRIDE_IPHONE_PREFLIGHT" "$SKIP_LAUNCHCTL" "$REMOTE_TAR" "1")"
+  run_target_installer_py | ssh "$REMOTE_HOST" "$REMOTE_CMD"
+else
+  run_target_installer_py | /usr/bin/python3 - \
+    "$ROLE" "$SERVER_URL" "$IPHONE_WORKER1_OID" "$IPHONE_UDID" "$OVERRIDE_IPHONE_PREFLIGHT" "$SKIP_LAUNCHCTL" "$STAGE_TAR" "0"
+  codesign -dv --verbose=2 "$HOME/Applications/CAOS Runner.app" 2>&1 | grep -E '^(Executable|Identifier|TeamIdentifier|Authority|Runtime Version)' || true
 fi
-
-echo "==> Installed signed $APP_DEST (--role $ROLE)"
-codesign -dv --verbose=2 "$APP_DEST" 2>&1 | grep -E '^(Executable|Identifier|TeamIdentifier|Authority|Runtime Version)' || true

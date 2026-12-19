@@ -552,20 +552,36 @@ pub(crate) struct Job {
     pub(crate) payload: String,
 }
 
-/// A git blob's object id: sha1 over `blob <len>\0` then the content. The
-/// server's rendezvous compares OIDS, and a job's arg value reaches it as the
-/// blob of that value — so a runner requiring `required-nix=true` has to
-/// name the same object the ArgTree does, not the string.
-fn blob_oid(value: &str) -> String {
+/// Raw SHA-1 hex digest.
+pub(crate) fn sha1_hex(raw: &[u8]) -> String {
     use sha1::{Digest, Sha1};
     let mut hasher = Sha1::new();
-    hasher.update(format!("blob {}\0", value.len()).as_bytes());
-    hasher.update(value.as_bytes());
+    hasher.update(raw);
     hasher
         .finalize()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// A git blob's object id: sha1 over `blob <len>\0` then the content. The
+/// server's rendezvous compares OIDS, and a job's arg value reaches it as the
+/// blob of that value — so a runner requiring `required-nix=true` has to
+/// name the same object the ArgTree does, not the string.
+pub(crate) fn git_blob_oid(content: &[u8]) -> String {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(format!("blob {}\0", content.len()).as_bytes());
+    hasher.update(content);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn blob_oid(value: &str) -> String {
+    git_blob_oid(value.as_bytes())
 }
 
 /// Parse `CAOS_RUNNER_REQUIRE` — `name=value` pairs, whitespace or comma

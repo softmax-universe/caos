@@ -243,6 +243,7 @@ fn runnerd_macos_preflight_blocks_poll_until_ready() {
         )
         .env("CAOS_MACOS_WORK_ROOT", &work_root)
         .env("CAOS_MACOS_PREFLIGHT_CMD_IPHONE_PAIRED", &preflight)
+        .env("CAOS_MACOS_PREFLIGHT_RETRY_SECS", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

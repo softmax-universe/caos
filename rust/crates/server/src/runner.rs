@@ -330,6 +330,190 @@ struct State {
     owners: HashMap<String, Owner>,
     /// Key → tenure. A key has at most one owner.
     by_key: HashMap<String, String>,
+    /// Dynamically observed `pool_oid("host://<profile>")` → `"host://<profile>"`.
+    known_host_oids: HashMap<String, String>,
+    /// Short 1-for-1 turnaround tokens `(pool, expires_at)` bridging 0.5–2.5s
+    /// `preflight_cmd` / Tailscale re-poll gaps on idle expiry or result post.
+    repoll_grace: Vec<(String, Instant)>,
+}
+
+const REPOLL_GRACE: Duration = Duration::from_secs(10);
+const MAX_REPOLL_GRACE_ENTRIES: usize = 256;
+const DEFAULT_KNOWN_HOST_PROFILES: &[&str] = &[
+    "host://darwin-arm64/xcode",
+    "host://darwin-arm64/macos",
+    "host://darwin-arm64/gui",
+    "host://darwin-arm64/iphone-paired",
+    "host://darwin-arm64/macbook",
+];
+
+fn builtin_host_oids() -> &'static HashMap<String, String> {
+    static MAP: OnceLock<HashMap<String, String>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut m = HashMap::new();
+        for &profile in DEFAULT_KNOWN_HOST_PROFILES {
+            m.insert(pool_oid(profile), profile.to_string());
+        }
+        if let Ok(extra) = std::env::var("CAOS_KNOWN_HOST_PROFILES") {
+            for raw in extra.split(',') {
+                let trimmed = raw.trim();
+                if trimmed.starts_with(caos_eval::HOST_SCHEME) {
+                    m.insert(pool_oid(trimmed), trimmed.to_string());
+                }
+            }
+        }
+        m
+    })
+}
+
+fn lookup_host_profile(st: &State, base_oid: &str) -> Option<String> {
+    st.known_host_oids
+        .get(base_oid)
+        .or_else(|| builtin_host_oids().get(base_oid))
+        .cloned()
+}
+
+fn classify_poll_pool(
+    st: &State,
+    required: &ArgTree,
+    lineage: &[ArgTree],
+    tenure: Option<&str>,
+    nix_true_oid: &str,
+) -> String {
+    let is_nix = required
+        .get(caos_world::REQUIRED_NIX_ARG)
+        .is_some_and(|v| v == nix_true_oid)
+        || lineage.iter().any(|anc| {
+            anc.get(caos_world::REQUIRED_NIX_ARG)
+                .is_some_and(|v| v == nix_true_oid)
+        });
+    if is_nix {
+        return "linux-nix".to_string();
+    }
+    if lineage.is_empty() {
+        if let Some(base_oid) = required.get("base") {
+            if let Some(host_pool) = lookup_host_profile(st, base_oid) {
+                return host_pool;
+            }
+            if required.len() == 1 && tenure.is_none() {
+                return "host://unknown".to_string();
+            }
+        }
+    }
+    "linux".to_string()
+}
+
+fn classify_job_pool(job: &Job, nix_true_oid: &str) -> String {
+    if job.image_ref.starts_with(caos_eval::HOST_SCHEME) {
+        return job.image_ref.clone();
+    }
+    if job
+        .arg_entries
+        .get(caos_world::REQUIRED_NIX_ARG)
+        .is_some_and(|v| v == nix_true_oid)
+    {
+        return "linux-nix".to_string();
+    }
+    "linux".to_string()
+}
+
+fn pool_platform(pool: &str) -> &'static str {
+    if pool.ends_with("/iphone-paired") {
+        "iphone"
+    } else if pool.starts_with("host://darwin-") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+fn push_repoll_grace(st: &mut State, pool: String, now: Instant) {
+    st.repoll_grace.retain(|(_, exp)| *exp > now);
+    if st.repoll_grace.len() < MAX_REPOLL_GRACE_ENTRIES {
+        st.repoll_grace.push((pool, now + REPOLL_GRACE));
+    }
+}
+
+fn consume_repoll_grace(st: &mut State, pool: &str, now: Instant) {
+    st.repoll_grace.retain(|(_, exp)| *exp > now);
+    if let Some(pos) = st.repoll_grace.iter().position(|(p, _)| p == pool) {
+        st.repoll_grace.swap_remove(pos);
+    }
+}
+
+fn pools_from_state(st: &State, now: Instant) -> serde_json::Value {
+    #[derive(Default)]
+    struct Counts {
+        idle: usize,
+        busy: usize,
+        queued: usize,
+    }
+    let nix_true_oid = pool_oid(caos_world::REQUIRED_NIX_VALUE);
+    let mut map: BTreeMap<String, Counts> = BTreeMap::new();
+
+    for p in &st.parked {
+        let pool = classify_poll_pool(
+            st,
+            &p.required,
+            &p.lineage,
+            p.tenure.as_deref(),
+            &nix_true_oid,
+        );
+        map.entry(pool).or_default().idle += 1;
+    }
+    for (pool, exp) in &st.repoll_grace {
+        if *exp > now {
+            map.entry(pool.clone()).or_default().idle += 1;
+        }
+    }
+    for job in st.jobs.values() {
+        let pool = classify_job_pool(job, &nix_true_oid);
+        match job.phase {
+            Phase::Inflight => map.entry(pool).or_default().busy += 1,
+            Phase::Queued => map.entry(pool).or_default().queued += 1,
+            Phase::Pending { deadline, .. } if deadline > now => {
+                map.entry(pool).or_default().queued += 1;
+            }
+            Phase::Pending { .. } => {}
+        }
+    }
+
+    let mut ordered_keys: Vec<String> = map
+        .iter()
+        .filter(|(_, c)| c.idle > 0 || c.busy > 0 || c.queued > 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+    ordered_keys.sort_by(|a, b| {
+        let rank = |s: &str| match s {
+            "linux" => 0,
+            "linux-nix" => 1,
+            _ => 2,
+        };
+        (rank(a), a).cmp(&(rank(b), b))
+    });
+
+    let pools: Vec<serde_json::Value> = ordered_keys
+        .into_iter()
+        .map(|pool| {
+            let c = &map[&pool];
+            serde_json::json!({
+                "pool": pool,
+                "platform": pool_platform(&pool),
+                "idle_slots": c.idle,
+                "busy_slots": c.busy,
+                "queued_jobs": c.queued,
+                "total_slots": c.idle + c.busy,
+            })
+        })
+        .collect();
+    serde_json::json!({ "pools": pools })
+}
+
+/// `GET /runner/pools`: authenticated per-pool live capacity & queue counts.
+pub(crate) fn pools(authorization: Option<&str>) -> Result<String, HttpError> {
+    check_auth(authorization)?;
+    let st = lock();
+    Ok(pools_from_state(&st, Instant::now()).to_string())
 }
 
 /// The key of a keyed job: its image and its `affinity`, by oid. `None` for
@@ -519,6 +703,10 @@ pub(crate) fn dispatch(
     let (event_tx, event_rx) = mpsc::channel();
     let id = {
         let mut st = lock();
+        if !allow_generic {
+            st.known_host_oids
+                .insert(pool_oid(image_ref), image_ref.to_string());
+        }
         let id = st.next_id;
         st.next_id += 1;
         let nonce = new_nonce(id);
@@ -1135,6 +1323,14 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
             // table, which holds only jobs nobody owns.
             let id = st.next_id;
             st.next_id += 1;
+            let nix_true_oid = pool_oid(caos_world::REQUIRED_NIX_VALUE);
+            let pool_name = classify_poll_pool(
+                &st,
+                &required,
+                &lineage,
+                Some(tenure.as_str()),
+                &nix_true_oid,
+            );
             let poll = ParkedPoll {
                 id,
                 required,
@@ -1146,16 +1342,25 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
             let parked = owner_poll(&mut st, tenure, poll)?;
             publish(&mut st);
             if !parked {
-                // Answered from the queue at once.
+                // Answered from the queue at once (or evicted via Exit).
                 return match reply_rx.recv() {
-                    Ok(PollReply::Job(payload)) => reply_job(&payload),
+                    Ok(PollReply::Job(payload)) => {
+                        let mut st = lock();
+                        consume_repoll_grace(&mut st, &pool_name, Instant::now());
+                        drop(st);
+                        reply_job(&payload)
+                    }
                     Ok(PollReply::Exit) => Ok(br#"{"exit":true}"#.to_vec()),
                     Err(_) => Err(HttpError::new(500, "poll reply lost")),
                 };
             }
+            consume_repoll_grace(&mut st, &pool_name, Instant::now());
             id
         } else {
             publish(&mut st);
+            let nix_true_oid = pool_oid(caos_world::REQUIRED_NIX_VALUE);
+            let pool_name = classify_poll_pool(&st, &required, &lineage, None, &nix_true_oid);
+            consume_repoll_grace(&mut st, &pool_name, Instant::now());
             // A pending job may already be waiting for exactly this runner.
             if let Some(id) = best_pending(&st, &required) {
                 claim(&mut st, id, &reply_tx);
@@ -1187,6 +1392,16 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
             let mut st = lock();
             if let Some(i) = st.parked.iter().position(|p| p.id == poll_id) {
                 let poll = st.parked.remove(i);
+                let now = Instant::now();
+                let nix_true_oid = pool_oid(caos_world::REQUIRED_NIX_VALUE);
+                let pool_name = classify_poll_pool(
+                    &st,
+                    &poll.required,
+                    &poll.lineage,
+                    poll.tenure.as_deref(),
+                    &nix_true_oid,
+                );
+                push_repoll_grace(&mut st, pool_name, now);
                 // An idle owner KEEPS its key: it polls again, and a job that
                 // arrived in between waited in its queue. Only eviction,
                 // a release or a lapse ends an ownership.
@@ -1386,7 +1601,13 @@ pub(crate) fn result(authorization: Option<&str>, body: &str) -> Result<Vec<u8>,
             }
         }
     }
+    let was_inflight = matches!(st.jobs[&id].phase, Phase::Inflight);
+    let nix_true_oid = pool_oid(caos_world::REQUIRED_NIX_VALUE);
+    let completed_pool = classify_job_pool(&st.jobs[&id], &nix_true_oid);
     let job = remove_job(&mut st, id);
+    if was_inflight {
+        push_repoll_grace(&mut st, completed_pool, Instant::now());
+    }
     RUN_SECONDS.observe(job.probe, job.since.elapsed());
     // Whether its runner stays the owner is the runner's word, not a guess: a
     // resident worker's `caos next` posts with `keep` and then polls for its
@@ -2067,5 +2288,142 @@ mod tests {
             defer_generic_until: None,
         };
         assert_eq!(best_pending(&st, &host_required), None);
+    }
+
+    #[test]
+    fn pools_counts_cold_warm_nix_host_and_repoll_grace_one_for_one() {
+        let mut st = State::default();
+        let now = Instant::now();
+
+        // 2 cold Linux polls + 1 warm Linux container poll (non-empty lineage) = 3 idle Linux slots.
+        let _cold1 = park_generic(&mut st);
+        let _cold2 = park_generic(&mut st);
+        let (wtx, _wrx) = mpsc::channel();
+        st.parked.push(ParkedPoll {
+            id: 9001,
+            required: args(&[("base", "docker://warm-image")]),
+            lineage: vec![ArgTree::new()],
+            matchable_until: now + Duration::from_secs(60),
+            reply: wtx,
+            tenure: None,
+        });
+
+        // 1 Nix builder poll (via lineage).
+        let nix_oid = pool_oid(caos_world::REQUIRED_NIX_VALUE);
+        let xcode_oid = pool_oid("host://darwin-arm64/xcode");
+        let (ntx, _nrx) = mpsc::channel();
+        st.parked.push(ParkedPoll {
+            id: 9002,
+            required: args(&[("base", &"f".repeat(40))]),
+            lineage: vec![args(&[(caos_world::REQUIRED_NIX_ARG, &nix_oid)])],
+            matchable_until: now + Duration::from_secs(60),
+            reply: ntx,
+            tenure: None,
+        });
+
+        // 1 parked Mac Mini xcode poll + 1 1-for-1 repoll_grace token for iphone-paired.
+        let (mtx, _mrx) = mpsc::channel();
+        st.parked.push(ParkedPoll {
+            id: 9003,
+            required: args(&[("base", &xcode_oid)]),
+            lineage: Vec::new(),
+            matchable_until: now + Duration::from_secs(60),
+            reply: mtx,
+            tenure: None,
+        });
+        push_repoll_grace(&mut st, "host://darwin-arm64/iphone-paired".to_string(), now);
+
+        // 1 Inflight Linux job, 1 Pending xcode job, and 1 expired Pending xcode job (ignored).
+        let (jtx1, _jrx1) = mpsc::channel();
+        st.jobs.insert(
+            7001,
+            Job {
+                arg_tree: "a".repeat(40),
+                image_ref: "docker://img".to_string(),
+                arg_entries: ArgTree::new(),
+                allow_generic: true,
+                secrets: Vec::new(),
+                nonce: "1".repeat(32),
+                phase: Phase::Inflight,
+                enqueued: now,
+                since: now,
+                probe: false,
+                events: jtx1,
+                key: None,
+                tenure: None,
+                kicked: false,
+            },
+        );
+        let (jtx2, _jrx2) = mpsc::channel();
+        st.jobs.insert(
+            7002,
+            Job {
+                arg_tree: "b".repeat(40),
+                image_ref: "host://darwin-arm64/xcode".to_string(),
+                arg_entries: args(&[("base", "host://darwin-arm64/xcode")]),
+                allow_generic: false,
+                secrets: Vec::new(),
+                nonce: "2".repeat(32),
+                phase: Phase::Pending {
+                    deadline: now + Duration::from_secs(30),
+                    defer_generic_until: None,
+                },
+                enqueued: now,
+                since: now,
+                probe: false,
+                events: jtx2,
+                key: None,
+                tenure: None,
+                kicked: false,
+            },
+        );
+        let (jtx3, _jrx3) = mpsc::channel();
+        st.jobs.insert(
+            7003,
+            Job {
+                arg_tree: "c".repeat(40),
+                image_ref: "host://darwin-arm64/xcode".to_string(),
+                arg_entries: args(&[("base", "host://darwin-arm64/xcode")]),
+                allow_generic: false,
+                secrets: Vec::new(),
+                nonce: "3".repeat(32),
+                phase: Phase::Pending {
+                    deadline: now - Duration::from_millis(1),
+                    defer_generic_until: None,
+                },
+                enqueued: now,
+                since: now,
+                probe: false,
+                events: jtx3,
+                key: None,
+                tenure: None,
+                kicked: false,
+            },
+        );
+
+        let snap = pools_from_state(&st, now);
+        let arr = snap["pools"].as_array().unwrap();
+        assert_eq!(arr.len(), 4);
+        assert_eq!(
+            arr[0],
+            serde_json::json!({"pool": "linux", "platform": "linux", "idle_slots": 3, "busy_slots": 1, "queued_jobs": 0, "total_slots": 4})
+        );
+        assert_eq!(
+            arr[1],
+            serde_json::json!({"pool": "linux-nix", "platform": "linux", "idle_slots": 1, "busy_slots": 0, "queued_jobs": 0, "total_slots": 1})
+        );
+        assert_eq!(
+            arr[2],
+            serde_json::json!({"pool": "host://darwin-arm64/iphone-paired", "platform": "iphone", "idle_slots": 1, "busy_slots": 0, "queued_jobs": 0, "total_slots": 1})
+        );
+        assert_eq!(
+            arr[3],
+            serde_json::json!({"pool": "host://darwin-arm64/xcode", "platform": "macos", "idle_slots": 1, "busy_slots": 0, "queued_jobs": 1, "total_slots": 1})
+        );
+
+        // Consuming repoll_grace pairs 1-for-1 when the runner re-polls.
+        consume_repoll_grace(&mut st, "host://darwin-arm64/iphone-paired", now);
+        let snap2 = pools_from_state(&st, now);
+        assert_eq!(snap2["pools"].as_array().unwrap().len(), 3);
     }
 }

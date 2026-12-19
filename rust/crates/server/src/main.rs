@@ -775,6 +775,25 @@ fn handle(config: Arc<Config>, mut request: Request) -> std::io::Result<()> {
             ),
         );
     }
+    if path == "/runner/pools" && *request.method() == Method::Get {
+        let authorization = request
+            .headers()
+            .iter()
+            .find(|h| h.field.to_string().eq_ignore_ascii_case("authorization"))
+            .map(|h| h.value.to_string());
+        return match runner::pools(authorization.as_deref()) {
+            Ok(body) => request.respond(
+                Response::from_string(body).with_header(
+                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                        .expect("static header"),
+                ),
+            ),
+            Err(err) => request.respond(
+                Response::from_string(format!("{}\n", err.message))
+                    .with_status_code(tiny_http::StatusCode(err.status)),
+            ),
+        };
+    }
     // `GET /run` answers with a receipt in its headers (README, "Run receipts"),
     // which the body-only `route` cannot carry.
     if *request.method() == Method::Get && path == "/run" {

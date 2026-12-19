@@ -2056,6 +2056,23 @@ mod darwin {
         Ok(slot_dir)
     }
 
+    fn attach_slot_cache_symlinks(job_dir: &Path, slot_dir: &Path) -> Result<(), String> {
+        let home_caches = job_dir.join("home/Library/Caches");
+        create_private_dir(&home_caches)?;
+        let home_cargo = job_dir.join("home/.cargo");
+        create_private_dir(&home_cargo)?;
+        std::os::unix::fs::symlink(slot_dir.join("spm"), home_caches.join("org.swift.swiftpm"))
+            .map_err(|e| format!("symlinking swiftpm cache: {e}"))?;
+        std::os::unix::fs::symlink(
+            slot_dir.join("cargo-registry"),
+            home_cargo.join("registry"),
+        )
+        .map_err(|e| format!("symlinking cargo registry cache: {e}"))?;
+        std::os::unix::fs::symlink(slot_dir.join("cargo-git"), home_cargo.join("git"))
+            .map_err(|e| format!("symlinking cargo git cache: {e}"))?;
+        Ok(())
+    }
+
     pub(super) fn prepare_job_dir(
         work_root: &Path,
         nonce: &str,
@@ -2073,21 +2090,32 @@ mod darwin {
             create_private_dir(&job_dir.join(sub))?;
         }
         if let Some(slot_dir) = slot_cache_dir {
-            let home_caches = job_dir.join("home/Library/Caches");
-            create_private_dir(&home_caches)?;
-            let home_cargo = job_dir.join("home/.cargo");
-            create_private_dir(&home_cargo)?;
-            std::os::unix::fs::symlink(slot_dir.join("spm"), home_caches.join("org.swift.swiftpm"))
-                .map_err(|e| format!("symlinking swiftpm cache: {e}"))?;
-            std::os::unix::fs::symlink(
-                slot_dir.join("cargo-registry"),
-                home_cargo.join("registry"),
-            )
-            .map_err(|e| format!("symlinking cargo registry cache: {e}"))?;
-            std::os::unix::fs::symlink(slot_dir.join("cargo-git"), home_cargo.join("git"))
-                .map_err(|e| format!("symlinking cargo git cache: {e}"))?;
+            attach_slot_cache_symlinks(&job_dir, slot_dir)?;
         }
         Ok(job_dir)
+    }
+
+    fn write_early_claim_meta(job_dir: &Path, req: &str, nonce: &str, now_secs: u64) {
+        if let Ok((boottime_sec, boottime_usec)) = current_boottime() {
+            let my_pid = std::process::id() as i32;
+            let (start_sec, start_usec) = match proc_bsd_info(my_pid) {
+                Ok(info) => (info.pbi_start_tvsec, info.pbi_start_tvusec),
+                Err(_) => (now_secs, 0),
+            };
+            let meta = JobMeta {
+                boottime_sec,
+                boottime_usec,
+                owner_pid: my_pid,
+                worker_pgid: 0,
+                leader_start_sec: start_sec,
+                leader_start_usec: start_usec,
+                req: req.to_string(),
+                nonce: nonce.to_string(),
+            };
+            if let Err(e) = write_meta_file(job_dir, &meta) {
+                eprintln!("caos-runnerd: warning writing early .meta.json: {e}");
+            }
+        }
     }
 
     fn write_meta_file(job_dir: &Path, meta: &JobMeta) -> Result<(), String> {
@@ -2344,7 +2372,35 @@ mod darwin {
             profile.name, job.arg_tree, job.image_ref, job.nonce
         );
 
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        // Persist `runs/<nonce>/.meta.json` (`worker_pgid: 0`) BEFORE auth network
+        // fetches, cache GC, or fork/exec so an untimely SIGKILL or crash never strands
+        // a claimed nonce in `Phase::Inflight` on the server without orphan requeue.
+        let job_dir = match prepare_job_dir(&config.work_root, &job.nonce, None) {
+            Ok(dir) => {
+                write_early_claim_meta(&dir, &job.arg_tree, &job.nonce, now_secs);
+                dir
+            }
+            Err(e) => {
+                if SHUTTING_DOWN.load(Ordering::Acquire) {
+                    if let Err(rq_err) = post_requeue(config, &job.arg_tree, &job.nonce) {
+                        eprintln!("runnerd slot {slot_id}: shutdown requeue failed: {rq_err}");
+                    }
+                    registry.remove_slot(slot_id);
+                    return false;
+                }
+                registry.remove_slot(slot_id);
+                let _ = post_macos_failure(config, job, &format!("preparing job dir: {e}"), "");
+                return true;
+            }
+        };
+
         let requeue_for_shutdown = |consumed_tag: Option<[u8; 32]>| -> bool {
+            remove_dir_all_force(&job_dir);
             unrecord_auth_tag(config, consumed_tag);
             if let Err(rq_err) = post_requeue(config, &job.arg_tree, &job.nonce) {
                 eprintln!("runnerd slot {slot_id}: shutdown requeue failed: {rq_err}");
@@ -2353,10 +2409,13 @@ mod darwin {
             false
         };
 
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let fail_early = |msg: String| -> bool {
+            remove_dir_all_force(&job_dir);
+            registry.remove_slot(slot_id);
+            let _ = post_macos_failure(config, job, &msg, "");
+            true
+        };
+
         let consumed_auth_tag = match verify_job_host_auth_with(
             profile,
             &job.arg_tree,
@@ -2372,46 +2431,32 @@ mod darwin {
             Err(err) => {
                 let msg = format!("host-auth verification failed: {}", err.message());
                 eprintln!("runnerd slot {slot_id} ({}): {msg}", profile.name);
-                registry.remove_slot(slot_id);
-                let _ = post_macos_failure(config, job, &msg, "");
-                return true;
+                return fail_early(msg);
             }
         };
 
-        let slot_cache_dir = if profile.preserve_home {
-            None
-        } else {
-            match prepare_slot_cache_with_free_fn(
+        if !profile.preserve_home {
+            let slot_dir = match prepare_slot_cache_with_free_fn(
                 &config.cache_root,
                 slot_id,
                 registry,
                 available_disk_bytes,
             ) {
-                Ok(dir) => Some(dir),
-                Err(e) => {
-                    if SHUTTING_DOWN.load(Ordering::Acquire) {
-                        return requeue_for_shutdown(consumed_auth_tag);
-                    }
-                    registry.remove_slot(slot_id);
-                    let _ =
-                        post_macos_failure(config, job, &format!("preparing slot cache: {e}"), "");
-                    return true;
-                }
-            }
-        };
-
-        let job_dir =
-            match prepare_job_dir(&config.work_root, &job.nonce, slot_cache_dir.as_deref()) {
                 Ok(dir) => dir,
                 Err(e) => {
                     if SHUTTING_DOWN.load(Ordering::Acquire) {
                         return requeue_for_shutdown(consumed_auth_tag);
                     }
-                    registry.remove_slot(slot_id);
-                    let _ = post_macos_failure(config, job, &format!("preparing job dir: {e}"), "");
-                    return true;
+                    return fail_early(format!("preparing slot cache: {e}"));
                 }
             };
+            if let Err(e) = attach_slot_cache_symlinks(&job_dir, &slot_dir) {
+                if SHUTTING_DOWN.load(Ordering::Acquire) {
+                    return requeue_for_shutdown(consumed_auth_tag);
+                }
+                return fail_early(format!("preparing job dir: {e}"));
+            }
+        }
 
         let outcome = spawn_and_wait_child(config, profile, &job_dir, job, slot_id, registry);
         shutdown_all_job_simulators(&job_dir);
@@ -2752,11 +2797,35 @@ mod darwin {
             // Exact start time match -> killpg = true.
             let exact_match = JobMeta {
                 leader_start_sec: info.pbi_start_tvsec,
-                ..pid_reused
+                ..pid_reused.clone()
             };
             assert_eq!(
                 decide_orphan_action(&exact_match, cur_boot, my_pid, my_pgrp),
                 OrphanAction::Clean { kill_pgid: true }
+            );
+
+            // Pre-spawn early metadata (worker_pgid == 0): live owner is skipped, dead owner is requeued cleanly.
+            let pre_spawn_live_owner = JobMeta {
+                boottime_sec: cur_boot.0,
+                boottime_usec: cur_boot.1,
+                owner_pid: pgid,
+                worker_pgid: 0,
+                leader_start_sec: info.pbi_start_tvsec,
+                leader_start_usec: info.pbi_start_tvusec,
+                req: "r".to_string(),
+                nonce: "n".to_string(),
+            };
+            assert_eq!(
+                decide_orphan_action(&pre_spawn_live_owner, cur_boot, my_pid, my_pgrp),
+                OrphanAction::SkipLiveOwner
+            );
+            let pre_spawn_dead_owner = JobMeta {
+                owner_pid: 999_999_999,
+                ..pre_spawn_live_owner
+            };
+            assert_eq!(
+                decide_orphan_action(&pre_spawn_dead_owner, cur_boot, my_pid, my_pgrp),
+                OrphanAction::Clean { kill_pgid: false }
             );
 
             let _ = live.kill();

@@ -122,6 +122,30 @@ fn pending_timeout() -> Duration {
     }))
 }
 
+/// Safety ceiling on unkeyed `host://…` jobs in `Phase::Inflight`. Unlike Linux
+/// Nix bakes (which run unbounded in containers), `runnerd --backend=macos`
+/// enforces `CAOS_MACOS_JOB_TIMEOUT_SECS` (default 1800s) and posts failure on
+/// timeout; if a Mac runner disappears (SIGKILL, reboot, or lost tunnel) while
+/// holding an inflight job, failing after 2100s prevents a permanent zombie
+/// `busy_slots` leak and unblocks the caller.
+fn host_inflight_timeout() -> Duration {
+    static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_secs(*SECS.get_or_init(|| {
+        std::env::var("CAOS_HOST_INFLIGHT_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&s| s > 0)
+            .unwrap_or(2100)
+    }))
+}
+
+fn host_job_inflight_expired(job: &Job, now: Instant, limit: Duration) -> bool {
+    matches!(job.phase, Phase::Inflight)
+        && !job.allow_generic
+        && job.tenure.is_none()
+        && now.saturating_duration_since(job.since) >= limit
+}
+
 /// How long an owner's lease lasts after its runner last renewed it. The runner
 /// renews every third of this, so three missed renewals are a lapse. Liveness
 /// is the runner's own traffic and is never inferred from a job being slow.
@@ -748,13 +772,17 @@ pub(crate) fn dispatch(
                 Some(Phase::Pending { deadline, .. }) => {
                     deadline.saturating_duration_since(Instant::now())
                 }
-                // Claimed: no deadline — wait on the channel in long chunks.
-                // A claimed job runs until its result arrives, however long
-                // (an execution deadline + requeue spawns a RACER against the
-                // still-running worker — duplicate 20-core bakes ground this
-                // machine to a halt; dead-worker detection is future work,
-                // likely leases).
-                Some(Phase::Inflight | Phase::Queued) => Duration::from_secs(3600),
+                Some(Phase::Inflight) => {
+                    let job = &st.jobs[&id];
+                    if !job.allow_generic && job.tenure.is_none() {
+                        (job.since + host_inflight_timeout())
+                            .saturating_duration_since(Instant::now())
+                    } else {
+                        Duration::from_secs(3600)
+                    }
+                }
+                // Claimed / queued container job: runs until its result arrives.
+                Some(Phase::Queued) => Duration::from_secs(3600),
                 // Job already resolved and removed: the outcome is in the channel.
                 None => Duration::ZERO,
             }
@@ -792,6 +820,21 @@ pub(crate) fn dispatch(
                                 "no runner for arg_tree {} (waited {:?}){host_detail}",
                                 job.arg_tree,
                                 pending_timeout()
+                            ),
+                        ));
+                    }
+                    Phase::Inflight
+                        if host_job_inflight_expired(job, Instant::now(), host_inflight_timeout()) =>
+                    {
+                        let job = remove_job(&mut st, id);
+                        drop(st);
+                        return Err(HttpError::new(
+                            504,
+                            format!(
+                                "host runner lost while running arg_tree {} on {} (exceeded {:?})",
+                                job.arg_tree,
+                                job.image_ref,
+                                host_inflight_timeout()
                             ),
                         ));
                     }
@@ -2425,5 +2468,28 @@ mod tests {
         consume_repoll_grace(&mut st, "host://darwin-arm64/iphone-paired", now);
         let snap2 = pools_from_state(&st, now);
         assert_eq!(snap2["pools"].as_array().unwrap().len(), 3);
+
+        // Unkeyed host:// Inflight jobs expire at host_inflight_timeout while Linux jobs never do.
+        let (htx, _hrx) = mpsc::channel();
+        let host_inflight = Job {
+            arg_tree: "d".repeat(40),
+            image_ref: "host://darwin-arm64/xcode".to_string(),
+            arg_entries: args(&[("base", "host://darwin-arm64/xcode")]),
+            allow_generic: false,
+            secrets: Vec::new(),
+            nonce: "4".repeat(32),
+            phase: Phase::Inflight,
+            enqueued: now,
+            since: now,
+            probe: false,
+            events: htx,
+            key: None,
+            tenure: None,
+            kicked: false,
+        };
+        let limit = Duration::from_secs(2100);
+        assert!(!host_job_inflight_expired(&host_inflight, now + Duration::from_secs(2099), limit));
+        assert!(host_job_inflight_expired(&host_inflight, now + limit, limit));
+        assert!(!host_job_inflight_expired(&st.jobs[&7001], now + Duration::from_secs(99999), limit));
     }
 }

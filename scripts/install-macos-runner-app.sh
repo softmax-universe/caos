@@ -216,9 +216,11 @@ try:
         iphone_oid = iphone_oid.lower()
         if not iphone_udid:
             old_pf = existing_env.get("CAOS_MACOS_PREFLIGHT_CMD_IPHONE_PAIRED", "")
-            m = re.search(r'udid["\')\s.=]+([0-9A-Fa-f]{8}-[0-9A-Fa-f]{16})', old_pf)
+            m = re.search(r'udid["\')\s.=]+([0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9A-Fa-f]{40})', old_pf)
             if m:
-                iphone_udid = m.group(1).upper()
+                iphone_udid = m.group(1)
+                if "-" in iphone_udid:
+                    iphone_udid = iphone_udid.upper()
         if iphone_udid and not re.fullmatch(r"[0-9A-Za-z-]{8,64}", iphone_udid):
             sys.stderr.write(f"error: invalid --iphone-udid {iphone_udid!r}\n")
             sys.exit(1)
@@ -354,7 +356,9 @@ try:
             if attempt == 9:
                 res.check_returncode()
             time.sleep(0.5)
-        subprocess.run(["launchctl", "kickstart", "-k", svc_target], stderr=subprocess.DEVNULL)
+        # RunAtLoad=True starts CAOSRunner automatically on bootstrap; use kickstart
+        # WITHOUT `-k` so we never SIGKILL a freshly started daemon mid-poll!
+        subprocess.run(["launchctl", "kickstart", svc_target], stderr=subprocess.DEVNULL)
 
     print(f"==> Installed signed {app_dest} (--role {role})")
 finally:

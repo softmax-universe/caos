@@ -160,7 +160,7 @@ codesign --verify --deep --strict --verbose=2 "$STAGE_APP"
 
 run_target_installer_py() {
   cat <<'PY'
-import os, pathlib, plistlib, pwd, re, shutil, subprocess, sys, tempfile
+import json, os, pathlib, plistlib, pwd, re, shutil, subprocess, sys, tempfile
 
 role, server_url, iphone_oid, iphone_udid, override_preflight, skip_launchctl_s, tar_file, remove_tar_s = sys.argv[1:9]
 skip_launchctl = skip_launchctl_s == "1"
@@ -262,7 +262,7 @@ try:
             legacy_wrapper.unlink()
 
     if iphone_udid:
-        dev_match = f'(hw.get("udid")=={iphone_udid!r})'
+        dev_match = f'(hw.get("udid")=={json.dumps(iphone_udid)})'
     else:
         dev_match = '((hw.get("fidelity") or hw.get("reality"))=="physical" and (hw.get("productFamily") or hw.get("deviceType"))=="iPhone")'
 

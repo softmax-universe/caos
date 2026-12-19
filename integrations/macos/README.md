@@ -1,15 +1,24 @@
 # Native macOS CAOS Runner (`CAOS Runner.app`)
 
 Signed Apple Silicon `.app` bundle (`~/Applications/CAOS Runner.app`,
-`CFBundleIdentifier = com.athena.caos-runner`) and LaunchAgent installer for
-running `CAOSRunner --backend=macos` directly inside the logged-in user's
+`CFBundleIdentifier = com.softmax.caos.runner.macos`) and LaunchAgent installer
+for running `CAOSRunner --backend=macos` directly inside the logged-in user's
 `Aqua` GUI session — without an intermediate `/bin/bash` wrapper — so macOS TCC
 (`Accessibility`, `Automation`, `Screen Recording`) permanently remembers grants
 across rebuilds via Apple's Developer ID designated requirement.
 
+## Identifier Prefix Rule (`com.softmax.caos.*`)
+
+All Apple bundle identifiers, codesign identifiers, Keychain service names,
+OSLog subsystems, and `launchd` LaunchAgent labels for CAOS runners and helpers
+must use the `com.softmax.caos.*` reverse-DNS prefix (e.g.
+`com.softmax.caos.runner.macos`, `com.softmax.caos.runner.ios`,
+`com.softmax.caos.runnerd`, `com.softmax.caos.tunnel`) — **never** `com.athena.*`.
+
 `scripts/install-macos-runner-app.sh` is the single source of truth for
-generating `~/Library/LaunchAgents/com.athena.caos-runnerd.plist` locally or on
-a remote Mac over SSH (`--remote <ssh-host>`).
+generating `~/Library/LaunchAgents/com.softmax.caos.runnerd.plist` locally or on
+a remote Mac over SSH (`--remote <ssh-host>`), and automatically migrates/removes
+legacy `com.athena.caos-*` LaunchAgents.
 
 ## Profiles
 
@@ -27,11 +36,10 @@ a remote Mac over SSH (`--remote <ssh-host>`).
 ## Bundle Contents & Helpers
 
 - `Contents/MacOS/CAOSRunner` (`runnerd --backend=macos`, reads `0600` `CAOS_RUNNER_TOKEN_FILE`)
-- `Contents/Helpers/caos` (`caos runner`)
-- `Contents/Helpers/caos-worker-runner` (`worker-runner`)
-- `Contents/Helpers/caos-ax` (native Swift Accessibility & browser helper CLI:
-  `status [--prompt]`, `open-url`, `windows`, `move-window`, `tree`, `press` —
-  automatically first on child `PATH`)
+- `Contents/Helpers/caos` (`caos runner`, `com.softmax.caos.runner.macos.caos`)
+- `Contents/Helpers/caos-worker-runner` (`worker-runner`, `com.softmax.caos.runner.macos.caos-worker-runner`)
+- `Contents/Helpers/caos-ax` (native Swift Accessibility & browser helper CLI,
+  `com.softmax.caos.runner.macos.caos-ax` — automatically first on child `PATH`)
 
 ## Installation
 

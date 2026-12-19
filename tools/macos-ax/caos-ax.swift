@@ -3,7 +3,7 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
-// MARK: - JSON & Error Helpers
+// MARK: - JSON, Flag & Geometry Helpers
 
 private func emitJSON(_ value: Any, exitCode: Int32 = 0) -> Never {
     if let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
@@ -18,52 +18,88 @@ private func emitJSON(_ value: Any, exitCode: Int32 = 0) -> Never {
 
 private func failJSON(_ message: String, code: Int32 = 1, extra: [String: Any] = [:]) -> Never {
     var payload: [String: Any] = ["ok": false, "error": message]
-    for (k, v) in extra {
-        payload[k] = v
-    }
+    for (k, v) in extra { payload[k] = v }
     emitJSON(payload, exitCode: code)
 }
 
 private func roundCoord(_ v: CGFloat) -> Double {
-    return (Double(v) * 10.0).rounded() / 10.0
+    (Double(v) * 10.0).rounded() / 10.0
+}
+
+private func rectJSON(_ origin: CGPoint, _ size: CGSize) -> [String: Any] {
+    [
+        "x": roundCoord(origin.x),
+        "y": roundCoord(origin.y),
+        "width": roundCoord(size.width),
+        "height": roundCoord(size.height),
+    ]
+}
+
+private struct FlagReader {
+    let args: [String]
+    let command: String
+    var index = 0
+
+    mutating func nextFlag() -> String? {
+        guard index < args.count else { return nil }
+        let token = args[index]
+        index += 1
+        return token
+    }
+
+    mutating func stringValue(_ flag: String) -> String {
+        guard index < args.count else { failJSON("\(flag) requires a value") }
+        let val = args[index]
+        index += 1
+        return val
+    }
+
+    mutating func intValue(_ flag: String, where predicate: (Int) -> Bool, message: String) -> Int {
+        guard index < args.count, let v = Int(args[index]), predicate(v) else {
+            failJSON(message)
+        }
+        index += 1
+        return v
+    }
+
+    mutating func doubleValue(_ flag: String, where predicate: (Double) -> Bool = { $0.isFinite }, message: String) -> Double {
+        guard index < args.count, let v = Double(args[index]), predicate(v) else {
+            failJSON(message)
+        }
+        index += 1
+        return v
+    }
+
+    func unknown(_ arg: String) -> Never {
+        failJSON("unknown argument for \(command): \(arg)")
+    }
 }
 
 // MARK: - AX Attribute Helpers (Quartz top-left coordinate system)
 
 private func axCopyValue(_ element: AXUIElement, _ attr: String) -> CFTypeRef? {
     var value: CFTypeRef?
-    let err = AXUIElementCopyAttributeValue(element, attr as CFString, &value)
-    return err == .success ? value : nil
+    return AXUIElementCopyAttributeValue(element, attr as CFString, &value) == .success ? value : nil
 }
 
 private func axString(_ element: AXUIElement, _ attr: String) -> String? {
-    guard let raw = axCopyValue(element, attr) else { return nil }
-    if let s = raw as? String { return s }
-    return nil
+    axCopyValue(element, attr) as? String
 }
 
 private func axChildren(_ element: AXUIElement, _ attr: String = kAXChildrenAttribute as String) -> [AXUIElement] {
-    guard let raw = axCopyValue(element, attr) else { return [] }
-    if let arr = raw as? [AXUIElement] {
-        return arr
-    }
-    return []
+    (axCopyValue(element, attr) as? [AXUIElement]) ?? []
 }
 
 private func axPoint(_ element: AXUIElement, _ attr: String = kAXPositionAttribute as String) -> CGPoint? {
-    guard let raw = axCopyValue(element, attr),
-          CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
-    let axVal = raw as! AXValue
+    guard let raw = axCopyValue(element, attr), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
     var pt = CGPoint.zero
-    return AXValueGetValue(axVal, .cgPoint, &pt) ? pt : nil
+    return AXValueGetValue(raw as! AXValue, .cgPoint, &pt) ? pt : nil
 }
 
 private func axSize(_ element: AXUIElement, _ attr: String = kAXSizeAttribute as String) -> CGSize? {
-    guard let raw = axCopyValue(element, attr),
-          CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
-    let axVal = raw as! AXValue
+    guard let raw = axCopyValue(element, attr), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
     var sz = CGSize.zero
-    return AXValueGetValue(axVal, .cgSize, &sz) ? sz : nil
+    return AXValueGetValue(raw as! AXValue, .cgSize, &sz) ? sz : nil
 }
 
 @discardableResult
@@ -80,7 +116,7 @@ private func axSetSize(_ element: AXUIElement, _ sz: CGSize) -> AXError {
     return AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, val)
 }
 
-// MARK: - App Resolution
+// MARK: - App & Trust Resolution
 
 private func matchRunningApps(_ query: String) -> [NSRunningApplication] {
     let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -88,10 +124,8 @@ private func matchRunningApps(_ query: String) -> [NSRunningApplication] {
     let guiApps = NSWorkspace.shared.runningApplications.filter {
         !$0.isTerminated && $0.activationPolicy != .prohibited
     }
-    let sortRegularFirst: (NSRunningApplication, NSRunningApplication) -> Bool = { a, b in
-        let ar = (a.activationPolicy == .regular) ? 0 : 1
-        let br = (b.activationPolicy == .regular) ? 0 : 1
-        return ar < br
+    let sortRegularFirst: (NSRunningApplication, NSRunningApplication) -> Bool = {
+        ($0.activationPolicy == .regular ? 0 : 1) < ($1.activationPolicy == .regular ? 0 : 1)
     }
     let exact = guiApps.filter {
         ($0.bundleIdentifier?.lowercased() == needle) || ($0.localizedName?.lowercased() == needle)
@@ -103,6 +137,27 @@ private func matchRunningApps(_ query: String) -> [NSRunningApplication] {
     }.sorted(by: sortRegularFirst)
 }
 
+private func requireAXTrusted(detailed: Bool = false) {
+    guard AXIsProcessTrusted() else {
+        let msg = detailed
+            ? "Accessibility permission is not granted to CAOS Runner.app (run `caos-ax status --prompt` and allow CAOS Runner in System Settings -> Privacy & Security -> Accessibility)"
+            : "Accessibility permission is not granted to CAOS Runner.app"
+        failJSON(msg, code: 2, extra: ["ax_trusted": false])
+    }
+}
+
+private func requireRunningApps(_ appSpec: String?, command: String, detailedTrust: Bool = false) -> (String, [NSRunningApplication]) {
+    requireAXTrusted(detailed: detailedTrust)
+    guard let appQuery = appSpec, !appQuery.isEmpty else {
+        failJSON("\(command) requires --app <AppNameOrBundleID>")
+    }
+    let matches = matchRunningApps(appQuery)
+    guard !matches.isEmpty else {
+        failJSON("no running application matching '\(appQuery)'")
+    }
+    return (appQuery, matches)
+}
+
 private func resolveApplicationURL(appSpec: String?, targetURL: URL) -> URL? {
     if let raw = appSpec?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
         if let byBundle = NSWorkspace.shared.urlForApplication(withBundleIdentifier: raw),
@@ -111,13 +166,12 @@ private func resolveApplicationURL(appSpec: String?, targetURL: URL) -> URL? {
         }
         let name = raw.hasSuffix(".app") ? String(raw.dropLast(4)) : raw
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let candidates = [
+        for candidate in [
             "/Applications/\(name).app",
             "/System/Applications/\(name).app",
             "/System/Volumes/Preboot/Cryptexes/App/System/Applications/\(name).app",
             "\(home)/Applications/\(name).app",
-        ]
-        for candidate in candidates where FileManager.default.fileExists(atPath: candidate) {
+        ] where FileManager.default.fileExists(atPath: candidate) {
             return URL(fileURLWithPath: candidate)
         }
         if let running = matchRunningApps(raw).first(where: {
@@ -134,23 +188,15 @@ private func resolveApplicationURL(appSpec: String?, targetURL: URL) -> URL? {
 
 private func activeScreensJSON() -> [[String: Any]] {
     var count: UInt32 = 0
-    guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else {
-        return []
-    }
+    guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
     var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-    guard CGGetActiveDisplayList(count, &ids, &count) == .success else {
-        return []
-    }
+    guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
     return ids.prefix(Int(count)).map { id in
         let b = CGDisplayBounds(id)
-        return [
-            "id": Int(id),
-            "main": CGDisplayIsMain(id) != 0,
-            "x": roundCoord(b.origin.x),
-            "y": roundCoord(b.origin.y),
-            "width": roundCoord(b.size.width),
-            "height": roundCoord(b.size.height),
-        ]
+        var entry = rectJSON(b.origin, b.size)
+        entry["id"] = Int(id)
+        entry["main"] = CGDisplayIsMain(id) != 0
+        return entry
     }
 }
 
@@ -159,31 +205,18 @@ private func activeScreensJSON() -> [[String: Any]] {
 private func cmdStatus(args: [String]) -> Never {
     var prompt = false
     for arg in args {
-        if arg == "--prompt" {
-            prompt = true
-        } else {
-            failJSON("unknown argument for status: \(arg)")
-        }
+        if arg == "--prompt" { prompt = true }
+        else { failJSON("unknown argument for status: \(arg)") }
     }
-    let axTrusted: Bool
-    if prompt {
-        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        let opts = [key: true] as CFDictionary
-        axTrusted = AXIsProcessTrustedWithOptions(opts)
-    } else {
-        axTrusted = AXIsProcessTrusted()
-    }
-    let screenTrusted = CGPreflightScreenCaptureAccess()
-    var onConsole = false
-    if let session = CGSessionCopyCurrentDictionary() as? [String: Any],
-       let flag = session[kCGSessionOnConsoleKey as String] as? Bool {
-        onConsole = flag
-    }
+    let axTrusted = prompt
+        ? AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        : AXIsProcessTrusted()
+    let onConsole = ((CGSessionCopyCurrentDictionary() as? [String: Any])?[kCGSessionOnConsoleKey as String] as? Bool) ?? false
     let front = NSWorkspace.shared.frontmostApplication
     emitJSON([
         "ok": true,
         "ax_trusted": axTrusted,
-        "screen_capture_trusted": screenTrusted,
+        "screen_capture_trusted": CGPreflightScreenCaptureAccess(),
         "on_console": onConsole,
         "frontmost_app": (front?.localizedName as Any?) ?? NSNull(),
         "frontmost_bundle_id": (front?.bundleIdentifier as Any?) ?? NSNull(),
@@ -195,43 +228,26 @@ private func hasOnscreenLayer0Window(pid: pid_t) -> Bool {
     guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
         return false
     }
-    for entry in infoList {
-        let ownerPid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? -1
-        let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
-        if ownerPid == pid && layer == 0 {
-            return true
-        }
+    return infoList.contains { entry in
+        ((entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid)
+            && ((entry[kCGWindowLayer as String] as? NSNumber)?.intValue == 0)
     }
-    return false
 }
 
 private func cmdOpenURL(args: [String]) -> Never {
+    var reader = FlagReader(args: args, command: "open-url")
     var urlString: String?
     var appSpec: String?
     var waitMs = 4000
-    var i = 0
-    while i < args.count {
-        let a = args[i]
+    while let a = reader.nextFlag() {
         switch a {
-        case "--app":
-            guard i + 1 < args.count else { failJSON("--app requires a value") }
-            appSpec = args[i + 1]
-            i += 2
+        case "--app": appSpec = reader.stringValue(a)
         case "--wait-ms":
-            guard i + 1 < args.count, let v = Int(args[i + 1]), v >= 0 else {
-                failJSON("--wait-ms requires a non-negative integer")
-            }
-            waitMs = min(v, 15000)
-            i += 2
+            waitMs = min(reader.intValue(a, where: { $0 >= 0 }, message: "--wait-ms requires a non-negative integer"), 15000)
         default:
-            if a.hasPrefix("-") {
-                failJSON("unknown flag for open-url: \(a)")
-            }
-            if urlString != nil {
-                failJSON("unexpected extra positional argument: \(a)")
-            }
+            if a.hasPrefix("-") { failJSON("unknown flag for open-url: \(a)") }
+            if urlString != nil { failJSON("unexpected extra positional argument: \(a)") }
             urlString = a
-            i += 1
         }
     }
     guard let rawURL = urlString,
@@ -288,16 +304,12 @@ private func cmdOpenURL(args: [String]) -> Never {
 }
 
 private func cmdWindows(args: [String]) -> Never {
+    var reader = FlagReader(args: args, command: "windows")
     var appFilter: String?
-    var i = 0
-    while i < args.count {
-        switch args[i] {
-        case "--app":
-            guard i + 1 < args.count else { failJSON("--app requires a value") }
-            appFilter = args[i + 1]
-            i += 2
-        default:
-            failJSON("unknown argument for windows: \(args[i])")
+    while let a = reader.nextFlag() {
+        switch a {
+        case "--app": appFilter = reader.stringValue(a)
+        default: reader.unknown(a)
         }
     }
 
@@ -309,35 +321,25 @@ private func cmdWindows(args: [String]) -> Never {
 
     var cgWindows: [[String: Any]] = []
     if let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-        for entry in infoList {
-            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
-            if layer != 0 { continue }
+        for entry in infoList where ((entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1) == 0 {
             let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? -1
             let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? ""
             let bundleID = runningByPID[pid]?.bundleIdentifier ?? ""
-            if let needle = filterNeedle, !needle.isEmpty {
-                let matchesOwner = ownerName.lowercased().contains(needle)
-                let matchesBundle = bundleID.lowercased().contains(needle)
-                if !matchesOwner && !matchesBundle { continue }
+            if let needle = filterNeedle, !needle.isEmpty,
+               !ownerName.lowercased().contains(needle) && !bundleID.lowercased().contains(needle) {
+                continue
             }
             var boundsDict: [String: Any] = [:]
             if let rawBounds = entry[kCGWindowBounds as String] as? NSDictionary,
                let rect = CGRect(dictionaryRepresentation: rawBounds) {
-                boundsDict = [
-                    "x": roundCoord(rect.origin.x),
-                    "y": roundCoord(rect.origin.y),
-                    "width": roundCoord(rect.size.width),
-                    "height": roundCoord(rect.size.height),
-                ]
+                boundsDict = rectJSON(rect.origin, rect.size)
             }
-            let winNum = (entry[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
-            let title = (entry[kCGWindowName as String] as? String) ?? ""
             cgWindows.append([
-                "window_id": winNum,
+                "window_id": (entry[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0,
                 "pid": Int(pid),
                 "app": ownerName,
                 "bundle_id": bundleID.isEmpty ? (NSNull() as Any) : bundleID,
-                "title": title,
+                "title": (entry[kCGWindowName as String] as? String) ?? "",
                 "bounds": boundsDict,
             ])
         }
@@ -354,22 +356,14 @@ private func cmdWindows(args: [String]) -> Never {
         }
         for app in candidateApps {
             let appAX = AXUIElementCreateApplication(app.processIdentifier)
-            let wins = axChildren(appAX, kAXWindowsAttribute as String)
-            for (idx, win) in wins.enumerated() {
-                let title = axString(win, kAXTitleAttribute as String) ?? ""
-                let pt = axPoint(win) ?? .zero
-                let sz = axSize(win) ?? .zero
-                axWindowsOut.append([
-                    "index": idx,
-                    "pid": Int(app.processIdentifier),
-                    "app": app.localizedName ?? "",
-                    "bundle_id": (app.bundleIdentifier as Any?) ?? NSNull(),
-                    "title": title,
-                    "x": roundCoord(pt.x),
-                    "y": roundCoord(pt.y),
-                    "width": roundCoord(sz.width),
-                    "height": roundCoord(sz.height),
-                ])
+            for (idx, win) in axChildren(appAX, kAXWindowsAttribute as String).enumerated() {
+                var item = rectJSON(axPoint(win) ?? .zero, axSize(win) ?? .zero)
+                item["index"] = idx
+                item["pid"] = Int(app.processIdentifier)
+                item["app"] = app.localizedName ?? ""
+                item["bundle_id"] = (app.bundleIdentifier as Any?) ?? NSNull()
+                item["title"] = axString(win, kAXTitleAttribute as String) ?? ""
+                axWindowsOut.append(item)
             }
         }
     }
@@ -383,6 +377,7 @@ private func cmdWindows(args: [String]) -> Never {
 }
 
 private func cmdMoveWindow(args: [String]) -> Never {
+    var reader = FlagReader(args: args, command: "move-window")
     var appSpec: String?
     var titleSubstr: String?
     var winIndex = 0
@@ -393,112 +388,45 @@ private func cmdMoveWindow(args: [String]) -> Never {
     var animateSteps = 1
     var stepMs = 30
 
-    var i = 0
-    while i < args.count {
-        let a = args[i]
+    while let a = reader.nextFlag() {
         switch a {
-        case "--app":
-            guard i + 1 < args.count else { failJSON("--app requires a value") }
-            appSpec = args[i + 1]
-            i += 2
-        case "--title":
-            guard i + 1 < args.count else { failJSON("--title requires a value") }
-            titleSubstr = args[i + 1]
-            i += 2
-        case "--index":
-            guard i + 1 < args.count, let v = Int(args[i + 1]), v >= 0 else {
-                failJSON("--index requires a non-negative integer")
-            }
-            winIndex = v
-            i += 2
-        case "--x":
-            guard i + 1 < args.count, let v = Double(args[i + 1]), v.isFinite else {
-                failJSON("--x requires a finite number")
-            }
-            targetX = v
-            i += 2
-        case "--y":
-            guard i + 1 < args.count, let v = Double(args[i + 1]), v.isFinite else {
-                failJSON("--y requires a finite number")
-            }
-            targetY = v
-            i += 2
-        case "--width":
-            guard i + 1 < args.count, let v = Double(args[i + 1]), v.isFinite, v > 50 else {
-                failJSON("--width requires a number > 50")
-            }
-            targetW = v
-            i += 2
-        case "--height":
-            guard i + 1 < args.count, let v = Double(args[i + 1]), v.isFinite, v > 50 else {
-                failJSON("--height requires a number > 50")
-            }
-            targetH = v
-            i += 2
-        case "--animate-steps":
-            guard i + 1 < args.count, let v = Int(args[i + 1]), (1...60).contains(v) else {
-                failJSON("--animate-steps must be between 1 and 60")
-            }
-            animateSteps = v
-            i += 2
-        case "--step-ms":
-            guard i + 1 < args.count, let v = Int(args[i + 1]), (10...100).contains(v) else {
-                failJSON("--step-ms must be between 10 and 100")
-            }
-            stepMs = v
-            i += 2
-        default:
-            failJSON("unknown argument for move-window: \(a)")
+        case "--app": appSpec = reader.stringValue(a)
+        case "--title": titleSubstr = reader.stringValue(a)
+        case "--index": winIndex = reader.intValue(a, where: { $0 >= 0 }, message: "--index requires a non-negative integer")
+        case "--x": targetX = reader.doubleValue(a, message: "--x requires a finite number")
+        case "--y": targetY = reader.doubleValue(a, message: "--y requires a finite number")
+        case "--width": targetW = reader.doubleValue(a, where: { $0.isFinite && $0 > 50 }, message: "--width requires a number > 50")
+        case "--height": targetH = reader.doubleValue(a, where: { $0.isFinite && $0 > 50 }, message: "--height requires a number > 50")
+        case "--animate-steps": animateSteps = reader.intValue(a, where: { (1...60).contains($0) }, message: "--animate-steps must be between 1 and 60")
+        case "--step-ms": stepMs = reader.intValue(a, where: { (10...100).contains($0) }, message: "--step-ms must be between 10 and 100")
+        default: reader.unknown(a)
         }
     }
 
-    guard AXIsProcessTrusted() else {
-        failJSON(
-            "Accessibility permission is not granted to CAOS Runner.app (run `caos-ax status --prompt` and allow CAOS Runner in System Settings -> Privacy & Security -> Accessibility)",
-            code: 2,
-            extra: ["ax_trusted": false]
-        )
-    }
-    guard let appQuery = appSpec, !appQuery.isEmpty else {
-        failJSON("move-window requires --app <AppNameOrBundleID>")
-    }
+    let (appQuery, matches) = requireRunningApps(appSpec, command: "move-window", detailedTrust: true)
     guard let endX = targetX, let endY = targetY else {
         failJSON("move-window requires both --x <num> and --y <num>")
     }
-
-    // Cap total animation time <= 5000ms.
     if animateSteps * stepMs > 5000 {
         stepMs = max(10, 5000 / animateSteps)
     }
 
-    let matches = matchRunningApps(appQuery)
-    guard !matches.isEmpty else {
-        failJSON("no running application matching '\(appQuery)'")
-    }
-
-    var selectedApp: NSRunningApplication?
-    var selectedWin: AXUIElement?
-    var selectedAppAX: AXUIElement?
+    var selected: (NSRunningApplication, AXUIElement, AXUIElement)?
     for candidate in matches {
         let appAX = AXUIElementCreateApplication(candidate.processIdentifier)
         let wins = axChildren(appAX, kAXWindowsAttribute as String)
         if wins.isEmpty { continue }
         if let needle = titleSubstr?.lowercased(), !needle.isEmpty {
             if let hit = wins.first(where: { (axString($0, kAXTitleAttribute as String) ?? "").lowercased().contains(needle) }) {
-                selectedApp = candidate
-                selectedAppAX = appAX
-                selectedWin = hit
+                selected = (candidate, appAX, hit)
                 break
             }
         } else if winIndex < wins.count {
-            selectedApp = candidate
-            selectedAppAX = appAX
-            selectedWin = wins[winIndex]
+            selected = (candidate, appAX, wins[winIndex])
             break
         }
     }
-
-    guard let app = selectedApp, let appAX = selectedAppAX, let win = selectedWin else {
+    guard let (app, appAX, win) = selected else {
         failJSON("no matching Accessibility window found for '\(appQuery)'")
     }
 
@@ -510,12 +438,8 @@ private func cmdMoveWindow(args: [String]) -> Never {
     let beforeSz = axSize(win) ?? .zero
     let beforeTitle = axString(win, kAXTitleAttribute as String) ?? ""
 
-    if let w = targetW, let h = targetH {
-        _ = axSetSize(win, CGSize(width: w, height: h))
-    } else if targetW != nil || targetH != nil {
-        let w = targetW ?? Double(beforeSz.width)
-        let h = targetH ?? Double(beforeSz.height)
-        _ = axSetSize(win, CGSize(width: w, height: h))
+    if targetW != nil || targetH != nil {
+        _ = axSetSize(win, CGSize(width: targetW ?? Double(beforeSz.width), height: targetH ?? Double(beforeSz.height)))
     }
 
     let startX = Double(beforePt.x)
@@ -526,17 +450,13 @@ private func cmdMoveWindow(args: [String]) -> Never {
     } else {
         for step in 1...animateSteps {
             let t = Double(step) / Double(animateSteps)
-            // Smoothstep easing for visible screen animation
             let eased = t * t * (3.0 - 2.0 * t)
-            let curX = startX + (endX - startX) * eased
-            let curY = startY + (endY - startY) * eased
-            lastErr = axSetPoint(win, CGPoint(x: curX, y: curY))
+            lastErr = axSetPoint(win, CGPoint(x: startX + (endX - startX) * eased, y: startY + (endY - startY) * eased))
             if step < animateSteps {
                 Thread.sleep(forTimeInterval: Double(stepMs) / 1000.0)
             }
         }
     }
-
     if let w = targetW, let h = targetH {
         _ = axSetSize(win, CGSize(width: w, height: h))
     }
@@ -554,18 +474,8 @@ private func cmdMoveWindow(args: [String]) -> Never {
         "bundle_id": (app.bundleIdentifier as Any?) ?? NSNull(),
         "pid": Int(app.processIdentifier),
         "title": axString(win, kAXTitleAttribute as String) ?? beforeTitle,
-        "before": [
-            "x": roundCoord(beforePt.x),
-            "y": roundCoord(beforePt.y),
-            "width": roundCoord(beforeSz.width),
-            "height": roundCoord(beforeSz.height),
-        ],
-        "after": [
-            "x": roundCoord(afterPt.x),
-            "y": roundCoord(afterPt.y),
-            "width": roundCoord(afterSz.width),
-            "height": roundCoord(afterSz.height),
-        ],
+        "before": rectJSON(beforePt, beforeSz),
+        "after": rectJSON(afterPt, afterSz),
         "moved": moved,
     ])
 }
@@ -579,12 +489,7 @@ private func dumpAXTree(_ element: AXUIElement, depth: Int, maxDepth: Int, budge
     var node: [String: Any] = ["role": role]
     if !title.isEmpty { node["title"] = title }
     if let pt = axPoint(element), let sz = axSize(element) {
-        node["frame"] = [
-            "x": roundCoord(pt.x),
-            "y": roundCoord(pt.y),
-            "width": roundCoord(sz.width),
-            "height": roundCoord(sz.height),
-        ]
+        node["frame"] = rectJSON(pt, sz)
     }
     if depth < maxDepth && budget > 0 {
         var childNodes: [[String: Any]] = []
@@ -592,45 +497,26 @@ private func dumpAXTree(_ element: AXUIElement, depth: Int, maxDepth: Int, budge
             if budget <= 0 { break }
             childNodes.append(dumpAXTree(child, depth: depth + 1, maxDepth: maxDepth, budget: &budget))
         }
-        if !childNodes.isEmpty {
-            node["children"] = childNodes
-        }
+        if !childNodes.isEmpty { node["children"] = childNodes }
     }
     return node
 }
 
 private func cmdTree(args: [String]) -> Never {
+    var reader = FlagReader(args: args, command: "tree")
     var appSpec: String?
     var maxDepth = 3
-    var i = 0
-    while i < args.count {
-        switch args[i] {
-        case "--app":
-            guard i + 1 < args.count else { failJSON("--app requires a value") }
-            appSpec = args[i + 1]
-            i += 2
-        case "--depth":
-            guard i + 1 < args.count, let v = Int(args[i + 1]), (1...5).contains(v) else {
-                failJSON("--depth must be between 1 and 5")
-            }
-            maxDepth = v
-            i += 2
-        default:
-            failJSON("unknown argument for tree: \(args[i])")
+    while let a = reader.nextFlag() {
+        switch a {
+        case "--app": appSpec = reader.stringValue(a)
+        case "--depth": maxDepth = reader.intValue(a, where: { (1...5).contains($0) }, message: "--depth must be between 1 and 5")
+        default: reader.unknown(a)
         }
     }
-    guard AXIsProcessTrusted() else {
-        failJSON("Accessibility permission is not granted to CAOS Runner.app", code: 2, extra: ["ax_trusted": false])
-    }
-    guard let appQuery = appSpec, !appQuery.isEmpty else {
-        failJSON("tree requires --app <AppNameOrBundleID>")
-    }
-    guard let app = matchRunningApps(appQuery).first else {
-        failJSON("no running application matching '\(appQuery)'")
-    }
-    let appAX = AXUIElementCreateApplication(app.processIdentifier)
+    let (appQuery, matches) = requireRunningApps(appSpec, command: "tree")
+    let app = matches[0]
     var budget = 250
-    let rootNode = dumpAXTree(appAX, depth: 0, maxDepth: maxDepth, budget: &budget)
+    let rootNode = dumpAXTree(AXUIElementCreateApplication(app.processIdentifier), depth: 0, maxDepth: maxDepth, budget: &budget)
     emitJSON([
         "ok": true,
         "app": app.localizedName ?? appQuery,
@@ -657,8 +543,8 @@ private func findElementToPress(
         axString(element, kAXValueAttribute as String),
     ].compactMap { $0?.lowercased() }
 
-    let roleOK = roleFilter == nil || role.lowercased() == roleFilter!.lowercased()
-    if roleOK && labels.contains(where: { $0.contains(titleNeedle) }) {
+    if (roleFilter == nil || role.lowercased() == roleFilter!.lowercased())
+        && labels.contains(where: { $0.contains(titleNeedle) }) {
         return element
     }
     for child in axChildren(element) {
@@ -670,43 +556,25 @@ private func findElementToPress(
 }
 
 private func cmdPress(args: [String]) -> Never {
+    var reader = FlagReader(args: args, command: "press")
     var appSpec: String?
     var roleFilter: String?
     var titleQuery: String?
-    var i = 0
-    while i < args.count {
-        switch args[i] {
-        case "--app":
-            guard i + 1 < args.count else { failJSON("--app requires a value") }
-            appSpec = args[i + 1]
-            i += 2
-        case "--role":
-            guard i + 1 < args.count else { failJSON("--role requires a value") }
-            roleFilter = args[i + 1]
-            i += 2
-        case "--title":
-            guard i + 1 < args.count else { failJSON("--title requires a value") }
-            titleQuery = args[i + 1]
-            i += 2
-        default:
-            failJSON("unknown argument for press: \(args[i])")
+    while let a = reader.nextFlag() {
+        switch a {
+        case "--app": appSpec = reader.stringValue(a)
+        case "--role": roleFilter = reader.stringValue(a)
+        case "--title": titleQuery = reader.stringValue(a)
+        default: reader.unknown(a)
         }
     }
-    guard AXIsProcessTrusted() else {
-        failJSON("Accessibility permission is not granted to CAOS Runner.app", code: 2, extra: ["ax_trusted": false])
-    }
-    guard let appQuery = appSpec, !appQuery.isEmpty else {
-        failJSON("press requires --app <AppNameOrBundleID>")
-    }
+    let (appQuery, matches) = requireRunningApps(appSpec, command: "press")
     guard let needle = titleQuery?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !needle.isEmpty else {
         failJSON("press requires --title <substring>")
     }
-    guard let app = matchRunningApps(appQuery).first else {
-        failJSON("no running application matching '\(appQuery)'")
-    }
-    let appAX = AXUIElementCreateApplication(app.processIdentifier)
+    let app = matches[0]
     var budget = 500
-    guard let target = findElementToPress(appAX, roleFilter: roleFilter, titleNeedle: needle, depth: 0, budget: &budget) else {
+    guard let target = findElementToPress(AXUIElementCreateApplication(app.processIdentifier), roleFilter: roleFilter, titleNeedle: needle, depth: 0, budget: &budget) else {
         failJSON("no AX element matching title '\(needle)' in '\(appQuery)'")
     }
     let err = AXUIElementPerformAction(target, kAXPressAction as CFString)
@@ -730,22 +598,23 @@ guard let sub = argv.first else {
 }
 let rest = Array(argv.dropFirst())
 switch sub {
-case "status":
-    cmdStatus(args: rest)
-case "open-url":
-    cmdOpenURL(args: rest)
-case "windows":
-    cmdWindows(args: rest)
-case "move-window":
-    cmdMoveWindow(args: rest)
-case "tree":
-    cmdTree(args: rest)
-case "press":
-    cmdPress(args: rest)
+case "status": cmdStatus(args: rest)
+case "open-url": cmdOpenURL(args: rest)
+case "windows": cmdWindows(args: rest)
+case "move-window": cmdMoveWindow(args: rest)
+case "tree": cmdTree(args: rest)
+case "press": cmdPress(args: rest)
 case "-h", "--help", "help":
     emitJSON([
         "ok": true,
-        "commands": ["status [--prompt]", "open-url <url> [--app <App>] [--wait-ms <ms>]", "windows [--app <App>]", "move-window --app <App> [--title <substr>] [--index <n>] --x <num> --y <num> [--width <w> --height <h>] [--animate-steps <1..60> --step-ms <10..100>]", "tree --app <App> [--depth <1..5>]", "press --app <App> [--role <AXRole>] --title <substr>"],
+        "commands": [
+            "status [--prompt]",
+            "open-url <url> [--app <App>] [--wait-ms <ms>]",
+            "windows [--app <App>]",
+            "move-window --app <App> [--title <substr>] [--index <n>] --x <num> --y <num> [--width <w> --height <h>] [--animate-steps <1..60> --step-ms <10..100>]",
+            "tree --app <App> [--depth <1..5>]",
+            "press --app <App> [--role <AXRole>] --title <substr>",
+        ],
     ])
 default:
     failJSON("unknown subcommand '\(sub)'")

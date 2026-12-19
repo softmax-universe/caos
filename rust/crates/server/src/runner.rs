@@ -365,10 +365,10 @@ const REPOLL_GRACE: Duration = Duration::from_secs(10);
 const MAX_REPOLL_GRACE_ENTRIES: usize = 256;
 const DEFAULT_KNOWN_HOST_PROFILES: &[&str] = &[
     "host://darwin-arm64/xcode",
-    "host://darwin-arm64/macos",
     "host://darwin-arm64/gui",
     "host://darwin-arm64/iphone-paired",
     "host://darwin-arm64/macbook",
+    "host://ios-arm64/iphone",
 ];
 
 fn builtin_host_oids() -> &'static HashMap<String, String> {
@@ -442,7 +442,7 @@ fn classify_job_pool(job: &Job, nix_true_oid: &str) -> String {
 }
 
 fn pool_platform(pool: &str) -> &'static str {
-    if pool.ends_with("/iphone-paired") {
+    if pool.starts_with("host://ios-") || pool.ends_with("/iphone-paired") {
         "iphone"
     } else if pool.starts_with("host://darwin-") {
         "macos"

@@ -5,7 +5,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROLE=""
 REMOTE_HOST=""
 SERVER_URL="${CAOS_SERVER_URL:-http://127.0.0.1:19090}"
-CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-Developer ID Application: DAVID ORAGINSKY BLOOHIN (Z7589R323Y)}"
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 IPHONE_WORKER1_OID="${CAOS_MACOS_WORKER1_OID_IPHONE_PAIRED:-}"
 IPHONE_UDID="${CAOS_MACOS_IPHONE_UDID:-}"
 OVERRIDE_IPHONE_PREFLIGHT="${CAOS_MACOS_PREFLIGHT_CMD_IPHONE_PAIRED:-}"
@@ -13,50 +13,17 @@ SKIP_LAUNCHCTL=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --role)
-      ROLE="${2:-}"
-      shift 2
-      ;;
-    --role=*)
-      ROLE="${1#*=}"
-      shift
-      ;;
-    --remote)
-      REMOTE_HOST="${2:-}"
-      shift 2
-      ;;
-    --remote=*)
-      REMOTE_HOST="${1#*=}"
-      shift
-      ;;
-    --server-url)
-      SERVER_URL="${2:-}"
-      shift 2
-      ;;
-    --identity)
-      CODESIGN_IDENTITY="${2:-}"
-      shift 2
-      ;;
-    --iphone-paired-worker1-oid)
-      IPHONE_WORKER1_OID="${2:-}"
-      shift 2
-      ;;
-    --iphone-paired-worker1-oid=*)
-      IPHONE_WORKER1_OID="${1#*=}"
-      shift
-      ;;
-    --iphone-udid)
-      IPHONE_UDID="${2:-}"
-      shift 2
-      ;;
-    --iphone-udid=*)
-      IPHONE_UDID="${1#*=}"
-      shift
-      ;;
-    --skip-launchctl)
-      SKIP_LAUNCHCTL=1
-      shift
-      ;;
+    --role) ROLE="${2:-}"; shift 2 ;;
+    --role=*) ROLE="${1#*=}"; shift ;;
+    --remote) REMOTE_HOST="${2:-}"; shift 2 ;;
+    --remote=*) REMOTE_HOST="${1#*=}"; shift ;;
+    --server-url) SERVER_URL="${2:-}"; shift 2 ;;
+    --identity) CODESIGN_IDENTITY="${2:-}"; shift 2 ;;
+    --iphone-paired-worker1-oid) IPHONE_WORKER1_OID="${2:-}"; shift 2 ;;
+    --iphone-paired-worker1-oid=*) IPHONE_WORKER1_OID="${1#*=}"; shift ;;
+    --iphone-udid) IPHONE_UDID="${2:-}"; shift 2 ;;
+    --iphone-udid=*) IPHONE_UDID="${1#*=}"; shift ;;
+    --skip-launchctl) SKIP_LAUNCHCTL=1; shift ;;
     *)
       echo "usage: $0 --role <mini|macbook> [--remote <ssh-host>] [--iphone-paired-worker1-oid <40-hex>] [--iphone-udid <udid>] [--server-url <url>] [--identity <codesign-id>] [--skip-launchctl]" >&2
       exit 2
@@ -65,17 +32,20 @@ while [ $# -gt 0 ]; do
 done
 
 case "$ROLE" in
-  mini|mac-mini)
-    ROLE="mini"
-    ;;
-  macbook|laptop)
-    ROLE="macbook"
-    ;;
+  mini|mac-mini) ROLE="mini" ;;
+  macbook|laptop) ROLE="macbook" ;;
   *)
     echo "error: --role must be 'mini' or 'macbook' (got '${ROLE}')" >&2
     exit 2
     ;;
 esac
+
+if [ -z "$CODESIGN_IDENTITY" ]; then
+  CODESIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1 || true)"
+  if [ -z "$CODESIGN_IDENTITY" ]; then
+    CODESIGN_IDENTITY="-"
+  fi
+fi
 
 ENTITLEMENTS="$REPO_ROOT/integrations/macos/CAOSRunner.entitlements"
 
@@ -109,7 +79,7 @@ cat > "$STAGE_APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key>
   <string>CAOSRunner</string>
   <key>CFBundleIdentifier</key>
-  <string>com.athena.caos-runner</string>
+  <string>com.softmax.caos.runner.macos</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
@@ -125,68 +95,79 @@ cat > "$STAGE_APP/Contents/Info.plist" <<'PLIST'
   <key>LSUIElement</key>
   <true/>
   <key>NSAppleEventsUsageDescription</key>
-  <string>CAOS Runner automates macOS apps and browsers on behalf of Athena.</string>
+  <string>CAOS Runner automates macOS apps and browsers for Softmax CAOS.</string>
 </dict>
 </plist>
 PLIST
 
 xattr -cr "$STAGE_APP"
 
-sign_with_timestamp_fallback() {
-  if ! codesign "$@" --timestamp 2>/dev/null; then
-    codesign "$@" --timestamp=none
+sign_target() {
+  if [ "$CODESIGN_IDENTITY" = "-" ]; then
+    codesign --force --sign - "$@"
+  elif ! codesign --force --options runtime --entitlements "$ENTITLEMENTS" --sign "$CODESIGN_IDENTITY" "$@" --timestamp 2>/dev/null; then
+    codesign --force --options runtime --entitlements "$ENTITLEMENTS" --sign "$CODESIGN_IDENTITY" "$@" --timestamp=none
   fi
 }
 
 echo "==> Signing CAOS Runner.app inside-out with '$CODESIGN_IDENTITY'..."
 for helper in caos caos-worker-runner caos-ax; do
-  sign_with_timestamp_fallback \
-    --force \
-    --options runtime \
-    --entitlements "$ENTITLEMENTS" \
-    --identifier "com.athena.caos-runner.${helper}" \
-    --sign "$CODESIGN_IDENTITY" \
-    "$STAGE_APP/Contents/Helpers/$helper"
+  sign_target --identifier "com.softmax.caos.runner.macos.${helper}" "$STAGE_APP/Contents/Helpers/$helper"
 done
-
-sign_with_timestamp_fallback \
-  --force \
-  --options runtime \
-  --entitlements "$ENTITLEMENTS" \
-  --sign "$CODESIGN_IDENTITY" \
-  "$STAGE_APP"
-
+sign_target "$STAGE_APP"
 codesign --verify --deep --strict --verbose=2 "$STAGE_APP"
 
 run_target_installer_py() {
   cat <<'PY'
-import json, os, pathlib, plistlib, pwd, re, shutil, subprocess, sys, tempfile
+import json, os, pathlib, plistlib, pwd, re, shutil, subprocess, sys, tempfile, time
+
+BUNDLE_ID = "com.softmax.caos.runner.macos"
+RUN_LABEL = "com.softmax.caos.runnerd"
+LEGACY_RUN_LABEL = "com.athena.caos-runnerd"
+TUNNEL_LABEL = "com.softmax.caos.tunnel"
+LEGACY_TUNNEL_LABEL = "com.athena.caos-tunnel"
 
 role, server_url, iphone_oid, iphone_udid, override_preflight, skip_launchctl_s, tar_file, remove_tar_s = sys.argv[1:9]
 skip_launchctl = skip_launchctl_s == "1"
 tar_path = pathlib.Path(tar_file)
+
+def bootout_and_wait(gui_domain: str, label: str) -> None:
+    target = f"{gui_domain}/{label}"
+    subprocess.run(["launchctl", "bootout", target], stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 18.0
+    while time.monotonic() < deadline:
+        if subprocess.run(["launchctl", "print", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+            break
+        time.sleep(0.25)
+
+def bootstrap_service(gui_domain: str, label: str, plist_path: pathlib.Path) -> None:
+    target = f"{gui_domain}/{label}"
+    for attempt in range(10):
+        res = subprocess.run(["launchctl", "bootstrap", gui_domain, str(plist_path)])
+        if res.returncode == 0 or subprocess.run(["launchctl", "print", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            break
+        if attempt == 9:
+            res.check_returncode()
+        time.sleep(0.5)
+    # RunAtLoad=True starts the service on bootstrap; kickstart without `-k` never SIGKILLs it.
+    subprocess.run(["launchctl", "kickstart", target], stderr=subprocess.DEVNULL)
+
 try:
     home = pathlib.Path.home()
     user = pwd.getpwuid(os.getuid()).pw_name
-    uid = os.getuid()
+    gui_domain = f"gui/{os.getuid()}"
 
     support_dir = home / "Library/Application Support/caos-runnerd"
     token_file = support_dir / "runner-token"
-    legacy_wrapper = support_dir / "bin/run-caos-runnerd.sh"
-    plist_path = home / "Library/LaunchAgents/com.athena.caos-runnerd.plist"
+    launch_dir = home / "Library/LaunchAgents"
+    plist_path = launch_dir / f"{RUN_LABEL}.plist"
+    legacy_plist_path = launch_dir / f"{LEGACY_RUN_LABEL}.plist"
     app_parent = home / "Applications"
     app_dest = app_parent / "CAOS Runner.app"
 
-    for d in (support_dir, app_parent, home / "Library/LaunchAgents", home / "Library/Logs"):
+    for d in (support_dir, app_parent, launch_dir, home / "Library/Logs"):
         d.mkdir(parents=True, exist_ok=True)
     os.chmod(support_dir, 0o700)
-
-    if (not token_file.is_file() or token_file.stat().st_size == 0) and legacy_wrapper.is_file():
-        m = re.search(r'^export\s+CAOS_RUNNER_TOKEN=["\']?([^"\'\r\n]+)["\']?\s*$', legacy_wrapper.read_text(), re.M)
-        if m and m.group(1).strip():
-            fd = os.open(str(token_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(m.group(1).strip() + "\n")
 
     if not token_file.is_file() or token_file.stat().st_size == 0:
         sys.stderr.write(f"error: missing non-empty 0600 runner token at {token_file}\n")
@@ -194,12 +175,15 @@ try:
     os.chmod(token_file, 0o600)
 
     existing_env = {}
-    if plist_path.is_file():
-        try:
-            with plist_path.open("rb") as f:
-                existing_env = plistlib.load(f).get("EnvironmentVariables") or {}
-        except Exception:
-            existing_env = {}
+    for candidate in (plist_path, legacy_plist_path):
+        if candidate.is_file():
+            try:
+                with candidate.open("rb") as f:
+                    existing_env = plistlib.load(f).get("EnvironmentVariables") or {}
+                if existing_env:
+                    break
+            except Exception:
+                pass
 
     if role == "macbook":
         for name in ("macbook-hmac-key", "iphone-paired-hmac-key"):
@@ -218,9 +202,7 @@ try:
             old_pf = existing_env.get("CAOS_MACOS_PREFLIGHT_CMD_IPHONE_PAIRED", "")
             m = re.search(r'udid["\')\s.=]+([0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9A-Fa-f]{40})', old_pf)
             if m:
-                iphone_udid = m.group(1)
-                if "-" in iphone_udid:
-                    iphone_udid = iphone_udid.upper()
+                iphone_udid = m.group(1).upper() if "-" in m.group(1) else m.group(1)
         if iphone_udid and not re.fullmatch(r"[0-9A-Za-z-]{8,64}", iphone_udid):
             sys.stderr.write(f"error: invalid --iphone-udid {iphone_udid!r}\n")
             sys.exit(1)
@@ -235,24 +217,10 @@ try:
             shutil.copy2(unpacked_app / "Contents/Helpers/caos-ax", local_bin / "caos-ax")
             os.chmod(local_bin / "caos-ax", 0o755)
 
-        gui_domain = f"gui/{uid}"
-        svc_target = f"{gui_domain}/com.athena.caos-runnerd"
         if not skip_launchctl:
-            subprocess.run(["launchctl", "bootout", svc_target], stderr=subprocess.DEVNULL)
-            # launchctl bootout tears down asynchronously while CAOSRunner drains/requeues
-            # active slots (up to ExitTimeOut=15s); wait until the label is unloaded so
-            # subsequent `launchctl bootstrap` never races with EIO (exit 5).
-            import time
-            deadline = time.monotonic() + 18.0
-            while time.monotonic() < deadline:
-                probe = subprocess.run(
-                    ["launchctl", "print", svc_target],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                if probe.returncode != 0:
-                    break
-                time.sleep(0.25)
+            bootout_and_wait(gui_domain, LEGACY_RUN_LABEL)
+            bootout_and_wait(gui_domain, RUN_LABEL)
+        legacy_plist_path.unlink(missing_ok=True)
 
         prev = app_parent / "CAOS Runner.app.prev"
         shutil.rmtree(prev, ignore_errors=True)
@@ -260,16 +228,12 @@ try:
             app_dest.rename(prev)
         shutil.move(str(unpacked_app), str(app_dest))
         shutil.rmtree(prev, ignore_errors=True)
-        if legacy_wrapper.exists():
-            legacy_wrapper.unlink()
 
-    if iphone_udid:
-        dev_match = f'(hw.get("udid")=={json.dumps(iphone_udid)})'
-    else:
-        dev_match = '((hw.get("fidelity") or hw.get("reality"))=="physical" and (hw.get("productFamily") or hw.get("deviceType"))=="iPhone")'
-
-    # Exclude transient Wi-Fi mDNS "connecting" state so unplugged phones never flap preflight;
-    # accept only wired USB or an established CoreDevice tunnel ("connected").
+    dev_match = (
+        f'(hw.get("udid")=={json.dumps(iphone_udid)})'
+        if iphone_udid
+        else '((hw.get("fidelity") or hw.get("reality"))=="physical" and (hw.get("productFamily") or hw.get("deviceType"))=="iPhone")'
+    )
     default_iphone_preflight = (
         "xcrun devicectl list devices --quiet --timeout 10 --json-output - | "
         "/usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); "
@@ -290,16 +254,20 @@ try:
         "CAOS_RUNNER_BACKEND": "macos",
         "CAOS_SERVER_URL": server_url,
         "CAOS_RUNNER_TOKEN_FILE": str(token_file),
-        "HERMES_GH_INSTALLATION_REQUIRED": "1",
-        "GIT_CONFIG_COUNT": "3",
-        "GIT_CONFIG_KEY_0": "credential.useHttpPath",
-        "GIT_CONFIG_VALUE_0": "true",
-        "GIT_CONFIG_KEY_1": "credential.https://github.com.helper",
-        "GIT_CONFIG_VALUE_1": "",
-        "GIT_CONFIG_KEY_2": "credential.https://github.com.helper",
-        "GIT_CONFIG_VALUE_2": f"!/usr/bin/env HOME={home} /usr/bin/python3 {home}/.hermes/bin/gh-installation.py --git-credential {home}/.local/bin/token-broker /opt/homebrew/bin/gh",
-        "CAOS_MACOS_PASSTHROUGH_ENV": "HERMES_GH_INSTALLATION_REQUIRED,GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_VALUE_0,GIT_CONFIG_KEY_1,GIT_CONFIG_VALUE_1,GIT_CONFIG_KEY_2,GIT_CONFIG_VALUE_2",
     }
+    gh_helper = home / ".hermes/bin/gh-installation.py"
+    if gh_helper.is_file():
+        env.update({
+            "HERMES_GH_INSTALLATION_REQUIRED": "1",
+            "GIT_CONFIG_COUNT": "3",
+            "GIT_CONFIG_KEY_0": "credential.useHttpPath",
+            "GIT_CONFIG_VALUE_0": "true",
+            "GIT_CONFIG_KEY_1": "credential.https://github.com.helper",
+            "GIT_CONFIG_VALUE_1": "",
+            "GIT_CONFIG_KEY_2": "credential.https://github.com.helper",
+            "GIT_CONFIG_VALUE_2": f"!/usr/bin/env HOME={home} /usr/bin/python3 {gh_helper} --git-credential {home}/.local/bin/token-broker /opt/homebrew/bin/gh",
+            "CAOS_MACOS_PASSTHROUGH_ENV": "HERMES_GH_INSTALLATION_REQUIRED,GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_VALUE_0,GIT_CONFIG_KEY_1,GIT_CONFIG_VALUE_1,GIT_CONFIG_KEY_2,GIT_CONFIG_VALUE_2",
+        })
 
     if role == "mini":
         env["CAOS_HOST_PROFILES"] = "host://darwin-arm64/xcode=6,host://darwin-arm64/gui=1:preserve_home"
@@ -315,14 +283,11 @@ try:
         env["CAOS_MACOS_WORKER1_OID_IPHONE_PAIRED"] = iphone_oid
 
     plist_obj = {
-        "Label": "com.athena.caos-runnerd",
-        "AssociatedBundleIdentifiers": ["com.athena.caos-runner"],
+        "Label": RUN_LABEL,
+        "AssociatedBundleIdentifiers": [BUNDLE_ID],
         "ProcessType": "Interactive",
         "LimitLoadToSessionType": ["Aqua"],
-        "ProgramArguments": [
-            f"{app_dest}/Contents/MacOS/CAOSRunner",
-            "--backend=macos",
-        ],
+        "ProgramArguments": [f"{app_dest}/Contents/MacOS/CAOSRunner", "--backend=macos"],
         "EnvironmentVariables": env,
         "RunAtLoad": True,
         "KeepAlive": True,
@@ -338,29 +303,28 @@ try:
     os.chmod(tmp, 0o644)
     os.replace(tmp, plist_path)
 
-    if not skip_launchctl:
-        import time
-        gui_domain = f"gui/{uid}"
-        svc_target = f"{gui_domain}/com.athena.caos-runnerd"
-        for attempt in range(10):
-            res = subprocess.run(["launchctl", "bootstrap", gui_domain, str(plist_path)])
-            if res.returncode == 0:
-                break
-            probe = subprocess.run(
-                ["launchctl", "print", svc_target],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            if probe.returncode == 0:
-                break
-            if attempt == 9:
-                res.check_returncode()
-            time.sleep(0.5)
-        # RunAtLoad=True starts CAOSRunner automatically on bootstrap; use kickstart
-        # WITHOUT `-k` so we never SIGKILL a freshly started daemon mid-poll!
-        subprocess.run(["launchctl", "kickstart", svc_target], stderr=subprocess.DEVNULL)
+    # Migrate legacy com.athena.caos-tunnel.plist -> com.softmax.caos.tunnel.plist if present.
+    legacy_tunnel = launch_dir / f"{LEGACY_TUNNEL_LABEL}.plist"
+    new_tunnel = launch_dir / f"{TUNNEL_LABEL}.plist"
+    if legacy_tunnel.is_file():
+        with legacy_tunnel.open("rb") as f:
+            tunnel_pl = plistlib.load(f)
+        tunnel_pl["Label"] = TUNNEL_LABEL
+        ttmp = new_tunnel.with_suffix(".plist.tmp")
+        with ttmp.open("wb") as f:
+            plistlib.dump(tunnel_pl, f, sort_keys=True)
+        os.chmod(ttmp, 0o644)
+        os.replace(ttmp, new_tunnel)
+        if not skip_launchctl:
+            bootout_and_wait(gui_domain, LEGACY_TUNNEL_LABEL)
+        legacy_tunnel.unlink(missing_ok=True)
+        if not skip_launchctl:
+            bootstrap_service(gui_domain, TUNNEL_LABEL, new_tunnel)
 
-    print(f"==> Installed signed {app_dest} (--role {role})")
+    if not skip_launchctl:
+        bootstrap_service(gui_domain, RUN_LABEL, plist_path)
+
+    print(f"==> Installed signed {app_dest} ({BUNDLE_ID} / {RUN_LABEL}, --role {role})")
 finally:
     if remove_tar_s == "1":
         tar_path.unlink(missing_ok=True)

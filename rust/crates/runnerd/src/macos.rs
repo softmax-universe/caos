@@ -966,49 +966,29 @@ mod imp {
                         "invalid cmd1 host-auth 32-hex nonce".to_string(),
                     ));
                 }
-                let cmd_entry = entries.iter().find(|e| e.name == b"cmd").ok_or_else(|| {
+                let mut fetch_non_nul_blob = |entry_name: &[u8], label: &str| -> Result<Option<Vec<u8>>, HostAuthError> {
+                    let Some(entry) = entries.iter().find(|e| e.name == entry_name) else {
+                        return Ok(None);
+                    };
+                    if !matches!(entry.mode, b"100644" | b"100755") {
+                        return Err(HostAuthError::Rejected(format!(
+                            "{label} entry in arg_tree must be a regular blob"
+                        )));
+                    }
+                    let raw = fetch_obj(&entry.oid_hex).map_err(HostAuthError::Fetch)?;
+                    let (kind, bytes) = verify_and_unpack_git_object(&entry.oid_hex, &raw)
+                        .map_err(HostAuthError::Rejected)?;
+                    if kind != "blob" || bytes.contains(&0) {
+                        return Err(HostAuthError::Rejected(format!(
+                            "{label} object in arg_tree must be a non-NUL blob"
+                        )));
+                    }
+                    Ok(Some(bytes.to_vec()))
+                };
+                let cmd_bytes = fetch_non_nul_blob(b"cmd", "cmd")?.ok_or_else(|| {
                     HostAuthError::Rejected("cmd1 host-auth requires cmd blob in arg_tree".to_string())
                 })?;
-                if !matches!(cmd_entry.mode, b"100644" | b"100755") {
-                    return Err(HostAuthError::Rejected(
-                        "cmd entry in arg_tree must be a regular blob".to_string(),
-                    ));
-                }
-                let raw_cmd = fetch_obj(&cmd_entry.oid_hex).map_err(HostAuthError::Fetch)?;
-                let (cmd_kind, cmd_bytes) =
-                    verify_and_unpack_git_object(&cmd_entry.oid_hex, &raw_cmd)
-                        .map_err(HostAuthError::Rejected)?;
-                if cmd_kind != "blob" || cmd_bytes.contains(&0) {
-                    return Err(HostAuthError::Rejected(
-                        "cmd object in arg_tree must be a non-NUL blob".to_string(),
-                    ));
-                }
-                let cwd_raw_opt = if let Some(cwd_entry) = entries.iter().find(|e| e.name == b"cwd")
-                {
-                    if !matches!(cwd_entry.mode, b"100644" | b"100755") {
-                        return Err(HostAuthError::Rejected(
-                            "cwd entry in arg_tree must be a regular blob".to_string(),
-                        ));
-                    }
-                    Some((
-                        cwd_entry.oid_hex.clone(),
-                        fetch_obj(&cwd_entry.oid_hex).map_err(HostAuthError::Fetch)?,
-                    ))
-                } else {
-                    None
-                };
-                let cwd_bytes: &[u8] = if let Some((ref oid, ref raw_cwd)) = cwd_raw_opt {
-                    let (cwd_kind, bytes) =
-                        verify_and_unpack_git_object(oid, raw_cwd).map_err(HostAuthError::Rejected)?;
-                    if cwd_kind != "blob" || bytes.contains(&0) {
-                        return Err(HostAuthError::Rejected(
-                            "cwd object in arg_tree must be a non-NUL blob".to_string(),
-                        ));
-                    }
-                    bytes
-                } else {
-                    &[]
-                };
+                let cwd_bytes = fetch_non_nul_blob(b"cwd", "cwd")?.unwrap_or_default();
 
                 let mut msg =
                     Vec::with_capacity(128 + cmd_bytes.len() + cwd_bytes.len() + profile.name.len());
@@ -1020,10 +1000,10 @@ mod imp {
                 msg.extend_from_slice(nonce.as_bytes());
                 msg.push(0);
                 msg.extend_from_slice(format!("{}:", cmd_bytes.len()).as_bytes());
-                msg.extend_from_slice(cmd_bytes);
+                msg.extend_from_slice(&cmd_bytes);
                 msg.push(0);
                 msg.extend_from_slice(format!("{}:", cwd_bytes.len()).as_bytes());
-                msg.extend_from_slice(cwd_bytes);
+                msg.extend_from_slice(&cwd_bytes);
                 hmac_sha256(hmac_key, &msg)
             }
             _ => unreachable!(),
@@ -1148,37 +1128,36 @@ mod darwin {
         Ok((work_root, cache_root))
     }
 
+    fn nonempty_env(key: &str) -> Option<String> {
+        std::env::var(key)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
     fn config_from_env(server_url: String, token: Option<String>) -> Result<MacosConfig, String> {
         let raw_profiles = std::env::var(ENV_HOST_PROFILES)
             .map_err(|_| format!("{ENV_HOST_PROFILES} is required for --backend=macos"))?;
         let profiles = parse_host_profiles(&raw_profiles)?;
-        let user_home = std::env::var("HOME")
-            .ok()
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty());
+        let user_home = nonempty_env("HOME");
         if profiles.iter().any(|p| p.preserve_home) && user_home.is_none() {
             return Err("HOME must be set when a profile uses :preserve_home".to_string());
         }
-        let raw_work_root = match std::env::var(ENV_WORK_ROOT) {
-            Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
-            _ => {
+        let raw_work_root = match nonempty_env(ENV_WORK_ROOT) {
+            Some(v) => PathBuf::from(v),
+            None => {
                 let home = user_home.as_deref().ok_or_else(|| {
                     format!("either {ENV_WORK_ROOT} or HOME must be set for --backend=macos")
                 })?;
                 PathBuf::from(home).join("Library/Caches/caos-runnerd/runs")
             }
         };
-        let raw_cache_root = std::env::var(ENV_CACHE_ROOT)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+        let raw_cache_root = nonempty_env(ENV_CACHE_ROOT).map(PathBuf::from);
         let (work_root, cache_root) =
             resolve_and_init_roots(&raw_work_root, raw_cache_root.as_deref())?;
-        let job_timeout = match std::env::var(ENV_JOB_TIMEOUT_SECS) {
-            Ok(v) if !v.trim().is_empty() => {
+        let job_timeout = match nonempty_env(ENV_JOB_TIMEOUT_SECS) {
+            Some(v) => {
                 let secs = v
-                    .trim()
                     .parse::<u64>()
                     .ok()
                     .filter(|&s| s > 0)
@@ -1187,7 +1166,7 @@ mod darwin {
                     })?;
                 Duration::from_secs(secs)
             }
-            _ => DEFAULT_JOB_TIMEOUT,
+            None => DEFAULT_JOB_TIMEOUT,
         };
         let caos_bin = default_bin_path(ENV_CAOS_BIN, &["caos", "../Helpers/caos"], "caos");
         let worker_bin = default_bin_path(
@@ -1200,24 +1179,12 @@ mod darwin {
             ],
             "caos-worker-runner",
         );
-        let developer_dir = std::env::var(ENV_DEVELOPER_DIR)
-            .ok()
-            .map(|d| d.trim().to_string())
-            .filter(|d| !d.is_empty());
-        let custom_path = std::env::var(ENV_MACOS_PATH)
-            .ok()
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty());
-        let user_name = std::env::var("USER")
-            .ok()
-            .or_else(|| std::env::var("LOGNAME").ok())
-            .map(|u| u.trim().to_string())
-            .filter(|u| !u.is_empty());
-        let passthrough_env = match std::env::var(ENV_MACOS_PASSTHROUGH) {
-            Ok(raw) if !raw.trim().is_empty() => {
-                parse_passthrough_env_with(&raw, |k| std::env::var(k).ok())?
-            }
-            _ => Vec::new(),
+        let developer_dir = nonempty_env(ENV_DEVELOPER_DIR);
+        let custom_path = nonempty_env(ENV_MACOS_PATH);
+        let user_name = nonempty_env("USER").or_else(|| nonempty_env("LOGNAME"));
+        let passthrough_env = match nonempty_env(ENV_MACOS_PASSTHROUGH) {
+            Some(raw) => parse_passthrough_env_with(&raw, |k| std::env::var(k).ok())?,
+            None => Vec::new(),
         };
 
         Ok(MacosConfig {
@@ -2156,6 +2123,16 @@ mod darwin {
         env_positive_duration_secs(ENV_PREFLIGHT_RETRY_SECS, DEFAULT_PREFLIGHT_RETRY)
     }
 
+    fn kill_child_pgrp(child: &mut Child, pgid: i32) {
+        if pgid > 1 {
+            unsafe {
+                let _ = killpg(pgid, SIGKILL);
+            }
+        } else {
+            let _ = child.kill();
+        }
+    }
+
     fn run_preflight(cmd: &str) -> bool {
         let mut command = Command::new("/bin/sh");
         command
@@ -2187,13 +2164,7 @@ mod darwin {
                 Ok(None) => {
                     let shutting_down = SHUTTING_DOWN.load(Ordering::Acquire);
                     if shutting_down || Instant::now() >= deadline {
-                        if pgid > 1 {
-                            unsafe {
-                                let _ = killpg(pgid, SIGKILL);
-                            }
-                        } else {
-                            let _ = child.kill();
-                        }
+                        kill_child_pgrp(&mut child, pgid);
                         let _ = child.wait();
                         if !shutting_down {
                             eprintln!(
@@ -2207,11 +2178,7 @@ mod darwin {
                 }
                 Err(e) => {
                     eprintln!("caos-runnerd: preflight try_wait failed: {e}");
-                    if pgid > 1 {
-                        unsafe {
-                            let _ = killpg(pgid, SIGKILL);
-                        }
-                    }
+                    kill_child_pgrp(&mut child, pgid);
                     let _ = child.wait();
                     return false;
                 }
@@ -2324,13 +2291,7 @@ mod darwin {
                         let shutting_down = SHUTTING_DOWN.load(Ordering::Acquire);
                         if shutting_down || Instant::now() >= deadline {
                             timed_out = !shutting_down;
-                            if pgid > 1 {
-                                unsafe {
-                                    let _ = killpg(pgid, SIGKILL);
-                                }
-                            } else {
-                                let _ = child.kill();
-                            }
+                            kill_child_pgrp(&mut child, pgid);
                             break child.wait();
                         }
                         std::thread::sleep(Duration::from_millis(100));

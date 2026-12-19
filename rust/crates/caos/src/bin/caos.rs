@@ -80,6 +80,11 @@ fn run(args: &[String]) -> Result<(), String> {
             let (path, depth) = caos::parse_get(&args[2..])?;
             caos::get(&http()?, path, depth)
         }
+        // `put --over...` builds a tree from one that is there; see
+        // `caos::put_over`.
+        Some("put") if args.get(2).is_some_and(|arg| arg.starts_with("--over")) => {
+            caos::put_over(&http()?, &args[2..])
+        }
         Some("put") => match (args.get(2), args.get(3), args.get(4)) {
             (Some(src), Some(dst), None) => caos::put(&http()?, src, dst),
             _ => Err(usage(args)),
@@ -216,6 +221,7 @@ fn usage(args: &[String]) -> String {
         "usage:\n  {prog} import-git <https-url> <commit> [--github-token-file=<path>]\n  {prog} push-git <https-url> <commit> <branch> --expected=<hash|absent> [--force] [--allow-ignored] [--github-token-file=<path>]\n  {prog} resolve <hash> <relative-path> <cas-path>\n  {prog} kind <cas-path>\n  {prog} get-hash <hash> <path>\n  \
          {prog} get [-r | --recursive[=<depth>]] <path>\n  \
          {prog} put <src-path> <cas-path>\n  \
+         {prog} put (--over=<hash> | --over:@=<cas-path>) <cas-path>\n      (<tree-path> <src-path> | <tree-path> --rm) ...\n  \
          {prog} put-commit <src-file> <cas-path>\n  \
          {prog} cat-object <hash>\n  \
          {prog} put-object <blob|tree|commit> <src-file>\n  \

@@ -2467,6 +2467,251 @@ pub fn put(t: &dyn Transport, src: &str, dst: &str) -> Result<(), String> {
     fetch_and_materialize(t, &target, &oid.to_string())
 }
 
+const PUT_OVER_USAGE: &str = "usage: put (--over=<hash> | --over:@=<cas-path>) <cas-path> \
+     (<tree-path> <src-path> | <tree-path> --rm) ...";
+
+/// `put (--over=<hash> | --over:@=<cas-path>) <cas-path> (<tree-path> <src-path>
+/// | <tree-path> --rm) ...` — the tree `--over` names, with changes laid over
+/// it, recorded at `<cas-path>`. How a worker builds the tree it wants from the
+/// one that is there, in one command and without checking anything out.
+///
+/// `--over` is a tree, or a commit, which stands for its tree; a hash (`=`) or
+/// the CAS path it is recorded at (`:@=`), as `ref-set` spells a commit.
+///
+/// EACH CHANGE NAMES ONE PATH INSIDE THE TREE and what goes there, replacing
+/// whatever was there (a file, or a whole directory). Directories on the way
+/// are made as needed. The source is `put`'s: an outside file or directory is
+/// stored, and a path inside the CAS is taken by the hash recorded there and
+/// neither read nor sent, so a commit-valued CAS path becomes a gitlink.
+/// `--rm` in place of a source removes the path, and a directory left with
+/// nothing in it goes with it, since git has no empty trees.
+///
+/// NOTHING IS MERGED: a path is given once, and not together with a path
+/// under it, so the order of the changes cannot matter.
+///
+/// What it reads of the base is the trees on the changed paths and nothing
+/// else; what it sends is the new objects and those trees. Everything
+/// untouched is carried by its hash.
+pub fn put_over(t: &dyn Transport, args: &[String]) -> Result<(), String> {
+    let cas = cas_dir();
+    let (base, dst, mut rest) = match args {
+        [base, dst, rest @ ..] => (base, dst, rest),
+        _ => return Err(PUT_OVER_USAGE.to_string()),
+    };
+    let base = if let Some(path) = base.strip_prefix("--over:@=") {
+        read_hash(&validate_descendant(&cas, path)?)?
+    } else if let Some(hash) = base.strip_prefix("--over=") {
+        hash.to_string()
+    } else {
+        return Err(PUT_OVER_USAGE.to_string());
+    };
+    let target = validate_target(&cas, dst)?;
+    probe_xattr(&cas)?;
+    let cas_real = cas
+        .canonicalize()
+        .map_err(|e| format!("CAS directory {}: {e}", cas.display()))?;
+
+    let mut changes = Vec::new();
+    while let [path, source, tail @ ..] = rest {
+        let change = match source.as_str() {
+            "--rm" => None,
+            source => Some(hash_source(&cas_real, Path::new(source))?),
+        };
+        changes.push((tree_path(path)?, change));
+        rest = tail;
+    }
+    if !rest.is_empty() || changes.is_empty() {
+        return Err(PUT_OVER_USAGE.to_string());
+    }
+    let oid = put_over_tree(t, &base, changes)?;
+    fetch_and_materialize(t, &target, &oid.to_string())
+}
+
+/// One change of [`put_over`]: the components of a path inside the tree, and
+/// what goes there, or `None` to remove it.
+type TreeChange = (Vec<String>, Option<Hashed>);
+
+/// A path inside a tree, as its components. Refused: an empty path (the root is
+/// what plain `put` replaces), and any component git would not keep.
+fn tree_path(path: &str) -> Result<Vec<String>, String> {
+    let parts: Vec<String> = path.split('/').map(str::to_string).collect();
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || matches!(part.as_str(), "." | ".." | ".git"))
+    {
+        return Err(format!(
+            "{path:?} is not a path inside a tree: it is relative, with no empty, `.`, `..` or `.git` component"
+        ));
+    }
+    Ok(parts)
+}
+
+/// What a change's source is. A path inside the CAS is the object recorded
+/// there, placeholder or not: its hash is reused and nothing is read, which is
+/// what a staging symlink to it means to [`hash_path`]. Anything else is
+/// hashed as `put` hashes it.
+fn hash_source(cas_real: &Path, source: &Path) -> Result<Hashed, String> {
+    if let (Some(dir), Some(name)) = (source.parent(), source.file_name()) {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        // The directory only, so that a CAS node that is itself a git symlink
+        // stays one (see `cas_node`).
+        if let Ok(dir) = dir.canonicalize() {
+            let node = dir.join(name);
+            if node != cas_real && node.starts_with(cas_real) {
+                if node.is_symlink() {
+                    return link_entry(&node);
+                }
+                let (mode, oid) = cas_entry(&node)?;
+                return Ok(Hashed {
+                    mode,
+                    oid,
+                    body: Body::Stored,
+                });
+            }
+        }
+    }
+    hash_path(Some(cas_real), source)
+}
+
+/// The tree of `base` (a tree, or a commit) with `changes` laid over it,
+/// stored; its hash.
+fn put_over_tree(
+    t: &dyn Transport,
+    base: &str,
+    changes: Vec<TreeChange>,
+) -> Result<gix::ObjectId, String> {
+    let entries = match fetch_tree_entries(t, base)? {
+        Some(entries) => entries,
+        None => {
+            let (kind, content) = t.get_object(base)?;
+            if kind != "commit" {
+                return Err(format!("--over names a {kind}, not a tree or a commit"));
+            }
+            let tree = gix::objs::CommitRef::from_bytes(&content, gix::hash::Kind::Sha1)
+                .map_err(|e| format!("malformed commit {base}: {e}"))?
+                .tree()
+                .to_string();
+            fetch_tree_entries(t, &tree)?
+                .ok_or_else(|| format!("commit {base} names {tree}, which is not a tree"))?
+        }
+    };
+    let root = match lay_over(t, entries, changes, "")? {
+        Some(root) => root,
+        // Everything was removed: the empty tree, which the root alone may be.
+        None => Hashed {
+            mode: gix::objs::tree::EntryKind::Tree.into(),
+            oid: hash_bytes("tree", &[])?,
+            body: Body::Dir(Vec::new(), Vec::new()),
+        },
+    };
+    send(t, &root)?;
+    Ok(root.oid)
+}
+
+/// One directory of [`put_over_tree`]: `base`, its entries as they are, with
+/// `changes`, whose paths are relative to it. `at` is where this directory is,
+/// for an error (empty at the root, else ending in `/`). `None` when nothing
+/// is left in it.
+///
+/// The result holds, as children to send, only what this call made: an entry
+/// carried over from the base is in the store already, with all it names.
+fn lay_over(
+    t: &dyn Transport,
+    base: Vec<gix::objs::tree::Entry>,
+    changes: Vec<TreeChange>,
+    at: &str,
+) -> Result<Option<Hashed>, String> {
+    use gix::objs::tree::{Entry, EntryKind};
+    use std::collections::BTreeMap;
+
+    let mut entries: BTreeMap<Vec<u8>, (Entry, Option<Hashed>)> = base
+        .into_iter()
+        .map(|entry| (entry_name(&entry).to_vec(), (entry, None)))
+        .collect();
+    let made = |name: &str, hashed: Hashed| {
+        let entry = Entry {
+            mode: hashed.mode,
+            filename: name.as_bytes().into(),
+            oid: hashed.oid,
+        };
+        (name.as_bytes().to_vec(), (entry, Some(hashed)))
+    };
+
+    // The changes that end here, and those that go on into a directory.
+    let mut here: BTreeMap<String, Option<Hashed>> = BTreeMap::new();
+    let mut below: BTreeMap<String, Vec<TreeChange>> = BTreeMap::new();
+    for (mut path, change) in changes {
+        let name = path.remove(0);
+        if !path.is_empty() {
+            below.entry(name).or_default().push((path, change));
+        } else if here.insert(name.clone(), change).is_some() {
+            return Err(format!("{at}{name} is given twice"));
+        }
+    }
+    if let Some(name) = here.keys().find(|name| below.contains_key(*name)) {
+        return Err(format!(
+            "{at}{name} is given, and so is a path under it: give one or the other"
+        ));
+    }
+
+    for (name, change) in here {
+        match change {
+            Some(hashed) => {
+                let (key, value) = made(&name, hashed);
+                entries.insert(key, value);
+            }
+            None => {
+                if entries.remove(name.as_bytes()).is_none() {
+                    return Err(format!("--rm {at}{name}: the base tree has no such path"));
+                }
+            }
+        }
+    }
+    for (name, changes) in below {
+        let child = match entries.get(name.as_bytes()) {
+            None => Vec::new(),
+            Some((entry, _)) if entry.mode.is_tree() => {
+                fetch_tree_entries(t, &entry.oid.to_string())?
+                    .ok_or_else(|| format!("{at}{name} is {}, which is not a tree", entry.oid))?
+            }
+            Some(_) => {
+                return Err(format!(
+                    "{at}{name} is not a directory in the base tree, so nothing can go under it"
+                ))
+            }
+        };
+        match lay_over(t, child, changes, &format!("{at}{name}/"))? {
+            Some(hashed) => {
+                let (key, value) = made(&name, hashed);
+                entries.insert(key, value);
+            }
+            None => {
+                entries.remove(name.as_bytes());
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let (mut listed, children): (Vec<Entry>, Vec<Option<Hashed>>) = entries.into_values().unzip();
+    // Git requires tree entries in a specific order; Entry's Ord implements it.
+    listed.sort();
+    let mut buf = Vec::new();
+    gix::objs::Tree { entries: listed }
+        .write_to(&mut buf)
+        .map_err(|e| format!("encoding tree {at}: {e}"))?;
+    Ok(Some(Hashed {
+        mode: EntryKind::Tree.into(),
+        oid: hash_bytes("tree", &buf)?,
+        body: Body::Dir(buf, children.into_iter().flatten().collect()),
+    }))
+}
+
 /// `put-commit <src-file> <cas-path>` — store `<src-file>`'s bytes as a git
 /// **commit** object and record it at `<cas-path>` (a direct child of the CAS,
 /// kind-tagged `commit`), printing the commit's hash. The file must hold a
@@ -6032,6 +6277,240 @@ mod memo_tests {
         M.put("a".to_string(), "one".to_string());
         assert_eq!(M.get("a"), Some("one".to_string()));
         assert_eq!(M.get("b"), None);
+    }
+}
+
+#[cfg(test)]
+mod put_over_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    /// A store that remembers which objects were sent to it, in order.
+    #[derive(Default)]
+    struct Store {
+        objects: RefCell<HashMap<String, (String, Vec<u8>)>>,
+        sent: RefCell<Vec<String>>,
+    }
+    impl Transport for Store {
+        fn put_object(&self, kind: &str, bytes: &[u8]) -> Result<gix::ObjectId, String> {
+            let oid = hash_bytes(kind, bytes)?;
+            self.objects
+                .borrow_mut()
+                .insert(oid.to_string(), (kind.into(), bytes.to_vec()));
+            self.sent.borrow_mut().push(kind.to_string());
+            Ok(oid)
+        }
+        fn get_object(&self, oid: &str) -> Result<(String, Vec<u8>), String> {
+            self.objects
+                .borrow()
+                .get(oid)
+                .cloned()
+                .ok_or_else(|| format!("missing {oid}"))
+        }
+        fn has_object(&self, oid: &str) -> Result<bool, String> {
+            Ok(self.objects.borrow().contains_key(oid))
+        }
+        fn server_url(&self) -> Result<String, String> {
+            Err("no server in this fixture".into())
+        }
+    }
+
+    fn blob(t: &Store, text: &str) -> gix::ObjectId {
+        t.put_object("blob", text.as_bytes()).unwrap()
+    }
+    fn tree(t: &Store, entries: &[(&str, &str, gix::ObjectId)]) -> gix::ObjectId {
+        post_tree(
+            t,
+            entries
+                .iter()
+                .map(|(name, kind, oid)| gix::objs::tree::Entry {
+                    mode: eval::mode_of_kind(kind),
+                    filename: name.as_bytes().into(),
+                    oid: *oid,
+                })
+                .collect(),
+        )
+        .unwrap()
+    }
+    /// A source that is in the store already, as a CAS path's is.
+    fn stored(kind: &str, oid: gix::ObjectId) -> Option<Hashed> {
+        Some(Hashed {
+            mode: eval::mode_of_kind(kind),
+            oid,
+            body: Body::Stored,
+        })
+    }
+    fn change(path: &str, to: Option<Hashed>) -> TreeChange {
+        (tree_path(path).unwrap(), to)
+    }
+    /// `name -> hash` of the tree `oid`.
+    fn listing(t: &Store, oid: &gix::ObjectId) -> Vec<(String, String)> {
+        fetch_tree_entries(t, &oid.to_string())
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    String::from_utf8(entry_name(e).to_vec()).unwrap(),
+                    e.oid.to_string(),
+                )
+            })
+            .collect()
+    }
+    fn entry(t: &Store, oid: &gix::ObjectId, name: &str) -> gix::ObjectId {
+        let hash = listing(t, oid)
+            .into_iter()
+            .find(|(found, _)| found == name)
+            .unwrap_or_else(|| panic!("no {name} in {oid}"))
+            .1;
+        parse_oid(&hash).unwrap()
+    }
+
+    /// keep, gone, sub/{x, deep/z}
+    fn base(t: &Store) -> gix::ObjectId {
+        let (a, b) = (blob(t, "a"), blob(t, "b"));
+        let deep = tree(t, &[("z", "blob", b)]);
+        let sub = tree(t, &[("x", "blob", a), ("deep", "tree", deep)]);
+        tree(
+            t,
+            &[
+                ("keep", "blob", a),
+                ("gone", "blob", b),
+                ("sub", "tree", sub),
+            ],
+        )
+    }
+
+    #[test]
+    fn changes_land_on_their_paths_and_everything_else_is_carried() {
+        let t = Store::default();
+        let root = base(&t);
+        let new = blob(&t, "new");
+        let before_sub = entry(&t, &root, "sub");
+        t.sent.borrow_mut().clear();
+
+        let out = put_over_tree(
+            &t,
+            &root.to_string(),
+            vec![
+                change("sub/y", stored("blob", new)),
+                change("made/on/the/way", stored("blob", new)),
+                change("gone", None),
+            ],
+        )
+        .unwrap();
+
+        let names: Vec<String> = listing(&t, &out)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, ["keep", "made", "sub"]);
+        assert_eq!(entry(&t, &out, "keep"), entry(&t, &root, "keep"));
+        let sub = entry(&t, &out, "sub");
+        assert_ne!(sub, before_sub);
+        assert_eq!(entry(&t, &sub, "y"), new);
+        assert_eq!(entry(&t, &sub, "x"), entry(&t, &before_sub, "x"));
+        // The untouched directory beside the change is the same object.
+        assert_eq!(entry(&t, &sub, "deep"), entry(&t, &before_sub, "deep"));
+        let made = entry(&t, &out, "made");
+        let way = entry(&t, &entry(&t, &entry(&t, &made, "on"), "the"), "way");
+        assert_eq!(way, new);
+        // Sent: the trees on the changed paths (sub, made, made/on, made/on/the,
+        // the root) and nothing else.
+        assert_eq!(*t.sent.borrow(), ["tree"; 5]);
+    }
+
+    #[test]
+    fn a_commit_stands_for_its_tree_and_a_commit_source_is_a_gitlink() {
+        let t = Store::default();
+        let root = base(&t);
+        let commit = t
+            .put_object(
+                "commit",
+                format!(
+                    "tree {root}\nauthor a <a@example.invalid> 0 +0000\n\
+                     committer a <a@example.invalid> 0 +0000\n\nbase\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let out = put_over_tree(
+            &t,
+            &commit.to_string(),
+            vec![change("sources/repo", stored("commit", commit))],
+        )
+        .unwrap();
+        assert_eq!(entry(&t, &out, "keep"), entry(&t, &root, "keep"));
+        let sources = entry(&t, &out, "sources");
+        let link = fetch_tree_entries(&t, &sources.to_string())
+            .unwrap()
+            .unwrap()
+            .remove(0);
+        assert_eq!(link.oid, commit);
+        assert_eq!(link.mode.kind(), gix::objs::tree::EntryKind::Commit);
+    }
+
+    #[test]
+    fn a_directory_left_empty_goes_and_an_emptied_root_is_the_empty_tree() {
+        let t = Store::default();
+        let root = base(&t);
+        let out = put_over_tree(
+            &t,
+            &root.to_string(),
+            vec![change("sub/deep/z", None), change("sub/x", None)],
+        )
+        .unwrap();
+        let names: Vec<String> = listing(&t, &out)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, ["gone", "keep"]);
+
+        let nothing = put_over_tree(
+            &t,
+            &root.to_string(),
+            vec![
+                change("keep", None),
+                change("gone", None),
+                change("sub", None),
+            ],
+        )
+        .unwrap();
+        assert_eq!(nothing, hash_bytes("tree", &[]).unwrap());
+        assert!(listing(&t, &nothing).is_empty());
+    }
+
+    #[test]
+    fn mistakes_are_refused_by_name() {
+        let t = Store::default();
+        let root = base(&t).to_string();
+        let new = blob(&t, "new");
+        let refused = |changes: Vec<TreeChange>| put_over_tree(&t, &root, changes).unwrap_err();
+
+        let error = refused(vec![change("sub/nope", None)]);
+        assert!(error.contains("--rm sub/nope"), "{error}");
+        let error = refused(vec![change("keep/under", stored("blob", new))]);
+        assert!(error.contains("keep is not a directory"), "{error}");
+        let error = refused(vec![
+            change("sub/x", stored("blob", new)),
+            change("sub/x", None),
+        ]);
+        assert!(error.contains("sub/x is given twice"), "{error}");
+        let error = refused(vec![
+            change("sub", None),
+            change("sub/x", stored("blob", new)),
+        ]);
+        assert!(
+            error.contains("sub is given, and so is a path under it"),
+            "{error}"
+        );
+        let error = put_over_tree(&t, &new.to_string(), vec![change("a", None)]).unwrap_err();
+        assert!(error.contains("--over names a blob"), "{error}");
+
+        for path in ["", "/a", "a/", "a//b", "a/../b", "./a", "a/.git/b"] {
+            assert!(tree_path(path).is_err(), "{path:?} was accepted");
+        }
     }
 }
 

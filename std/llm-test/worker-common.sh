@@ -2,6 +2,31 @@
 # Shared worker-side plumbing for the scripted v3 session tests.
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
+# error: the test could not check what it is for, as opposed to `fail`, where it
+# checked and the code was wrong: something outside caos, such as GitHub, did not
+# answer. Said as ERROR so nobody hunts for a regression in a network outage.
+error() { echo "ERROR: $*" >&2; exit 1; }
+
+# call_id <name>: a scripted tool call id that is new under each --test-salt.
+# A tool that declares `@request-id` is keyed by its call id when the model
+# passes none (llm-step), and the salt reaches nothing else of that call, so a
+# fixed id would replay the first run's answer under every later salt -- a
+# GitHub outage included. Needs $SALT (llm_test_setup).
+call_id() {
+  local salt_hash
+  salt_hash=$(printf '%s' "$SALT" | git hash-object --stdin) || fail "hashing the test salt"
+  printf '%s-%s' "$1" "${salt_hash:0:12}"
+}
+
+# tool_results <request.json>: every tool result the request carries, one line
+# each as `<id>[ (error)]: <text>`, cut short. For a failure message: the
+# request files are gone once the test ends.
+tool_results() {
+  jq -r '.messages[].content | select(type == "array") | .[] | select(.type == "tool_result")
+    | "\(.tool_use_id)\(if .is_error then " (error)" else "" end): \(.content
+      | if type == "array" then map(.text? // "") | join(" ") else tostring end
+      | gsub("\n"; " ") | .[0:300])"' "$1"
+}
 
 LLM_TEST_T0=$(date +%s%3N)
 LLM_TEST_PIDS=()

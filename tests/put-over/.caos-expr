@@ -1,0 +1,6 @@
+# tests/put-over, as an ENTRY (design/caos-expr.md, Phase 3): evaluating this
+# directory yields the test's ARG TREE, which dev/run-test then runs.
+#
+# A WORKER TEST: `caos put --over` is a worker's command, and what it does with
+# a placeholder or a commit-valued path can only be seen in a real /cas.
+curry --base:@=DEEP-DEPS/go --worker1:@=worker.go

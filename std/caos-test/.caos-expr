@@ -19,7 +19,10 @@ sources/caos/02-layer) and runs the whole suite on it — the
 unit tests and every tests/<name> integration suite — as cached jobs: an
 unchanged test never re-runs. Returns the report: a line per test with its
 time and the hash of its record, the last few lines of every failing test,
-and a pass/fail banner. Pass a record's hash to `caos-test-result` for that test's
+and a banner: SUITE OK, SUITE FAILED, or SUITE ERROR when tests could not run
+because something outside caos did not answer. Its last line, `suite record:
+<hash>`, names the whole run; pass that as `rerun-of` to run again only the
+tests that errored. Pass a record's hash to `caos-test-result` for that test's
 full output or its inner-stack logs. Nothing is handed in from the host: the
 stack under test is compiled from these sources, inside workers. The stack stays
 up between calls on the same tree, so the second call skips the build and the
@@ -29,6 +32,7 @@ nothing for it to test. For per-node timings, pass the `trace:` hash the result
 ends with to `read-trace`: it is the call's root trace and includes the suite.
 @param [test-salt] Re-run every test while leaving the build a cache hit — any fresh value (e.g. $(date --iso=s)) re-keys each test and the requests a client test makes, but nothing above them.
 @param [only] Run only these tests — a space-separated list of test directory names under tests/, WITHOUT the `tests/` prefix (`only="hello bash-tool"`, not `tests/hello`; the prefixed form matches nothing and fails with "--only matched no tests").
+@param [rerun-of] The `suite record:` hash of an earlier run of this same tree: run again only the tests that ERRORED there, and answer with every test's record, the others carried over from that run. Not with `only`. The same rerun-of answers from the cache; a rerun of the record it returns reruns what errored in that.
 @root
 END
 curry --base:@=DEEP-DEPS/bash --worker1:@=worker.sh --daemon:@=DEEP-DEPS/test-stack --help=$HELP

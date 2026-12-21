@@ -1,0 +1,9 @@
+# std/model-api-google-gemini-4-carbon: Gemini 4 Carbon on Google's Gemini API,
+# billed to an API key (the `gemini-api-key` secret, granted to
+# std/model-google; Carbon needs a paid-tier project). A ready model request for
+# llm-step's `model-request`: std/model-google with the model's id bound on it,
+# as std/model-api-anthropic-opus-4-8 is std/model-http with its own.
+#
+# Carbon caps a foreground (non-background) call's output at 32768 tokens,
+# thinking included, below llm-step's own cap, so that is bound too.
+curry --base:@=DEEP-DEPS/model-google --model=gemini-4-carbon --max-output-tokens=32768

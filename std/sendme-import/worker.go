@@ -34,7 +34,7 @@ func main() {
 
 		dir := fmt.Sprintf("/tmp/recv-%d", n)
 		w.Must(os.MkdirAll(dir, 0o755))
-		fmt.Fprintln(os.Stderr, w.Check(exec.Command("sendme", "--version").Output()))
+		fmt.Fprintln(os.Stderr, string(w.Check(exec.Command("sendme", "--version").Output())))
 		cmd := exec.Command("timeout", timeout, "sendme", "receive", ticket)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(), "RUST_LOG=iroh=warn", "NO_COLOR=1")

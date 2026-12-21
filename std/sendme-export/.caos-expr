@@ -1,0 +1,20 @@
+# std/sendme-export: serve a caos object to another machine over iroh, the
+# reverse of std/sendme-import (worker.go says how). A RESIDENT Go program,
+# compiled by std/go-build and baked onto std/sendme-runtime: one call returns
+# the receive command at once and the process stays up serving it.
+HELP=<<END
+Serve a caos object (a blob or a tree, by hash) over iroh, for `sendme receive <ticket>` on another machine. Returns the receive command at once and keeps serving in the background for `minutes` (default 10); each export stops at its own time. The receiver's sendme must be compatible with this one: the result names its version, and the shared flake.lock's nixpkgs gives it, so `nix run github:NixOS/nixpkgs/<that rev>#sendme -- receive <ticket>` matches. A tree is sent as <name>.tar unless `archive` is false, because sendme does not carry file modes. The result is cached like any run, so the same arguments again return the old ticket without serving: pass a new `nonce` to serve the same object again. To bring files in, use sendme-import.
+@param object The caos hash (40 hex) of the blob or tree to send, from eval-path or run-async for example.
+@param {string} [name] The file or directory name the receiver gets (default `export`).
+@param {string} [minutes] How long to keep serving, in whole minutes (default 10).
+@param {string} [archive] For a tree: `true` (default) sends it as <name>.tar, which keeps file modes; `false` sends the loose files.
+@param {string} [nonce] Any string; change it to serve the same object again.
+END
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/sendme-runtime --worker=$BUILT
+# `affinity` keys the job (design/daemons.md): `caos next` is refused off a
+# keyed job, and a tool call names none of its own. One key means every
+# export goes to the one live exporter, which serves them side by side. The
+# key is (base, affinity) and the program is part of the base, so a changed
+# worker.go starts a new process rather than reaching an old one.
+curry --base=$IMAGE --affinity=sendme-export --help=$HELP

@@ -1,0 +1,180 @@
+// std/sendme-export: serve a caos object (a blob or a tree) over iroh with
+// `sendme send`, for `sendme receive <ticket>` on another machine. The
+// reverse of std/sendme-import.
+//
+//	object   the hash (40 hex) of the blob or tree to send
+//	name     the file or directory name the receiver gets (default `export`)
+//	minutes  how long to serve (default 10)
+//	archive  for a tree: `true` (default) sends <name>.tar, `false` the loose
+//	         files. sendme does not carry file modes, so loose executables
+//	         arrive without their x bit.
+//	nonce    anything; change it to serve the same object again
+//
+// RESIDENT (design/daemons.md). The tool binds an `affinity`, so a job starts
+// a sendme, reports its ticket, and w.Serve's `caos next` posts that result AT
+// ONCE while the process stays up serving. A job that arrives meanwhile is
+// handled by the same process, beside the others, and each sendme runs under
+// its own `timeout`, so every export stops at its own deadline. When the last
+// one has stopped the process leaves.
+//
+// A result is cached like any run: the same arguments return the old ticket
+// without serving. That is what `nonce` is for.
+//
+// Off a resident image or a keyed job, w.Serve returns after the one job and
+// this serves in place until the time is up: the caller then waits that long
+// for its ticket, but the ticket still works.
+package main
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"caos/w"
+)
+
+var (
+	hexHash   = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	plainName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	ticketRe  = regexp.MustCompile(`blob[a-z0-9]{40,}`)
+)
+
+// The sendmes this process is serving. When the count falls to zero the
+// process leaves, even from inside `caos next`: every result is posted by
+// then, and a process with nothing to serve should not hold a container.
+var (
+	mu      sync.Mutex
+	serving int
+	done    = make(chan struct{})
+)
+
+func main() {
+	stays := os.Getenv("CAOS_RESIDENT") == "1" && w.Exists("/cas/args/affinity")
+	go func() {
+		<-done
+		if stays {
+			fmt.Fprintln(os.Stderr, "sendme-export: every export has stopped; leaving")
+			os.Exit(0)
+		}
+	}()
+	w.Serve(job)
+	if !stays {
+		fmt.Fprintln(os.Stderr, "sendme-export: not resident here; serving in place")
+		<-done
+	}
+}
+
+func arg(name, def string) string {
+	path := "/cas/args/" + name
+	if !w.Exists(path) {
+		return def
+	}
+	return strings.TrimSpace(w.Read(path))
+}
+
+func job(n int) {
+	obj := arg("object", "")
+	name := arg("name", "export")
+	minutesArg := arg("minutes", "10")
+	archive := arg("archive", "true")
+	w.True(hexHash.MatchString(obj), "object must be a 40-hex caos hash, got %q", obj)
+	w.True(plainName.MatchString(name), "name must be a plain file name, got %q", name)
+	minutes, err := strconv.Atoi(minutesArg)
+	w.True(err == nil && minutes >= 1, "minutes must be a positive integer, got %q", minutesArg)
+	w.True(archive == "true" || archive == "false", "archive must be true or false, got %q", archive)
+
+	// A fresh /cas path per job: in a resident process an earlier job's is
+	// still there, and a /cas entry is not replaced.
+	cas := fmt.Sprintf("/cas/obj-%d", n)
+	w.Caos("get-hash", obj, cas)
+	w.GetAll(cas)
+	dir := fmt.Sprintf("/tmp/send/%d", n)
+	w.Must(os.MkdirAll(dir, 0o755))
+	run("cp", "-rL", cas, filepath.Join(dir, name))
+	run("chmod", "-R", "u+rwX", filepath.Join(dir, name))
+
+	send, note := name, ""
+	if info := w.Check(os.Stat(filepath.Join(dir, name))); info.IsDir() && archive == "true" {
+		send = name + ".tar"
+		run("tar", "-C", dir, "-cf", filepath.Join(dir, send), name)
+		note = fmt.Sprintf("# %d executable file(s) in %s\n", executables(filepath.Join(dir, name)), send)
+	}
+
+	// Under a pseudo-terminal (script): without one, `sendme send` panics a
+	// few seconds in. Each export has its OWN deadline: `timeout` ends this
+	// sendme when its minutes are up, whatever else the process serves.
+	logPath := filepath.Join(dir, "sendme.log")
+	log := w.Check(os.Create(logPath))
+	cmd := exec.Command("timeout", fmt.Sprintf("%dm", minutes),
+		"script", "-qefc", "sendme send '"+send+"'", "/dev/null")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "RUST_LOG=iroh=warn", "NO_COLOR=1")
+	cmd.Stdout, cmd.Stderr = log, log
+	w.Must(cmd.Start())
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); log.Close(); close(exited) }()
+
+	ticket := ""
+	for deadline := time.Now().Add(2 * time.Minute); ticket == ""; {
+		ticket = ticketRe.FindString(string(w.Check(os.ReadFile(logPath))))
+		if ticket != "" {
+			break
+		}
+		select {
+		case <-exited:
+			w.True(false, "sendme exited before printing a ticket: %s", w.Check(os.ReadFile(logPath)))
+		case <-time.After(500 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			w.True(false, "no ticket after 2 minutes: %s", w.Check(os.ReadFile(logPath)))
+		}
+	}
+
+	mu.Lock()
+	serving++
+	mu.Unlock()
+	go func() {
+		<-exited
+		mu.Lock()
+		serving--
+		if serving == 0 {
+			close(done)
+		}
+		mu.Unlock()
+	}()
+
+	until := time.Now().Add(time.Duration(minutes) * time.Minute).UTC()
+	version := strings.TrimSpace(string(w.Check(exec.Command("sendme", "--version").Output())))
+	w.Report(fmt.Sprintf("sendme receive %s\n# serving %s (%s) for %d min, until %s UTC, with %s\n%s",
+		ticket, send, obj, minutes, until.Format("15:04"), version, note))
+}
+
+// run runs a command for its effect, failing the job with its output.
+func run(name string, args ...string) {
+	out, err := exec.Command(name, args...).CombinedOutput()
+	w.True(err == nil, "%s %s: %v: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+}
+
+// executables counts the files under dir with the owner's x bit: the
+// receiver's check that the archive kept the modes.
+func executables(dir string) int {
+	count := 0
+	w.Must(filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		if info, err := d.Info(); err == nil && info.Mode()&0o100 != 0 {
+			count++
+		}
+		return nil
+	}))
+	return count
+}

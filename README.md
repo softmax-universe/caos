@@ -825,8 +825,14 @@ parse arm and a case in each resolver. The worker `caos` has no host filesystem
   (`caos`) — the tree `--over` names (a tree, or a commit's tree) with changes
   laid over it, recorded at a `/cas` path. Each change replaces one path inside
   the tree with a source (an outside path is stored; a `/cas` path is taken by
-  its recorded hash, a commit as a gitlink) or removes it with `--rm`. Only the
-  trees on the changed paths are read, and only new objects are sent.
+  its recorded hash, a commit as a gitlink; `--object=<kind>:<hash>` names a
+  stored object by hash) or removes it with `--rm`. Only the trees on the
+  changed paths are read, and only new objects are sent. Prints the tree's hash.
+- `put-commit <cas-path> --tree… [--parent…]… --author=<ident> [--committer=<ident>]
+  (--message=<text> | --message-file=<file>)` (`caos`) — mint a commit from its
+  fields (a tree or parent as `=<hash>` or `:@=<cas-path>`; an ident is
+  `Name <email> <unix-seconds> <+hhmm>`), with the checks of `put-commit
+  <src-file> <cas-path>`, which takes the raw commit instead.
 - `curry [--unbind=<name> …] --base:<type>=<image> [--name=value | --name:@=path …]`
   (both clients) — bind some
   args to an image, printing a ref to the curried image. It's a small

@@ -2468,7 +2468,7 @@ pub fn put(t: &dyn Transport, src: &str, dst: &str) -> Result<(), String> {
 }
 
 const PUT_OVER_USAGE: &str = "usage: put (--over=<hash> | --over:@=<cas-path>) <cas-path> \
-     (<tree-path> <src-path> | <tree-path> --rm) ...";
+     (<tree-path> <src-path> | <tree-path> --object=<kind>:<hash> | <tree-path> --rm) ...";
 
 /// `put (--over=<hash> | --over:@=<cas-path>) <cas-path> (<tree-path> <src-path>
 /// | <tree-path> --rm) ...` — the tree `--over` names, with changes laid over
@@ -2483,6 +2483,9 @@ const PUT_OVER_USAGE: &str = "usage: put (--over=<hash> | --over:@=<cas-path>) <
 /// are made as needed. The source is `put`'s: an outside file or directory is
 /// stored, and a path inside the CAS is taken by the hash recorded there and
 /// neither read nor sent, so a commit-valued CAS path becomes a gitlink.
+/// `--object=<kind>:<hash>` names an object the store holds by its hash, for
+/// a caller that has hashes rather than paths: the kind is the tree entry's,
+/// one of `blob`, `exec`, `link`, `tree` and `commit`.
 /// `--rm` in place of a source removes the path, and a directory left with
 /// nothing in it goes with it, since git has no empty trees.
 ///
@@ -2491,7 +2494,7 @@ const PUT_OVER_USAGE: &str = "usage: put (--over=<hash> | --over:@=<cas-path>) <
 ///
 /// What it reads of the base is the trees on the changed paths and nothing
 /// else; what it sends is the new objects and those trees. Everything
-/// untouched is carried by its hash.
+/// untouched is carried by its hash. It prints the new tree's hash.
 pub fn put_over(t: &dyn Transport, args: &[String]) -> Result<(), String> {
     let cas = cas_dir();
     let (base, dst, mut rest) = match args {
@@ -2515,7 +2518,10 @@ pub fn put_over(t: &dyn Transport, args: &[String]) -> Result<(), String> {
     while let [path, source, tail @ ..] = rest {
         let change = match source.as_str() {
             "--rm" => None,
-            source => Some(hash_source(&cas_real, Path::new(source))?),
+            source => match source.strip_prefix("--object=") {
+                Some(spec) => Some(object_source(spec)?),
+                None => Some(hash_source(&cas_real, Path::new(source))?),
+            },
         };
         changes.push((tree_path(path)?, change));
         rest = tail;
@@ -2524,7 +2530,41 @@ pub fn put_over(t: &dyn Transport, args: &[String]) -> Result<(), String> {
         return Err(PUT_OVER_USAGE.to_string());
     }
     let oid = put_over_tree(t, &base, changes)?;
-    fetch_and_materialize(t, &target, &oid.to_string())
+    fetch_and_materialize(t, &target, &oid.to_string())?;
+    // The tree's hash, as `put-commit` prints the commit's: the caller's handle.
+    println!("{oid}");
+    Ok(())
+}
+
+/// `--object=<kind>:<hash>`: an object the store holds, named by its hash, for
+/// a caller that has the hash and no CAS path for it. The kind is the tree
+/// entry's: `blob`, `exec` (an executable blob), `link` (a symlink), `tree` or
+/// `commit` (a gitlink). It is taken as given and not looked up; an object the
+/// store lacks is refused when the tree naming it is stored.
+fn object_source(spec: &str) -> Result<Hashed, String> {
+    use gix::objs::tree::EntryKind;
+    let wrong = || {
+        format!(
+            "--object={spec}: want <kind>:<hash>, the kind one of blob, exec, link, tree, commit"
+        )
+    };
+    let (kind, hash) = spec.split_once(':').ok_or_else(wrong)?;
+    let kind = match kind {
+        "blob" => EntryKind::Blob,
+        "exec" => EntryKind::BlobExecutable,
+        "link" => EntryKind::Link,
+        "tree" => EntryKind::Tree,
+        "commit" => EntryKind::Commit,
+        _ => return Err(wrong()),
+    };
+    if !is_hex_hash(hash) {
+        return Err(wrong());
+    }
+    Ok(Hashed {
+        mode: kind.into(),
+        oid: parse_oid(hash)?,
+        body: Body::Stored,
+    })
 }
 
 /// One change of [`put_over`]: the components of a path inside the tree, and
@@ -2584,7 +2624,14 @@ fn put_over_tree(
     base: &str,
     changes: Vec<TreeChange>,
 ) -> Result<gix::ObjectId, String> {
-    let entries = match fetch_tree_entries(t, base)? {
+    let empty = hash_bytes("tree", &[])?.to_string();
+    // The empty tree needs no reading, and a store need not hold it.
+    let fetched = if base.eq_ignore_ascii_case(&empty) {
+        Some(Vec::new())
+    } else {
+        fetch_tree_entries(t, base)?
+    };
+    let entries = match fetched {
         Some(entries) => entries,
         None => {
             let (kind, content) = t.get_object(base)?;
@@ -2722,11 +2769,128 @@ fn lay_over(
 /// further calls (it's a commit-typed path, so `--name:@=` and `:commit=` args
 /// both carry it as a gitlink).
 pub fn put_commit(t: &dyn Transport, src: &str, dst: &str) -> Result<(), String> {
+    let bytes = std::fs::read(src).map_err(|e| format!("{src}: {e}"))?;
+    put_commit_bytes(t, &bytes, src, dst)
+}
+
+const PUT_COMMIT_FIELDS_USAGE: &str =
+    "usage: put-commit <cas-path> (--tree=<hash> | --tree:@=<cas-path>) \
+     [--parent=<hash> | --parent:@=<cas-path>]... --author=<ident> [--committer=<ident>] \
+     (--message=<text> | --message-file=<file>)\n\
+     where <ident> is `Name <email> <unix-seconds> <+hhmm>`";
+
+/// `put-commit <cas-path> --tree... [--parent...]... --author=<ident>
+/// [--committer=<ident>] (--message=<text> | --message-file=<file>)` — mint a
+/// commit from its fields, so a worker need not lay out a raw commit itself.
+/// A tree and a parent are a hash (`=`) or the CAS path it is recorded at
+/// (`:@=`), as `ref-set` spells them; parents are in the order given, the
+/// first being the one a first-parent walk follows. The committer is the
+/// author unless given. The message is taken byte for byte. Otherwise it is
+/// [`put_commit`]: the same checks, and the hash printed.
+pub fn put_commit_fields(t: &dyn Transport, args: &[String]) -> Result<(), String> {
+    let (dst, flags) = match args {
+        [dst, flags @ ..] if !dst.starts_with("--") => (dst, flags),
+        _ => return Err(PUT_COMMIT_FIELDS_USAGE.to_string()),
+    };
+    let cas = cas_dir();
+    let hash_of = |flag: &str, value: &str, spelled_by_path: bool| -> Result<String, String> {
+        let hash = if spelled_by_path {
+            read_hash(&validate_descendant(&cas, value)?)?
+        } else {
+            value.to_string()
+        };
+        if !is_hex_hash(&hash) {
+            return Err(format!("--{flag} is not a hash: {hash:?}"));
+        }
+        Ok(hash.to_ascii_lowercase())
+    };
+    let (mut tree, mut parents, mut author, mut committer, mut message) =
+        (None, Vec::new(), None, None, None);
+    fn once<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<(), String> {
+        match slot.replace(value) {
+            None => Ok(()),
+            Some(_) => Err(format!("put-commit: --{name} given twice")),
+        }
+    }
+    for flag in flags {
+        if let Some(value) = flag.strip_prefix("--tree:@=") {
+            once(&mut tree, hash_of("tree", value, true)?, "tree")?;
+        } else if let Some(value) = flag.strip_prefix("--tree=") {
+            once(&mut tree, hash_of("tree", value, false)?, "tree")?;
+        } else if let Some(value) = flag.strip_prefix("--parent:@=") {
+            parents.push(hash_of("parent", value, true)?);
+        } else if let Some(value) = flag.strip_prefix("--parent=") {
+            parents.push(hash_of("parent", value, false)?);
+        } else if let Some(value) = flag.strip_prefix("--author=") {
+            once(&mut author, ident("author", value)?, "author")?;
+        } else if let Some(value) = flag.strip_prefix("--committer=") {
+            once(&mut committer, ident("committer", value)?, "committer")?;
+        } else if let Some(value) = flag.strip_prefix("--message=") {
+            once(&mut message, value.as_bytes().to_vec(), "message")?;
+        } else if let Some(path) = flag.strip_prefix("--message-file=") {
+            let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            once(&mut message, bytes, "message")?;
+        } else {
+            return Err(format!(
+                "put-commit does not take {flag:?}\n{PUT_COMMIT_FIELDS_USAGE}"
+            ));
+        }
+    }
+    let missing = |name: &str| format!("put-commit needs --{name}\n{PUT_COMMIT_FIELDS_USAGE}");
+    let tree = tree.ok_or_else(|| missing("tree"))?;
+    let author = author.ok_or_else(|| missing("author"))?;
+    let message = message.ok_or_else(|| missing("message or --message-file"))?;
+    let committer = committer.unwrap_or_else(|| author.clone());
+    let bytes = commit_bytes(&tree, &parents, &author, &committer, &message);
+    put_commit_bytes(t, &bytes, "the commit", dst)
+}
+
+/// A git identity as a commit's `author` or `committer` line holds it: one
+/// line, `Name <email> <unix-seconds> <+hhmm>`.
+fn ident(flag: &str, value: &str) -> Result<String, String> {
+    let wrong = || format!("--{flag} is not `Name <email> <unix-seconds> <+hhmm>`: {value:?}");
+    if value.contains('\n') {
+        return Err(wrong());
+    }
+    let (who, when) = value.rsplit_once('>').ok_or_else(wrong)?;
+    let mut when = when.split_whitespace();
+    let (Some(seconds), Some(zone), None) = (when.next(), when.next(), when.next()) else {
+        return Err(wrong());
+    };
+    let zone_ok = zone.len() == 5
+        && matches!(zone.as_bytes()[0], b'+' | b'-')
+        && zone[1..].bytes().all(|b| b.is_ascii_digit());
+    if !who.contains('<') || seconds.parse::<i64>().is_err() || !zone_ok {
+        return Err(wrong());
+    }
+    Ok(value.to_string())
+}
+
+/// The raw bytes of a commit, in git's layout.
+fn commit_bytes(
+    tree: &str,
+    parents: &[String],
+    author: &str,
+    committer: &str,
+    message: &[u8],
+) -> Vec<u8> {
+    let mut bytes = format!("tree {tree}\n").into_bytes();
+    for parent in parents {
+        bytes.extend_from_slice(format!("parent {parent}\n").as_bytes());
+    }
+    bytes.extend_from_slice(format!("author {author}\ncommitter {committer}\n\n").as_bytes());
+    bytes.extend_from_slice(message);
+    bytes
+}
+
+/// Store `bytes` as a commit and record it at `dst`, printing its hash. `what`
+/// names the bytes for an error.
+fn put_commit_bytes(t: &dyn Transport, bytes: &[u8], what: &str, dst: &str) -> Result<(), String> {
     let cas = cas_dir();
     let target = validate_target(&cas, dst)?;
     probe_xattr(&cas)?;
-
-    let bytes = std::fs::read(src).map_err(|e| format!("{src}: {e}"))?;
+    let bytes = bytes.to_vec();
+    let src = what;
     gix::objs::CommitRef::from_bytes(&bytes, gix::hash::Kind::Sha1)
         .map_err(|e| format!("{src} is not a valid commit: {e}"))?;
     // A minted commit isn't stored via `send`, so assert here too: its message
@@ -6510,6 +6674,85 @@ mod put_over_tests {
 
         for path in ["", "/a", "a/", "a//b", "a/../b", "./a", "a/.git/b"] {
             assert!(tree_path(path).is_err(), "{path:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn an_object_by_hash_is_carried_with_the_kind_given() {
+        let t = Store::default();
+        let root = base(&t);
+        let sub = entry(&t, &root, "sub");
+        let x = entry(&t, &sub, "x");
+        let out = put_over_tree(
+            &t,
+            &root.to_string(),
+            vec![
+                change("copy", Some(object_source(&format!("tree:{sub}")).unwrap())),
+                change("run", Some(object_source(&format!("exec:{x}")).unwrap())),
+            ],
+        )
+        .unwrap();
+        assert_eq!(entry(&t, &out, "copy"), sub);
+        let run = fetch_tree_entries(&t, &out.to_string())
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .find(|e| entry_name(e) == b"run")
+            .unwrap();
+        assert_eq!(run.mode.kind(), gix::objs::tree::EntryKind::BlobExecutable);
+        assert_eq!(run.oid, x);
+
+        for spec in ["tree", "tree:", "tag:", "blob:abc", &format!("symlink:{x}")] {
+            assert!(object_source(spec).is_err(), "{spec:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn the_empty_tree_is_a_base_the_store_need_not_hold() {
+        let t = Store::default();
+        let new = blob(&t, "new");
+        let empty = hash_bytes("tree", &[]).unwrap().to_string();
+        assert!(!t.has_object(&empty).unwrap());
+        let out = put_over_tree(&t, &empty, vec![change("a/b", stored("blob", new))]).unwrap();
+        assert_eq!(entry(&t, &entry(&t, &out, "a"), "b"), new);
+    }
+
+    #[test]
+    fn a_commit_from_fields_is_laid_out_as_git_lays_it_out() {
+        let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        let (p1, p2) = ("a".repeat(40), "b".repeat(40));
+        let who = "caos <test@caos> 1700000000 +0000";
+        let bytes = commit_bytes(tree, &[p1.clone(), p2.clone()], who, who, b"two\n\nlines\n");
+        let parsed = gix::objs::CommitRef::from_bytes(&bytes, gix::hash::Kind::Sha1).unwrap();
+        assert_eq!(parsed.tree().to_string(), tree);
+        let parents: Vec<String> = parsed.parents().map(|p| p.to_string()).collect();
+        assert_eq!(parents, [p1, p2]);
+        assert_eq!(parsed.message, "two\n\nlines\n");
+        assert_eq!(
+            String::from_utf8(bytes.clone()).unwrap(),
+            format!(
+                "tree {tree}\nparent {}\nparent {}\nauthor {who}\ncommitter {who}\n\ntwo\n\nlines\n",
+                "a".repeat(40),
+                "b".repeat(40)
+            )
+        );
+    }
+
+    #[test]
+    fn an_ident_is_one_line_with_a_time_and_a_zone() {
+        assert!(ident("author", "A B <a@b> 1700000000 +0130").is_ok());
+        assert!(ident("author", "A <a@b> 0 -0800").is_ok());
+        for bad in [
+            "A <a@b>",
+            "A <a@b> 1700000000",
+            "A <a@b> soon +0000",
+            "A <a@b> 1 0000",
+            "A <a@b> 1 +00",
+            "A a@b 1 +0000",
+            "A <a@b> 1 +0000\nparent x",
+            "A <a@b> 1 +0000 extra",
+        ] {
+            assert!(ident("author", bad).is_err(), "{bad:?} was accepted");
         }
     }
 }

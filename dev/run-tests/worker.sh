@@ -210,7 +210,7 @@ summarize)
   # Its own assignment, not inline: `set -e` sees a failed `$( )` here, not in a word.
   start_time=$(cat /cas/args/start-time)
   mkdir -p /tmp/rep
-  passn=0 failn=0
+  passn=0 failn=0 errn=0
   {
     names=() marks=() times=() hashes=() excerpts=()
     width=0
@@ -224,8 +224,14 @@ summarize)
       if grep -q "^RUN-TEST: PASS" "$c/verdict"; then
         mark="✓"; passn=$((passn + 1))
       else
-        mark="✗"
-        failn=$((failn + 1))
+        # ERROR (!): the test could not check what it is for, because
+        # something outside caos did not answer (dev/run-test, "verdict").
+        # Not a regression, so counted apart from the failures.
+        if grep -q "^RUN-TEST: ERROR" "$c/verdict"; then
+          mark="!"; errn=$((errn + 1))
+        else
+          mark="✗"; failn=$((failn + 1))
+        fi
         # THE LAST LINES, NOT THE FIRST: a test narrates its way down and
           # ends at `fail`, so the tail is the assertion that broke with its stage
         # heading right above it.
@@ -246,10 +252,17 @@ summarize)
         "${marks[$i]}" "$width" "${names[$i]}" "${times[$i]}s" "${hashes[$i]}"
     done
     echo
-    if [ "$failn" -eq 0 ]; then
-      echo "SUITE OK: $passn/$((passn + failn)) passed"
+    total=$((passn + failn + errn))
+    errors=""
+    if [ "$errn" -gt 0 ]; then
+      errors=", $errn could not run (!: something outside caos did not answer; run again with a fresh --test-salt)"
+    fi
+    if [ "$failn" -gt 0 ]; then
+      echo "SUITE FAILED: $passn/$total passed, $failn failed$errors"
+    elif [ "$errn" -gt 0 ]; then
+      echo "SUITE ERROR: $passn/$total passed$errors"
     else
-      echo "SUITE FAILED: $passn/$((passn + failn)) passed"
+      echo "SUITE OK: $passn/$total passed"
     fi
     echo "(times are each test's LAST ACTUAL RUN; an unchanged test is a cache"
     echo " hit and replays the time it recorded then."

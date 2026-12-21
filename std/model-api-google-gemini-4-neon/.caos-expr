@@ -1,0 +1,8 @@
+# std/model-api-google-gemini-4-neon: Gemini 4 Neon on Google's Gemini API,
+# billed to an API key (the `gemini-api-key` secret, granted to
+# std/model-google; Neon needs a paid-tier project). A ready model request for
+# llm-step's `model-request`, as std/model-api-google-gemini-4-carbon is.
+#
+# Neon's output cap (65536 tokens, thinking included) is above llm-step's own,
+# so no `--max-output-tokens` is bound.
+curry --base:@=DEEP-DEPS/model-google --model=gemini-4-neon

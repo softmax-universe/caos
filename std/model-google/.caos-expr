@@ -1,0 +1,11 @@
+# std/model-google: a model for llm-step's `model-request` that calls Google's
+# Gemini API with an API key, translating llm-step's Messages request to a
+# generateContent one and back (worker.go says how). GENERIC: any Gemini model,
+# named by the `model` a caller curries on; std/model-api-google-* are such
+# curries, ready made. The `gemini-api-key` secret is granted to this image.
+#
+# A RESIDENT worker, built as std/model-anthropic is and for the same reason:
+# compiled by std/go-build and baked onto std/resident-runtime, so one process
+# answers every round of a session.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/resident-runtime --worker=$BUILT

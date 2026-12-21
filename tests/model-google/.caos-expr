@@ -1,0 +1,7 @@
+# tests/model-google, as an ENTRY (design/caos-expr.md, Phase 3): evaluating
+# this directory yields the test's ARG TREE, which dev/run-test then runs.
+#
+# A WORKER TEST, of a worker: the subject is the request std/model-google sends
+# and the reply it returns. `model` resolves to the built tool, here through
+# the ready Carbon curry, so the curry's own bindings are exercised too.
+curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --model:@=DEEP-DEPS/model-api-google-gemini-4-carbon

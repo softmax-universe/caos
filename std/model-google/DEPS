@@ -1,0 +1,6 @@
+# What compiles and bakes this worker's program, and the resident image it is
+# baked onto, which carries the CA bundle an HTTPS client needs (format
+# `<path> <name>`).
+../go-build go-build
+../image-with-worker image-with-worker
+../resident-runtime resident-runtime

@@ -1,0 +1,6 @@
+# What builds this worker (format `<path> <name>`): the Go compiler worker, the
+# resident image with sendme that the binary is baked onto, and the tool that
+# bakes it.
+../go-build go-build
+../image-with-worker image-with-worker
+../sendme-runtime sendme-runtime

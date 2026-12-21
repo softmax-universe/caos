@@ -1,0 +1,12 @@
+# std/sendme-import: bring files from another machine into caos over iroh
+# (worker.go says how). The sender runs `sendme send <path>`; this receives
+# the ticket and returns what arrived. A Go program compiled by std/go-build
+# and baked onto std/sendme-runtime, which carries sendme. THE HELP IS BOUND
+# HERE, so the tool describes itself.
+HELP=<<END
+Receive files sent over iroh with `sendme send <path>` on another machine, and return them unchanged: one file as a blob, anything else as a tree. The result's hash is the import: pin it (for example `--sdk:hash=<hash>`) rather than receiving again. Cached on the ticket, so a ticket transfers once; a failed, timed-out or empty transfer is an error and is not cached. The sender's sendme must be compatible with this one: the log prints its version, and the shared flake.lock's nixpkgs gives it, so `nix run github:NixOS/nixpkgs/<that rev>#sendme -- send <path>` matches. Gives up after 20 minutes. To send something back, use sendme-export.
+@param ticket The ticket `sendme send` printed (starts with `blob`).
+END
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/sendme-runtime --worker=$BUILT
+curry --base=$IMAGE --help=$HELP

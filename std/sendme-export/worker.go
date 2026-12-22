@@ -3,6 +3,7 @@
 // reverse of std/sendme-import.
 //
 //	object   the hash (40 hex) of the blob or tree to send
+//	affinity the same hash: it keys the process that serves the object
 //	name     the file or directory name the receiver gets (default `export`)
 //	minutes  how long to serve (default 10)
 //	archive  for a tree: `true` (default) sends <name>.tar, `false` the loose
@@ -10,17 +11,20 @@
 //	         arrive without their x bit.
 //	nonce    anything; change it to serve the same object again
 //
-// RESIDENT (design/daemons.md). The tool binds an `affinity`, so a job starts
-// a sendme, reports its ticket, and w.Serve's `caos next` posts that result AT
-// ONCE while the process stays up serving. A job that arrives meanwhile is
-// handled by the same process, beside the others, and each sendme runs under
-// its own `timeout`, so every export stops at its own deadline. When the last
-// one has stopped the process leaves.
+// RESIDENT (design/daemons.md). A job is keyed by (base, affinity), and the
+// caller's affinity must be the object's hash, so each object has a process
+// of its own and no export waits behind another object's. A job starts a
+// sendme, reports its ticket, and w.Serve's `caos next` posts that result AT
+// ONCE while the process stays up serving. Another job for the same object
+// (a new nonce, a new name) is handled by the same process, beside the first,
+// and each sendme runs under its own `timeout`, so every export stops at its
+// own deadline. The process stays until the runner tells it to leave
+// (eviction, or the image's lifetime cap): see `stays` below.
 //
 // A result is cached like any run: the same arguments return the old ticket
 // without serving. That is what `nonce` is for.
 //
-// Off a resident image or a keyed job, w.Serve returns after the one job and
+// Off a resident image, w.Serve returns after the one job and
 // this serves in place until the time is up: the caller then waits that long
 // for its ticket, but the ticket still works.
 package main
@@ -46,24 +50,23 @@ var (
 	ticketRe  = regexp.MustCompile(`blob[a-z0-9]{40,}`)
 )
 
-// The sendmes this process is serving. When the count falls to zero the
-// process leaves, even from inside `caos next`: every result is posted by
-// then, and a process with nothing to serve should not hold a container.
+// The sendmes this process is serving, and whether it stays between jobs.
+//
+// A resident process does NOT leave when its last export stops. It stays in
+// `caos next` until the runner tells it to leave (eviction, or the image's
+// lifetime cap), as caos' other resident workers do. Leaving on its own from
+// inside `caos next` was tried, and a later job for the same object then
+// hung, never dispatched. Off a resident image there is no `caos next`, so the
+// one job's process serves in place until its export stops (`done`).
 var (
 	mu      sync.Mutex
 	serving int
+	stays   bool
 	done    = make(chan struct{})
 )
 
 func main() {
-	stays := os.Getenv("CAOS_RESIDENT") == "1" && w.Exists("/cas/args/affinity")
-	go func() {
-		<-done
-		if stays {
-			fmt.Fprintln(os.Stderr, "sendme-export: every export has stopped; leaving")
-			os.Exit(0)
-		}
-	}()
+	stays = os.Getenv("CAOS_RESIDENT") == "1" && w.Exists("/cas/args/affinity")
 	w.Serve(job)
 	if !stays {
 		fmt.Fprintln(os.Stderr, "sendme-export: not resident here; serving in place")
@@ -85,9 +88,13 @@ func job(n int) {
 	minutesArg := arg("minutes", "10")
 	archive := arg("archive", "true")
 	w.True(hexHash.MatchString(obj), "object must be a 40-hex caos hash, got %q", obj)
+	affinity := arg("affinity", "")
+	w.True(affinity == obj, "affinity must be the object's hash, %s, got %q: it names the process that serves the object", obj, affinity)
 	w.True(plainName.MatchString(name), "name must be a plain file name, got %q", name)
 	minutes, err := strconv.Atoi(minutesArg)
-	w.True(err == nil && minutes >= 1, "minutes must be a positive integer, got %q", minutesArg)
+	// At most the image's lifetime cap (std/sendme-runtime), which ends the
+	// process and every export it serves.
+	w.True(err == nil && minutes >= 1 && minutes <= 240, "minutes must be a whole number from 1 to 240, got %q", minutesArg)
 	w.True(archive == "true" || archive == "false", "archive must be true or false, got %q", archive)
 
 	// A fresh /cas path per job: in a resident process an earlier job's is
@@ -145,7 +152,9 @@ func job(n int) {
 		<-exited
 		mu.Lock()
 		serving--
-		if serving == 0 {
+		// Only the one job off a resident image waits on `done`. A resident
+		// process can fall to zero more than once, and must not close twice.
+		if serving == 0 && !stays {
 			close(done)
 		}
 		mu.Unlock()

@@ -122,44 +122,31 @@ fn pending_timeout() -> Duration {
     }))
 }
 
-/// Bounds of a job's `priority`. Out-of-range requests are clamped.
+/// Bounds of a request's priority (design/runner-protocol.md, "Priority").
+/// [`clamp_priority`], where a request's priority enters the server, is the
+/// only place they are applied; everything after it holds an in-range value.
 pub(crate) const MIN_PRIORITY: i32 = -100;
 pub(crate) const MAX_PRIORITY: i32 = 100;
 
-/// Clamp a requested priority into range.
+/// A requested priority, clamped into range.
 pub(crate) fn clamp_priority(priority: i64) -> i32 {
     priority.clamp(MIN_PRIORITY as i64, MAX_PRIORITY as i64) as i32
 }
 
-/// Seconds of waiting that earn a job one point of priority, so a low-priority
-/// job is not starved forever by a stream of urgent ones. Default 60;
-/// CAOS_PRIORITY_AGING_SECS=0 disables aging.
-fn priority_aging_secs() -> u64 {
-    static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *SECS.get_or_init(|| {
-        std::env::var("CAOS_PRIORITY_AGING_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(60)
-    })
-}
+/// Waiting this long earns a job one point of priority, so a low-priority job
+/// is not starved forever by a stream of urgent ones: the whole range, -100 to
+/// 100, is crossed in a little over three hours.
+const PRIORITY_AGING: Duration = Duration::from_secs(60);
 
-/// `priority + floor(wait / aging_secs)`, wait measured from the job's original
-/// `enqueued` (a requeue keeps it). `aging_secs == 0` disables aging.
-fn aged_priority(priority: i32, enqueued: Instant, now: Instant, aging_secs: u64) -> i64 {
-    let bonus = now
-        .saturating_duration_since(enqueued)
-        .as_secs()
-        .checked_div(aging_secs)
-        .unwrap_or(0) as i64;
-    priority as i64 + bonus
-}
-
+/// `priority + floor(wait / PRIORITY_AGING)`, the wait measured from the job's
+/// original `enqueued` (a requeue keeps it).
 fn effective_priority(job: &Job, now: Instant) -> i64 {
-    aged_priority(job.priority, job.enqueued, now, priority_aging_secs())
+    let periods = now.saturating_duration_since(job.enqueued).as_secs() / PRIORITY_AGING.as_secs();
+    job.priority as i64 + periods as i64
 }
 
-/// The selection order: highest effective priority first, then oldest.
+/// The order every choice among waiting jobs uses: highest effective priority
+/// first, then oldest. Sort ascending, or take the minimum.
 fn dispatch_order(job: &Job, now: Instant) -> (std::cmp::Reverse<i64>, Instant) {
     (
         std::cmp::Reverse(effective_priority(job, now)),
@@ -167,14 +154,14 @@ fn dispatch_order(job: &Job, now: Instant) -> (std::cmp::Reverse<i64>, Instant) 
     )
 }
 
-/// Priority bands for observability: `high` (>0), `normal` (0), `low` (<0).
+/// The metric's priority bands, by index: `high` (>0), `normal` (0), `low` (<0).
 const PRIORITY_BANDS: [&str; 3] = ["high", "normal", "low"];
 
-fn priority_band(priority: i32) -> &'static str {
-    match priority {
-        p if p > 0 => "high",
-        0 => "normal",
-        _ => "low",
+fn priority_band(priority: i32) -> usize {
+    match priority.signum() {
+        1 => 0,
+        0 => 1,
+        _ => 2,
     }
 }
 

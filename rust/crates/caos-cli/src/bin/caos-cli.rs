@@ -445,8 +445,7 @@ mod global_flag_tests {
         );
         assert_eq!(rest, argv(&["caos-cli", "run", "--base:@=x"]));
         let (flags, _) =
-            take_global_flags(&argv(&["caos-cli", "--priority", "-100", "run-tool", "t"]))
-                .unwrap();
+            take_global_flags(&argv(&["caos-cli", "--priority", "-100", "run-tool", "t"])).unwrap();
         assert_eq!(flags.priority, Some(-100));
     }
 

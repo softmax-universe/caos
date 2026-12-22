@@ -59,6 +59,7 @@
 //! and the request router.
 
 mod approved;
+mod blacklist;
 mod compute;
 mod eval_cache;
 mod git;
@@ -146,6 +147,8 @@ struct Config {
     git_dir: String,
     /// `secrets.git`, which nothing else in this server links to.
     secrets_git: String,
+    /// The operator's blacklist file (`mod blacklist`); absent means empty.
+    blacklist: String,
     /// The git object database, served directly (storage is now in-process).
     /// Thread-safe: each request thread takes a local handle via `to_thread_local`.
     repo: gix::ThreadSafeRepository,
@@ -326,6 +329,7 @@ fn main() {
         redis_addr: env_or("CAOS_REDIS_ADDR", DEFAULT_REDIS_ADDR),
         cache_namespace: env_or("CAOS_CACHE_NAMESPACE", ""),
         trace_root: env_or("CAOS_TRACE_ROOT", ""),
+        blacklist: env_or("CAOS_BLACKLIST", &blacklist::default_path(&git_dir)),
         git_dir,
         secrets_git,
         repo,

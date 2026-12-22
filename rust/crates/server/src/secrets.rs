@@ -20,7 +20,6 @@ use std::sync::{Arc, Mutex};
 
 use caos_eval::EvalHost;
 use caos_world::secrets::Reader;
-use sha2::Digest;
 
 use crate::compute::{list_append_many, list_read, sorted_set_count, sorted_set_touch};
 use crate::secret_store::Stored;
@@ -30,6 +29,9 @@ use crate::{Config, HttpError};
 #[derive(Clone, Default)]
 pub(crate) struct Context {
     stored: Arc<Vec<Stored>>,
+    /// The digest of every SecretReaderKey the request presented, held or not,
+    /// so every dispatch of the run can be checked against the blacklist.
+    reader_digests: Vec<String>,
     /// Every input a grant depends on: the stores' trees, which hold the
     /// approved trees themselves, and the session. A push or another session
     /// sees none of this run's records.
@@ -92,13 +94,18 @@ impl Context {
         if keys.is_empty() {
             return Ok(Context::default());
         }
+        let reader_digests: Vec<String> = keys
+            .iter()
+            .map(|key| crate::blacklist::key_digest(key))
+            .collect();
+        crate::blacklist::check_reader_keys(config, &reader_digests)?;
         let (stored, trees) =
             crate::secret_store::load(config, &keys).map_err(|e| HttpError::new(400, e))?;
         // Remember which keys were used, for `metrics`. By digest: a key is a
         // credential, and the count needs only to tell two apart.
         let used: Vec<String> = trees
             .iter()
-            .map(|held| format!("{:x}", sha2::Sha256::digest(held.key.as_bytes())))
+            .map(|held| crate::blacklist::key_digest(&held.key))
             .collect();
         if !used.is_empty() {
             let now = unix_now();
@@ -131,6 +138,7 @@ impl Context {
         Ok(Context {
             scope,
             stored: Arc::new(stored),
+            reader_digests,
             session,
             head,
             probe: false,
@@ -141,6 +149,10 @@ impl Context {
     pub(crate) fn probing(mut self, probe: bool) -> Context {
         self.probe = probe;
         self
+    }
+
+    pub(crate) fn reader_digests(&self) -> &[String] {
+        &self.reader_digests
     }
 
     pub(crate) fn probe(&self) -> bool {

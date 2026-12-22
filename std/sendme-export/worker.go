@@ -23,7 +23,7 @@
 // A result is cached like any run: the same arguments return the old ticket
 // without serving. That is what `nonce` is for.
 //
-// Off a resident image or a keyed job, w.Serve returns after the one job and
+// Off a resident image, w.Serve returns after the one job and
 // this serves in place until the time is up: the caller then waits that long
 // for its ticket, but the ticket still works.
 package main

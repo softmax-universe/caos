@@ -347,8 +347,8 @@ impl Secrets {
         if std::env::var_os("CAOS_PROBE").is_some() {
             headers.push((caos_world::secrets::PROBE_HEADER, "1".to_string()));
         }
-        // Scheduling priority: `caos run --priority N`, else `CAOS_PRIORITY`.
-        // A header, never an ArgTree entry, so it cannot change the cache key.
+        // Scheduling priority (`caos-cli --priority=<n> <command>`): a header,
+        // never an ArgTree entry, so it cannot change the cache key.
         if let Some(priority) = request_priority() {
             headers.push((caos_world::secrets::PRIORITY_HEADER, priority.to_string()));
         }

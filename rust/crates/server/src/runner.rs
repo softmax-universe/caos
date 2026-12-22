@@ -2317,8 +2317,8 @@ mod tests {
 
     #[test]
     fn priority_bands_classify_positive_zero_and_negative() {
-        assert_eq!(priority_band(1), "high");
-        assert_eq!(priority_band(0), "normal");
-        assert_eq!(priority_band(-1), "low");
+        for (priority, band) in [(100, "high"), (1, "high"), (0, "normal"), (-1, "low")] {
+            assert_eq!(PRIORITY_BANDS[priority_band(priority)], band);
+        }
     }
 }

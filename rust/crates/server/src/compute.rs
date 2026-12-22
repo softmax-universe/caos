@@ -852,11 +852,12 @@ fn run_prepared_request(
     // Priority is scheduling metadata, never part of the key above. A request
     // that arrives while an identical one is already waiting for (or running
     // on) a runner dedupes onto it via single-flight, so raise that job to the
-    // max of the two priorities. A no-op when nothing is dispatched for this
-    // ArgTree yet; the owner then dispatches at its own priority.
-    if request.secrets.priority() > 0 {
-        crate::runner::raise_priority(arg_tree, request.secrets.priority());
-    }
+    // max of the two priorities: unconditionally, since a request at the
+    // default 0 still lifts a job waiting at -5. Nothing is raised when the
+    // first request has not dispatched its job yet (it is still resolving its
+    // image, say); that job then waits at the first request's priority
+    // (design/runner-protocol.md, "Priority").
+    crate::runner::raise_priority(arg_tree, request.secrets.priority());
     serve_request(
         arg_tree,
         stack,

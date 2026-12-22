@@ -170,6 +170,10 @@ default is 0, and the server clamps it to -100..100. It is *scheduling
 metadata only*: it travels in the `X-Caos-Priority` header and is never an
 ArgTree entry, so it cannot change the cache key, CAS identity or single-flight
 dedupe. Like the probe header, it follows the request into every sub-run.
+A client sets it with `caos-cli --priority=<n>` ahead of the command, which
+covers every request that command sends, and the MCP `run` and `start` tools
+with their optional `priority` argument. There is no environment variable:
+a priority is asked for where the work is started, not inherited.
 
 - **Selection.** Every choice among waiting jobs takes the highest *effective*
   priority, then the oldest (`enqueued`): a poll choosing among the pending

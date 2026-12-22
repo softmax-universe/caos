@@ -846,8 +846,11 @@ parse arm and a case in each resolver. The worker `caos` has no host filesystem
 
 ### `runner`
 
-`caos runner --job=<json>` runs jobs inside the container until an idle TTL
-passes (see `design/runner-protocol.md`). Per job:
+`caos runner --job=-` runs jobs inside the container until an idle TTL
+passes (see `design/runner-protocol.md`). It reads the first job's JSON from
+stdin, never from an argument: the job carries its secrets and bearer token,
+and a container's argv is visible to every user on the host through `ps`.
+(`--job=<json>` is still accepted, from an older runnerd.) Per job:
 
 1. **unpack** — fetch the request tree named by the job's `req` (it IS the
    ArgTree) and read its reserved `salt` entry (image and salt both ride inside

@@ -1424,8 +1424,8 @@ fn first_waiting(st: &State, lineage: &[ArgTree], now: Instant) -> Option<u64> {
 }
 
 /// Evict every parked owner that has now been idle for `evict_after_idle` and
-/// that a waiting job could use the slot of: one owner per job, oldest job
-/// first. This is the deferred half of the two eviction points (`offer_job`,
+/// that a waiting job could use the slot of: one owner per job, in dispatch
+/// order. This is the deferred half of the two eviction points (`offer_job`,
 /// `owner_poll`), each of which skips an owner idle for less than that; the
 /// sweep runs it every second.
 fn evict_idle_owners(st: &mut State) {

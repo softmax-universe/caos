@@ -2226,10 +2226,7 @@ mod tests {
         raise_jobs(&mut st, "first", -50);
         assert_eq!(st.jobs[&second].priority, 4);
         assert_eq!(st.jobs[&first].priority, 0);
-        assert_eq!(
-            served_order(&mut st, &tenure, running),
-            ["second", "first"]
-        );
+        assert_eq!(served_order(&mut st, &tenure, running), ["second", "first"]);
     }
 
     /// A request at the default priority that joins a low-priority job lifts

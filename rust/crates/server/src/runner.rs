@@ -1061,9 +1061,12 @@ fn release_owner(st: &mut State, tenure: &str) {
     if let Some(poll_id) = owner.parked {
         st.parked.retain(|p| p.id != poll_id);
     }
-    // Offered in arrival order, so the first becomes the next owner and the
-    // rest queue behind it.
-    for id in owner.queue {
+    // Offered most urgent first, so that one becomes the next owner's first
+    // job and the rest queue behind it.
+    let now = Instant::now();
+    let mut queue: Vec<u64> = owner.queue.into();
+    queue.sort_by_cached_key(|id| st.jobs.get(id).map(|job| dispatch_order(job, now)));
+    for id in queue {
         if let Some(job) = st.jobs.get_mut(&id) {
             job.phase = Phase::Pending {
                 deadline: Instant::now() + pending_timeout(),

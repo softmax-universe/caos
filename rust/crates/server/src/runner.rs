@@ -2426,6 +2426,158 @@ mod tests {
         for (priority, band) in [(100, "high"), (1, "high"), (0, "normal"), (-1, "low")] {
             assert_eq!(PRIORITY_BANDS[priority_band(priority)], band);
         }
->>>>>>> f273ae826b9d2d78cfff0258e4a9756f69b1b687
+    }
+
+    // ---- evict after idle ----
+
+    /// Pretend `tenure`'s owner became idle `ago`.
+    fn idle_for(st: &mut State, tenure: &str, ago: Duration) {
+        st.owners.get_mut(tenure).unwrap().idle_since = Some(Instant::now() - ago);
+    }
+
+    /// A state that keeps an idle owner for a minute.
+    fn keeping_state() -> State {
+        State {
+            evict_after_idle: Duration::from_secs(60),
+            ..State::default()
+        }
+    }
+
+    /// A nix-runner owner for `instance`, made the way runnerd claims a first
+    /// message, and now parked idle. Its tenure and its poll's receiver.
+    fn parked_nix_owner(st: &mut State, instance: &str) -> (String, mpsc::Receiver<PollReply>) {
+        let (reply, runner) = mpsc::channel();
+        let id = st.next_id;
+        st.next_id += 1;
+        st.parked.push(ParkedPoll {
+            id,
+            required: args(&[("required-nix", "true")]),
+            lineage: Vec::new(),
+            matchable_until: Instant::now() + Duration::from_secs(60),
+            reply,
+            tenure: None,
+        });
+        let (j, _r) = submit(st, nix_job(instance), instance);
+        let tenure = answered_job(&runner)["tenure"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        st.jobs.remove(&j);
+        settle_owner(st, &tenure, true);
+        let (parked, rx) = nix_owner_polls(st, &tenure, instance);
+        assert!(parked);
+        (tenure, rx)
+    }
+
+    /// A parked owner idle for less than `evict_after_idle` is not kicked by a
+    /// job that arrives; the sweep evicts it for that job once it has been.
+    #[test]
+    fn a_freshly_idle_owner_is_kept_until_the_sweep() {
+        let mut st = keeping_state();
+        let first = park_generic(&mut st);
+        let (j1, _r1) = submit(&mut st, keyed("a"), "one");
+        let tenure = answered_job(&first)["tenure"].as_str().unwrap().to_string();
+        st.jobs.remove(&j1);
+        settle_owner(&mut st, &tenure, true);
+        let (parked, rx) = owner_polls(&mut st, &tenure);
+        assert!(parked);
+        let (other, _r) = submit(&mut st, args(&[("base", "other")]), "other");
+        assert!(rx.try_recv().is_err(), "kicked inside the keep");
+        evict_idle_owners(&mut st);
+        assert!(rx.try_recv().is_err(), "swept inside the keep");
+        assert_eq!(st.owners.len(), 1);
+        idle_for(&mut st, &tenure, Duration::from_secs(61));
+        evict_idle_owners(&mut st);
+        assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
+        assert!(st.owners.is_empty() && st.by_key.is_empty());
+        assert!(st.jobs[&other].kicked);
+    }
+
+    /// An owner that parks inside the keep with a job waiting parks; it does
+    /// not leave until it has been idle long enough. A message for it in the
+    /// meantime is its own, and resets the clock.
+    #[test]
+    fn an_owner_parking_inside_the_keep_parks() {
+        let mut st = keeping_state();
+        let (reply, runner) = mpsc::channel();
+        let id = st.next_id;
+        st.next_id += 1;
+        st.parked.push(ParkedPoll {
+            id,
+            required: args(&[("required-nix", "true")]),
+            lineage: Vec::new(),
+            matchable_until: Instant::now() + Duration::from_secs(60),
+            reply,
+            tenure: None,
+        });
+        let (j1, _r1) = submit(&mut st, nix_job("tree-a"), "a");
+        let tenure = answered_job(&runner)["tenure"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (_jb, _rb) = submit(&mut st, nix_job("tree-b"), "b");
+        st.jobs.remove(&j1);
+        settle_owner(&mut st, &tenure, true);
+        let (parked, rx) = nix_owner_polls(&mut st, &tenure, "tree-a");
+        assert!(parked);
+        // Its own instance's message is handed over, and it is busy again.
+        idle_for(&mut st, &tenure, Duration::from_secs(61));
+        let (j2, _r2) = submit(&mut st, nix_job("tree-a"), "a2");
+        assert!(matches!(rx.try_recv(), Ok(PollReply::Job(_))));
+        assert!(st.owners[&tenure].idle_since.is_none());
+        evict_idle_owners(&mut st);
+        assert_eq!(st.owners.len(), 1);
+        st.jobs.remove(&j2);
+        settle_owner(&mut st, &tenure, true);
+        let (parked, rx) = nix_owner_polls(&mut st, &tenure, "tree-a");
+        assert!(parked, "idle again from now, so inside the keep");
+        idle_for(&mut st, &tenure, Duration::from_secs(61));
+        evict_idle_owners(&mut st);
+        assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
+        assert!(st.owners.is_empty());
+    }
+
+    /// The sweep, like the other two eviction points, evicts one owner per
+    /// waiting job.
+    #[test]
+    fn the_sweep_evicts_one_owner_per_waiting_job() {
+        let mut st = keeping_state();
+        let mut polls = Vec::new();
+        for instance in ["a", "b"] {
+            let (tenure, rx) = parked_nix_owner(&mut st, instance);
+            idle_for(&mut st, &tenure, Duration::from_secs(61));
+            polls.push(rx);
+        }
+        let (_jc, _rc) = submit(&mut st, nix_job("tree-c"), "c");
+        // Arrival kicks one at once: both are past the keep.
+        let exits = |polls: &[mpsc::Receiver<PollReply>]| {
+            polls
+                .iter()
+                .filter(|rx| matches!(rx.try_recv(), Ok(PollReply::Exit)))
+                .count()
+        };
+        assert_eq!(exits(&polls), 1);
+        evict_idle_owners(&mut st);
+        assert_eq!(exits(&polls), 0, "a second owner left for the same job");
+        assert_eq!(st.owners.len(), 1);
+    }
+
+    /// The sweep picks the job it evicts for in dispatch order, as the other
+    /// eviction points do: the urgent one, though it arrived later.
+    #[test]
+    fn the_sweep_evicts_for_the_urgent_waiting_job() {
+        let mut st = keeping_state();
+        let (tenure, rx) = parked_nix_owner(&mut st, "tree-a");
+        let (old, ro) = submit(&mut st, nix_job("tree-old"), "old");
+        let (urgent, ru) = submit(&mut st, nix_job("tree-urgent"), "urgent");
+        std::mem::forget((ro, ru));
+        set_priority(&mut st, old, 0, Duration::from_secs(20));
+        set_priority(&mut st, urgent, 9, Duration::from_secs(1));
+        assert!(rx.try_recv().is_err(), "kicked inside the keep");
+        idle_for(&mut st, &tenure, Duration::from_secs(61));
+        evict_idle_owners(&mut st);
+        assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
+        assert!(st.jobs[&urgent].kicked);
+        assert!(!st.jobs[&old].kicked);
     }
 }

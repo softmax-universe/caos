@@ -8,8 +8,12 @@
 //! ```text
 //! docker run --name caos-worker-<nonce> --label caos.runnerd.owner=<id> \
 //!     --network <net> -e CAOS_SERVER_URL=<url> [-e CAOS_WORKER_REDIS_ADDR=<a>] \
-//!     --entrypoint /bin/caos <image_ref> runner --job=<json>
+//!     --interactive --entrypoint /bin/caos <image_ref> runner --job=- <<< <json>
 //! ```
+//!
+//! The job's JSON goes in on the container's stdin, never on the command line:
+//! it carries the job's secrets and bearer token, and any argv on the host is
+//! readable by every user through `ps`.
 //!
 //! and waits for the container to exit, then removes it itself (`docker rm -f`)
 //! — NOT `--rm`, which would make the CLI wait on `condition=removed` and pin a

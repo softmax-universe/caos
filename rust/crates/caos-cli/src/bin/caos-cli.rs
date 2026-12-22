@@ -96,7 +96,13 @@ fn run(args: &[String]) -> Result<(), String> {
         // computation argument and therefore part of the ArgTree (the cache
         // key), including the reserved `--base`, which names the worker to run.
         Some("run") => {
-            let (output, kvs) = match &args[2..] {
+            // `--priority N` is scheduling metadata (sent as a header), not a
+            // computation argument: it never reaches the ArgTree or cache key.
+            let (run_args, priority) = caos::take_priority_flag(&args[2..])?;
+            if let Some(priority) = priority {
+                caos::set_request_priority(priority);
+            }
+            let (output, kvs) = match &run_args[..] {
                 [] => return Err(usage(args)),
                 [output, kvs @ ..] if !output.starts_with("--") => (Some(output.as_str()), kvs),
                 kvs => (None, kvs),
@@ -221,7 +227,7 @@ fn usage(args: &[String]) -> String {
         "{prog} ({rev})\n\
          usage: {prog} [--server=<url>] <command> ...\n  \
          (--server names the caos server, overriding the checkout's `caos` git remote)\n  \
-         {prog} run [output] --base:<type>=<image> [--name=value | --name:@=path ...]\n  \
+         {prog} run [output] [--priority=<n>] --base:<type>=<image> [--name=value | --name:@=path ...]\n  \
          {prog} curry [--unbind=<name> ...] --base:<type>=<arg tree> [--name=value | --name:@=path ...]\n    \
          (an image is --base:@=<dir>, --base:docker=<ref> or --base:hash=<oid>)\n  \
          {prog} prepare-request --base:<type>=<image-or-arg tree> [--name=value | --name:@=path ...]\n  \

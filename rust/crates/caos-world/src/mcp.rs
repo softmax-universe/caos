@@ -82,6 +82,12 @@ pub fn tools() -> Vec<Value> {
                     "description": "The tool's arguments by name, as `help` lists them. \
                                     Strings, unless the help says an array."
                 },
+                "priority": {
+                    "type": "integer",
+                    "description": "Optional scheduling priority, default 0; higher runs \
+                                    sooner when workers are busy (clamped to -100..100). \
+                                    It never changes the result or its cache key."
+                },
             },
             "required": ["path"],
         }))

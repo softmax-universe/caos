@@ -419,11 +419,7 @@ pub(crate) fn metrics() -> String {
             Phase::Queued => 1,
             Phase::Inflight => 2,
         };
-        let band = PRIORITY_BANDS
-            .iter()
-            .position(|band| *band == priority_band(job.priority))
-            .unwrap_or(1);
-        counts[phase][band] += 1;
+        counts[phase][priority_band(job.priority)] += 1;
     }
     let mut text = String::from(
         "# HELP caos_runner_jobs Dispatched jobs by phase and priority band: pending (no runner wants it yet), queued (waiting for a busy key owner), inflight (handed to a runner); priority is high (>0), normal (0) or low (<0).\n\

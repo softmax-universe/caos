@@ -842,7 +842,7 @@ parse arm and a case in each resolver. The worker `caos` has no host filesystem
   `base` entry) — so a request only ever carries a plain args tree. Currying
   flattens, so it's canonical. On `caos-cli`, path args are host paths to
   ingest.
-- `runner --job=<json>` (`caos`) — the container runner; see below.
+- `runner --job=-` (`caos`) — the container runner, job JSON on stdin; see below.
 
 ### `runner`
 

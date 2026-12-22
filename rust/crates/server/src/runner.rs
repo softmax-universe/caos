@@ -563,56 +563,21 @@ fn payload(job: &Job) -> String {
 pub(crate) struct RequestMeta {
     /// The request comes from a prober, so its times are kept apart.
     pub(crate) probe: bool,
-    /// Scheduling priority (clamped on enqueue).
+    /// Scheduling priority, already in range ([`clamp_priority`]).
     pub(crate) priority: i32,
 }
 
 /// A deduped request joined the run of `arg_tree`: every live job for it takes
-/// the max of its priority and `priority`. A job still waiting is re-slotted in
-/// its owner's queue so the new priority takes effect at once. Claimed jobs are
-/// never preempted; this only changes how a waiting job is ordered.
+/// the max of its priority and `priority`. Every choice among waiting jobs reads
+/// the priority when it chooses, so the raise takes effect at once. A claimed
+/// job is never preempted.
 pub(crate) fn raise_priority(arg_tree: &str, priority: i32) {
-    let priority = priority.clamp(MIN_PRIORITY, MAX_PRIORITY);
-    let mut st = lock();
-    let ids: Vec<u64> = st
-        .jobs
-        .iter()
-        .filter(|(_, job)| job.arg_tree == arg_tree && job.priority < priority)
-        .map(|(&id, _)| id)
-        .collect();
-    for id in ids {
-        raise_job_priority(&mut st, id, priority);
-    }
+    raise_jobs(&mut lock(), arg_tree, priority);
 }
 
-fn raise_job_priority(st: &mut State, id: u64, priority: i32) {
-    let queued = {
-        let Some(job) = st.jobs.get_mut(&id) else {
-            return;
-        };
-        if job.priority >= priority {
-            return;
-        }
-        job.priority = priority;
-        matches!(job.phase, Phase::Queued)
-    };
-    if !queued {
-        return;
-    }
-    // Re-slot a queued job: pull it out of its owner's queue and insert it again.
-    let Some(tenure) = st
-        .owners
-        .iter()
-        .find(|(_, owner)| owner.queue.contains(&id))
-        .map(|(tenure, _)| tenure.clone())
-    else {
-        return;
-    };
-    if let Some(owner) = st.owners.get_mut(&tenure) {
-        if let Some(pos) = owner.queue.iter().position(|&other| other == id) {
-            owner.queue.remove(pos);
-            enqueue_for_owner(st, id, &tenure);
-        }
+fn raise_jobs(st: &mut State, arg_tree: &str, priority: i32) {
+    for job in st.jobs.values_mut().filter(|job| job.arg_tree == arg_tree) {
+        job.priority = job.priority.max(priority);
     }
 }
 

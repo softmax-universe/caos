@@ -250,7 +250,8 @@ struct Runner {
     requires: std::collections::BTreeMap<String, String>,
 }
 
-/// `runner --job=<json>` — run the handed-in job through the staged lifecycle,
+/// `runner --job=-` (the JSON read from stdin by `bin/caos.rs`, so the job's
+/// secrets never sit in an argv) — run the handed-in job through the staged lifecycle,
 /// post its result to the server, then long-poll for more work for this image
 /// (required args `{base: <oid>}`, learned from our own materialization of the
 /// first job's args) until a poll comes back empty (`idle`), the server evicts us

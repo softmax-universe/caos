@@ -1530,6 +1530,7 @@ mod tests {
                     queue: VecDeque::new(),
                     current: None,
                     parked: None,
+                    idle_since: None,
                 },
             );
         }

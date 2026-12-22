@@ -373,66 +373,6 @@ pub fn request_priority() -> Option<i64> {
     REQUEST_PRIORITY.get().copied()
 }
 
-/// Pull `--priority=N` / `--priority N` out of a `run` command's arguments:
-/// scheduling metadata is not a computation argument, so it must not reach the
-/// ArgTree. Returns the remaining arguments and the priority, if given.
-pub fn take_priority_flag(args: &[String]) -> Result<(Vec<String>, Option<i64>), String> {
-    let mut rest = Vec::with_capacity(args.len());
-    let mut priority = None;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        let value = if let Some(value) = arg.strip_prefix("--priority=") {
-            value.to_string()
-        } else if arg == "--priority" {
-            iter.next()
-                .cloned()
-                .ok_or("--priority needs an integer: --priority=<n>")?
-        } else {
-            rest.push(arg.clone());
-            continue;
-        };
-        let parsed = value
-            .trim()
-            .parse::<i64>()
-            .map_err(|_| format!("--priority needs an integer, got {value:?}"))?;
-        priority = Some(parsed);
-    }
-    Ok((rest, priority))
-}
-
-#[cfg(test)]
-mod priority_flag_tests {
-    use super::take_priority_flag;
-
-    fn argv(args: &[&str]) -> Vec<String> {
-        args.iter().map(|arg| arg.to_string()).collect()
-    }
-
-    #[test]
-    fn priority_is_taken_out_of_the_arguments() {
-        let (rest, priority) =
-            take_priority_flag(&argv(&["out", "--priority=7", "--base:@=x"])).unwrap();
-        assert_eq!(rest, argv(&["out", "--base:@=x"]));
-        assert_eq!(priority, Some(7));
-        let (rest, priority) =
-            take_priority_flag(&argv(&["--priority", "-3", "--base:@=x"])).unwrap();
-        assert_eq!(rest, argv(&["--base:@=x"]));
-        assert_eq!(priority, Some(-3));
-    }
-
-    #[test]
-    fn no_flag_leaves_arguments_alone() {
-        let args = argv(&["--base:@=x", "--n=1"]);
-        assert_eq!(take_priority_flag(&args).unwrap(), (args, None));
-    }
-
-    #[test]
-    fn a_non_integer_priority_is_refused() {
-        assert!(take_priority_flag(&argv(&["--priority=high"])).is_err());
-        assert!(take_priority_flag(&argv(&["--priority"])).is_err());
-    }
-}
-
 /// An opaque cache-busting value mixed into every run's ArgTree — and so into its
 /// arg-tree hash and cache key. Empty by default, so runs are cached purely by
 /// their inputs. Like `std` it's threaded: the server injects it into each worker

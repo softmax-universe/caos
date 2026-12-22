@@ -1411,14 +1411,15 @@ fn evictable(st: &State, tenure: &str, now: Instant) -> bool {
         .is_some_and(|since| now.saturating_duration_since(since) >= st.evict_after_idle)
 }
 
-/// The oldest pending job, not already the reason for an eviction, that a
-/// runner with this lineage could make room for by leaving.
-fn oldest_waiting(st: &State, lineage: &[ArgTree]) -> Option<u64> {
+/// The pending job first in dispatch order (priority, then age), not already
+/// the reason for an eviction, that a runner with this lineage could make room
+/// for by leaving.
+fn first_waiting(st: &State, lineage: &[ArgTree], now: Instant) -> Option<u64> {
     st.jobs
         .iter()
         .filter(|(_, job)| matches!(job.phase, Phase::Pending { .. }) && !job.kicked)
         .filter(|(_, job)| lineage.iter().any(|l| matches(l, &job.arg_entries)))
-        .min_by_key(|(_, job)| job.enqueued)
+        .min_by_key(|(_, job)| dispatch_order(job, now))
         .map(|(&id, _)| id)
 }
 

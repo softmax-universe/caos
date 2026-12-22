@@ -44,7 +44,7 @@ path prints its parameters, which is the description this table abbreviates.
 | `github` | Call the GitHub API with the granted token: find, open and update PRs, link a stack. One run is one API call. |
 | `flake-update` | Re-lock a flake by running `nix flake update` in a worker: every input, one input, or one input pinned to a commit. Takes a tree holding flake.nix and flake.lock; returns the new flake.lock. |
 | `sendme-import` | Bring files from another machine into caos over iroh: the sender runs `sendme send <path>`, and this takes the ticket and returns what arrived, one file as a blob or a tree. Cached on the ticket, so the result's hash is the import to pin; a failed or empty transfer is an error. |
-| `sendme-export` | Send a caos object (a blob or a tree, by hash) to another machine over iroh: returns a `sendme receive <ticket>` command at once and keeps serving for `minutes` (default 10). Resident, so one process serves every export, each until its own time. A tree goes as a tar by default, because sendme drops file modes. |
+| `sendme-export` | Send a caos object (a blob or a tree, by hash) to another machine over iroh: returns a `sendme receive <ticket>` command at once and keeps serving for `minutes` (default 10). Resident: the caller passes the object's hash as `affinity` too, so each object has a process of its own, serving each export until its own time. A tree goes as a tar by default, because sendme drops file modes. |
 
 A tool's INPUT is the source tree its path lies in, so a tool reached at
 `caos-std/<name>` operates on the session's own files. `tool_help` says

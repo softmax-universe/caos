@@ -133,6 +133,39 @@ after-again)
     || fail "the new daemon should start from nothing; got: $r"
   echo "  ok: $r" >&2
 
+  # That daemon is now idle, holding the pool's only slot. A job that needs
+  # the pool and is not the instance's can only run once it is gone, so the
+  # server must evict it: at once if it is already parked, or as it parks.
+  # The evictor's args include the instance name, so it is never a cache hit.
+  echo "== an idle daemon is evicted for a job that needs its slot ==" >&2
+  caos run-then "$(message evict)" \
+    --run:hash="$(caos curry --base:@=/cas/args/bash --worker1:@=/cas/args/evictor \
+      "--name=$name" "$POOL")" \
+    --then:hash="$(next after-evict "--name=$name" "--host=$(field "$r" host)" \
+      "--token=$(field "$r" token)")"
+  ;;
+
+after-evict)
+  name=$(arg name)
+  r=$(result_text)
+  [ "$r" = "evictor ran" ] || fail "the evictor did not run: $r"
+  echo "  ok: $r" >&2
+
+  echo "== the instance's next message wakes a new container ==" >&2
+  caos run-then "$(message after)" --run:hash="$(daemon "$name")" \
+    --then:hash="$(next after-evicted "--name=$name" "--host=$(arg host)" \
+      "--token=$(arg token)")"
+  ;;
+
+after-evicted)
+  name=$(arg name)
+  r=$(result_text)
+  [ "$(field "$r" token)" != "$(arg token)" ] || fail "the evicted daemon answered: $r"
+  [ "$(field "$r" host)" != "$(arg host)" ] || fail "the evicted daemon's container answered: $r"
+  [ "$(field "$r" n)" = 1 ] && [ "$(field "$r" kept)" = no ] \
+    || fail "the new daemon should start from nothing; got: $r"
+  echo "  ok: $r" >&2
+
   echo "== a worker killed mid-job fails that job ==" >&2
   caos run-then "$(message crash)" --run:hash="$(daemon "$name")" \
     --then:hash="$(next after-crash "--name=$name" "--host=$(field "$r" host)")" --catch

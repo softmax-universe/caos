@@ -56,8 +56,11 @@ result_text() { caos get /cas/args/result >/dev/null; cat /cas/args/result; }
 # `key=value` out of a reply (no sed or awk in std/bash).
 field() { local word; for word in $1; do case "$word" in "$2="*) printf '%s' "${word#"$2="}"; return ;; esac; done; }
 
-# The resident image, running the daemon, for instance $1.
-daemon() { caos curry --base:@=/cas/args/resident --worker1:@=/cas/args/daemon "--affinity=$1"; }
+# The test's own pool (see the header): every job that may run a daemon, and
+# the evictor, carries this.
+POOL=--required-resident-test=true
+# The resident image, running the daemon, for instance $1, on the test's pool.
+daemon() { caos curry --base:@=/cas/args/resident --worker1:@=/cas/args/daemon "--affinity=$1" "$POOL"; }
 # A message: a blob at /cas/msg-<name>, returned as the path.
 message() {
   printf '%s' "$1" > "/tmp/msg-$1"

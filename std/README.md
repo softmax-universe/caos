@@ -43,6 +43,8 @@ path prints its parameters, which is the description this table abbreviates.
 | `create-squashed-stack` | Squash a stack to one commit per layer, as a plan file says, and write them to a folder of gitlinks for publishing. Not part of the publishing flow (`stack-publish` pushes layers as they are). |
 | `github` | Call the GitHub API with the granted token: find, open and update PRs, link a stack. One run is one API call. |
 | `flake-update` | Re-lock a flake by running `nix flake update` in a worker: every input, one input, or one input pinned to a commit. Takes a tree holding flake.nix and flake.lock; returns the new flake.lock. |
+| `sendme-import` | Bring files from another machine into caos over iroh: the sender runs `sendme send <path>`, and this takes the ticket and returns what arrived, one file as a blob or a tree. Cached on the ticket, so the result's hash is the import to pin; a failed or empty transfer is an error. |
+| `sendme-export` | Send a caos object (a blob or a tree, by hash) to another machine over iroh: returns a `sendme receive <ticket>` command at once and keeps serving for `minutes` (default 10). Resident, so one process serves every export, each until its own time. A tree goes as a tar by default, because sendme drops file modes. |
 
 A tool's INPUT is the source tree its path lies in, so a tool reached at
 `caos-std/<name>` operates on the session's own files. `tool_help` says
@@ -155,6 +157,7 @@ property of the container. A tool that has to fetch something can.
 | `run-and-update-ref` | The async worker: one binary, two stages, behind `run_async` and the subagent tools. |
 | `actor` | The actor wrapper: runs an inner `(state, message) -> (state', reply)` request against state on a Git branch, publishing by moving the branch with a compare-and-swap ([`actor/README.md`](actor/README.md)). A resident worker: a compiled Go program baked onto `resident-runtime`, one process per actor for requests that name it as `affinity`. |
 | `resident-runtime` | A minimal image that declares itself resident and has no `/worker`: what a compiled worker is baked onto (`image-with-worker`) to be resident. |
+| `sendme-runtime` | The image `sendme-import` and `sendme-export` are baked onto: sendme, `script` (sendme send needs a terminal) and tar. Declares itself resident, for `sendme-export`. |
 | `hello` | The smallest possible entry, used by `tests/hello` and by hand when something is deeply broken. |
 | `model-scripted` | A scripted model for session tests, as an actor: `actor` with a compiled Go inner that answers the Nth request from a script and records each request in the actor's state. Both are resident, so a model round starts no container. |
 | `llm-stub` | A scripted stand-in for the model, so `tests/llm-*` run with no API key and never call the API. |

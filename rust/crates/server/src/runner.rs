@@ -1461,7 +1461,6 @@ fn evict_idle_owners(st: &mut State) {
 /// The best pending job this poll's required set matches (respecting a
 /// requeue's defer-generic window), if any: highest effective priority, then
 /// oldest.
->>>>>>> f273ae826b9d2d78cfff0258e4a9756f69b1b687
 fn best_pending(st: &State, required: &ArgTree) -> Option<u64> {
     let now = Instant::now();
     st.jobs

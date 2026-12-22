@@ -85,6 +85,8 @@ func job(n int) {
 	minutesArg := arg("minutes", "10")
 	archive := arg("archive", "true")
 	w.True(hexHash.MatchString(obj), "object must be a 40-hex caos hash, got %q", obj)
+	affinity := arg("affinity", "")
+	w.True(affinity == obj, "affinity must be the object's hash, %s, got %q: it names the process that serves the object", obj, affinity)
 	w.True(plainName.MatchString(name), "name must be a plain file name, got %q", name)
 	minutes, err := strconv.Atoi(minutesArg)
 	w.True(err == nil && minutes >= 1, "minutes must be a positive integer, got %q", minutesArg)

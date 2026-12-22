@@ -1016,26 +1016,26 @@ fn drain_owner(st: &mut State, tenure: &str) {
         return;
     };
     let poll = st.parked.remove(position);
-    let position = next_in_queue(st, tenure).expect("queue checked non-empty");
+    let id = take_next(st, tenure).expect("queue checked non-empty");
     let owner = st.owners.get_mut(tenure).expect("owner present under lock");
     owner.parked = None;
-    let id = owner.queue.remove(position).expect("position is in the queue");
     owner.current = Some(id);
     st.jobs.get_mut(&id).expect("job present under lock").tenure = Some(tenure.to_string());
     claim(st, id, &poll.reply);
 }
 
-/// The position in `tenure`'s queue of the job to hand out next, by
-/// [`dispatch_order`]: the most urgent now, the oldest among equals.
-fn next_in_queue(st: &State, tenure: &str) -> Option<usize> {
+/// Take from `tenure`'s queue the job to hand out next, by [`dispatch_order`]:
+/// the most urgent now, the oldest among equals. Every hand-out from an owner's
+/// queue goes through here, whether the owner was parked or is polling.
+fn take_next(st: &mut State, tenure: &str) -> Option<u64> {
     let now = Instant::now();
-    st.owners[tenure]
-        .queue
+    let queue = &st.owners.get(tenure)?.queue;
+    let (_, position) = queue
         .iter()
         .enumerate()
         .filter_map(|(position, id)| Some((dispatch_order(st.jobs.get(id)?, now), position)))
-        .min()
-        .map(|(_, position)| position)
+        .min()?;
+    st.owners.get_mut(tenure)?.queue.remove(position)
 }
 
 /// The owner's job has finished. With `keep` the runner stays the owner and is
@@ -1318,7 +1318,8 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
         return Err(HttpError::new(409, "tenure has a job in flight"));
     }
     owner.lease_until = Instant::now() + lease_ttl();
-    if let Some(id) = owner.queue.pop_front() {
+    if let Some(id) = take_next(st, tenure) {
+        let owner = st.owners.get_mut(tenure).expect("owner present under lock");
         owner.current = Some(id);
         st.jobs.get_mut(&id).expect("job present under lock").tenure = Some(tenure.to_string());
         claim(st, id, &poll.reply);
@@ -2192,14 +2193,14 @@ mod tests {
     }
 
     /// The owner's queue is chosen from when a job is handed out, so a job that
-    /// has aged past one queued after it goes first. A queue kept sorted at
-    /// insertion would still hold the order of the moment each job arrived.
+    /// has aged past one ahead of it goes first. Neither arrival order nor a
+    /// queue sorted at insertion (when the low job was still at -5) would.
     #[test]
     fn aging_reaches_the_owner_queue() {
         let mut st = State::default();
         let (running, tenure) = busy_owner(&mut st);
-        let old_low = queue_for(&mut st, "old-low", -5);
         queue_for(&mut st, "new-high", 10);
+        let old_low = queue_for(&mut st, "old-low", -5);
         set_priority(
             &mut st,
             old_low,
@@ -2225,10 +2226,7 @@ mod tests {
         raise_jobs(&mut st, "first", -50);
         assert_eq!(st.jobs[&second].priority, 4);
         assert_eq!(st.jobs[&first].priority, 0);
-        assert_eq!(
-            served_order(&mut st, &tenure, running),
-            ["second", "first"]
-        );
+        assert_eq!(served_order(&mut st, &tenure, running), ["second", "first"]);
     }
 
     /// A request at the default priority that joins a low-priority job lifts

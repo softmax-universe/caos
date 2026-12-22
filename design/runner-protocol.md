@@ -163,6 +163,41 @@ Details:
 - **No worker-slot semaphore on this path**: capacity is runner-side.
   `CAOS_MAX_WORKERS` becomes the host agent's `CAOS_RUNNER_SLOTS`.
 
+### Priority
+
+A request may carry an integer priority: higher is dispatched sooner, the
+default is 0, and the server clamps it to -100..100. It is *scheduling
+metadata only*: it travels in the `X-Caos-Priority` header and is never an
+ArgTree entry, so it cannot change the cache key, CAS identity or single-flight
+dedupe. Like the probe header, it follows the request into every sub-run.
+A client sets it with `caos-cli --priority=<n>` ahead of the command, which
+covers every request that command sends, and the MCP `run` and `start` tools
+with their optional `priority` argument. There is no environment variable:
+the command that starts the work asks for its priority explicitly.
+
+- **Selection.** Every choice among waiting jobs takes the highest *effective*
+  priority, then the oldest (`enqueued`): a poll choosing among the pending
+  jobs it matches, the owner-eviction scan, and an owner choosing from its own
+  queue (design/daemons.md). The choice is made when the job is handed out, so
+  it sees aging and raises up to that moment. Requeue keeps the job's priority
+  and its original `enqueued`, so a handed-back job does not lose its place.
+- **Aging.** `effective = priority + floor(wait / 60s)`, so a low-priority job
+  is not starved forever by a stream of urgent ones: a job at -100 overtakes a
+  fresh one at 100 after a little over three hours.
+- **Joining.** When an identical request joins a job that is waiting or
+  running, the job's priority becomes the max of the two, whichever side of 0
+  they are on. A request that arrives before the first has dispatched its job
+  (while that one is still resolving its image, say) raises nothing, and the
+  job waits at the first request's priority.
+- **No preemption.** A claimed job is never interrupted; priority only decides
+  which waiting job gets the next free slot (consistent with *No job deadline*).
+- **Trust.** Any caller may ask for any priority. It is a cooperative signal
+  among the clients of one server, as the runner pools are, and not a quota: a
+  server shared with callers that would all ask for 100 needs a limit tied to
+  the caller's identity, which this does not have.
+- **Observability.** The `caos_runner_jobs` metric has a `priority` label
+  (`high` >0, `normal` 0, `low` <0) beside `phase` (spec/metrics.md).
+
 ## Runner roles
 
 **Host agent** (`caos-runnerd` — the one new daemon; config via env: server

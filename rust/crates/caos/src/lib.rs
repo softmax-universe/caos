@@ -347,8 +347,30 @@ impl Secrets {
         if std::env::var_os("CAOS_PROBE").is_some() {
             headers.push((caos_world::secrets::PROBE_HEADER, "1".to_string()));
         }
+        // Scheduling priority (`caos-cli --priority=<n> <command>`): a header,
+        // never an ArgTree entry, so it cannot change the cache key.
+        if let Some(priority) = request_priority() {
+            headers.push((caos_world::secrets::PRIORITY_HEADER, priority.to_string()));
+        }
         headers
     }
+}
+
+static REQUEST_PRIORITY: OnceLock<i64> = OnceLock::new();
+
+/// Give every request for work this process sends the scheduling priority
+/// `priority` (higher is dispatched sooner; design/runner-protocol.md,
+/// "Priority"). `caos-cli --priority=<n>` ahead of the command sets it. Set
+/// once; a second call is an error rather than a silent switch.
+pub fn set_request_priority(priority: i64) -> Result<(), String> {
+    REQUEST_PRIORITY
+        .set(priority)
+        .map_err(|_| "the priority is already set for this process".to_string())
+}
+
+/// The priority [`set_request_priority`] installed, if any.
+pub fn request_priority() -> Option<i64> {
+    REQUEST_PRIORITY.get().copied()
 }
 
 /// An opaque cache-busting value mixed into every run's ArgTree — and so into its

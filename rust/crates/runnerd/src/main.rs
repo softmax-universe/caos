@@ -25,6 +25,10 @@
 //! and a `/worker` works as a compute image, regardless of its own configured
 //! entrypoint/command.
 //!
+//! The job's JSON goes in on the container's stdin, never on the command line:
+//! it carries the job's secrets and bearer token, and any argv on the host is
+//! readable by every user through `ps`.
+//!
 //! Configuration (env): `CAOS_SERVER_URL` (default `http://caos-server`; also
 //! injected into the containers), `CAOS_RUNNER_TOKEN` (bearer token, if the
 //! server requires one), `CAOS_RUNNER_SLOTS` (default 8), `CAOS_DOCKER_NETWORK`

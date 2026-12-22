@@ -54,12 +54,17 @@
 //! the nix store run on the nix runner.
 
 use std::collections::HashMap;
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The caos binary inside every compute image, forced as the entrypoint.
 const CAOS_BIN: &str = "/bin/caos";
+
+/// `caos runner`'s flag for "read the job payload from stdin". The payload
+/// holds the job's secrets, so it is never an argument (see `run_container`).
+const JOB_FROM_STDIN: &str = "--job=-";
 
 /// Fixed in-container path where a granted engine socket is bind-mounted
 /// (`CAOS_RUNNER_SOCKET`); advertised to the worker as `CAOS_ENGINE_SOCKET`.

@@ -314,7 +314,7 @@ match on the worker alongside the rest, and a worker, seeing its args at
    `/runner/poll`s (a runner's required args are name → oid pairs the
    ArgTree's top level must equal; most specific match wins, so a warm runner
    already running this image beats the generic `caos-runnerd`, which starts a
-   fresh container `/bin/caos runner --job=<json>`);
+   fresh container `/bin/caos runner --job=-` with the job's JSON on stdin);
 7. the runner posts back either the result, `"<type> <hash>"`, or a
    **promise**, `"promise <hash>"`: a map-then continuation the worker recorded
    instead of a value (see

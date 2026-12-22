@@ -54,41 +54,79 @@ fn main() -> ExitCode {
     }
 }
 
+/// The flags that come BEFORE the command and apply to every request it sends.
+#[derive(Debug, Default, PartialEq)]
+struct GlobalFlags {
+    server: Option<String>,
+    priority: Option<i64>,
+}
+
+/// The range `--priority` accepts: the server's (design/runner-protocol.md,
+/// "Priority"). The server clamps anything outside it; refusing it here says so.
+const PRIORITY_RANGE: std::ops::RangeInclusive<i64> = -100..=100;
+
 /// Consume the flags that come BEFORE the command and apply to all of them,
 /// returning argv with them removed, so every command still sees its own
-/// arguments from `args[2..]`, and the `--server` they named.
+/// arguments from `args[2..]`, and the flags they named.
 ///
 /// `--server=<url>` (or `--server <url>`) names the caos server for this
 /// invocation, overriding the checkout's `caos` git remote — for every
-/// command: `caos-cli --server=caos://<ticket> watch <ticket>`. Only flags
-/// ahead of the command are global; a `--server` after it belongs to that
-/// command (`secrets-push` and `tui` take their own; `mcp` takes only this one).
-fn take_global_flags(args: &[String]) -> Result<(Option<String>, Vec<String>), String> {
+/// command: `caos-cli --server=caos://<ticket> watch <ticket>`.
+///
+/// `--priority=<n>` (or `--priority <n>`) is the scheduling priority of every
+/// request for work the command sends: `caos-cli --priority=10 run-tool test`.
+/// It is a header, never a computation argument, so it changes no result and
+/// no cache key; that is why it goes here and not among the command's
+/// `--name=value` arguments, which are the worker's.
+///
+/// Only flags ahead of the command are global; a `--server` after it belongs to
+/// that command (`secrets-push` and `tui` take their own; `mcp` takes only this
+/// one), and a `--priority` after it is the worker's argument like any other.
+fn take_global_flags(args: &[String]) -> Result<(GlobalFlags, Vec<String>), String> {
     let mut rest = args.iter().skip(1);
-    let mut server = None;
+    let mut flags = GlobalFlags::default();
     let mut out = vec![args.first().cloned().unwrap_or_default()];
     while let Some(arg) = rest.next() {
-        let value = if let Some(value) = arg.strip_prefix("--server=") {
-            value.to_string()
-        } else if arg == "--server" {
-            rest.next()
-                .cloned()
-                .ok_or("--server needs a URL: --server=<url>")?
+        let mut value = |name: &str| -> Result<Option<String>, String> {
+            if let Some(value) = arg.strip_prefix(&format!("--{name}=")) {
+                Ok(Some(value.to_string()))
+            } else if *arg == format!("--{name}") {
+                rest.next()
+                    .cloned()
+                    .map(Some)
+                    .ok_or(format!("--{name} needs a value: --{name}=<value>"))
+            } else {
+                Ok(None)
+            }
+        };
+        if let Some(server) = value("server")? {
+            if server.is_empty() || server.starts_with('-') || server.chars().any(char::is_control)
+            {
+                return Err(format!("invalid --server URL: {server:?}"));
+            }
+            if flags.server.replace(server).is_some() {
+                return Err("--server given more than once".to_string());
+            }
+        } else if let Some(priority) = value("priority")? {
+            let priority = priority
+                .parse::<i64>()
+                .ok()
+                .filter(|p| PRIORITY_RANGE.contains(p))
+                .ok_or(format!(
+                    "--priority needs an integer from {} to {}, got {priority:?}",
+                    PRIORITY_RANGE.start(),
+                    PRIORITY_RANGE.end()
+                ))?;
+            if flags.priority.replace(priority).is_some() {
+                return Err("--priority given more than once".to_string());
+            }
         } else {
             out.push(arg.clone());
             break;
-        };
-        if server.replace(value).is_some() {
-            return Err("--server given more than once".to_string());
         }
     }
     out.extend(rest.cloned());
-    if let Some(server) = &server {
-        if server.is_empty() || server.starts_with('-') || server.chars().any(char::is_control) {
-            return Err(format!("invalid --server URL: {server:?}"));
-        }
-    }
-    Ok((server, out))
+    Ok((flags, out))
 }
 
 fn run(args: &[String]) -> Result<(), String> {

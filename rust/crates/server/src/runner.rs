@@ -1402,7 +1402,6 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
     Ok(true)
 }
 
-<<<<<<< dfb85ad1a7a8fe033cc33d9f9a1b1afa56623ed9
 /// Whether `tenure`'s owner may be evicted at `now`: it is idle, and has been
 /// for at least `evict_after_idle`.
 fn evictable(st: &State, tenure: &str, now: Instant) -> bool {

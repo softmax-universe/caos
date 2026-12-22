@@ -2193,14 +2193,14 @@ mod tests {
     }
 
     /// The owner's queue is chosen from when a job is handed out, so a job that
-    /// has aged past one queued after it goes first. A queue kept sorted at
-    /// insertion would still hold the order of the moment each job arrived.
+    /// has aged past one ahead of it goes first. Neither arrival order nor a
+    /// queue sorted at insertion (when the low job was still at -5) would.
     #[test]
     fn aging_reaches_the_owner_queue() {
         let mut st = State::default();
         let (running, tenure) = busy_owner(&mut st);
-        let old_low = queue_for(&mut st, "old-low", -5);
         queue_for(&mut st, "new-high", 10);
+        let old_low = queue_for(&mut st, "old-low", -5);
         set_priority(
             &mut st,
             old_low,

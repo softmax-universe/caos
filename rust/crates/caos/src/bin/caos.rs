@@ -200,10 +200,16 @@ fn run(args: &[String]) -> Result<(), String> {
         // ArgTree (run/curry it like any other). `--unbind` releases a bound arg
         // so it can be rebound.
         Some("curry") => caos::caos_curry(&http()?, &args[2..]),
-        // `runner --job=<json>` — run the handed-in job, then poll for more; see
-        // `caos::runner::run`.
+        // `runner --job=-` — read the job from stdin, run it, then poll for
+        // more; see `caos::runner::run`. runnerd always uses stdin: the job
+        // holds its secrets and bearer token, and an argument is visible to
+        // every user on the host through `ps`. `--job=<json>` is still
+        // accepted from an older runnerd.
         Some("runner") => match &args[2..] {
             [flag] => match flag.strip_prefix("--job=") {
+                Some("-") => std::io::read_to_string(std::io::stdin())
+                    .map_err(|e| format!("reading the job from stdin: {e}"))
+                    .and_then(|json| caos::runner::run(&json)),
                 Some(json) => caos::runner::run(json),
                 None => Err(usage(args)),
             },

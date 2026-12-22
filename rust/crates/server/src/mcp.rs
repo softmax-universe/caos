@@ -115,6 +115,16 @@ fn declared_args(args: &Value) -> Value {
     declared
 }
 
+/// The call's scheduling priority, 0 when it names none. A model may send the
+/// number as a string, as it does every other caos argument, so both are read.
+fn requested_priority(args: &Value) -> i64 {
+    match args.get("priority") {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 fn call(config: &Arc<Config>, caller: &Caller, params: &Value) -> Result<Value, String> {
     let name = params
         .get("name")

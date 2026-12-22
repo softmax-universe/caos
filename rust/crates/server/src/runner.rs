@@ -1376,26 +1376,15 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
     }
     // `offer_job` can only evict an owner that is parked when a job is
     // enqueued. An owner that was busy then parks here with that job still
-<<<<<<< dfb85ad1a7a8fe033cc33d9f9a1b1afa56623ed9
     // pending, so it is evicted now rather than holding its slot against it —
     // if it has been idle long enough. Otherwise it parks, and the sweep
     // evicts it once it has been ([`evict_idle_owners`]).
-    let waiting = if evictable(st, tenure, Instant::now()) {
-        oldest_waiting(st, &poll.lineage)
+    let now = Instant::now();
+    let waiting = if evictable(st, tenure, now) {
+        first_waiting(st, &poll.lineage, now)
     } else {
         None
     };
-=======
-    // pending, so it is evicted now rather than holding its slot against it.
-    let now = Instant::now();
-    let waiting = st
-        .jobs
-        .iter()
-        .filter(|(_, job)| matches!(job.phase, Phase::Pending { .. }) && !job.kicked)
-        .filter(|(_, job)| poll.lineage.iter().any(|l| matches(l, &job.arg_entries)))
-        .min_by_key(|(_, job)| dispatch_order(job, now))
-        .map(|(&id, _)| id);
->>>>>>> f273ae826b9d2d78cfff0258e4a9756f69b1b687
     if let Some(id) = waiting {
         st.jobs.get_mut(&id).expect("job present under lock").kicked = true;
         eprintln!(

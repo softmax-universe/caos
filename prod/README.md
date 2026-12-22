@@ -333,8 +333,8 @@ The file overrides the default for the `caosd` unit; delete it to go back to
 
 ## Blocking a worker or a reader key
 
-The server refuses work named in `/data/caos/stack/blocklist` (set
-`CAOS_BLOCKLIST` to move it). It reads the file again whenever it changes, so
+The server refuses work named in `/data/caos/stack/blacklist` (set
+`CAOS_BLACKLIST` to move it). It reads the file again whenever it changes, so
 a block or its removal takes effect on the next request, with no restart.
 One entry per line; text after the value is a reason, quoted in the refusal:
 

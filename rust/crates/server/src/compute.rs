@@ -1029,7 +1029,7 @@ fn run_dispatch_inner(
         } else {
             resolve_image(config, image).map_err(fail)?
         };
-        crate::blocklist::check_job(
+        crate::blacklist::check_job(
             config,
             secrets.reader_digests(),
             arg_tree,
@@ -4786,7 +4786,7 @@ mod receipt_tests {
             trace_root: String::new(),
             git_dir: dir.to_str().unwrap().into(),
             secrets_git: dir.to_str().unwrap().into(),
-            blocklist: dir.join("blocklist").to_str().unwrap().into(),
+            blacklist: dir.join("blacklist").to_str().unwrap().into(),
             repo: repo.into_sync(),
         };
         let answer = run_with(&config, &format!("req={arg_tree}"), |actual| {

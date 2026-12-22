@@ -1,4 +1,4 @@
-//! The operator's blocklist: reader keys and workers this server refuses.
+//! The operator's blacklist: reader keys and workers this server refuses.
 //!
 //! There is no identity on a request and no way to cancel a job, so when one
 //! user's work swamps the runners the only lever used to be rotating the client
@@ -64,10 +64,10 @@ struct Loaded {
 
 static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
 
-/// `blocklist` beside the git dir, as `secrets.git` is.
+/// `blacklist` beside the git dir, as `secrets.git` is.
 pub(crate) fn default_path(git_dir: &str) -> String {
     Path::new(git_dir)
-        .with_file_name("blocklist")
+        .with_file_name("blacklist")
         .to_string_lossy()
         .into_owned()
 }
@@ -121,8 +121,8 @@ pub(crate) fn check_job(
 
 fn refusal(config: &Config, entry: &Entry, what: &str) -> HttpError {
     let mut message = format!(
-        "blocked: {what} is on the operator's blocklist ({} line {})",
-        config.blocklist, entry.line
+        "blocked: {what} is on the operator's blacklist ({} line {})",
+        config.blacklist, entry.line
     );
     if !entry.reason.is_empty() {
         message.push_str(": ");
@@ -134,13 +134,13 @@ fn refusal(config: &Config, entry: &Entry, what: &str) -> HttpError {
 
 /// The entries in force, reading the file again if it changed since last time.
 fn entries(config: &Config) -> Result<Vec<Entry>, HttpError> {
-    let stamp = match std::fs::metadata(&config.blocklist) {
+    let stamp = match std::fs::metadata(&config.blacklist) {
         Ok(meta) => Some((meta.modified()?, meta.len())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(HttpError::new(
                 500,
-                format!("cannot read the blocklist {}: {error}", config.blocklist),
+                format!("cannot read the blacklist {}: {error}", config.blacklist),
             ))
         }
     };
@@ -148,15 +148,15 @@ fn entries(config: &Config) -> Result<Vec<Entry>, HttpError> {
     if loaded.as_ref().is_none_or(|l| l.stamp != stamp) {
         let parsed = match stamp {
             None => Ok(Vec::new()),
-            Some(_) => parse(&std::fs::read_to_string(&config.blocklist)?),
+            Some(_) => parse(&std::fs::read_to_string(&config.blacklist)?),
         };
         match &parsed {
             Ok(entries) => eprintln!(
-                "blocklist: {} entries from {}",
+                "blacklist: {} entries from {}",
                 entries.len(),
-                config.blocklist
+                config.blacklist
             ),
-            Err(error) => eprintln!("blocklist: {} is malformed: {error}", config.blocklist),
+            Err(error) => eprintln!("blacklist: {} is malformed: {error}", config.blacklist),
         }
         *loaded = Some(Loaded { stamp, parsed });
     }
@@ -165,8 +165,8 @@ fn entries(config: &Config) -> Result<Vec<Entry>, HttpError> {
         HttpError::new(
             500,
             format!(
-                "the blocklist {} is malformed, and nothing runs until it is fixed: {error}",
-                config.blocklist
+                "the blacklist {} is malformed, and nothing runs until it is fixed: {error}",
+                config.blacklist
             ),
         )
     })
@@ -247,9 +247,9 @@ mod tests {
 
     #[test]
     fn blocks_a_job_by_arg_image_and_key() {
-        let dir = std::env::temp_dir().join(format!("caos-blocklist-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("caos-blacklist-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("blocklist");
+        let path = dir.join("blacklist");
         let config = Config {
             registry_push_url: String::new(),
             registry_pull_host: String::new(),
@@ -258,14 +258,14 @@ mod tests {
             trace_root: String::new(),
             git_dir: dir.display().to_string(),
             secrets_git: dir.display().to_string(),
-            blocklist: path.display().to_string(),
+            blacklist: path.display().to_string(),
             repo: gix::init_bare(dir.join("git")).unwrap().into_sync(),
         };
         let worker = "1".repeat(40);
         let entries = BTreeMap::from([("worker1".to_string(), worker.clone())]);
         let tree = "2".repeat(40);
         let image = format!("localhost:5000/caos@sha256:{}", "3".repeat(64));
-        let key = crate::blocklist::key_digest("some-reader-key");
+        let key = crate::blacklist::key_digest("some-reader-key");
 
         // Absent file: nothing is blocked.
         check_job(&config, std::slice::from_ref(&key), &tree, &entries, &image).unwrap();

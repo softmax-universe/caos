@@ -30,7 +30,7 @@ use crate::{Config, HttpError};
 pub(crate) struct Context {
     stored: Arc<Vec<Stored>>,
     /// The digest of every SecretReaderKey the request presented, held or not,
-    /// so every dispatch of the run can be checked against the blocklist.
+    /// so every dispatch of the run can be checked against the blacklist.
     reader_digests: Vec<String>,
     /// Every input a grant depends on: the stores' trees, which hold the
     /// approved trees themselves, and the session. A push or another session
@@ -96,16 +96,16 @@ impl Context {
         }
         let reader_digests: Vec<String> = keys
             .iter()
-            .map(|key| crate::blocklist::key_digest(key))
+            .map(|key| crate::blacklist::key_digest(key))
             .collect();
-        crate::blocklist::check_reader_keys(config, &reader_digests)?;
+        crate::blacklist::check_reader_keys(config, &reader_digests)?;
         let (stored, trees) =
             crate::secret_store::load(config, &keys).map_err(|e| HttpError::new(400, e))?;
         // Remember which keys were used, for `metrics`. By digest: a key is a
         // credential, and the count needs only to tell two apart.
         let used: Vec<String> = trees
             .iter()
-            .map(|held| crate::blocklist::key_digest(&held.key))
+            .map(|held| crate::blacklist::key_digest(&held.key))
             .collect();
         if !used.is_empty() {
             let now = unix_now();

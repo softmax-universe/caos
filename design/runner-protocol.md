@@ -167,9 +167,14 @@ Details:
 
 **Host agent** (`caos-runnerd` — the one new daemon; config via env: server
 URL, token, `CAOS_RUNNER_SLOTS`, docker bin/network). N independent loops:
-poll `{}` → `docker run --name caos-worker-<nonce> … --entrypoint /bin/caos
-<image_ref> runner --job=<json>` → wait for container exit → `docker rm -f` it →
-post error on nonzero exit. Always polls again; generic runners never idle out.
+poll `{}` → `docker run --name caos-worker-<nonce> … --interactive --entrypoint
+/bin/caos <image_ref> runner --job=-`, writing the job's JSON to its stdin →
+wait for container exit → `docker rm -f` it → post error on nonzero exit.
+Always polls again; generic runners never idle out. The job goes on stdin
+because it carries the job's secrets and bearer token: as an argument it was
+in the argv of both the `docker run` client and the container's PID 1, which
+any user on the host reads with `ps`. (`caos runner` still takes
+`--job=<json>` from an older runnerd.)
 Not `--rm`: an attached `--rm` run waits on `condition=removed`, which podman
 services by spinning a core until the container is actually gone (and it
 sometimes never is). Containers carry a `caos.runnerd.owner` label so a

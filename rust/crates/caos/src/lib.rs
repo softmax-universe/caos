@@ -358,21 +358,19 @@ impl Secrets {
 
 static REQUEST_PRIORITY: OnceLock<i64> = OnceLock::new();
 
-/// Set this process's scheduling priority (higher is dispatched sooner; the
-/// server clamps it to -100..=100). Set once and early, by `caos run
-/// --priority N` or the MCP `run` tool's `priority` argument; overrides the
-/// `CAOS_PRIORITY` environment fallback.
-pub fn set_request_priority(priority: i64) {
-    let _ = REQUEST_PRIORITY.set(priority);
+/// Give every request for work this process sends the scheduling priority
+/// `priority` (higher is dispatched sooner; design/runner-protocol.md,
+/// "Priority"). `caos-cli --priority=<n>` ahead of the command sets it. Set
+/// once; a second call is an error rather than a silent switch.
+pub fn set_request_priority(priority: i64) -> Result<(), String> {
+    REQUEST_PRIORITY
+        .set(priority)
+        .map_err(|_| "the priority is already set for this process".to_string())
 }
 
-/// The priority every request of this process carries, if one was asked for.
+/// The priority [`set_request_priority`] installed, if any.
 pub fn request_priority() -> Option<i64> {
-    REQUEST_PRIORITY.get().copied().or_else(|| {
-        std::env::var("CAOS_PRIORITY")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-    })
+    REQUEST_PRIORITY.get().copied()
 }
 
 /// Pull `--priority=N` / `--priority N` out of a `run` command's arguments:

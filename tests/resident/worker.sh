@@ -19,19 +19,22 @@
 #   after-bash   `caos next` is refused on an image that is not resident
 #   after-keyless `caos next` is refused for a job with no `affinity`
 #
-# Not covered end to end: eviction, the lifetime cap and a lapsed lease. Each
-# needs a clock a test cannot wait out, and the server side of each is covered
-# by the unit tests in crates/server/src/runner.rs.
+# Not covered end to end: the lifetime cap and a lapsed lease. Each needs a
+# clock a test cannot wait out, and the server side of each is covered by the
+# unit tests in crates/server/src/runner.rs.
 #
-# EVICTION CAN STILL REACH THIS TEST. Since #588 an owner that parks while a job
-# is waiting for a slot is released at once, with no clock involved, and in a
-# full suite jobs are waiting most of the time. `after-stop` assumes the process
-# that answered the batch is still there for `stop`; it failed once in CI
-# (2026-12-10) with `stop` answered by a new process, n=1, 0.4 s after the
-# batch. That is what an eviction in the gap would look like, and it was not
-# confirmed: the server did not log evictions then. It does now
-# (`caos-server: evicting …`, in the stack's server log), so if this fails
-# again, read that log first.
+# THE DAEMON RUNS ON A POOL OF ITS OWN, and that is what makes this test
+# deterministic at any load. An idle daemon is evicted for any waiting job its
+# runner could serve (design/daemons.md), and between the batch and `stop` it
+# is always idle: `stop` is sent from the batch's continuation, and a resident
+# worker's last result is posted by the same `caos next` that parks it. On the
+# generic pool "any waiting job" is the rest of the suite, which on a loaded
+# stack is never nothing, so `stop` met a new daemon (CI 2026-12-10 and
+# 2026-12-22). Every daemon job here carries `--required-resident-test=true`,
+# so it runs only on the one-slot `runnerd-resident-test` the dev stack starts
+# (CAOS_STACK_TEST_POOLS, stack/serve), and only a job carrying that arg can
+# evict it. The only such job is `after-again`'s evictor, sent exactly when the
+# test means to evict. The stage jobs themselves stay on the generic pool.
 #
 # THE INSTANCE NAME IS MADE ONCE, at `start`, and carried: it is part of every
 # message's cache key, so a name that repeated across runs would answer from the

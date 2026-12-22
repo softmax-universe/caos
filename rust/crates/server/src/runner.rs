@@ -987,24 +987,11 @@ fn create_owner(st: &mut State, id: u64, key: String) {
 /// is waiting for work.
 fn enqueue_for_owner(st: &mut State, id: u64, tenure: &str) {
     st.jobs.get_mut(&id).expect("job present under lock").phase = Phase::Queued;
-    // Priority-ordered, FIFO among equals: insert before the first queued job
-    // that is strictly less urgent (stable insert by effective priority).
-    let now = Instant::now();
-    let mine = effective_priority(&st.jobs[&id], now);
-    let position = st.owners[tenure]
-        .queue
-        .iter()
-        .position(|other| {
-            st.jobs
-                .get(other)
-                .is_some_and(|job| effective_priority(job, now) < mine)
-        })
-        .unwrap_or(st.owners[tenure].queue.len());
     st.owners
         .get_mut(tenure)
         .expect("owner present under lock")
         .queue
-        .insert(position, id);
+        .push_back(id);
     drain_owner(st, tenure);
 }
 

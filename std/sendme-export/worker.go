@@ -92,7 +92,9 @@ func job(n int) {
 	w.True(affinity == obj, "affinity must be the object's hash, %s, got %q: it names the process that serves the object", obj, affinity)
 	w.True(plainName.MatchString(name), "name must be a plain file name, got %q", name)
 	minutes, err := strconv.Atoi(minutesArg)
-	w.True(err == nil && minutes >= 1, "minutes must be a positive integer, got %q", minutesArg)
+	// At most the image's lifetime cap (std/sendme-runtime), which ends the
+	// process and every export it serves.
+	w.True(err == nil && minutes >= 1 && minutes <= 240, "minutes must be a whole number from 1 to 240, got %q", minutesArg)
 	w.True(archive == "true" || archive == "false", "archive must be true or false, got %q", archive)
 
 	// A fresh /cas path per job: in a resident process an earlier job's is

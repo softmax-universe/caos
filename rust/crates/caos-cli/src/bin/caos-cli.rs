@@ -137,13 +137,7 @@ fn run(args: &[String]) -> Result<(), String> {
         // computation argument and therefore part of the ArgTree (the cache
         // key), including the reserved `--base`, which names the worker to run.
         Some("run") => {
-            // `--priority N` is scheduling metadata (sent as a header), not a
-            // computation argument: it never reaches the ArgTree or cache key.
-            let (run_args, priority) = caos::take_priority_flag(&args[2..])?;
-            if let Some(priority) = priority {
-                caos::set_request_priority(priority);
-            }
-            let (output, kvs) = match &run_args[..] {
+            let (output, kvs) = match &args[2..] {
                 [] => return Err(usage(args)),
                 [output, kvs @ ..] if !output.starts_with("--") => (Some(output.as_str()), kvs),
                 kvs => (None, kvs),

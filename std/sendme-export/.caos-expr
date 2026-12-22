@@ -9,6 +9,10 @@
 # never waits behind another object's, and exporting the same object again
 # reaches the process that already serves it. A constant affinity bound here
 # used to put every export behind one process.
+#
+# The process stays until it is evicted or reaches the image's lifetime cap
+# (4 hours, std/sendme-runtime). Leaving on its own when its last export
+# stopped made the next job for that object hang (worker.go, `stays`).
 HELP=<<END
 Serve a caos object (a blob or a tree, by hash) over iroh, for `sendme receive <ticket>` on another machine. Returns the receive command at once and keeps serving in the background for `minutes` (default 10); each export stops at its own time. Pass the object's hash twice, as `object` and as `affinity`: the affinity keys the process that serves it, so each object has its own. The receiver's sendme must be compatible with this one: the result names its version, and the shared flake.lock's nixpkgs gives it, so `nix run github:NixOS/nixpkgs/<that rev>#sendme -- receive <ticket>` matches. A tree is sent as <name>.tar unless `archive` is false, because sendme does not carry file modes. The result is cached like any run, so the same arguments again return the old ticket without serving: pass a new `nonce` to serve the same object again. To bring files in, use sendme-import.
 @param object The caos hash (40 hex) of the blob or tree to send, from eval-path or run-async for example.

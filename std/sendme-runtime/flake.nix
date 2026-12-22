@@ -48,8 +48,9 @@
               "SHELL=/bin/bash"
               "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
               "CAOS_RESIDENT=1"
-              # A backstop: sendme-export leaves on its own when its last
-              # export's time is up.
+              # How long a sendme-export process lives, at most: it stays
+              # until evicted or this cap, and refuses an export longer than
+              # it (240 minutes).
               "CAOS_RESIDENT_MAX_SECS=14400"
             ];
           };

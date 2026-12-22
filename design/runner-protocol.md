@@ -165,27 +165,34 @@ Details:
 
 ### Priority
 
-Dispatch is no longer strictly FIFO. A request may carry an integer
-`priority` (default 0, higher = sooner, clamped to -100..100). It is
-*scheduling metadata only*: it travels in the `X-Caos-Priority` header (`caos
-run --priority N`, the MCP `run`/`start` tools' optional `priority` argument,
-or `CAOS_PRIORITY` in the client's environment as a fallback) and is never an
+A request may carry an integer priority: higher is dispatched sooner, the
+default is 0, and the server clamps it to -100..100. It is *scheduling
+metadata only*: it travels in the `X-Caos-Priority` header and is never an
 ArgTree entry, so it cannot change the cache key, CAS identity or single-flight
-dedupe. When an identical request joins a job that is still waiting or running,
-the job's priority becomes the max of the two.
+dedupe. Like the probe header, it follows the request into every sub-run.
 
-- **Selection.** Among the pending jobs a poll matches, the server takes the
-  highest *effective* priority, then the oldest (`enqueued`). The owner-eviction
-  scan uses the same order. Requeue keeps the job's priority and its original
-  `enqueued`, so a handed-back job does not lose its place.
-- **Aging.** `effective = priority + floor(wait_secs / CAOS_PRIORITY_AGING_SECS)`
-  (default 60; 0 disables aging), so a low-priority job is not starved forever by
-  a stream of urgent ones.
+- **Selection.** Every choice among waiting jobs takes the highest *effective*
+  priority, then the oldest (`enqueued`): a poll choosing among the pending
+  jobs it matches, the owner-eviction scan, and an owner choosing from its own
+  queue (design/daemons.md). The choice is made when the job is handed out, so
+  it sees aging and raises up to that moment. Requeue keeps the job's priority
+  and its original `enqueued`, so a handed-back job does not lose its place.
+- **Aging.** `effective = priority + floor(wait / 60s)`, so a low-priority job
+  is not starved forever by a stream of urgent ones: a job at -100 overtakes a
+  fresh one at 100 after a little over three hours.
+- **Joining.** When an identical request joins a job that is waiting or
+  running, the job's priority becomes the max of the two, whichever side of 0
+  they are on. A request that arrives before the first has dispatched its job
+  (while that one is still resolving its image, say) raises nothing, and the
+  job waits at the first request's priority.
 - **No preemption.** A claimed job is never interrupted; priority only decides
   which waiting job gets the next free slot (consistent with *No job deadline*).
-- **Observability.** `/runner/pools` adds `queued_by_priority`
-  (`{high, normal, low}`) next to `queued_jobs`; the `caos_runner_jobs` metric
-  gains a `priority` label (`high` >0, `normal` 0, `low` <0).
+- **Trust.** Any caller may ask for any priority. It is a cooperative signal
+  among the clients of one server, as the runner pools are, and not a quota: a
+  server shared with callers that would all ask for 100 needs a limit tied to
+  the caller's identity, which this does not have.
+- **Observability.** The `caos_runner_jobs` metric has a `priority` label
+  (`high` >0, `normal` 0, `low` <0) beside `phase` (spec/metrics.md).
 
 ## Runner roles
 

@@ -1318,7 +1318,8 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
         return Err(HttpError::new(409, "tenure has a job in flight"));
     }
     owner.lease_until = Instant::now() + lease_ttl();
-    if let Some(id) = owner.queue.pop_front() {
+    if let Some(id) = take_next(st, tenure) {
+        let owner = st.owners.get_mut(tenure).expect("owner present under lock");
         owner.current = Some(id);
         st.jobs.get_mut(&id).expect("job present under lock").tenure = Some(tenure.to_string());
         claim(st, id, &poll.reply);

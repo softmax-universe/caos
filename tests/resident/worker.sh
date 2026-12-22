@@ -12,6 +12,8 @@
 #   after-stop   an explicit `stop` is answered by the same process, which then
 #                leaves
 #   after-again  the next message for the instance wakes a NEW container
+#   after-evict  that daemon, idle, is evicted for a job that needs its slot,
+#                and the instance's next message wakes a NEW container
 #   after-crash  a worker killed mid-job fails THAT job, and is not cached
 #   after-reborn the instance is usable again afterwards, in a new container
 #   after-bash   `caos next` is refused on an image that is not resident

@@ -2164,49 +2164,6 @@ mod tests {
         assert_eq!(st.owners.len(), 2);
     }
 
-<<<<<<< dfb85ad1a7a8fe033cc33d9f9a1b1afa56623ed9
-    /// Pretend `tenure`'s owner became idle `ago`.
-    fn idle_for(st: &mut State, tenure: &str, ago: Duration) {
-        st.owners.get_mut(tenure).unwrap().idle_since = Some(Instant::now() - ago);
-    }
-
-    /// A parked owner idle for less than `evict_after_idle` is not kicked by a
-    /// job that arrives; the sweep evicts it for that job once it has been.
-    #[test]
-    fn a_freshly_idle_owner_is_kept_until_the_sweep() {
-        let mut st = State {
-            evict_after_idle: Duration::from_secs(60),
-            ..State::default()
-        };
-        let first = park_generic(&mut st);
-        let (j1, _r1) = submit(&mut st, keyed("a"), "one");
-        let tenure = answered_job(&first)["tenure"].as_str().unwrap().to_string();
-        st.jobs.remove(&j1);
-        settle_owner(&mut st, &tenure, true);
-        let (parked, rx) = owner_polls(&mut st, &tenure);
-        assert!(parked);
-        let (other, _r) = submit(&mut st, args(&[("base", "other")]), "other");
-        assert!(rx.try_recv().is_err(), "kicked inside the keep");
-        evict_idle_owners(&mut st);
-        assert!(rx.try_recv().is_err(), "swept inside the keep");
-        assert_eq!(st.owners.len(), 1);
-        idle_for(&mut st, &tenure, Duration::from_secs(61));
-        evict_idle_owners(&mut st);
-        assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
-        assert!(st.owners.is_empty() && st.by_key.is_empty());
-        assert!(st.jobs[&other].kicked);
-    }
-
-    /// An owner that parks inside the keep with a job waiting parks; it does
-    /// not leave until it has been idle long enough. A message for it in the
-    /// meantime is its own, and resets the clock.
-    #[test]
-    fn an_owner_parking_inside_the_keep_parks() {
-        let mut st = State {
-            evict_after_idle: Duration::from_secs(60),
-            ..State::default()
-        };
-=======
     // ---- priority ----
 
     /// Mark job `id` as already enqueued `age` ago, with `priority`, so a test

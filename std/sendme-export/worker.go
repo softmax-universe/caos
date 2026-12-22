@@ -149,7 +149,9 @@ func job(n int) {
 		<-exited
 		mu.Lock()
 		serving--
-		if serving == 0 {
+		// Only the one job off a resident image waits on `done`. A resident
+		// process can fall to zero more than once, and must not close twice.
+		if serving == 0 && !stays {
 			close(done)
 		}
 		mu.Unlock()

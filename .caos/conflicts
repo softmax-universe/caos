@@ -1,7 +1,0 @@
-100644 77ec9231299f0758ddc2aa0ea45b3a6e2bcd0277 1	rust/crates/server/src/runner.rs
-100644 985a2abe90e28e217737a99e6f3f3d2ed233c67f 2	rust/crates/server/src/runner.rs
-100644 53ec9c26b549fae7224d29bba4ef80d79df5051e 3	rust/crates/server/src/runner.rs
-
-Auto-merging design/daemons.md
-Auto-merging rust/crates/server/src/runner.rs
-CONFLICT (content): Merge conflict in rust/crates/server/src/runner.rs

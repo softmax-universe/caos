@@ -253,6 +253,6 @@ fn usage(args: &[String]) -> String {
          {prog} curry [--unbind=<name> ...] --base:<type>=<arg tree> [--name=value | --name:@=path ...]\n    \
          (an image is :@=<cas path>, :docker=<ref> or :hash=<oid>)\n  \
          {prog} next [--error <text> | --stream]\n  \
-         {prog} runner --job=<json>"
+         {prog} runner --job=-   (the job's JSON on stdin; --job=<json> is legacy)"
     )
 }

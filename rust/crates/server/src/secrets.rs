@@ -42,6 +42,10 @@ pub(crate) struct Context {
     /// into every sub-run and evaluation, which is where the metrics need it.
     /// It decides no grant and is in no cache key.
     probe: bool,
+    /// The request's scheduling priority (`PRIORITY_HEADER`), carried here for
+    /// the same reason as `probe`: this context follows a request into every
+    /// sub-run. It decides no grant and is in no cache key.
+    priority: i32,
 }
 
 /// How far back a SecretReaderKey still counts as active.
@@ -134,7 +138,18 @@ impl Context {
             session,
             head,
             probe: false,
+            priority: 0,
         })
+    }
+
+    /// The same context, at scheduling priority `priority` (clamped).
+    pub(crate) fn with_priority(mut self, priority: i64) -> Context {
+        self.priority = crate::runner::clamp_priority(priority);
+        self
+    }
+
+    pub(crate) fn priority(&self) -> i32 {
+        self.priority
     }
 
     /// The same context, for a caller that did or did not mark itself a probe.

@@ -163,6 +163,30 @@ Details:
 - **No worker-slot semaphore on this path**: capacity is runner-side.
   `CAOS_MAX_WORKERS` becomes the host agent's `CAOS_RUNNER_SLOTS`.
 
+### Priority
+
+Dispatch is no longer strictly FIFO. A request may carry an integer
+`priority` (default 0, higher = sooner, clamped to -100..100). It is
+*scheduling metadata only*: it travels in the `X-Caos-Priority` header (`caos
+run --priority N`, the MCP `run`/`start` tools' optional `priority` argument,
+or `CAOS_PRIORITY` in the client's environment as a fallback) and is never an
+ArgTree entry, so it cannot change the cache key, CAS identity or single-flight
+dedupe. When an identical request joins a job that is still waiting or running,
+the job's priority becomes the max of the two.
+
+- **Selection.** Among the pending jobs a poll matches, the server takes the
+  highest *effective* priority, then the oldest (`enqueued`). The owner-eviction
+  scan uses the same order. Requeue keeps the job's priority and its original
+  `enqueued`, so a handed-back job does not lose its place.
+- **Aging.** `effective = priority + floor(wait_secs / CAOS_PRIORITY_AGING_SECS)`
+  (default 60; 0 disables aging), so a low-priority job is not starved forever by
+  a stream of urgent ones.
+- **No preemption.** A claimed job is never interrupted; priority only decides
+  which waiting job gets the next free slot (consistent with *No job deadline*).
+- **Observability.** `/runner/pools` adds `queued_by_priority`
+  (`{high, normal, low}`) next to `queued_jobs`; the `caos_runner_jobs` metric
+  gains a `priority` label (`high` >0, `normal` 0, `low` <0).
+
 ## Runner roles
 
 **Host agent** (`caos-runnerd` — the one new daemon; config via env: server

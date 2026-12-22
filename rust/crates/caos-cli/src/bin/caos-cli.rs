@@ -402,7 +402,7 @@ fn ensure_helper_on_path() {
 
 #[cfg(test)]
 mod global_flag_tests {
-    use super::take_global_flags;
+    use super::{take_global_flags, GlobalFlags};
 
     fn argv(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| arg.to_string()).collect()
@@ -410,11 +410,11 @@ mod global_flag_tests {
 
     #[test]
     fn server_before_the_command_is_taken_out() {
-        let (server, rest) =
+        let (flags, rest) =
             take_global_flags(&argv(&["caos-cli", "--server=caos://t", "watch", "abc"])).unwrap();
-        assert_eq!(server.as_deref(), Some("caos://t"));
+        assert_eq!(flags.server.as_deref(), Some("caos://t"));
         assert_eq!(rest, argv(&["caos-cli", "watch", "abc"]));
-        let (server, rest) = take_global_flags(&argv(&[
+        let (flags, rest) = take_global_flags(&argv(&[
             "caos-cli",
             "--server",
             "http://h:1",
@@ -422,16 +422,45 @@ mod global_flag_tests {
             "x",
         ]))
         .unwrap();
-        assert_eq!(server.as_deref(), Some("http://h:1"));
+        assert_eq!(flags.server.as_deref(), Some("http://h:1"));
         assert_eq!(rest, argv(&["caos-cli", "status", "x"]));
     }
 
     #[test]
-    fn server_after_the_command_belongs_to_the_command() {
-        let args = argv(&["caos-cli", "secrets-push", "--dir=d", "--server=http://h"]);
-        let (server, rest) = take_global_flags(&args).unwrap();
-        assert_eq!(server, None);
-        assert_eq!(rest, args);
+    fn priority_before_the_command_is_taken_out() {
+        let (flags, rest) = take_global_flags(&argv(&[
+            "caos-cli",
+            "--priority=7",
+            "--server=http://h",
+            "run",
+            "--base:@=x",
+        ]))
+        .unwrap();
+        assert_eq!(
+            flags,
+            GlobalFlags {
+                server: Some("http://h".to_string()),
+                priority: Some(7),
+            }
+        );
+        assert_eq!(rest, argv(&["caos-cli", "run", "--base:@=x"]));
+        let (flags, _) =
+            take_global_flags(&argv(&["caos-cli", "--priority", "-100", "run-tool", "t"]))
+                .unwrap();
+        assert_eq!(flags.priority, Some(-100));
+    }
+
+    #[test]
+    fn flags_after_the_command_belong_to_the_command() {
+        // `--priority` after `run` is an argument of the worker, in its ArgTree.
+        for args in [
+            argv(&["caos-cli", "secrets-push", "--dir=d", "--server=http://h"]),
+            argv(&["caos-cli", "run", "--base:@=x", "--priority=3"]),
+        ] {
+            let (flags, rest) = take_global_flags(&args).unwrap();
+            assert_eq!(flags, GlobalFlags::default());
+            assert_eq!(rest, args);
+        }
     }
 
     #[test]
@@ -440,17 +469,25 @@ mod global_flag_tests {
             argv(&["caos-cli"]),
             argv(&["caos-cli", "run", "--base:@=x"]),
         ] {
-            assert_eq!(take_global_flags(&args).unwrap(), (None, args));
+            assert_eq!(
+                take_global_flags(&args).unwrap(),
+                (GlobalFlags::default(), args)
+            );
         }
     }
 
     #[test]
-    fn bad_server_flags_are_refused() {
+    fn bad_global_flags_are_refused() {
         for args in [
             argv(&["caos-cli", "--server"]),
             argv(&["caos-cli", "--server=", "watch", "t"]),
             argv(&["caos-cli", "--server", "--other", "watch"]),
             argv(&["caos-cli", "--server=a", "--server=b", "watch", "t"]),
+            argv(&["caos-cli", "--priority"]),
+            argv(&["caos-cli", "--priority=high", "run"]),
+            argv(&["caos-cli", "--priority=101", "run"]),
+            argv(&["caos-cli", "--priority=-101", "run"]),
+            argv(&["caos-cli", "--priority=1", "--priority=2", "run"]),
         ] {
             assert!(take_global_flags(&args).is_err(), "{args:?}");
         }

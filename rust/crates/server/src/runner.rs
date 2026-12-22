@@ -1437,7 +1437,7 @@ fn evict_idle_owners(st: &mut State) {
             .filter(|p| now < p.matchable_until)
             .filter_map(|p| p.tenure.as_ref().map(|t| (p, t)))
             .filter(|(_, t)| evictable(st, t, now))
-            .find_map(|(p, t)| oldest_waiting(st, &p.lineage).map(|id| (p.id, t.clone(), id)));
+            .find_map(|(p, t)| first_waiting(st, &p.lineage, now).map(|id| (p.id, t.clone(), id)));
         let Some((poll_id, tenure, id)) = found else {
             return;
         };

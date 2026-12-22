@@ -14,7 +14,7 @@ Serve a caos object (a blob or a tree, by hash) over iroh, for `sendme receive <
 @param object The caos hash (40 hex) of the blob or tree to send, from eval-path or run-async for example.
 @param affinity The same hash as `object`. It names the process that serves the object.
 @param {string} [name] The file or directory name the receiver gets (default `export`).
-@param {string} [minutes] How long to keep serving, in whole minutes (default 10).
+@param {string} [minutes] How long to keep serving, in whole minutes from 1 to 240 (default 10).
 @param {string} [archive] For a tree: `true` (default) sends it as <name>.tar, which keeps file modes; `false` sends the loose files.
 @param {string} [nonce] Any string; change it to serve the same object again.
 END

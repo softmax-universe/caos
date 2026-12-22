@@ -48,7 +48,8 @@ if caos get /cas/args/stage 2>/dev/null; then stage=$(cat /cas/args/stage); fi
 next() { local s=$1; shift; caos curry --base:@=/cas/args/base \
   --worker1:@=/cas/args/worker1 --stage="$s" --test-salt:@=/cas/args/test-salt \
   --bash:@=/cas/args/bash --resident:@=/cas/args/resident \
-  --daemon:@=/cas/args/daemon --refuse:@=/cas/args/refuse "$@"; }
+  --daemon:@=/cas/args/daemon --refuse:@=/cas/args/refuse \
+  --evictor:@=/cas/args/evictor "$@"; }
 
 arg() { caos get "/cas/args/$1" >/dev/null; cat "/cas/args/$1"; }
 result_text() { caos get /cas/args/result >/dev/null; cat /cas/args/result; }

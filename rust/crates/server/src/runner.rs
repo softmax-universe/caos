@@ -2258,11 +2258,11 @@ mod tests {
         let (running, tenure) = busy_owner(&mut st);
         queue_for(&mut st, "normal", 0);
         queue_for(&mut st, "urgent", 9);
+        // A runner is waiting when the queue is offered again: it takes the
+        // first job offered, and owns the key for the rest.
+        let next = park_generic(&mut st);
         st.jobs.remove(&running);
         settle_owner(&mut st, &tenure, false);
-        let next = park_generic(&mut st);
-        let waiting = best_pending(&st, &ArgTree::new()).expect("a pending job");
-        offer_job(&mut st, waiting);
         assert_eq!(answered_job(&next)["req"], "urgent");
     }
 

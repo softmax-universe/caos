@@ -398,6 +398,16 @@ if [ "$CAOS_STACK_RUNNERD" = yes ]; then
   if [ "$nix_slots" -gt 0 ]; then
     start_runnerd runnerd-nix "$nix_slots" "required-nix=true"
   fi
+  # Test pools: one slot each, requiring `required-<name>=true`, so a test
+  # whose jobs carry that arg has a runner nothing else uses. What it buys is
+  # isolation from the rest of the suite's load: a resident daemon is evicted
+  # only for a waiting job its own runner could serve (design/daemons.md), so
+  # on a pool of its own only the test's own jobs can evict it, and only when
+  # it means them to (tests/resident). Not counted in CAOS_RUNNER_SLOTS: a pool
+  # is idle unless its test is running.
+  for pool in ${CAOS_STACK_TEST_POOLS:-}; do
+    start_runnerd "runnerd-$pool" 1 "required-$pool=true"
+  done
 fi
 
 # --- caos-iroh: the same server, reachable by ticket -------------------------

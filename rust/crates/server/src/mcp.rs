@@ -543,6 +543,38 @@ mod tests {
         assert!(!label.contains("caos_session"), "{label}");
     }
 
+    /// Priority is scheduling metadata: it leaves the step's `arguments`, which
+    /// are in the ArgTree (the cache key, and `start`'s ticket), and the call's
+    /// own `arguments` are kept as they were.
+    #[test]
+    fn priority_stays_out_of_the_steps_arguments() {
+        let with = json!({
+            "path": "caos-std/caos-test",
+            "arguments": {"root": "sources/caos/01", "priority": "7"},
+            "priority": 9,
+            "caos_session": "s",
+        });
+        let without = json!({
+            "path": "caos-std/caos-test",
+            "arguments": {"root": "sources/caos/01", "priority": "7"},
+        });
+        assert_eq!(declared_args(&with), without);
+    }
+
+    #[test]
+    fn a_priority_is_read_as_a_number_or_a_string() {
+        for (args, priority) in [
+            (json!({"priority": 9}), 9),
+            (json!({"priority": "-3"}), -3),
+            (json!({"priority": " 4 "}), 4),
+            (json!({"priority": "urgent"}), 0),
+            (json!({"priority": 1.5}), 0),
+            (json!({}), 0),
+        ] {
+            assert_eq!(requested_priority(&args), priority, "{args}");
+        }
+    }
+
     /// The handshake and the list touch no server state, so they can be
     /// checked without a `Config`.
     #[test]

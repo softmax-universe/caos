@@ -3,6 +3,7 @@
 // reverse of std/sendme-import.
 //
 //	object   the hash (40 hex) of the blob or tree to send
+//	affinity the same hash: it keys the process that serves the object
 //	name     the file or directory name the receiver gets (default `export`)
 //	minutes  how long to serve (default 10)
 //	archive  for a tree: `true` (default) sends <name>.tar, `false` the loose

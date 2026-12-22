@@ -30,9 +30,12 @@ fn main() -> ExitCode {
     }));
     caos::set_secret_readers(caos_cli::secret_store::reader_keys());
     let args: Vec<String> = std::env::args().collect();
-    let args = match take_global_flags(&args).and_then(|(server, args)| {
-        if let Some(server) = server {
+    let args = match take_global_flags(&args).and_then(|(global, args)| {
+        if let Some(server) = global.server {
             caos::set_server_override(&server)?;
+        }
+        if let Some(priority) = global.priority {
+            caos::set_request_priority(priority)?;
         }
         Ok(args)
     }) {

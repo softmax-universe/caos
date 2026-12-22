@@ -141,7 +141,8 @@ const PRIORITY_AGING: Duration = Duration::from_secs(60);
 /// `priority + floor(wait / PRIORITY_AGING)`, the wait measured from the job's
 /// original `enqueued` (a requeue keeps it).
 fn effective_priority(job: &Job, now: Instant) -> i64 {
-    let periods = now.saturating_duration_since(job.enqueued).as_secs() / PRIORITY_AGING.as_secs();
+    let waited = now.saturating_duration_since(job.enqueued);
+    let periods = waited.as_secs() / PRIORITY_AGING.as_secs();
     job.priority as i64 + periods as i64
 }
 

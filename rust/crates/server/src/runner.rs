@@ -2111,43 +2111,70 @@ mod tests {
 
     #[test]
     fn aging_lets_an_old_low_priority_job_beat_a_new_high_one() {
-        let aging = 60;
-        let now = Instant::now();
-        let old_low = now - Duration::from_secs(aging * 20 + 1);
-        // Priority -5 aged 20 periods is 15; a fresh priority 10 job is 10.
-        assert_eq!(aged_priority(-5, old_low, now, aging), 15);
-        assert_eq!(aged_priority(10, now, now, aging), 10);
-        assert!(aged_priority(-5, old_low, now, aging) > aged_priority(10, now, now, aging));
-        // Aging counts whole periods only, and 0 disables it.
-        assert_eq!(
-            aged_priority(0, now - Duration::from_secs(aging - 1), now, aging),
-            0
+        let mut st = State::default();
+        // -5 after 20 whole periods is 15, ahead of a fresh 10.
+        let old_low = pend(
+            &mut st,
+            "old-low",
+            -5,
+            PRIORITY_AGING * 20 + Duration::from_secs(1),
         );
-        assert_eq!(aged_priority(-5, old_low, now, 0), -5);
+        let new_high = pend(&mut st, "new-high", 10, Duration::ZERO);
+        assert_eq!(effective_priority(&st.jobs[&old_low], Instant::now()), 15);
+        assert_eq!(best_pending(&st, &ArgTree::new()), Some(old_low));
+        // Aging counts whole periods only.
+        set_priority(
+            &mut st,
+            old_low,
+            -5,
+            PRIORITY_AGING - Duration::from_secs(1),
+        );
+        assert_eq!(effective_priority(&st.jobs[&old_low], Instant::now()), -5);
+        assert_eq!(best_pending(&st, &ArgTree::new()), Some(new_high));
     }
 
-    #[test]
-    fn aging_changes_the_selection() {
-        // The default aging period is 60s unless the environment says otherwise;
-        // age the low job by enough periods that either way it wins.
-        let mut st = State::default();
-        let long = Duration::from_secs(60 * 3600);
-        let old_low = pend(&mut st, "old-low", -5, long);
-        let _new_high = pend(&mut st, "new-high", 10, Duration::from_secs(1));
-        if priority_aging_secs() == 0 {
-            assert_ne!(best_pending(&st, &ArgTree::new()), Some(old_low));
-        } else {
-            assert_eq!(best_pending(&st, &ArgTree::new()), Some(old_low));
+    /// What an owner busy with `running` is handed from its queue, in order,
+    /// as `caos next` takes it one job at a time.
+    fn served_order(st: &mut State, tenure: &str, running: u64) -> Vec<String> {
+        let mut served = Vec::new();
+        let mut current = running;
+        loop {
+            st.jobs.remove(&current);
+            settle_owner(st, tenure, true);
+            let (parked, rx) = owner_polls(st, tenure);
+            if parked {
+                return served;
+            }
+            let req = answered_job(&rx)["req"].as_str().unwrap().to_string();
+            current = st
+                .jobs
+                .iter()
+                .find(|(_, job)| job.arg_tree == req)
+                .map(|(&id, _)| id)
+                .unwrap();
+            served.push(req);
         }
     }
 
-    #[test]
-    fn the_owner_queue_orders_by_priority_and_is_fifo_among_equals() {
-        let mut st = State::default();
-        let owner = park_generic(&mut st);
-        let (_j0, _r0) = submit(&mut st, keyed("a"), "running");
+    /// An owner busy with a job, and its tenure.
+    fn busy_owner(st: &mut State) -> (u64, String) {
+        let owner = park_generic(st);
+        let (running, rx) = submit(st, keyed("a"), "running");
+        std::mem::forget(rx);
         let tenure = answered_job(&owner)["tenure"].as_str().unwrap().to_string();
-        let mut queued = Vec::new();
+        (running, tenure)
+    }
+
+    fn queue_for(st: &mut State, tag: &str, priority: i32) -> u64 {
+        let (id, rx) = submit_with_priority(st, keyed("a"), tag, priority);
+        std::mem::forget(rx);
+        id
+    }
+
+    #[test]
+    fn the_owner_serves_its_queue_by_priority_and_in_arrival_order_among_equals() {
+        let mut st = State::default();
+        let (running, tenure) = busy_owner(&mut st);
         for (tag, priority) in [
             ("normal-1", 0),
             ("low", -3),
@@ -2155,59 +2182,88 @@ mod tests {
             ("normal-2", 0),
             ("urgent-2", 9),
         ] {
-            let (id, rx) = submit_with_priority(&mut st, keyed("a"), tag, priority);
-            std::mem::forget(rx);
-            queued.push((tag, id));
+            queue_for(&mut st, tag, priority);
         }
-        let id_of = |tag: &str| queued.iter().find(|(t, _)| *t == tag).unwrap().1;
         assert_eq!(
-            st.owners[&tenure].queue,
-            [
-                id_of("urgent"),
-                id_of("urgent-2"),
-                id_of("normal-1"),
-                id_of("normal-2"),
-                id_of("low"),
-            ]
+            served_order(&mut st, &tenure, running),
+            ["urgent", "urgent-2", "normal-1", "normal-2", "low"]
+        );
+    }
+
+    /// The owner's queue is chosen from when a job is handed out, so a job that
+    /// has aged past one queued after it goes first. A queue kept sorted at
+    /// insertion would still hold the order of the moment each job arrived.
+    #[test]
+    fn aging_reaches_the_owner_queue() {
+        let mut st = State::default();
+        let (running, tenure) = busy_owner(&mut st);
+        let old_low = queue_for(&mut st, "old-low", -5);
+        queue_for(&mut st, "new-high", 10);
+        set_priority(
+            &mut st,
+            old_low,
+            -5,
+            PRIORITY_AGING * 20 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            served_order(&mut st, &tenure, running),
+            ["old-low", "new-high"]
         );
     }
 
     #[test]
-    fn raising_the_priority_of_a_queued_job_reslots_it() {
+    fn a_raise_reaches_the_owner_queue_and_never_lowers() {
         let mut st = State::default();
-        let owner = park_generic(&mut st);
-        let (_j0, _r0) = submit(&mut st, keyed("a"), "running");
-        let tenure = answered_job(&owner)["tenure"].as_str().unwrap().to_string();
-        let (first, _r1) = submit(&mut st, keyed("a"), "first");
-        let (second, _r2) = submit(&mut st, keyed("a"), "second");
-        assert_eq!(st.owners[&tenure].queue, [first, second]);
-        raise_job_priority(&mut st, second, 4);
-        assert_eq!(st.owners[&tenure].queue, [second, first]);
-        // Never lowered by a later, less urgent duplicate.
-        raise_job_priority(&mut st, second, 1);
+        let (running, tenure) = busy_owner(&mut st);
+        let first = queue_for(&mut st, "first", 0);
+        let second = queue_for(&mut st, "second", 0);
+        raise_jobs(&mut st, "second", 4);
         assert_eq!(st.jobs[&second].priority, 4);
+        // A later, less urgent duplicate lowers nothing.
+        raise_jobs(&mut st, "second", 1);
+        raise_jobs(&mut st, "first", -50);
+        assert_eq!(st.jobs[&second].priority, 4);
+        assert_eq!(st.jobs[&first].priority, 0);
+        assert_eq!(
+            served_order(&mut st, &tenure, running),
+            ["second", "first"]
+        );
+    }
+
+    /// A request at the default priority that joins a low-priority job lifts
+    /// it to 0: the max of the two, whichever side of 0 they are on.
+    #[test]
+    fn a_default_priority_joiner_lifts_a_low_priority_job() {
+        let mut st = State::default();
+        let low = pend(&mut st, "low", -5, Duration::from_secs(1));
+        let other = pend(&mut st, "other", -5, Duration::from_secs(1));
+        raise_jobs(&mut st, "low", 0);
+        assert_eq!(st.jobs[&low].priority, 0);
+        assert_eq!(st.jobs[&other].priority, -5, "only the joined tree's jobs");
     }
 
     #[test]
-    fn priority_is_scheduling_metadata_not_identity() {
-        // Same ArgTree, different priority: one job's worth of identity. The
-        // dedupe is the server's single-flight on the ArgTree hash, which does
-        // not see priority; a joiner raises the existing job to the max.
-        let mut st = State::default();
-        let entries = args(&[("base", "image"), ("n", "1")]);
-        assert_eq!(job_key(&entries), job_key(&entries.clone()));
-        let id = pend(&mut st, "same-tree", 1, Duration::from_secs(1));
-        raise_job_priority(&mut st, id, 6);
-        assert_eq!(st.jobs[&id].priority, 6);
-        assert_eq!(st.jobs.len(), 1);
-        assert_eq!(
-            st.jobs[&id].arg_entries,
-            args(&[("base", "image"), ("tag", "same-tree")])
-        );
-        // The request side clamps and ignores nothing else.
+    fn a_requested_priority_is_clamped_into_range() {
         assert_eq!(clamp_priority(10_000), MAX_PRIORITY);
         assert_eq!(clamp_priority(-10_000), MIN_PRIORITY);
-        assert_eq!(clamp_priority(0), 0);
+        assert_eq!(clamp_priority(i64::MIN), MIN_PRIORITY);
+        assert_eq!(clamp_priority(7), 7);
+    }
+
+    /// A key whose owner goes away is offered again most urgent first, so the
+    /// next owner starts with that job.
+    #[test]
+    fn a_released_queue_is_offered_most_urgent_first() {
+        let mut st = State::default();
+        let (running, tenure) = busy_owner(&mut st);
+        queue_for(&mut st, "normal", 0);
+        queue_for(&mut st, "urgent", 9);
+        st.jobs.remove(&running);
+        settle_owner(&mut st, &tenure, false);
+        let next = park_generic(&mut st);
+        let waiting = best_pending(&st, &ArgTree::new()).expect("a pending job");
+        offer_job(&mut st, waiting);
+        assert_eq!(answered_job(&next)["req"], "urgent");
     }
 
     #[test]

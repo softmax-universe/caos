@@ -30,9 +30,12 @@ fn main() -> ExitCode {
     }));
     caos::set_secret_readers(caos_cli::secret_store::reader_keys());
     let args: Vec<String> = std::env::args().collect();
-    let args = match take_global_flags(&args).and_then(|(server, args)| {
-        if let Some(server) = server {
+    let args = match take_global_flags(&args).and_then(|(global, args)| {
+        if let Some(server) = global.server {
             caos::set_server_override(&server)?;
+        }
+        if let Some(priority) = global.priority {
+            caos::set_request_priority(priority)?;
         }
         Ok(args)
     }) {
@@ -51,41 +54,79 @@ fn main() -> ExitCode {
     }
 }
 
+/// The flags that come BEFORE the command and apply to every request it sends.
+#[derive(Debug, Default, PartialEq)]
+struct GlobalFlags {
+    server: Option<String>,
+    priority: Option<i64>,
+}
+
+/// The range `--priority` accepts: the server's (design/runner-protocol.md,
+/// "Priority"). The server clamps anything outside it; refusing it here says so.
+const PRIORITY_RANGE: std::ops::RangeInclusive<i64> = -100..=100;
+
 /// Consume the flags that come BEFORE the command and apply to all of them,
 /// returning argv with them removed, so every command still sees its own
-/// arguments from `args[2..]`, and the `--server` they named.
+/// arguments from `args[2..]`, and the flags they named.
 ///
 /// `--server=<url>` (or `--server <url>`) names the caos server for this
 /// invocation, overriding the checkout's `caos` git remote — for every
-/// command: `caos-cli --server=caos://<ticket> watch <ticket>`. Only flags
-/// ahead of the command are global; a `--server` after it belongs to that
-/// command (`secrets-push` and `tui` take their own; `mcp` takes only this one).
-fn take_global_flags(args: &[String]) -> Result<(Option<String>, Vec<String>), String> {
+/// command: `caos-cli --server=caos://<ticket> watch <ticket>`.
+///
+/// `--priority=<n>` (or `--priority <n>`) is the scheduling priority of every
+/// request for work the command sends: `caos-cli --priority=10 run-tool test`.
+/// It is a header, never a computation argument, so it changes no result and
+/// no cache key; that is why it goes here and not among the command's
+/// `--name=value` arguments, which are the worker's.
+///
+/// Only flags ahead of the command are global; a `--server` after it belongs to
+/// that command (`secrets-push` and `tui` take their own; `mcp` takes only this
+/// one), and a `--priority` after it is the worker's argument like any other.
+fn take_global_flags(args: &[String]) -> Result<(GlobalFlags, Vec<String>), String> {
     let mut rest = args.iter().skip(1);
-    let mut server = None;
+    let mut flags = GlobalFlags::default();
     let mut out = vec![args.first().cloned().unwrap_or_default()];
     while let Some(arg) = rest.next() {
-        let value = if let Some(value) = arg.strip_prefix("--server=") {
-            value.to_string()
-        } else if arg == "--server" {
-            rest.next()
-                .cloned()
-                .ok_or("--server needs a URL: --server=<url>")?
+        let mut value = |name: &str| -> Result<Option<String>, String> {
+            if let Some(value) = arg.strip_prefix(&format!("--{name}=")) {
+                Ok(Some(value.to_string()))
+            } else if *arg == format!("--{name}") {
+                rest.next()
+                    .cloned()
+                    .map(Some)
+                    .ok_or(format!("--{name} needs a value: --{name}=<value>"))
+            } else {
+                Ok(None)
+            }
+        };
+        if let Some(server) = value("server")? {
+            if server.is_empty() || server.starts_with('-') || server.chars().any(char::is_control)
+            {
+                return Err(format!("invalid --server URL: {server:?}"));
+            }
+            if flags.server.replace(server).is_some() {
+                return Err("--server given more than once".to_string());
+            }
+        } else if let Some(priority) = value("priority")? {
+            let priority = priority
+                .parse::<i64>()
+                .ok()
+                .filter(|p| PRIORITY_RANGE.contains(p))
+                .ok_or(format!(
+                    "--priority needs an integer from {} to {}, got {priority:?}",
+                    PRIORITY_RANGE.start(),
+                    PRIORITY_RANGE.end()
+                ))?;
+            if flags.priority.replace(priority).is_some() {
+                return Err("--priority given more than once".to_string());
+            }
         } else {
             out.push(arg.clone());
             break;
-        };
-        if server.replace(value).is_some() {
-            return Err("--server given more than once".to_string());
         }
     }
     out.extend(rest.cloned());
-    if let Some(server) = &server {
-        if server.is_empty() || server.starts_with('-') || server.chars().any(char::is_control) {
-            return Err(format!("invalid --server URL: {server:?}"));
-        }
-    }
-    Ok((server, out))
+    Ok((flags, out))
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -219,8 +260,10 @@ fn usage(args: &[String]) -> String {
     let rev = build_rev();
     format!(
         "{prog} ({rev})\n\
-         usage: {prog} [--server=<url>] <command> ...\n  \
-         (--server names the caos server, overriding the checkout's `caos` git remote)\n  \
+         usage: {prog} [--server=<url>] [--priority=<n>] <command> ...\n  \
+         (--server names the caos server, overriding the checkout's `caos` git remote;\n   \
+         --priority, -100 to 100, default 0, runs the command's work sooner or later\n   \
+         when runners are busy, and never changes a result or its cache key)\n  \
          {prog} run [output] --base:<type>=<image> [--name=value | --name:@=path ...]\n  \
          {prog} curry [--unbind=<name> ...] --base:<type>=<arg tree> [--name=value | --name:@=path ...]\n    \
          (an image is --base:@=<dir>, --base:docker=<ref> or --base:hash=<oid>)\n  \
@@ -359,7 +402,7 @@ fn ensure_helper_on_path() {
 
 #[cfg(test)]
 mod global_flag_tests {
-    use super::take_global_flags;
+    use super::{take_global_flags, GlobalFlags};
 
     fn argv(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| arg.to_string()).collect()
@@ -367,11 +410,11 @@ mod global_flag_tests {
 
     #[test]
     fn server_before_the_command_is_taken_out() {
-        let (server, rest) =
+        let (flags, rest) =
             take_global_flags(&argv(&["caos-cli", "--server=caos://t", "watch", "abc"])).unwrap();
-        assert_eq!(server.as_deref(), Some("caos://t"));
+        assert_eq!(flags.server.as_deref(), Some("caos://t"));
         assert_eq!(rest, argv(&["caos-cli", "watch", "abc"]));
-        let (server, rest) = take_global_flags(&argv(&[
+        let (flags, rest) = take_global_flags(&argv(&[
             "caos-cli",
             "--server",
             "http://h:1",
@@ -379,16 +422,44 @@ mod global_flag_tests {
             "x",
         ]))
         .unwrap();
-        assert_eq!(server.as_deref(), Some("http://h:1"));
+        assert_eq!(flags.server.as_deref(), Some("http://h:1"));
         assert_eq!(rest, argv(&["caos-cli", "status", "x"]));
     }
 
     #[test]
-    fn server_after_the_command_belongs_to_the_command() {
-        let args = argv(&["caos-cli", "secrets-push", "--dir=d", "--server=http://h"]);
-        let (server, rest) = take_global_flags(&args).unwrap();
-        assert_eq!(server, None);
-        assert_eq!(rest, args);
+    fn priority_before_the_command_is_taken_out() {
+        let (flags, rest) = take_global_flags(&argv(&[
+            "caos-cli",
+            "--priority=7",
+            "--server=http://h",
+            "run",
+            "--base:@=x",
+        ]))
+        .unwrap();
+        assert_eq!(
+            flags,
+            GlobalFlags {
+                server: Some("http://h".to_string()),
+                priority: Some(7),
+            }
+        );
+        assert_eq!(rest, argv(&["caos-cli", "run", "--base:@=x"]));
+        let (flags, _) =
+            take_global_flags(&argv(&["caos-cli", "--priority", "-100", "run-tool", "t"])).unwrap();
+        assert_eq!(flags.priority, Some(-100));
+    }
+
+    #[test]
+    fn flags_after_the_command_belong_to_the_command() {
+        // `--priority` after `run` is an argument of the worker, in its ArgTree.
+        for args in [
+            argv(&["caos-cli", "secrets-push", "--dir=d", "--server=http://h"]),
+            argv(&["caos-cli", "run", "--base:@=x", "--priority=3"]),
+        ] {
+            let (flags, rest) = take_global_flags(&args).unwrap();
+            assert_eq!(flags, GlobalFlags::default());
+            assert_eq!(rest, args);
+        }
     }
 
     #[test]
@@ -397,17 +468,25 @@ mod global_flag_tests {
             argv(&["caos-cli"]),
             argv(&["caos-cli", "run", "--base:@=x"]),
         ] {
-            assert_eq!(take_global_flags(&args).unwrap(), (None, args));
+            assert_eq!(
+                take_global_flags(&args).unwrap(),
+                (GlobalFlags::default(), args)
+            );
         }
     }
 
     #[test]
-    fn bad_server_flags_are_refused() {
+    fn bad_global_flags_are_refused() {
         for args in [
             argv(&["caos-cli", "--server"]),
             argv(&["caos-cli", "--server=", "watch", "t"]),
             argv(&["caos-cli", "--server", "--other", "watch"]),
             argv(&["caos-cli", "--server=a", "--server=b", "watch", "t"]),
+            argv(&["caos-cli", "--priority"]),
+            argv(&["caos-cli", "--priority=high", "run"]),
+            argv(&["caos-cli", "--priority=101", "run"]),
+            argv(&["caos-cli", "--priority=-101", "run"]),
+            argv(&["caos-cli", "--priority=1", "--priority=2", "run"]),
         ] {
             assert!(take_global_flags(&args).is_err(), "{args:?}");
         }

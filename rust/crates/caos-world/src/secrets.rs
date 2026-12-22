@@ -14,6 +14,10 @@ pub const LEGACY_SESSION_HEADER: &str = "X-Caos-Conversation";
 /// the server's metrics can count its traffic apart from real use. It changes
 /// nothing about how the request is served.
 pub const PROBE_HEADER: &str = "X-Caos-Probe";
+/// Optional integer scheduling priority of a request (higher is dispatched
+/// sooner; the server clamps it to -100..=100, default 0). Pure scheduling
+/// metadata: it is in no ArgTree, cache key or single-flight identity.
+pub const PRIORITY_HEADER: &str = "X-Caos-Priority";
 /// The step that runs the tools of an MCP connection (`POST /mcp`): a git
 /// locator, or a bare 40-hex hash. A header because the endpoint is stateless
 /// and every message of a connection must say it.

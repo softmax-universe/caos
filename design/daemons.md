@@ -248,8 +248,10 @@ daemon is busy or gone. The server can know.
 - **Queue.** A keyed job whose key has an owner goes to that owner's queue and
   to nobody else, whether the owner is parked or busy. When the owner next
   parks, with `required` naming the same key, the head of the queue is answered
-  immediately. A daemon therefore processes one job at a time, in arrival
-  order, and is never idle while work waits.
+  immediately. A daemon therefore processes one job at a time and is never idle
+  while work waits. The job it is answered with is the queue's most urgent at
+  that moment (design/runner-protocol.md, "Priority"), and the oldest among
+  equals, so with every job at the default priority it is arrival order.
 - **Lease.** The poll names its runner. While a job runs, the runner renews a
   lease every few seconds from its own thread (a new `/runner/lease` call). A
   lapse, for example three missed renewals, ends ownership: the queue returns to

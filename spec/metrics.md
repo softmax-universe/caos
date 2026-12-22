@@ -34,7 +34,7 @@ A caller that sends the header `X-Caos-Probe` is a probe. The series that have a
 
 | series | type | labels | Datadog name |
 |---|---|---|---|
-| `caos_runner_jobs` | gauge | `phase` | `caos.runner.jobs` |
+| `caos_runner_jobs` | gauge | `phase`, `priority` | `caos.runner.jobs` |
 | `caos_runner_parked_polls` | gauge | none | `caos.runner.parked_polls` |
 | `caos_git_reads_total` | counter | `probe` | `caos.git.reads.count` |
 | `caos_git_writes_total` | counter | `probe` | `caos.git.writes.count` |
@@ -54,13 +54,24 @@ upper bound (`le`, in seconds, cumulative), a `_sum` of the durations and a
 seconds, so a percentile read from them is right to within one such step. The
 mean over any period is exact: the change in `_sum` over the change in `_count`.
 
-### `caos_runner_jobs{phase}`
+### `caos_runner_jobs{phase, priority}`
 
 Jobs the server has dispatched to runners and not yet had answered, by phase:
 
 - `pending`: no runner has claimed it yet.
 - `queued`: it is waiting for a runner that owns its key and is busy.
 - `inflight`: a runner holds it.
+
+and by the band of the job's requested priority (design/runner-protocol.md,
+"Priority"; aging does not move a job between bands):
+
+- `high`: above 0.
+- `normal`: 0, the default.
+- `low`: below 0.
+
+Every phase reports all three bands, zeros included, so a phase is nine series
+from three. A query or a graph that wants the total for a phase sums over
+`priority` (`sum by (phase)`, or Datadog's `sum by {phase}`).
 
 A work request served from the cache, or one that joins an identical run already
 in flight, never becomes a job, so this is smaller than the work arriving. The

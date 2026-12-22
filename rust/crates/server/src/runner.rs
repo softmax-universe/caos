@@ -122,6 +122,50 @@ fn pending_timeout() -> Duration {
     }))
 }
 
+/// Bounds of a request's priority (design/runner-protocol.md, "Priority").
+/// [`clamp_priority`], where a request's priority enters the server, is the
+/// only place they are applied; everything after it holds an in-range value.
+pub(crate) const MIN_PRIORITY: i32 = -100;
+pub(crate) const MAX_PRIORITY: i32 = 100;
+
+/// A requested priority, clamped into range.
+pub(crate) fn clamp_priority(priority: i64) -> i32 {
+    priority.clamp(MIN_PRIORITY as i64, MAX_PRIORITY as i64) as i32
+}
+
+/// Waiting this long earns a job one point of priority, so a low-priority job
+/// is not starved forever by a stream of urgent ones: the whole range, -100 to
+/// 100, is crossed in a little over three hours.
+const PRIORITY_AGING: Duration = Duration::from_secs(60);
+
+/// `priority + floor(wait / PRIORITY_AGING)`, the wait measured from the job's
+/// original `enqueued` (a requeue keeps it).
+fn effective_priority(job: &Job, now: Instant) -> i64 {
+    let waited = now.saturating_duration_since(job.enqueued);
+    let periods = waited.as_secs() / PRIORITY_AGING.as_secs();
+    job.priority as i64 + periods as i64
+}
+
+/// The order every choice among waiting jobs uses: highest effective priority
+/// first, then oldest. Sort ascending, or take the minimum.
+fn dispatch_order(job: &Job, now: Instant) -> (std::cmp::Reverse<i64>, Instant) {
+    (
+        std::cmp::Reverse(effective_priority(job, now)),
+        job.enqueued,
+    )
+}
+
+/// The metric's priority bands, by index: `high` (>0), `normal` (0), `low` (<0).
+const PRIORITY_BANDS: [&str; 3] = ["high", "normal", "low"];
+
+fn priority_band(priority: i32) -> usize {
+    match priority.signum() {
+        1 => 0,
+        0 => 1,
+        _ => 2,
+    }
+}
+
 /// How long an owner's lease lasts after its runner last renewed it. The runner
 /// renews every third of this, so three missed renewals are a lapse. Liveness
 /// is the runner's own traffic and is never inferred from a job being slow.
@@ -295,6 +339,11 @@ struct Job {
     nonce: String,
     phase: Phase,
     enqueued: Instant,
+    /// Scheduling urgency, clamped to [`MIN_PRIORITY`]..=[`MAX_PRIORITY`]; higher
+    /// is dispatched sooner (see [`effective_priority`]). Pure scheduling
+    /// metadata: never in the ArgTree, the cache key or single-flight identity.
+    /// A deduped request that joins this job raises it to the max of the two.
+    priority: i32,
     /// When it last began to wait (enqueued, or requeued) or to run (claimed).
     since: Instant,
     /// The request it serves came from a prober, so its times are kept apart.
@@ -316,7 +365,9 @@ struct Owner {
     key: String,
     /// The owner is gone if its lease is not renewed by then.
     lease_until: Instant,
-    /// Keyed jobs waiting for the owner, in arrival order.
+    /// Keyed jobs waiting for the owner, in arrival order. The next one handed
+    /// out is chosen by [`dispatch_order`] when it is handed out, not kept in
+    /// order here: aging moves effective priorities while jobs wait.
     queue: VecDeque<u64>,
     /// The job it is running, if any. A job and its owner are never both idle
     /// while the queue holds work.
@@ -391,21 +442,30 @@ static RUN_SECONDS: ByProbe = ByProbe::new();
 /// jobs by phase and the parked polls, which are the idle capacity.
 pub(crate) fn metrics() -> String {
     let st = lock();
-    let (mut pending, mut queued, mut inflight) = (0, 0, 0);
+    // Jobs by (phase, priority band): pending, queued, inflight x high, normal, low.
+    let mut counts = [[0usize; 3]; 3];
     for job in st.jobs.values() {
-        match job.phase {
-            Phase::Pending { .. } => pending += 1,
-            Phase::Queued => queued += 1,
-            Phase::Inflight => inflight += 1,
+        let phase = match job.phase {
+            Phase::Pending { .. } => 0,
+            Phase::Queued => 1,
+            Phase::Inflight => 2,
+        };
+        counts[phase][priority_band(job.priority)] += 1;
+    }
+    let mut text = String::from(
+        "# HELP caos_runner_jobs Dispatched jobs by phase and priority band: pending (no runner wants it yet), queued (waiting for a busy key owner), inflight (handed to a runner); priority is high (>0), normal (0) or low (<0).\n\
+         # TYPE caos_runner_jobs gauge\n",
+    );
+    for (phase, name) in ["pending", "queued", "inflight"].iter().enumerate() {
+        for (band, band_name) in PRIORITY_BANDS.iter().enumerate() {
+            text.push_str(&format!(
+                "caos_runner_jobs{{phase=\"{name}\",priority=\"{band_name}\"}} {}\n",
+                counts[phase][band]
+            ));
         }
     }
-    format!(
-        "# HELP caos_runner_jobs Dispatched jobs by phase: pending (no runner wants it yet), queued (waiting for a busy key owner), inflight (handed to a runner).\n\
-         # TYPE caos_runner_jobs gauge\n\
-         caos_runner_jobs{{phase=\"pending\"}} {pending}\n\
-         caos_runner_jobs{{phase=\"queued\"}} {queued}\n\
-         caos_runner_jobs{{phase=\"inflight\"}} {inflight}\n\
-         # HELP caos_runner_parked_polls Runner polls parked on the server: idle capacity.\n\
+    text + &format!(
+        "# HELP caos_runner_parked_polls Runner polls parked on the server: idle capacity.\n\
          # TYPE caos_runner_parked_polls gauge\n\
          caos_runner_parked_polls {}\n",
         st.parked.len()
@@ -528,6 +588,30 @@ fn payload(job: &Job) -> String {
     body.to_string()
 }
 
+/// What a request says about itself rather than about the work: neither is in
+/// the ArgTree or the cache key.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RequestMeta {
+    /// The request comes from a prober, so its times are kept apart.
+    pub(crate) probe: bool,
+    /// Scheduling priority, already in range ([`clamp_priority`]).
+    pub(crate) priority: i32,
+}
+
+/// A deduped request joined the run of `arg_tree`: every live job for it takes
+/// the max of its priority and `priority`. Every choice among waiting jobs reads
+/// the priority when it chooses, so the raise takes effect at once. A claimed
+/// job is never preempted.
+pub(crate) fn raise_priority(arg_tree: &str, priority: i32) {
+    raise_jobs(&mut lock(), arg_tree, priority);
+}
+
+fn raise_jobs(st: &mut State, arg_tree: &str, priority: i32) {
+    for job in st.jobs.values_mut().filter(|job| job.arg_tree == arg_tree) {
+        job.priority = job.priority.max(priority);
+    }
+}
+
 /// Run ArgTree `arg_tree` (its top level `arg_entries`, resolved image
 /// `image_ref`) through the runner rendezvous, blocking until a runner posts its
 /// result.
@@ -536,7 +620,7 @@ pub(crate) fn dispatch(
     arg_entries: ArgTree,
     image_ref: &str,
     secrets: Vec<(String, String)>,
-    probe: bool,
+    request: RequestMeta,
     mut start_sub_run: impl FnMut(&str) -> Result<(), HttpError>,
     mut on_note: impl FnMut(Note),
 ) -> Result<String, HttpError> {
@@ -562,8 +646,9 @@ pub(crate) fn dispatch(
                     defer_generic_until: None,
                 },
                 enqueued: Instant::now(),
+                priority: request.priority,
                 since: Instant::now(),
-                probe,
+                probe: request.probe,
                 events: event_tx,
                 key,
                 tenure: None,
@@ -901,7 +986,8 @@ fn claim(st: &mut State, id: u64, reply: &mpsc::Sender<PollReply>) {
 fn create_owner(st: &mut State, id: u64, key: String) {
     let tenure = new_nonce(st.next_id);
     st.next_id += 1;
-    let mut waiting: Vec<(Instant, u64)> = st
+    let now = Instant::now();
+    let mut waiting: Vec<((std::cmp::Reverse<i64>, Instant), u64)> = st
         .jobs
         .iter()
         .filter(|(&other, job)| {
@@ -909,7 +995,7 @@ fn create_owner(st: &mut State, id: u64, key: String) {
                 && job.key.as_deref() == Some(key.as_str())
                 && matches!(job.phase, Phase::Pending { .. })
         })
-        .map(|(&other, job)| (job.enqueued, other))
+        .map(|(&other, job)| (dispatch_order(job, now), other))
         .collect();
     waiting.sort();
     for (_, other) in &waiting {
@@ -966,13 +1052,27 @@ fn drain_owner(st: &mut State, tenure: &str) {
         return;
     };
     let poll = st.parked.remove(position);
+    let id = take_next(st, tenure).expect("queue checked non-empty");
     let owner = st.owners.get_mut(tenure).expect("owner present under lock");
     owner.parked = None;
-    let id = owner.queue.pop_front().expect("queue checked non-empty");
     owner.current = Some(id);
     owner.idle_since = None;
     st.jobs.get_mut(&id).expect("job present under lock").tenure = Some(tenure.to_string());
     claim(st, id, &poll.reply);
+}
+
+/// Take from `tenure`'s queue the job to hand out next, by [`dispatch_order`]:
+/// the most urgent now, the oldest among equals. Every hand-out from an owner's
+/// queue goes through here, whether the owner was parked or is polling.
+fn take_next(st: &mut State, tenure: &str) -> Option<u64> {
+    let now = Instant::now();
+    let queue = &st.owners.get(tenure)?.queue;
+    let (_, position) = queue
+        .iter()
+        .enumerate()
+        .filter_map(|(position, id)| Some((dispatch_order(st.jobs.get(id)?, now), position)))
+        .min()?;
+    st.owners.get_mut(tenure)?.queue.remove(position)
 }
 
 /// The owner's job has finished. With `keep` the runner stays the owner and is
@@ -1008,9 +1108,12 @@ fn release_owner(st: &mut State, tenure: &str) {
     if let Some(poll_id) = owner.parked {
         st.parked.retain(|p| p.id != poll_id);
     }
-    // Offered in arrival order, so the first becomes the next owner and the
-    // rest queue behind it.
-    for id in owner.queue {
+    // Offered most urgent first, so that one becomes the next owner's first
+    // job and the rest queue behind it.
+    let now = Instant::now();
+    let mut queue: Vec<u64> = owner.queue.into();
+    queue.sort_by_cached_key(|id| st.jobs.get(id).map(|job| dispatch_order(job, now)));
+    for id in queue {
         if let Some(job) = st.jobs.get_mut(&id) {
             job.phase = Phase::Pending {
                 deadline: Instant::now() + pending_timeout(),
@@ -1263,7 +1366,8 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
         return Err(HttpError::new(409, "tenure has a job in flight"));
     }
     owner.lease_until = Instant::now() + lease_ttl();
-    if let Some(id) = owner.queue.pop_front() {
+    if let Some(id) = take_next(st, tenure) {
+        let owner = st.owners.get_mut(tenure).expect("owner present under lock");
         owner.current = Some(id);
         owner.idle_since = None;
         st.jobs.get_mut(&id).expect("job present under lock").tenure = Some(tenure.to_string());
@@ -1272,6 +1376,7 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
     }
     // `offer_job` can only evict an owner that is parked when a job is
     // enqueued. An owner that was busy then parks here with that job still
+<<<<<<< dfb85ad1a7a8fe033cc33d9f9a1b1afa56623ed9
     // pending, so it is evicted now rather than holding its slot against it —
     // if it has been idle long enough. Otherwise it parks, and the sweep
     // evicts it once it has been ([`evict_idle_owners`]).
@@ -1280,6 +1385,17 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
     } else {
         None
     };
+=======
+    // pending, so it is evicted now rather than holding its slot against it.
+    let now = Instant::now();
+    let waiting = st
+        .jobs
+        .iter()
+        .filter(|(_, job)| matches!(job.phase, Phase::Pending { .. }) && !job.kicked)
+        .filter(|(_, job)| poll.lineage.iter().any(|l| matches(l, &job.arg_entries)))
+        .min_by_key(|(_, job)| dispatch_order(job, now))
+        .map(|(&id, _)| id);
+>>>>>>> f273ae826b9d2d78cfff0258e4a9756f69b1b687
     if let Some(id) = waiting {
         st.jobs.get_mut(&id).expect("job present under lock").kicked = true;
         eprintln!(
@@ -1297,6 +1413,7 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
     Ok(true)
 }
 
+<<<<<<< dfb85ad1a7a8fe033cc33d9f9a1b1afa56623ed9
 /// Whether `tenure`'s owner may be evicted at `now`: it is idle, and has been
 /// for at least `evict_after_idle`.
 fn evictable(st: &State, tenure: &str, now: Instant) -> bool {
@@ -1354,6 +1471,11 @@ fn evict_idle_owners(st: &mut State) {
 
 /// The oldest pending job this poll's required set matches (respecting a
 /// requeue's defer-generic window), if any.
+=======
+/// The best pending job this poll's required set matches (respecting a
+/// requeue's defer-generic window), if any: highest effective priority, then
+/// oldest.
+>>>>>>> f273ae826b9d2d78cfff0258e4a9756f69b1b687
 fn best_pending(st: &State, required: &ArgTree) -> Option<u64> {
     let now = Instant::now();
     st.jobs
@@ -1366,7 +1488,7 @@ fn best_pending(st: &State, required: &ArgTree) -> Option<u64> {
             Phase::Inflight | Phase::Queued => false,
         })
         .filter(|(_, job)| matches(required, &job.arg_entries))
-        .min_by_key(|(_, job)| job.enqueued)
+        .min_by_key(|(_, job)| dispatch_order(job, now))
         .map(|(&id, _)| id)
 }
 
@@ -1630,10 +1752,14 @@ mod tests {
     fn metrics_expose_every_phase_and_the_parked_polls() {
         let text = metrics();
         for phase in ["pending", "queued", "inflight"] {
-            assert!(
-                text.contains(&format!("caos_runner_jobs{{phase=\"{phase}\"}} ")),
-                "{text}"
-            );
+            for band in ["high", "normal", "low"] {
+                assert!(
+                    text.contains(&format!(
+                        "caos_runner_jobs{{phase=\"{phase}\",priority=\"{band}\"}} "
+                    )),
+                    "{text}"
+                );
+            }
         }
         assert!(text.contains("# TYPE caos_runner_jobs gauge"), "{text}");
         assert!(
@@ -1681,6 +1807,15 @@ mod tests {
     /// Dispatch-side: a pending keyed job, offered. Returns its id and the
     /// receiver its outcome would arrive on.
     fn submit(st: &mut State, entries: ArgTree, tag: &str) -> (u64, mpsc::Receiver<DispatchEvent>) {
+        submit_with_priority(st, entries, tag, 0)
+    }
+
+    fn submit_with_priority(
+        st: &mut State,
+        entries: ArgTree,
+        tag: &str,
+        priority: i32,
+    ) -> (u64, mpsc::Receiver<DispatchEvent>) {
         let (events, rx) = mpsc::channel();
         let id = st.next_id;
         st.next_id += 1;
@@ -1698,6 +1833,7 @@ mod tests {
                     defer_generic_until: None,
                 },
                 enqueued: Instant::now(),
+                priority,
                 since: Instant::now(),
                 probe: false,
                 events,
@@ -2043,6 +2179,7 @@ mod tests {
         assert_eq!(st.owners.len(), 2);
     }
 
+<<<<<<< dfb85ad1a7a8fe033cc33d9f9a1b1afa56623ed9
     /// Pretend `tenure`'s owner became idle `ago`.
     fn idle_for(st: &mut State, tenure: &str, ago: Duration) {
         st.owners.get_mut(tenure).unwrap().idle_since = Some(Instant::now() - ago);
@@ -2084,6 +2221,232 @@ mod tests {
             evict_after_idle: Duration::from_secs(60),
             ..State::default()
         };
+=======
+    // ---- priority ----
+
+    /// Mark job `id` as already enqueued `age` ago, with `priority`, so a test
+    /// can build a backlog without sleeping.
+    fn set_priority(st: &mut State, id: u64, priority: i32, age: Duration) {
+        let job = st.jobs.get_mut(&id).expect("job present");
+        job.priority = priority;
+        job.enqueued = Instant::now() - age;
+    }
+
+    /// A pending job with no parked runner to take it: it stays pending.
+    fn pend(st: &mut State, tag: &str, priority: i32, age: Duration) -> u64 {
+        let (id, rx) = submit(st, args(&[("base", "image"), ("tag", tag)]), tag);
+        std::mem::forget(rx);
+        set_priority(st, id, priority, age);
+        id
+    }
+
+    fn payload_req(rx: &mpsc::Receiver<PollReply>) -> String {
+        answered_job(rx)["req"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn higher_priority_is_claimed_first_even_if_enqueued_later() {
+        let mut st = State::default();
+        let old_normal = pend(&mut st, "old-normal", 0, Duration::from_secs(10));
+        let new_urgent = pend(&mut st, "new-urgent", 5, Duration::from_secs(1));
+        let required = ArgTree::new();
+        assert_eq!(best_pending(&st, &required), Some(new_urgent));
+        st.jobs.remove(&new_urgent);
+        assert_eq!(best_pending(&st, &required), Some(old_normal));
+    }
+
+    #[test]
+    fn a_poll_that_parks_afterwards_takes_the_urgent_job() {
+        let mut st = State::default();
+        pend(&mut st, "old-normal", 0, Duration::from_secs(10));
+        let urgent = pend(&mut st, "new-urgent", 7, Duration::from_secs(1));
+        let (reply, rx) = mpsc::channel();
+        let id = best_pending(&st, &ArgTree::new()).expect("a pending job");
+        assert_eq!(id, urgent);
+        claim(&mut st, id, &reply);
+        assert_eq!(payload_req(&rx), "new-urgent");
+    }
+
+    #[test]
+    fn equal_priority_keeps_fifo() {
+        let mut st = State::default();
+        let first = pend(&mut st, "first", 3, Duration::from_secs(30));
+        let _second = pend(&mut st, "second", 3, Duration::from_secs(20));
+        let _third = pend(&mut st, "third", 3, Duration::from_secs(10));
+        assert_eq!(best_pending(&st, &ArgTree::new()), Some(first));
+    }
+
+    #[test]
+    fn aging_lets_an_old_low_priority_job_beat_a_new_high_one() {
+        let mut st = State::default();
+        // -5 after 20 whole periods is 15, ahead of a fresh 10.
+        let old_low = pend(
+            &mut st,
+            "old-low",
+            -5,
+            PRIORITY_AGING * 20 + Duration::from_secs(1),
+        );
+        let new_high = pend(&mut st, "new-high", 10, Duration::ZERO);
+        assert_eq!(effective_priority(&st.jobs[&old_low], Instant::now()), 15);
+        assert_eq!(best_pending(&st, &ArgTree::new()), Some(old_low));
+        // Aging counts whole periods only.
+        set_priority(
+            &mut st,
+            old_low,
+            -5,
+            PRIORITY_AGING - Duration::from_secs(1),
+        );
+        assert_eq!(effective_priority(&st.jobs[&old_low], Instant::now()), -5);
+        assert_eq!(best_pending(&st, &ArgTree::new()), Some(new_high));
+    }
+
+    /// What an owner busy with `running` is handed from its queue, in order,
+    /// as `caos next` takes it one job at a time.
+    fn served_order(st: &mut State, tenure: &str, running: u64) -> Vec<String> {
+        let mut served = Vec::new();
+        let mut current = running;
+        loop {
+            st.jobs.remove(&current);
+            settle_owner(st, tenure, true);
+            let (parked, rx) = owner_polls(st, tenure);
+            if parked {
+                return served;
+            }
+            let req = answered_job(&rx)["req"].as_str().unwrap().to_string();
+            current = st
+                .jobs
+                .iter()
+                .find(|(_, job)| job.arg_tree == req)
+                .map(|(&id, _)| id)
+                .unwrap();
+            served.push(req);
+        }
+    }
+
+    /// An owner busy with a job, and its tenure.
+    fn busy_owner(st: &mut State) -> (u64, String) {
+        let owner = park_generic(st);
+        let (running, rx) = submit(st, keyed("a"), "running");
+        std::mem::forget(rx);
+        let tenure = answered_job(&owner)["tenure"].as_str().unwrap().to_string();
+        (running, tenure)
+    }
+
+    fn queue_for(st: &mut State, tag: &str, priority: i32) -> u64 {
+        let (id, rx) = submit_with_priority(st, keyed("a"), tag, priority);
+        std::mem::forget(rx);
+        id
+    }
+
+    #[test]
+    fn the_owner_serves_its_queue_by_priority_and_in_arrival_order_among_equals() {
+        let mut st = State::default();
+        let (running, tenure) = busy_owner(&mut st);
+        for (tag, priority) in [
+            ("normal-1", 0),
+            ("low", -3),
+            ("urgent", 9),
+            ("normal-2", 0),
+            ("urgent-2", 9),
+        ] {
+            queue_for(&mut st, tag, priority);
+        }
+        assert_eq!(
+            served_order(&mut st, &tenure, running),
+            ["urgent", "urgent-2", "normal-1", "normal-2", "low"]
+        );
+    }
+
+    /// The owner's queue is chosen from when a job is handed out, so a job that
+    /// has aged past one ahead of it goes first. Neither arrival order nor a
+    /// queue sorted at insertion (when the low job was still at -5) would.
+    #[test]
+    fn aging_reaches_the_owner_queue() {
+        let mut st = State::default();
+        let (running, tenure) = busy_owner(&mut st);
+        queue_for(&mut st, "new-high", 10);
+        let old_low = queue_for(&mut st, "old-low", -5);
+        set_priority(
+            &mut st,
+            old_low,
+            -5,
+            PRIORITY_AGING * 20 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            served_order(&mut st, &tenure, running),
+            ["old-low", "new-high"]
+        );
+    }
+
+    #[test]
+    fn a_raise_reaches_the_owner_queue_and_never_lowers() {
+        let mut st = State::default();
+        let (running, tenure) = busy_owner(&mut st);
+        let first = queue_for(&mut st, "first", 0);
+        let second = queue_for(&mut st, "second", 0);
+        raise_jobs(&mut st, "second", 4);
+        assert_eq!(st.jobs[&second].priority, 4);
+        // A later, less urgent duplicate lowers nothing.
+        raise_jobs(&mut st, "second", 1);
+        raise_jobs(&mut st, "first", -50);
+        assert_eq!(st.jobs[&second].priority, 4);
+        assert_eq!(st.jobs[&first].priority, 0);
+        assert_eq!(served_order(&mut st, &tenure, running), ["second", "first"]);
+    }
+
+    /// A request at the default priority that joins a low-priority job lifts
+    /// it to 0: the max of the two, whichever side of 0 they are on.
+    #[test]
+    fn a_default_priority_joiner_lifts_a_low_priority_job() {
+        let mut st = State::default();
+        let low = pend(&mut st, "low", -5, Duration::from_secs(1));
+        let other = pend(&mut st, "other", -5, Duration::from_secs(1));
+        raise_jobs(&mut st, "low", 0);
+        assert_eq!(st.jobs[&low].priority, 0);
+        assert_eq!(st.jobs[&other].priority, -5, "only the joined tree's jobs");
+    }
+
+    #[test]
+    fn a_requested_priority_is_clamped_into_range() {
+        assert_eq!(clamp_priority(10_000), MAX_PRIORITY);
+        assert_eq!(clamp_priority(-10_000), MIN_PRIORITY);
+        assert_eq!(clamp_priority(i64::MIN), MIN_PRIORITY);
+        assert_eq!(clamp_priority(7), 7);
+    }
+
+    /// A key whose owner goes away is offered again most urgent first, so the
+    /// next owner starts with that job.
+    #[test]
+    fn a_released_queue_is_offered_most_urgent_first() {
+        let mut st = State::default();
+        let (running, tenure) = busy_owner(&mut st);
+        queue_for(&mut st, "normal", 0);
+        queue_for(&mut st, "urgent", 9);
+        // A runner is waiting when the queue is offered again: it takes the
+        // first job offered, and owns the key for the rest.
+        let next = park_generic(&mut st);
+        st.jobs.remove(&running);
+        settle_owner(&mut st, &tenure, false);
+        assert_eq!(answered_job(&next)["req"], "urgent");
+    }
+
+    #[test]
+    fn requeue_keeps_priority_and_original_enqueue_time() {
+        let mut st = State::default();
+        let id = pend(&mut st, "requeued", 8, Duration::from_secs(120));
+        let enqueued = st.jobs[&id].enqueued;
+        let (reply, _rx) = mpsc::channel();
+        claim(&mut st, id, &reply);
+        requeue(&mut st, id, None);
+        assert!(matches!(st.jobs[&id].phase, Phase::Pending { .. }));
+        assert_eq!(st.jobs[&id].priority, 8);
+        assert_eq!(st.jobs[&id].enqueued, enqueued);
+    }
+
+    #[test]
+    fn the_eviction_scan_prefers_the_urgent_waiting_job() {
+        let mut st = State::default();
+>>>>>>> f273ae826b9d2d78cfff0258e4a9756f69b1b687
         let (reply, runner) = mpsc::channel();
         let id = st.next_id;
         st.next_id += 1;
@@ -2100,6 +2463,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
+<<<<<<< dfb85ad1a7a8fe033cc33d9f9a1b1afa56623ed9
         let (_jb, _rb) = submit(&mut st, nix_job("tree-b"), "b");
         st.jobs.remove(&j1);
         settle_owner(&mut st, &tenure, true);
@@ -2167,5 +2531,29 @@ mod tests {
         evict_idle_owners(&mut st);
         assert_eq!(exits(&polls), 0, "a second owner left for the same job");
         assert_eq!(st.owners.len(), 1);
+=======
+        let (old, ro) = submit(&mut st, nix_job("tree-old"), "old");
+        let (urgent, ru) = submit(&mut st, nix_job("tree-urgent"), "urgent");
+        std::mem::forget((ro, ru));
+        set_priority(&mut st, old, 0, Duration::from_secs(20));
+        set_priority(&mut st, urgent, 9, Duration::from_secs(1));
+        st.jobs.remove(&j1);
+        settle_owner(&mut st, &tenure, true);
+        let (parked, rx) = nix_owner_polls(&mut st, &tenure, "tree-a");
+        assert!(!parked);
+        assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
+        assert!(
+            st.jobs[&urgent].kicked,
+            "the urgent job is the one evicted for"
+        );
+        assert!(!st.jobs[&old].kicked);
+    }
+
+    #[test]
+    fn priority_bands_classify_positive_zero_and_negative() {
+        for (priority, band) in [(100, "high"), (1, "high"), (0, "normal"), (-1, "low")] {
+            assert_eq!(PRIORITY_BANDS[priority_band(priority)], band);
+        }
+>>>>>>> f273ae826b9d2d78cfff0258e4a9756f69b1b687
     }
 }

@@ -331,6 +331,38 @@ The file overrides the default for the `caosd` unit; delete it to go back to
 2gb. Check with `docker exec caos-stack redis-cli info memory` (`maxmemory_human`,
 `evicted_keys`).
 
+## Blocking a worker or a reader key
+
+The server refuses work named in `/data/caos/stack/blacklist` (set
+`CAOS_BLACKLIST` to move it). It reads the file again whenever it changes, so
+a block or its removal takes effect on the next request, with no restart.
+One entry per line; text after the value is a reason, quoted in the refusal:
+
+```text
+# a tool's worker, by the oid of its script arg
+oid 00bf3d1669124c36f6d513cb5560ef91c4254a85 beta-test burns every core; talk to malcolm
+# everything presenting this SecretReaderKey, by the key's sha256
+reader-key <64 hex>
+# a docker image, by digest
+image sha256:<64 hex>
+```
+
+- `oid` matches a job's arg tree or any top-level arg of it. To name a tool,
+  take its `worker1` from `git ls-tree <arg tree>` in `/data/caos/stack/git`
+  (the arg tree is the `req` of a worker's `--job=`). Do not block a `base`:
+  every tool written on that image shares it.
+- `reader-key` is `printf %s "$KEY" | sha256sum`, the digest the
+  `caos:secret-readers:active` set in redis already holds. A blocked key is
+  refused at admission and at every later dispatch, so a session already
+  running stops at its next job.
+- A refused job fails with 403 and is not cached: delete the line and the same
+  work runs.
+- A line that does not parse fails every request with 500 until it is fixed.
+  Write the new file beside it and `mv` it into place.
+
+A block refuses new jobs. It does not stop one already running: kill its
+worker container for that (`docker ps` on the runner, then `docker stop`).
+
 ## Migrating a machine that already ran caos by hand
 
 Wipe the stack state; do **not** chown it.

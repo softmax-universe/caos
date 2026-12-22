@@ -34,7 +34,7 @@ A caller that sends the header `X-Caos-Probe` is a probe. The series that have a
 
 | series | type | labels | Datadog name |
 |---|---|---|---|
-| `caos_runner_jobs` | gauge | `phase` | `caos.runner.jobs` |
+| `caos_runner_jobs` | gauge | `phase`, `priority` | `caos.runner.jobs` |
 | `caos_runner_parked_polls` | gauge | none | `caos.runner.parked_polls` |
 | `caos_git_reads_total` | counter | `probe` | `caos.git.reads.count` |
 | `caos_git_writes_total` | counter | `probe` | `caos.git.writes.count` |

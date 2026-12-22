@@ -1458,9 +1458,6 @@ fn evict_idle_owners(st: &mut State) {
     }
 }
 
-/// The oldest pending job this poll's required set matches (respecting a
-/// requeue's defer-generic window), if any.
-=======
 /// The best pending job this poll's required set matches (respecting a
 /// requeue's defer-generic window), if any: highest effective priority, then
 /// oldest.

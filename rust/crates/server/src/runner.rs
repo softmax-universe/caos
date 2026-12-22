@@ -2388,7 +2388,6 @@ mod tests {
     #[test]
     fn the_eviction_scan_prefers_the_urgent_waiting_job() {
         let mut st = State::default();
->>>>>>> f273ae826b9d2d78cfff0258e4a9756f69b1b687
         let (reply, runner) = mpsc::channel();
         let id = st.next_id;
         st.next_id += 1;

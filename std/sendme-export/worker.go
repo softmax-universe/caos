@@ -49,24 +49,23 @@ var (
 	ticketRe  = regexp.MustCompile(`blob[a-z0-9]{40,}`)
 )
 
-// The sendmes this process is serving. When the count falls to zero the
-// process leaves, even from inside `caos next`: every result is posted by
-// then, and a process with nothing to serve should not hold a container.
+// The sendmes this process is serving, and whether it stays between jobs.
+//
+// A resident process does NOT leave when its last export stops. It stays in
+// `caos next` until the runner tells it to leave (eviction, or the image's
+// lifetime cap), as caos' other resident workers do. Leaving on its own from
+// inside `caos next` was tried, and a later job for the same object then
+// hung, never dispatched. Off a resident image there is no `caos next`, so the
+// one job's process serves in place until its export stops (`done`).
 var (
 	mu      sync.Mutex
 	serving int
+	stays   bool
 	done    = make(chan struct{})
 )
 
 func main() {
-	stays := os.Getenv("CAOS_RESIDENT") == "1" && w.Exists("/cas/args/affinity")
-	go func() {
-		<-done
-		if stays {
-			fmt.Fprintln(os.Stderr, "sendme-export: every export has stopped; leaving")
-			os.Exit(0)
-		}
-	}()
+	stays = os.Getenv("CAOS_RESIDENT") == "1" && w.Exists("/cas/args/affinity")
 	w.Serve(job)
 	if !stays {
 		fmt.Fprintln(os.Stderr, "sendme-export: not resident here; serving in place")

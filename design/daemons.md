@@ -373,10 +373,18 @@ attributed to the current job for a failure report.
 
 A resident container still occupies a runner slot. Eviction is what keeps it
 from holding the slot against demand. Eviction applies only to a parked owner
-whose queue is empty. It is decided when a job is enqueued (an owner already
-parked leaves) and again when an owner parks (an owner that was busy at enqueue
-leaves for the job still waiting). A waiting job evicts one owner, not one per
-owner that parks.
+whose queue is empty and that has been idle for `CAOS_EVICT_AFTER_IDLE_SECS`
+(default 5). It is decided when a job is enqueued (an owner already parked
+leaves), when an owner parks (an owner that was busy at enqueue leaves for the
+job still waiting), and by the server's one-second sweep (an owner skipped at
+either point because it had only just become idle leaves once it has been idle
+long enough). A waiting job evicts one owner, not one per owner that parks.
+
+The idle period exists because eviction under pressure feeds itself: an owner
+evicted the moment it parks makes its instance's next message pay a cold start,
+which adds load, which keeps jobs waiting, which evicts more owners. It is the
+same trade as a warm runner's idle TTL (keep it about as long as a restart
+costs). A waiting job still gets its slot, at most that much later.
 
 ## Opt-in and limits
 

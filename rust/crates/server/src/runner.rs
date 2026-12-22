@@ -1016,10 +1016,9 @@ fn drain_owner(st: &mut State, tenure: &str) {
         return;
     };
     let poll = st.parked.remove(position);
-    let position = next_in_queue(st, tenure).expect("queue checked non-empty");
+    let id = take_next(st, tenure).expect("queue checked non-empty");
     let owner = st.owners.get_mut(tenure).expect("owner present under lock");
     owner.parked = None;
-    let id = owner.queue.remove(position).expect("position is in the queue");
     owner.current = Some(id);
     st.jobs.get_mut(&id).expect("job present under lock").tenure = Some(tenure.to_string());
     claim(st, id, &poll.reply);

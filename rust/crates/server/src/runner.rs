@@ -1024,6 +1024,19 @@ fn drain_owner(st: &mut State, tenure: &str) {
     claim(st, id, &poll.reply);
 }
 
+/// The position in `tenure`'s queue of the job to hand out next, by
+/// [`dispatch_order`]: the most urgent now, the oldest among equals.
+fn next_in_queue(st: &State, tenure: &str) -> Option<usize> {
+    let now = Instant::now();
+    st.owners[tenure]
+        .queue
+        .iter()
+        .enumerate()
+        .filter_map(|(position, id)| Some((dispatch_order(st.jobs.get(id)?, now), position)))
+        .min()
+        .map(|(_, position)| position)
+}
+
 /// The owner's job has finished. With `keep` the runner stays the owner and is
 /// about to poll for its queue; otherwise it is done with the key.
 fn settle_owner(st: &mut State, tenure: &str, keep: bool) {

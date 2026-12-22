@@ -18,7 +18,8 @@
 // ONCE while the process stays up serving. Another job for the same object
 // (a new nonce, a new name) is handled by the same process, beside the first,
 // and each sendme runs under its own `timeout`, so every export stops at its
-// own deadline. When the last one has stopped the process leaves.
+// own deadline. The process stays until the runner tells it to leave
+// (eviction, or the image's lifetime cap): see `stays` below.
 //
 // A result is cached like any run: the same arguments return the old ticket
 // without serving. That is what `nonce` is for.

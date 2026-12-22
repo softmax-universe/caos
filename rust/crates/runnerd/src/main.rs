@@ -672,13 +672,41 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
     if let Some(addr) = &config.worker_redis_addr {
         command.args(["-e", &format!("CAOS_WORKER_REDIS_ADDR={addr}")]);
     }
+    // The job rides on the container's stdin (`--interactive`, `--job=-`),
+    // never in an argument. The payload carries the job's granted secrets and
+    // its bearer token, and an argument is world-readable twice over: in the
+    // `docker run` client's argv here, and in the container's PID 1 argv,
+    // which the host's `ps` lists like any other process. Nor in `-e`: an
+    // environment variable shows in `docker inspect`, and the unprivileged
+    // `/worker` would inherit it.
     let out = command
         .args(["-e", &format!("CAOS_SERVER_URL={}", config.server_url)])
+        .arg("--interactive")
         .args(["--entrypoint", CAOS_BIN])
         .arg(&job.image_ref)
         .arg("runner")
-        .arg(format!("--job={}", job.payload))
-        .output();
+        .arg(JOB_FROM_STDIN)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            // From a thread, so a container that writes before it has read
+            // all of its stdin cannot deadlock against us; `wait_with_output`
+            // drains its stdout and stderr meanwhile. Dropping the handle when
+            // the write ends is the EOF `caos runner` reads up to.
+            let mut stdin = child.stdin.take().expect("stdin is piped");
+            let payload = job.payload.clone();
+            let writer = std::thread::spawn(move || stdin.write_all(payload.as_bytes()));
+            let out = child.wait_with_output();
+            // A failed write is a container that never got its job, so it
+            // exits nonzero and is reported below with its log; this only
+            // says why.
+            if let Ok(Err(e)) = writer.join() {
+                eprintln!("runnerd slot {slot}: writing the job to the container's stdin: {e}");
+            }
+            out
+        });
     // Delete it ourselves, now that we hold its exit status and its log. A
     // plain `rm -f` is one DELETE the engine answers synchronously — none of
     // the auto-remove machinery, and nothing polls.

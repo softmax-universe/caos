@@ -347,8 +347,9 @@ struct Owner {
     key: String,
     /// The owner is gone if its lease is not renewed by then.
     lease_until: Instant,
-    /// Keyed jobs waiting for the owner: highest priority first, arrival
-    /// order among equals.
+    /// Keyed jobs waiting for the owner, in arrival order. The next one handed
+    /// out is chosen by [`dispatch_order`] when it is handed out, not kept in
+    /// order here: aging moves effective priorities while jobs wait.
     queue: VecDeque<u64>,
     /// The job it is running, if any. A job and its owner are never both idle
     /// while the queue holds work.

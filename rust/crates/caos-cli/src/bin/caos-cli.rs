@@ -260,9 +260,11 @@ fn usage(args: &[String]) -> String {
     let rev = build_rev();
     format!(
         "{prog} ({rev})\n\
-         usage: {prog} [--server=<url>] <command> ...\n  \
-         (--server names the caos server, overriding the checkout's `caos` git remote)\n  \
-         {prog} run [output] [--priority=<n>] --base:<type>=<image> [--name=value | --name:@=path ...]\n  \
+         usage: {prog} [--server=<url>] [--priority=<n>] <command> ...\n  \
+         (--server names the caos server, overriding the checkout's `caos` git remote;\n   \
+         --priority, -100 to 100, default 0, runs the command's work sooner or later\n   \
+         when runners are busy, and never changes a result or its cache key)\n  \
+         {prog} run [output] --base:<type>=<image> [--name=value | --name:@=path ...]\n  \
          {prog} curry [--unbind=<name> ...] --base:<type>=<arg tree> [--name=value | --name:@=path ...]\n    \
          (an image is --base:@=<dir>, --base:docker=<ref> or --base:hash=<oid>)\n  \
          {prog} prepare-request --base:<type>=<image-or-arg tree> [--name=value | --name:@=path ...]\n  \

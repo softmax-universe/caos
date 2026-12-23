@@ -220,7 +220,8 @@ KEYED, and the runner that holds a key's ownership names it on three calls.
   true}` gives the key up. A runner renews every `CAOS_LEASE_RENEW_MS` (5s) from a
   thread of its own. A lease lasts `CAOS_LEASE_SECS` (15s) after the last renewal
   — and `CAOS_LEASE_START_SECS` (600s) for a NEW owner, whose container may still
-  be starting. 410 means the tenure is not live. A lapse fails the job in flight
+  be starting. A native runner (one that sends `worker_image`) starts nothing, so
+  its first lease is an ordinary one. 410 means the tenure is not live. A lapse fails the job in flight
   (a failure is never cached, so the caller can retry), and the queue goes back to
   the pending table, unowned.
 - **`POST /runner/result … "keep": true`** says the runner stays the owner and is

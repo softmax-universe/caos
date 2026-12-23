@@ -344,13 +344,18 @@ done
 # that finds it unset has no cache offered and must still do the work.
 #
 start_runnerd() { # <log-name> <slots> <require>
-  local name=$1 slots=$2 require=$3 pid ok=""
+  local name=$1 slots=$2 require=$3 pid ok="" runnerd_id=""
+  if [ -n "${CAOS_RUNNERD_ID:-}" ]; then
+    runnerd_id="${CAOS_RUNNERD_ID}:${name}"
+  fi
   start "$name" env \
     CAOS_SERVER_URL="${CAOS_STACK_RUNNER_SERVER_URL:-$SERVER_URL}" \
     CAOS_WORKER_REDIS_ADDR="${CAOS_STACK_RUNNER_REDIS_ADDR:-$REDIS_ADDR}" \
     CAOS_DOCKER_BIN="${CAOS_DOCKER_BIN:-docker}" \
     CAOS_RUNNER_SLOTS="$slots" \
     CAOS_RUNNER_REQUIRE="$require" \
+    CAOS_RUNNERD_ROLE="$name" \
+    CAOS_RUNNERD_ID="$runnerd_id" \
     "$CAOS_STACK_BIN/runnerd"
   # WAIT FOR THE LINE, do not sleep for it. This was an unconditional `sleep 1`
   # followed by one grep, so every stack that dispatches jobs paid a full second

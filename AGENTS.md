@@ -501,3 +501,14 @@ concurrency.
   /secret/claude-oauth-token" once the tree has been edited since — with the same
   message as a missing secret, and nothing in the server log (no grant is recorded,
   so nothing says why).
+
+# Apple / macOS / iOS identifiers
+
+- **Use `com.softmax.caos.*` for every Apple reverse-DNS identifier — never
+  `com.athena.*`.** Bundle identifiers (`CFBundleIdentifier` /
+  `PRODUCT_BUNDLE_IDENTIFIER`), helper `codesign --identifier` values, `launchd`
+  LaunchAgent labels and `.plist` filenames, Keychain `kSecAttrService` names,
+  background-task identifiers, and `OSLog` subsystems in CAOS runners and tools
+  live under `com.softmax.caos.<component>` (for example,
+  `com.softmax.caos.runner.macos`, `com.softmax.caos.runner.ios`,
+  `com.softmax.caos.runnerd`, `com.softmax.caos.tunnel`).

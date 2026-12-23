@@ -1585,6 +1585,17 @@ sandbox = false''
               # userland lives there and would be shadowed. Not a widening —
               # this container already holds the engine socket, which is
               # root-equivalent over the engine.
+              http_publish_raw="''${CAOS_HTTP_PUBLISH:-9090:80}"
+              registry_publish_raw="''${CAOS_REGISTRY_PUBLISH:-$REGISTRY_PORT:5000}"
+              read -r -a http_specs <<< "$http_publish_raw"
+              read -r -a registry_specs <<< "$registry_publish_raw"
+              publish_args=()
+              for spec in "''${http_specs[@]}" "''${registry_specs[@]}"; do
+                if [ -n "$spec" ]; then
+                  publish_args+=(-p "$spec")
+                fi
+              done
+
               docker run -d --name "$NAME" \
                 --network "$NET" \
                 --network-alias caos-server \
@@ -1592,7 +1603,7 @@ sandbox = false''
                 --network-alias caos-redis \
                 --cap-add SYS_ADMIN \
                 --security-opt apparmor=unconfined \
-                -p 9090:80 -p "$REGISTRY_PORT:5000" "''${iroh_publish[@]}" \
+                "''${publish_args[@]}" "''${iroh_publish[@]}" \
                 -v "$CAOS_DATA/stack:/state" \
                 -v caos-vol-mounted-nix:/mounted-nix \
                 --mount "type=bind,source=$engine_socket,target=$engine_socket" \
@@ -1623,6 +1634,7 @@ sandbox = false''
                 -e CAOS_REGISTRY_PULL_HOST="$REGISTRY" \
                 -e CAOS_DOCKER_NETWORK="$NET" \
                 -e "CAOS_RUNNER_SOCKET=$engine_socket" \
+                -e CAOS_RUNNER_TOKEN="''${CAOS_RUNNER_TOKEN:-}" \
                 -e CAOS_PENDING_TIMEOUT_SECS="''${CAOS_PENDING_TIMEOUT_SECS:-900}" \
                 caos-stack:latest >/dev/null
 
@@ -1720,7 +1732,9 @@ sandbox = false''
               ;;
             down)
               echo "==> stopping stack (CAOS_DATA kept; 'caosd reset' wipes it)" >&2
+              docker stop -t 15 "$NAME" >/dev/null 2>&1 || true
               docker rm -f "$NAME" >/dev/null 2>&1 || true
+              remove_orphan_workers
               ;;
             reset)
               echo "==> stopping stack, wiping CAOS_DATA state and the dev stacks' volume" >&2

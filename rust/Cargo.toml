@@ -11,6 +11,7 @@ members = [
     "crates/bake-anchor",
     "crates/runnerd",
     "crates/server",
+    "crates/tiny-http",
     "crates/worker-common",
     "crates/worker-rustc",
     "crates/worker-runner",

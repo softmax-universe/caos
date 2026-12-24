@@ -1,0 +1,29 @@
+# A patched copy of tiny_http 0.12.0, the HTTP library `server` is built on.
+# README.md says where it comes from, what differs and when to drop it.
+[package]
+name = "caos-tiny-http"
+version = "0.12.0"
+edition = "2018"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tiny-http/tiny-http"
+publish = false
+
+# Upstream's name, so its own doc examples and `use tiny_http::` still hold.
+[lib]
+name = "tiny_http"
+
+# Upstream's, minus the optional TLS crates, which caos never enabled.
+[dependencies]
+ascii = "1.0"
+chunked_transfer = "1"
+httpdate = "1.0.2"
+log = "0.4.4"
+
+# Upstream's code is kept as it is, so what our lints say about it is not acted
+# on. `unexpected_cfgs` is for the TLS features left out above.
+[lints.rust]
+dead_code = "allow"
+unexpected_cfgs = "allow"
+unused_imports = "allow"
+[lints.clippy]
+all = "allow"

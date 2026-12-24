@@ -849,6 +849,15 @@ fn run_prepared_request(
     // so a hit never re-resolves. A hit skips image conversion and the container
     // run. Redis is best-effort: a lookup error just means we run uncached.
     let key = &result_key(config, arg_tree);
+    // Priority is scheduling metadata, never part of the key above. A request
+    // that arrives while an identical one is already waiting for (or running
+    // on) a runner dedupes onto it via single-flight, so raise that job to the
+    // max of the two priorities: unconditionally, since a request at the
+    // default 0 still lifts a job waiting at -5. Nothing is raised when the
+    // first request has not dispatched its job yet (it is still resolving its
+    // image, say); that job then waits at the first request's priority
+    // (design/runner-protocol.md, "Priority").
+    crate::runner::raise_priority(arg_tree, request.secrets.priority());
     serve_request(
         arg_tree,
         stack,
@@ -1048,7 +1057,10 @@ fn run_dispatch_inner(
             arg_entries,
             &image_ref,
             granted,
-            secrets.probe(),
+            crate::runner::RequestMeta {
+                probe: secrets.probe(),
+                priority: secrets.priority(),
+            },
             |sub_request| start_sub_run(config, sub_request, &child_stack, secrets),
             |note| match note {
                 crate::runner::Note::Started => crate::status::started(config, arg_tree),

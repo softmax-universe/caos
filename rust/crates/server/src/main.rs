@@ -878,6 +878,13 @@ fn secret_context(config: &Config, request: &Request) -> Result<secrets::Context
             .as_deref(),
     )
     .map(|context| context.probing(header(caos_world::secrets::PROBE_HEADER).is_some()))
+    .map(|context| {
+        // Optional scheduling priority; an absent or unparsable value is 0.
+        let priority = header(caos_world::secrets::PRIORITY_HEADER)
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        context.with_priority(priority)
+    })
 }
 
 /// An expression's parameters: the query string, plus a form-style body when

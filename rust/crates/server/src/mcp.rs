@@ -108,8 +108,21 @@ fn declared_args(args: &Value) -> Value {
         object.remove("caos_session");
         object.remove("caos_tool_use_id");
         object.remove("caos_prompt_id");
+        // Scheduling metadata, not an argument of the call: it must stay out of
+        // the step's arguments, which are part of the ArgTree and cache key.
+        object.remove("priority");
     }
     declared
+}
+
+/// The call's scheduling priority, 0 when it names none. A model may send the
+/// number as a string, as it does every other caos argument, so both are read.
+fn requested_priority(args: &Value) -> i64 {
+    match args.get("priority") {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 fn call(config: &Arc<Config>, caller: &Caller, params: &Value) -> Result<Value, String> {
@@ -148,7 +161,8 @@ fn call(config: &Arc<Config>, caller: &Caller, params: &Value) -> Result<Value, 
     let step_name = step_tool(name).ok_or_else(|| format!("unknown tool {name:?}"))?;
     let session = session_id_for(claude_session)?;
     let secrets = crate::secrets::Context::admit(config, &caller.readers, Some(&session))
-        .map_err(|e| e.message().to_string())?;
+        .map_err(|e| e.message().to_string())?
+        .with_priority(requested_priority(&args));
     let params = step_params(caller, &session, step_name, &args)?;
     if name == "start" {
         // The ticket goes back at once, and the job declares its call and runs it
@@ -527,6 +541,38 @@ mod tests {
         );
         assert!(label.ends_with(" [toolu_1]"), "{label}");
         assert!(!label.contains("caos_session"), "{label}");
+    }
+
+    /// Priority is scheduling metadata: it leaves the step's `arguments`, which
+    /// are in the ArgTree (the cache key, and `start`'s ticket), and the call's
+    /// own `arguments` are kept as they were.
+    #[test]
+    fn priority_stays_out_of_the_steps_arguments() {
+        let with = json!({
+            "path": "caos-std/caos-test",
+            "arguments": {"root": "sources/caos/01", "priority": "7"},
+            "priority": 9,
+            "caos_session": "s",
+        });
+        let without = json!({
+            "path": "caos-std/caos-test",
+            "arguments": {"root": "sources/caos/01", "priority": "7"},
+        });
+        assert_eq!(declared_args(&with), without);
+    }
+
+    #[test]
+    fn a_priority_is_read_as_a_number_or_a_string() {
+        for (args, priority) in [
+            (json!({"priority": 9}), 9),
+            (json!({"priority": "-3"}), -3),
+            (json!({"priority": " 4 "}), 4),
+            (json!({"priority": "urgent"}), 0),
+            (json!({"priority": 1.5}), 0),
+            (json!({}), 0),
+        ] {
+            assert_eq!(requested_priority(&args), priority, "{args}");
+        }
     }
 
     /// The handshake and the list touch no server state, so they can be

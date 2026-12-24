@@ -40,6 +40,9 @@ type ArgTree = BTreeMap<String, String>;
 /// Server-bound native executable identity, distinct from the base rendezvous.
 pub(crate) const NATIVE_IDENTITY_ARG: &str = "required-native-worker-image";
 
+/// Job/poll arg naming a macOS runner pool profile (opaque blob oid).
+const REQUIRED_MAC_ARG: &str = "required-mac";
+
 pub(crate) fn is_native_base(image: &str) -> bool {
     image
         .strip_prefix("docker://")
@@ -163,6 +166,32 @@ fn priority_band(priority: i32) -> usize {
         1 => 0,
         0 => 1,
         _ => 2,
+    }
+}
+
+/// The metric's pool labels, by index. Fixed set: `/metrics` carries no
+/// tenant/profile names (`spec/metrics.md`).
+const POOLS: [&str; 4] = ["linux", "linux-nix", "macos", "other"];
+
+/// Classify a job's `arg_entries` or a parked poll's `required` map into a
+/// fixed pool label. Both sides carry the same `required-*` entries because
+/// [`matches()`] is symmetric on them, so a job and the poll that serves it
+/// always agree.
+fn classify_pool(entries: &ArgTree, nix_true_oid: &str) -> usize {
+    if entries
+        .get(caos_world::REQUIRED_NIX_ARG)
+        .is_some_and(|v| v == nix_true_oid)
+    {
+        1
+    } else if entries.contains_key(REQUIRED_MAC_ARG) {
+        2
+    } else if entries
+        .keys()
+        .any(|k| k.starts_with(caos_world::REQUIRED_ARG_PREFIX) && k != NATIVE_IDENTITY_ARG)
+    {
+        3
+    } else {
+        0
     }
 }
 
@@ -412,34 +441,51 @@ static RUN_SECONDS: ByProbe = ByProbe::new();
 /// jobs by phase and the parked polls, which are the idle capacity.
 pub(crate) fn metrics() -> String {
     let st = lock();
-    // Jobs by (phase, priority band): pending, queued, inflight x high, normal, low.
-    let mut counts = [[0usize; 3]; 3];
+    render_metrics(&st)
+}
+
+fn render_metrics(st: &State) -> String {
+    let nix_true_oid = pool_oid(caos_world::REQUIRED_NIX_VALUE);
+    // Jobs by (phase, priority band, pool).
+    let mut job_counts = [[[0usize; POOLS.len()]; PRIORITY_BANDS.len()]; 3];
     for job in st.jobs.values() {
         let phase = match job.phase {
             Phase::Pending { .. } => 0,
             Phase::Queued => 1,
             Phase::Inflight => 2,
         };
-        counts[phase][priority_band(job.priority)] += 1;
+        let pool = classify_pool(&job.arg_entries, &nix_true_oid);
+        job_counts[phase][priority_band(job.priority)][pool] += 1;
+    }
+    let mut poll_counts = [0usize; POOLS.len()];
+    for poll in &st.parked {
+        poll_counts[classify_pool(&poll.required, &nix_true_oid)] += 1;
     }
     let mut text = String::from(
-        "# HELP caos_runner_jobs Dispatched jobs by phase and priority band: pending (no runner wants it yet), queued (waiting for a busy key owner), inflight (handed to a runner); priority is high (>0), normal (0) or low (<0).\n\
+        "# HELP caos_runner_jobs Dispatched jobs by phase, priority band and pool: pending (no runner wants it yet), queued (waiting for a busy key owner), inflight (handed to a runner); priority is high (>0), normal (0) or low (<0); pool is linux, linux-nix, macos or other.\n\
          # TYPE caos_runner_jobs gauge\n",
     );
     for (phase, name) in ["pending", "queued", "inflight"].iter().enumerate() {
         for (band, band_name) in PRIORITY_BANDS.iter().enumerate() {
-            text.push_str(&format!(
-                "caos_runner_jobs{{phase=\"{name}\",priority=\"{band_name}\"}} {}\n",
-                counts[phase][band]
-            ));
+            for (pool, pool_name) in POOLS.iter().enumerate() {
+                text.push_str(&format!(
+                    "caos_runner_jobs{{phase=\"{name}\",priority=\"{band_name}\",pool=\"{pool_name}\"}} {}\n",
+                    job_counts[phase][band][pool]
+                ));
+            }
         }
     }
-    text + &format!(
-        "# HELP caos_runner_parked_polls Runner polls parked on the server: idle capacity.\n\
-         # TYPE caos_runner_parked_polls gauge\n\
-         caos_runner_parked_polls {}\n",
-        st.parked.len()
-    ) + &QUEUE_SECONDS.render(
+    text.push_str(
+        "# HELP caos_runner_parked_polls Runner polls parked on the server by pool: idle capacity.\n\
+         # TYPE caos_runner_parked_polls gauge\n",
+    );
+    for (pool, pool_name) in POOLS.iter().enumerate() {
+        text.push_str(&format!(
+            "caos_runner_parked_polls{{pool=\"{pool_name}\"}} {}\n",
+            poll_counts[pool]
+        ));
+    }
+    text + &QUEUE_SECONDS.render(
         "caos_job_queue_seconds",
         "How long a job waited for a runner, each time one took it.",
     ) + &RUN_SECONDS.render(
@@ -1625,25 +1671,175 @@ mod tests {
     }
 
     /// `/metrics` is what the Datadog agent's openmetrics check parses: a gauge
-    /// per phase and the parked-poll gauge, each declared with its TYPE.
+    /// per (phase, priority, pool) and the parked-poll gauge per pool, each
+    /// declared with its TYPE.
     #[test]
     fn metrics_expose_every_phase_and_the_parked_polls() {
         let text = metrics();
         for phase in ["pending", "queued", "inflight"] {
             for band in ["high", "normal", "low"] {
-                assert!(
-                    text.contains(&format!(
-                        "caos_runner_jobs{{phase=\"{phase}\",priority=\"{band}\"}} "
-                    )),
-                    "{text}"
-                );
+                for pool in POOLS {
+                    assert!(
+                        text.contains(&format!(
+                            "caos_runner_jobs{{phase=\"{phase}\",priority=\"{band}\",pool=\"{pool}\"}} "
+                        )),
+                        "{text}"
+                    );
+                }
             }
+        }
+        for pool in POOLS {
+            assert!(
+                text.contains(&format!("caos_runner_parked_polls{{pool=\"{pool}\"}} ")),
+                "{text}"
+            );
         }
         assert!(text.contains("# TYPE caos_runner_jobs gauge"), "{text}");
         assert!(
             text.contains("# TYPE caos_runner_parked_polls gauge"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn metrics_classify_jobs_and_polls_into_matching_pools() {
+        let nix_oid = pool_oid(caos_world::REQUIRED_NIX_VALUE);
+        let mac_profile = "tenant/darwin-arm64/xcode";
+        let mac_oid = pool_oid(mac_profile);
+        let native_img = pool_oid(
+            "native@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        );
+
+        let mut st = State::default();
+
+        // Parked polls across all four pools, including a native Linux poll
+        // whose `required-native-worker-image` must not push it into `other`.
+        let poll_cases: Vec<ArgTree> = vec![
+            ArgTree::new(),
+            ArgTree::from([(NATIVE_IDENTITY_ARG.to_string(), native_img.clone())]),
+            ArgTree::from([(caos_world::REQUIRED_NIX_ARG.to_string(), nix_oid.clone())]),
+            ArgTree::from([
+                (REQUIRED_MAC_ARG.to_string(), mac_oid.clone()),
+                (NATIVE_IDENTITY_ARG.to_string(), native_img),
+            ]),
+            ArgTree::from([("required-pool".to_string(), pool_oid("gpu"))]),
+        ];
+        for required in &poll_cases {
+            let id = st.next_id;
+            st.next_id += 1;
+            let (reply, _rx) = mpsc::channel();
+            st.parked.push(ParkedPoll {
+                id,
+                required: required.clone(),
+                lineage: Vec::new(),
+                matchable_until: Instant::now() + Duration::from_secs(60),
+                reply,
+                tenure: None,
+            });
+        }
+
+        // Jobs across pools, phases and priority bands.
+        let mut add_job = |entries: ArgTree, phase: Phase, priority: i32| {
+            let id = st.next_id;
+            st.next_id += 1;
+            let (events, _rx) = mpsc::channel();
+            st.jobs.insert(
+                id,
+                Job {
+                    arg_tree: format!("job-{id}"),
+                    image_ref: "docker://img".into(),
+                    arg_entries: entries,
+                    secrets: Vec::new(),
+                    nonce: format!("nonce-{id}"),
+                    phase,
+                    enqueued: Instant::now(),
+                    priority,
+                    since: Instant::now(),
+                    probe: false,
+                    events,
+                    key: None,
+                    tenure: None,
+                    kicked: false,
+                },
+            );
+        };
+
+        let pending = || Phase::Pending {
+            deadline: Instant::now() + Duration::from_secs(60),
+            defer_generic_until: None,
+        };
+        add_job(ArgTree::new(), pending(), 0);
+        add_job(
+            ArgTree::from([(caos_world::REQUIRED_NIX_ARG.to_string(), nix_oid.clone())]),
+            Phase::Inflight,
+            10,
+        );
+        add_job(
+            ArgTree::from([(REQUIRED_MAC_ARG.to_string(), mac_oid.clone())]),
+            Phase::Queued,
+            -5,
+        );
+        add_job(
+            ArgTree::from([("required-pool".to_string(), pool_oid("gpu"))]),
+            Phase::Inflight,
+            0,
+        );
+
+        // Shared classifier agrees for every matching (poll, job) pair.
+        for poll in &st.parked {
+            for job in st.jobs.values() {
+                if matches(&poll.required, &job.arg_entries) {
+                    assert_eq!(
+                        classify_pool(&poll.required, &nix_oid),
+                        classify_pool(&job.arg_entries, &nix_oid)
+                    );
+                }
+            }
+        }
+
+        let text = render_metrics(&st);
+        assert!(
+            text.contains("caos_runner_parked_polls{pool=\"linux\"} 2\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("caos_runner_parked_polls{pool=\"linux-nix\"} 1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("caos_runner_parked_polls{pool=\"macos\"} 1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("caos_runner_parked_polls{pool=\"other\"} 1\n"),
+            "{text}"
+        );
+
+        assert!(
+            text.contains(
+                "caos_runner_jobs{phase=\"pending\",priority=\"normal\",pool=\"linux\"} 1\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "caos_runner_jobs{phase=\"inflight\",priority=\"high\",pool=\"linux-nix\"} 1\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("caos_runner_jobs{phase=\"queued\",priority=\"low\",pool=\"macos\"} 1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "caos_runner_jobs{phase=\"inflight\",priority=\"normal\",pool=\"other\"} 1\n"
+            ),
+            "{text}"
+        );
+        // Never leak tenant/profile names or hashes into /metrics.
+        assert!(!text.contains(mac_profile), "{text}");
+        assert!(!text.contains(&mac_oid), "{text}");
     }
 
     /// A job that names a pool is invisible to the generic runner, which is the

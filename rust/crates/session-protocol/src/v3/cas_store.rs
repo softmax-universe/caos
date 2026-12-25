@@ -6,9 +6,16 @@
 //!
 //! This is deliberately not a `CodeOps`: merging, merge bases and the like need
 //! git, and a caller that needs them builds its own `GitStore`.
+//!
+//! A caller about to make several objects and then move a ref to the last can
+//! have them held back ([`CasStore::defer_writes`]) and sent together
+//! ([`CasStore::publish_deferred`]): every object of the change in one
+//! `caos put-objects`, which the server stores as one publication, in place
+//! of one `put-object` (and two flushes to disk) for every object on its path.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,8 +24,11 @@ use super::oid::{object_id, ObjectKind, Oid};
 use super::refs::{legacy_ref, RefUpdate};
 use super::tree::{
     encode_commit_bytes, encode_tree_bytes, is_canonical_tree_order, parse_commit_bytes,
-    parse_tree_bytes, CommitInfo, ObjectStore, StoreError, TreeEntry,
+    parse_tree_bytes, CommitInfo, Mode, ObjectStore, StoreError, TreeEntry,
 };
+
+/// Objects written while writes are deferred: not on the server yet.
+type Held = HashMap<Oid, (ObjectKind, Vec<u8>)>;
 
 static SCRATCH_FILES: AtomicU64 = AtomicU64::new(0);
 
@@ -80,6 +90,10 @@ pub struct CasStore {
     /// expectation is that value expects the v4 ref to be ABSENT instead: it
     /// is the write that creates it.
     legacy_reads: RefCell<HashMap<String, Oid>>,
+    /// While writes are deferred, the objects written since: kept here, not in
+    /// the cache, so that a cache that starts again cannot lose them, and so
+    /// that what is never published leaves no trace.
+    deferred: RefCell<Option<Held>>,
 }
 
 impl Default for CasStore {
@@ -112,6 +126,7 @@ impl CasStore {
             program: program.to_string(),
             cache: Rc::default(),
             legacy_reads: RefCell::new(HashMap::new()),
+            deferred: RefCell::new(None),
         }
     }
 
@@ -122,7 +137,23 @@ impl CasStore {
         run(args)
     }
 
+    /// Whether the object is here without asking the server: read or written
+    /// already, or held back.
+    fn holds(&self, oid: &Oid) -> bool {
+        self.cache.borrow().objects.contains_key(oid)
+            || self
+                .deferred
+                .borrow()
+                .as_ref()
+                .is_some_and(|held| held.contains_key(oid))
+    }
+
     fn fetch(&self, oid: &Oid) -> Result<(ObjectKind, Vec<u8>), StoreError> {
+        if let Some(held) = self.deferred.borrow().as_ref() {
+            if let Some((kind, bytes)) = held.get(oid) {
+                return Ok((*kind, bytes.clone()));
+            }
+        }
         if let Some((kind, bytes)) = self.cache.borrow().objects.get(oid) {
             return Ok((*kind, bytes.clone()));
         }
@@ -157,41 +188,120 @@ impl CasStore {
 
     fn store(&mut self, kind: ObjectKind, bytes: &[u8]) -> Result<Oid, StoreError> {
         let oid = object_id(kind, bytes);
-        if self.cache.borrow().objects.contains_key(&oid) {
+        if self.holds(&oid) {
             return Ok(oid);
         }
-        let file = std::env::temp_dir().join(format!(
-            "cas-store-{}-{}",
-            std::process::id(),
-            SCRATCH_FILES.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(&file, bytes)
-            .map_err(|e| StoreError::Other(format!("writing {}: {e}", file.display())))?;
-        let output = self.caos(&[
-            "put-object".to_string(),
-            kind.as_str().to_string(),
-            file.display().to_string(),
-        ]);
-        let _ = std::fs::remove_file(&file);
-        let output =
-            output.map_err(|e| StoreError::Other(format!("running {}: {e}", self.program)))?;
-        if !output.status.success() {
-            return Err(StoreError::Other(format!(
-                "caos put-object {}: {}",
-                kind.as_str(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
+        if let Some(held) = self.deferred.borrow_mut().as_mut() {
+            held.insert(oid.clone(), (kind, bytes.to_vec()));
+            return Ok(oid);
         }
-        let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if printed != oid.as_str() {
-            return Err(StoreError::Other(format!(
-                "caos put-object stored {printed}, expected {oid}"
-            )));
-        }
+        self.post(kind, bytes, &oid).map_err(StoreError::Other)?;
         self.cache
             .borrow_mut()
             .insert(oid.clone(), kind, bytes.to_vec());
         Ok(oid)
+    }
+
+    /// `caos put-object`: one object, whose parts the server must have.
+    fn post(&self, kind: ObjectKind, bytes: &[u8], oid: &Oid) -> Result<(), String> {
+        let file = scratch_file(bytes, false)?;
+        let args = [
+            "put-object".to_string(),
+            kind.as_str().to_string(),
+            file.display().to_string(),
+        ];
+        let stored = self.run_for_hash(&args, oid);
+        let _ = std::fs::remove_file(&file);
+        stored
+    }
+
+    /// Run a command that stores `oid` and prints its hash, and check that it
+    /// did.
+    fn run_for_hash(&self, args: &[String], oid: &Oid) -> Result<(), String> {
+        let output = self
+            .caos(args)
+            .map_err(|e| format!("running {}: {e}", self.program))?;
+        let what = format!("caos {}", args[0]);
+        if !output.status.success() {
+            return Err(format!(
+                "{what}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if printed != oid.as_str() {
+            return Err(format!("{what} stored {printed}, expected {oid}"));
+        }
+        Ok(())
+    }
+
+    /// Hold back the objects written from here on, until
+    /// [`CasStore::publish_deferred`]: they are read back from here, and
+    /// nothing outside this store can see them. For the few objects between a
+    /// ref's read and its move, which only that move publishes.
+    pub fn defer_writes(&self) {
+        let mut deferred = self.deferred.borrow_mut();
+        if deferred.is_none() {
+            *deferred = Some(Held::new());
+        }
+    }
+
+    /// Send the server what `heads` (commits) need of the objects held back,
+    /// and stop holding writes back. What none of them needs is dropped, as
+    /// if never written: with no heads, everything held back is. However many
+    /// commits, trees and blobs that is, it is ONE command (`caos
+    /// put-objects`) and one request, which the server publishes as one, with
+    /// one flush to disk for the lot.
+    pub fn publish_deferred(&self, heads: &[Oid]) -> Result<(), String> {
+        let Some(held) = self.deferred.borrow_mut().take() else {
+            return Ok(());
+        };
+        let mut order = Vec::new();
+        let mut seen = HashSet::new();
+        for head in heads {
+            needed(&held, head, &mut seen, &mut order)?;
+        }
+        if order.is_empty() {
+            return Ok(());
+        }
+        self.post_all(&held, &order)?;
+        let mut cache = self.cache.borrow_mut();
+        for oid in order {
+            if let Some((kind, bytes)) = held.get(&oid) {
+                cache.insert(oid.clone(), *kind, bytes.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// `caos put-objects`: `order` (held-back objects, each after what it
+    /// names) in one command.
+    fn post_all(&self, held: &Held, order: &[Oid]) -> Result<(), String> {
+        let mut stream = Vec::new();
+        for oid in order {
+            let (kind, bytes) = &held[oid];
+            stream.extend_from_slice(format!("{} {}\0", kind.as_str(), bytes.len()).as_bytes());
+            stream.extend_from_slice(bytes);
+        }
+        let file = scratch_file(&stream, false)?;
+        let output = self.caos(&["put-objects".to_string(), file.display().to_string()]);
+        let _ = std::fs::remove_file(&file);
+        let output = output.map_err(|e| format!("running {}: {e}", self.program))?;
+        if !output.status.success() {
+            return Err(format!(
+                "caos put-objects: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let stored: Vec<&str> = printed.lines().map(str::trim).collect();
+        let expected: Vec<&str> = order.iter().map(Oid::as_str).collect();
+        if stored != expected {
+            return Err(format!(
+                "caos put-objects stored {stored:?}, expected {expected:?}"
+            ));
+        }
+        Ok(())
     }
 
     /// Whether `ancestor` is `descendant` or on its spine, the chain of FIRST
@@ -217,7 +327,7 @@ impl CasStore {
             if &current == ancestor {
                 return Ok(Some(true));
             }
-            if !self.cache.borrow().objects.contains_key(&current) {
+            if !self.holds(&current) {
                 if fetched > limit {
                     return Ok(None);
                 }
@@ -252,11 +362,7 @@ impl CasStore {
     }
 
     fn read_ref(&self, refname: &str) -> Result<Option<Oid>, String> {
-        let at = format!(
-            "/cas/ref-{}-{}",
-            std::process::id(),
-            SCRATCH_FILES.fetch_add(1, Ordering::Relaxed)
-        );
+        let at = scratch_cas_path("ref");
         let output = self
             .caos(&["ref-get".to_string(), refname.to_string(), at.clone()])
             .map_err(|e| format!("running {}: {e}", self.program))?;
@@ -319,6 +425,66 @@ impl CasStore {
         }
         Ok(())
     }
+}
+
+/// A file of this process's own, holding `bytes`: executable or not, since a
+/// file `caos put` stores is a blob of that mode.
+fn scratch_file(bytes: &[u8], executable: bool) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = std::env::temp_dir().join(format!(
+        "cas-store-{}-{}",
+        std::process::id(),
+        SCRATCH_FILES.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&file, bytes).map_err(|e| format!("writing {}: {e}", file.display()))?;
+    let mode = if executable { 0o755 } else { 0o644 };
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("setting the mode of {}: {e}", file.display()))?;
+    Ok(file)
+}
+
+/// Add to `order` what of `held` the object `oid` needs, itself included, each
+/// after everything it names that is held too: the order `caos put-objects`
+/// takes them in. What is not held is on the server already.
+fn needed(
+    held: &Held,
+    oid: &Oid,
+    seen: &mut HashSet<Oid>,
+    order: &mut Vec<Oid>,
+) -> Result<(), String> {
+    let Some((kind, bytes)) = held.get(oid) else {
+        return Ok(());
+    };
+    if !seen.insert(oid.clone()) {
+        return Ok(());
+    }
+    let named: Vec<Oid> = match kind {
+        ObjectKind::Commit => {
+            let commit = parse_commit_bytes(oid, bytes).map_err(String::from)?;
+            std::iter::once(commit.tree).chain(commit.parents).collect()
+        }
+        ObjectKind::Tree => parse_tree_bytes(oid, bytes)
+            .map_err(String::from)?
+            .into_iter()
+            .map(|entry| entry.oid)
+            .collect(),
+        _ => Vec::new(),
+    };
+    for child in &named {
+        needed(held, child, seen, order)?;
+    }
+    order.push(oid.clone());
+    Ok(())
+}
+
+/// A CAS path no other command of this process has used, for a command that
+/// must record what it made somewhere.
+fn scratch_cas_path(what: &str) -> String {
+    format!(
+        "/cas/{what}-{}-{}",
+        std::process::id(),
+        SCRATCH_FILES.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 fn looks_missing(stderr: &str) -> bool {
@@ -452,6 +618,8 @@ mod tests {
         objects: HashMap<String, Vec<u8>>,
         refs: HashMap<String, String>,
         paths: HashMap<String, String>,
+        /// Commands run, by name.
+        commands: HashMap<String, usize>,
     }
 
     type Server = Rc<RefCell<FakeServer>>;
@@ -474,6 +642,114 @@ mod tests {
         groups
     }
 
+    /// Store an object on the stand-in server, as `cat-object` will print it.
+    fn keep(server: &mut FakeServer, kind: ObjectKind, bytes: &[u8]) -> Oid {
+        let oid = object_id(kind, bytes);
+        let mut stored = format!("{} {}\n", kind.as_str(), bytes.len()).into_bytes();
+        stored.extend_from_slice(bytes);
+        server.objects.insert(oid.to_string(), stored);
+        oid
+    }
+
+    fn fake_tree(server: &FakeServer, hash: &str) -> Vec<TreeEntry> {
+        // Git holds the empty tree whether it was stored or not.
+        if hash == "4b825dc642cb6eb9a060e54bf8d69288fbee4904" {
+            return Vec::new();
+        }
+        let oid = Oid::parse(hash, "tree").unwrap();
+        let stored = server
+            .objects
+            .get(hash)
+            .unwrap_or_else(|| panic!("the server lacks tree {hash}"));
+        let (kind, content) = parse_cat_object(&oid, stored).unwrap();
+        assert_eq!(kind, ObjectKind::Tree);
+        parse_tree_bytes(&oid, &content).unwrap()
+    }
+
+    /// `put-objects <file>`, as the server takes it: each object only once
+    /// what it names is stored or came before it (a gitlink's commit aside),
+    /// and the hashes printed in order.
+    fn fake_put_objects(server: &mut FakeServer, args: &[String]) -> (i32, Vec<u8>, Vec<u8>) {
+        let stream = std::fs::read(&args[1]).unwrap();
+        let mut rest = stream.as_slice();
+        let mut out = String::new();
+        while !rest.is_empty() {
+            let nul = rest.iter().position(|&b| b == 0).expect("a header");
+            let header = std::str::from_utf8(&rest[..nul]).unwrap();
+            let (kind, size) = header.split_once(' ').unwrap();
+            let size: usize = size.parse().unwrap();
+            let bytes = rest[nul + 1..nul + 1 + size].to_vec();
+            rest = &rest[nul + 1 + size..];
+            let kind = match kind {
+                "blob" => ObjectKind::Blob,
+                "tree" => ObjectKind::Tree,
+                "commit" => ObjectKind::Commit,
+                other => panic!("put-objects of a {other}"),
+            };
+            let oid = object_id(kind, &bytes);
+            let named: Vec<Oid> = match kind {
+                ObjectKind::Commit => {
+                    let commit = parse_commit_bytes(&oid, &bytes).unwrap();
+                    std::iter::once(commit.tree).chain(commit.parents).collect()
+                }
+                ObjectKind::Tree => parse_tree_bytes(&oid, &bytes)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|entry| entry.mode != Mode::Commit)
+                    .map(|entry| entry.oid)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for part in named {
+                // Git holds the empty tree whether it was stored or not.
+                assert!(
+                    server.objects.contains_key(part.as_str())
+                        || part.as_str() == "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+                    "{oid} names {part}, which the server lacks"
+                );
+            }
+            keep(server, kind, &bytes);
+            out.push_str(&format!("{oid}\n"));
+        }
+        (0, out.into_bytes(), Vec::new())
+    }
+
+    /// Every object `head` reaches, gitlinked commits aside: all must be on
+    /// the server for a reader to open what it names.
+    fn assert_complete(server: &FakeServer, head: &Oid) {
+        let mut commits = vec![head.clone()];
+        let mut trees = Vec::new();
+        let mut seen = HashSet::new();
+        while let Some(oid) = commits.pop() {
+            if !seen.insert(oid.clone()) {
+                continue;
+            }
+            let stored = server.objects.get(oid.as_str());
+            let stored = stored.unwrap_or_else(|| panic!("commit {oid} is not on the server"));
+            let (_, content) = parse_cat_object(&oid, stored).unwrap();
+            let commit = parse_commit_bytes(&oid, &content).unwrap();
+            trees.push(commit.tree);
+            commits.extend(commit.parents);
+        }
+        while let Some(oid) = trees.pop() {
+            if !seen.insert(oid.clone()) {
+                continue;
+            }
+            for entry in fake_tree(server, oid.as_str()) {
+                match entry.mode {
+                    Mode::Tree => trees.push(entry.oid),
+                    Mode::Commit => {}
+                    _ => assert!(
+                        server.objects.contains_key(entry.oid.as_str()),
+                        "blob {} at {} is not on the server",
+                        entry.oid,
+                        entry.name
+                    ),
+                }
+            }
+        }
+    }
+
     /// A stand-in for `caos`, speaking the real commands' formats, so the real
     /// `CasStore` -- parsing, hash check, cache, ref moves -- runs without a
     /// server.
@@ -482,6 +758,7 @@ mod tests {
         let server = Rc::clone(server);
         Box::new(move |args| {
             let mut server = server.borrow_mut();
+            *server.commands.entry(args[0].clone()).or_default() += 1;
             let (code, stdout, stderr) = match args[0].as_str() {
                 "put-object" => {
                     let bytes = std::fs::read(&args[2])?;
@@ -496,6 +773,7 @@ mod tests {
                     server.objects.insert(oid.to_string(), stored);
                     (0, format!("{oid}\n").into_bytes(), Vec::new())
                 }
+                "put-objects" => fake_put_objects(&mut server, args),
                 "cat-object" => match server.objects.get(&args[1]) {
                     Some(stored) => (0, stored.clone(), Vec::new()),
                     None => (1, Vec::new(), b"404 not found".to_vec()),
@@ -585,6 +863,155 @@ mod tests {
         assert_eq!(
             reader.read_blob(&nothing),
             Err(StoreError::Missing(nothing))
+        );
+    }
+
+    #[test]
+    fn a_session_written_with_writes_held_back_is_the_same_session_for_fewer_commands() {
+        use super::super::fixtures::golden;
+        use super::super::tree::MemoryStore;
+        use super::super::view::Session;
+
+        let direct: Server = Rc::default();
+        let expected = golden(&mut CasStore::with_runner("caos", fake_caos(&direct)));
+
+        let server: Server = Rc::default();
+        let mut writer = CasStore::with_runner("caos", fake_caos(&server));
+        writer.defer_writes();
+        let head = golden(&mut writer);
+        assert_eq!(head, expected);
+        // Nothing has reached the server, yet the writer reads what it wrote.
+        assert!(server.borrow().objects.is_empty());
+        Session::open(&writer, &head).unwrap();
+
+        writer
+            .publish_deferred(std::slice::from_ref(&head))
+            .unwrap();
+        assert_complete(&server.borrow(), &head);
+        // Every object in one command, where writing them as they were made
+        // took one each.
+        let commands = server.borrow().commands.clone();
+        assert_eq!(commands.get("put-objects"), Some(&1), "{commands:?}");
+        assert_eq!(commands.get("put-object"), None, "{commands:?}");
+        assert!(direct.borrow().commands["put-object"] > 10);
+
+        // A reader with nothing cached opens it as the one built in memory.
+        let reader = CasStore::with_runner("caos", fake_caos(&server));
+        let session = Session::open(&reader, &head).unwrap();
+        let mut memory = MemoryStore::new();
+        let reference_head = golden(&mut memory);
+        let reference = Session::open(&memory, &reference_head).unwrap();
+        assert_eq!(session.tree(), reference.tree());
+
+        // Writes are no longer held back: the next goes straight out.
+        writer.write_blob(b"after").unwrap();
+        let after = object_id(ObjectKind::Blob, b"after");
+        assert!(server.borrow().objects.contains_key(after.as_str()));
+    }
+
+    #[test]
+    fn what_no_published_head_needs_is_dropped() {
+        let server: Server = Rc::default();
+        let mut store = CasStore::with_runner("caos", fake_caos(&server));
+        store.defer_writes();
+        let blob = store.write_blob(b"never sent").unwrap();
+        assert_eq!(store.read_blob(&blob).unwrap(), b"never sent");
+        store.publish_deferred(&[]).unwrap();
+        assert!(server.borrow().objects.is_empty());
+        // Not cached either, so not taken for stored: a read misses, and a
+        // write sends it.
+        assert_eq!(
+            store.read_blob(&blob),
+            Err(StoreError::Missing(blob.clone()))
+        );
+        store.write_blob(b"never sent").unwrap();
+        assert!(server.borrow().objects.contains_key(blob.as_str()));
+    }
+
+    #[test]
+    fn every_kind_of_change_in_held_back_commits_is_sent_in_one_command() {
+        use super::super::tree::{Signature, TreeBuilder};
+
+        let server: Server = Rc::default();
+        let mut store = CasStore::with_runner("caos", fake_caos(&server));
+        let signature = Signature {
+            name: "T".to_string(),
+            email: "t@example.com".to_string(),
+            time: 1_700_000_000,
+            offset: "+0000".to_string(),
+        };
+        let commit = |store: &mut CasStore, tree: Oid, parents: Vec<Oid>| {
+            store
+                .write_commit(&CommitInfo {
+                    tree,
+                    parents,
+                    author: signature.clone(),
+                    committer: signature.clone(),
+                    extra_headers: Vec::new(),
+                    message: b"m\n".to_vec(),
+                })
+                .unwrap()
+        };
+
+        let mut old = TreeBuilder::from(None);
+        old.put("a", Mode::Blob, b"a".to_vec());
+        old.put("d/x", Mode::Blob, b"x".to_vec());
+        old.put("f", Mode::Blob, b"f".to_vec());
+        old.put("gone", Mode::Blob, b"gone".to_vec());
+        old.put("keep/deep/k", Mode::Blob, b"k".to_vec());
+        old.put("keep/deep/old", Mode::Blob, b"old".to_vec());
+        let old = old.build(&mut store).unwrap();
+        let base = commit(&mut store, old, Vec::new());
+
+        store.defer_writes();
+        let mut new = TreeBuilder::from(None);
+        // The same blob made executable; a directory become a file and a file
+        // a directory; a link; a file gone; a change deep in a tree, beside
+        // what stays.
+        new.put("a", Mode::Executable, b"a".to_vec());
+        new.put("d", Mode::Blob, b"was a directory".to_vec());
+        new.put("f/y", Mode::Blob, b"was a file".to_vec());
+        new.put("l", Mode::Link, b"a".to_vec());
+        new.put("keep/deep/k", Mode::Blob, b"k".to_vec());
+        new.put("keep/deep/new", Mode::Blob, b"new".to_vec());
+        new.put("fresh/z", Mode::Executable, b"z".to_vec());
+        let new = new.build(&mut store).unwrap();
+        let first = commit(&mut store, new.clone(), vec![base.clone()]);
+        // And a second commit on the first, both held back.
+        let mut next = TreeBuilder::from(Some(new));
+        next.put("keep/deep/k", Mode::Blob, b"k2".to_vec());
+        let next = next.build(&mut store).unwrap();
+        let second = commit(&mut store, next, vec![first.clone()]);
+
+        store
+            .publish_deferred(std::slice::from_ref(&second))
+            .unwrap();
+        assert_complete(&server.borrow(), &second);
+        let commands = server.borrow().commands.clone();
+        // Both commits, and all their new trees and blobs: one command. (The
+        // base commit went out before writes were held back.)
+        assert_eq!(commands.get("put-objects"), Some(&1), "{commands:?}");
+        // The base's 6 blobs, 4 trees and commit, one at a time.
+        assert_eq!(commands.get("put-object"), Some(&11), "{commands:?}");
+
+        let reader = CasStore::with_runner("caos", fake_caos(&server));
+        let tree = reader
+            .read_tree(&reader.read_commit(&first).unwrap().tree)
+            .unwrap();
+        let modes: Vec<(&str, Mode)> = tree
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.mode))
+            .collect();
+        assert_eq!(
+            modes,
+            [
+                ("a", Mode::Executable),
+                ("d", Mode::Blob),
+                ("f", Mode::Tree),
+                ("fresh", Mode::Tree),
+                ("keep", Mode::Tree),
+                ("l", Mode::Link),
+            ]
         );
     }
 

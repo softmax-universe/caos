@@ -1028,6 +1028,11 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
             request.as_reader().read_to_end(&mut body)?;
             storage::post_object(config, &body)
         }
+        Method::Post if path == "/objects" => {
+            let mut body = Vec::new();
+            request.as_reader().read_to_end(&mut body)?;
+            storage::post_objects(config, &body)
+        }
         Method::Post if path == "/ref" => {
             let mut body = String::new();
             request.as_reader().read_to_string(&mut body)?;

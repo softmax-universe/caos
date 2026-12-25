@@ -393,6 +393,10 @@ struct Owner {
     /// It may be evicted only once it has been idle for
     /// [`State::evict_after_idle`] (see [`evictable`]).
     idle_since: Option<Instant>,
+    /// The image's own idle period, in place of [`State::evict_after_idle`]:
+    /// what its runner sent with its last result that kept the instance, cut
+    /// to [`evict_after_idle_max`]. `None` for an image that declares none.
+    evict_after_idle: Option<Duration>,
 }
 
 /// The rendezvous state: parked polls and dispatched jobs, one lock.

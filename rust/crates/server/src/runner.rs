@@ -1097,6 +1097,7 @@ fn take_next(st: &mut State, tenure: &str) -> Option<u64> {
 
 /// The owner's job has finished. With `keep` the runner stays the owner and is
 /// about to poll for its queue; otherwise it is done with the key.
+#[cfg(test)]
 fn settle_owner(st: &mut State, tenure: &str, keep: bool) {
     settle_owner_idle(st, tenure, keep, None);
 }

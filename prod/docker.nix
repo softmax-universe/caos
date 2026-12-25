@@ -3,9 +3,30 @@
 # watchdog must not run docker (base.nix says why). A role adds where the
 # engine keeps its data.
 
-{ pkgs, ... }:
+{ config, pkgs, ... }:
 
 {
+  # Only these two roles import this module; watchdog stays Docker-free.
+  systemd.timers.caos-docker-prune = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = "daily";
+      RandomizedDelaySec = "1h";
+      Persistent = true;
+    };
+  };
+  systemd.services.caos-docker-prune = {
+    description = "Prune old stopped labeled caos workers and unused Docker cache";
+    requires = [ "docker.service" ];
+    after = [ "docker.service" ];
+    path = [ config.virtualisation.docker.package pkgs.coreutils pkgs.jq ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${pkgs.bash}/bin/bash ${./storage/docker-prune}";
+      TimeoutStartSec = "30min";
+    };
+  };
+
   # Container-level metrics (restarts, OOM kills, per-container CPU/memory)
   # for the runner pool. The agent reads the socket, so it joins the group.
   services.datadog-agent.checks.docker = {

@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Read-only P14 baseline. No keys, credentials or object contents in the report.
+set -euo pipefail
+state=${1:-/data/caos/stack}
+mode=${2:-}
+if [ "$#" -gt 2 ] || { [ -n "$mode" ] && [ "$mode" != --offline ]; }; then
+  echo 'usage: store-census [stack-state-dir] [--offline]' >&2; exit 2
+fi
+size() {
+  if [ -d "$2" ]; then
+    printf '%s bytes: ' "$1"
+    du -s -B1 "$2" | cut -f1
+  else
+    printf '%s: absent (%s)\n' "$1" "$2"
+  fi
+}
+echo "Store census (approximate live snapshot): $state"
+if [ -f "$state/git/HEAD" ]; then
+  echo 'Git objects (size/size-pack are KiB; count is loose objects):'
+  git --git-dir="$state/git" count-objects -v
+  git --git-dir="$state/git" for-each-ref --format='%(refname)' |
+    awk 'BEGIN {req=0;res=0;other=0} /^refs\/caos\/req\// {req++;next}
+      /^refs\/caos\/res\// {res++;next} {other++}
+      END {printf "refs/caos/req: %d\nrefs/caos/res: %d\nother refs: %d\n",req,res,other}'
+  echo 'Loose-object file age buckets (mtime, NOT last access; count / bytes):'
+  find "$state/git/objects" -mindepth 2 -maxdepth 2 -type f     -regextype posix-extended -regex '.*/[0-9a-f]{2}/[0-9a-f]{38}' -printf '%T@ %s\n' |
+    awk -v now="$(date +%s)" 'BEGIN {split("<1d 1-7d 7-30d >=30d",labels," ")}
+      {age=(now-$1)/86400; i=(age<1?1:age<7?2:age<30?3:4); n[i]++; b[i]+=$2}
+      END {for(i=1;i<=4;i++) printf "%s: %d / %.0f\n",labels[i],n[i],b[i]}'
+else
+  echo 'Git repository: absent'
+fi
+size 'Registry blobs' "$state/registry/docker/registry/v2/blobs"
+size 'Registry total' "$state/registry"
+size 'Nix store' "${CENSUS_NIX_STORE:-/nix/store}"
+if [ "$mode" = --offline ]; then
+  echo 'Redis and docker system df: skipped (--offline)'
+else
+  echo 'Redis key counts by first two colon-separated components (SCAN, approximate):'
+  # SCAN avoids blocking KEYS; no values or raw key suffixes are printed.
+  docker exec "${CENSUS_STACK_CONTAINER:-caos-stack}" redis-cli --scan |
+    awk -F: '{p=(NF>=3?$1 ":" $2 ":":NF==2?$1 ":":"(unprefixed)"); n[p]++}
+      END {for(p in n) printf "%s %d\n",p,n[p]}' | sort
+  echo 'Docker system df:'
+  docker system df
+fi

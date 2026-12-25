@@ -734,6 +734,9 @@ impl Runner {
         }
         if keep {
             body["keep"] = serde_json::Value::Bool(true);
+            if let Some(secs) = self.cfg.idle {
+                body["evict_after_idle_secs"] = serde_json::Value::from(secs);
+            }
         }
         let url = runner_url(&self.t, "result")?;
         let resp = runner_post(&url, &body.to_string(), &job.token, 30)?;

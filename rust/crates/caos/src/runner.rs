@@ -60,6 +60,11 @@ const DEFAULT_RUNNER_TTL_MS: u32 = 2000;
 const RESIDENT_ENV: &str = "CAOS_RESIDENT";
 const RESIDENT_MAX_SECS_ENV: &str = "CAOS_RESIDENT_MAX_SECS";
 const RESIDENT_GRACE_SECS_ENV: &str = "CAOS_RESIDENT_GRACE_SECS";
+/// How long the worker must have been idle before the server may evict it for
+/// a waiting job, in place of the server's CAOS_EVICT_AFTER_IDLE_SECS: about
+/// what a restart costs this image. Sent with each result that keeps the
+/// instance; the server caps it (CAOS_EVICT_AFTER_IDLE_MAX_SECS).
+const RESIDENT_IDLE_SECS_ENV: &str = "CAOS_RESIDENT_IDLE_SECS";
 /// How long one resident poll hangs before it is repeated. Short, because it is
 /// also how quickly a worker that died between jobs is noticed.
 const RESIDENT_POLL_MS_ENV: &str = "CAOS_RESIDENT_POLL_MS";

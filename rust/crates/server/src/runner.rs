@@ -1430,12 +1430,15 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
 }
 
 /// Whether `tenure`'s owner may be evicted at `now`: it is idle, and has been
-/// for at least `evict_after_idle`.
+/// for at least its image's idle period, or `evict_after_idle` when its image
+/// declares none.
 fn evictable(st: &State, tenure: &str, now: Instant) -> bool {
-    st.owners
-        .get(tenure)
-        .and_then(|owner| owner.idle_since)
-        .is_some_and(|since| now.saturating_duration_since(since) >= st.evict_after_idle)
+    st.owners.get(tenure).is_some_and(|owner| {
+        let keep = owner.evict_after_idle.unwrap_or(st.evict_after_idle);
+        owner
+            .idle_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= keep)
+    })
 }
 
 /// The pending job first in dispatch order (priority, then age), not already

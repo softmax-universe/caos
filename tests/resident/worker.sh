@@ -135,7 +135,9 @@ after-again)
 
   # That daemon is now idle, holding the pool's only slot. A job that needs
   # the pool and is not the instance's can only run once it is gone, so the
-  # server must evict it: at once if it is already parked, or as it parks.
+  # server must evict it, once it has been idle for CAOS_EVICT_AFTER_IDLE_SECS
+  # (design/daemons.md). Nothing here waits on that clock: the evictor simply
+  # runs when the slot is free, however long that takes.
   # The evictor's args include the instance name, so it is never a cache hit.
   echo "== an idle daemon is evicted for a job that needs its slot ==" >&2
   caos run-then "$(message evict)" \

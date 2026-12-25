@@ -17,7 +17,8 @@
 //	start    check the stack, choose the layers; read the repository's name
 //	list     read each layer's open and closed pull requests
 //	ci       check the PRs; read CI on their heads
-//	verdict  decide, or read the pending heads again (wait-for-ci-min)
+//	verdict  decide (std/github's `checks` did any wait-for-ci-min wait, in
+//	         that one run, so there is no read-again stage)
 //	based    read the next PR to merge until it targets the trunk
 //	merging  follow its asynchronous merge to the end
 package main
@@ -375,26 +376,30 @@ func list(s *State) {
 	next("ci", ops, s)
 }
 
-// readCI is a batch reading the checks of every PR head still pending (all of
-// them the first time).
+// readCI is one `checks` operation over every PR head: std/github reads them,
+// and when wait-for-ci-min is given keeps reading the pending ones inside that
+// one run until a check fails, none is pending, or the deadline passes. It
+// used to be a chain of two runs per 15-second read.
 func readCI(s *State) {
 	s.Reading = nil
-	var ops []map[string]any
+	var commits []string
 	for i, t := range s.Targets {
-		if t.Number == 0 || (t.Read && verdict(t.Checks) != "pending") {
+		if t.Number == 0 {
 			continue
 		}
 		s.Reading = append(s.Reading, i)
-		base := repoPath(s, "/commits/"+t.Commit)
-		ops = append(ops,
-			map[string]any{"op": "api", "method": "GET", "path": base + "/check-runs?per_page=100"},
-			map[string]any{"op": "api", "method": "GET", "path": base + "/status"})
+		commits = append(commits, t.Commit)
 	}
-	if len(ops) == 0 {
+	if len(commits) == 0 {
 		decide(s)
 		return
 	}
-	next("verdict", ops, s)
+	until := int64(0) // read once
+	if s.Minutes > 0 {
+		until = s.Deadline
+	}
+	next("verdict", []map[string]any{{"op": "checks", "references": commits, "until": until,
+		"repository": fmt.Sprintf("https://github.com/%s/%s", s.Owner, s.Repo)}}, s)
 }
 
 // ciStage checks each layer's pull request: open, not a draft, and holding
@@ -492,15 +497,18 @@ func summary(checks []Check) string {
 	return fmt.Sprintf("%d passing", len(named["passing"]))
 }
 
-// verdictStage reads CI, then waits and reads again, or decides.
+// verdictStage reads the checks std/github settled on, and decides.
 func verdictStage(s *State) {
-	rs := results(2 * len(s.Reading))
-	for _, r := range rs {
-		ok(nil, r)
+	r := results(1)[0]
+	ok(nil, r)
+	commits, _ := r["commits"].([]any)
+	if len(commits) != len(s.Reading) {
+		refuse("GitHub's answer holds %d commits, not %d", len(commits), len(s.Reading))
 	}
 	for k, i := range s.Reading {
+		commit := obj(commits[k])
 		var checks []Check
-		runs, _ := obj(rs[2*k]["body"])["check_runs"].([]any)
+		runs, _ := commit["check_runs"].([]any)
 		for _, raw := range runs {
 			run := obj(raw)
 			state := str(run["conclusion"])
@@ -513,28 +521,12 @@ func verdictStage(s *State) {
 			}
 			checks = append(checks, Check{str(run["name"]), state, runStanding(str(run["status"]), str(run["conclusion"])), url})
 		}
-		statuses, _ := obj(rs[2*k+1]["body"])["statuses"].([]any)
+		statuses, _ := obj(commit["status"])["statuses"].([]any)
 		for _, raw := range statuses {
 			st := obj(raw)
 			checks = append(checks, Check{str(st["context"]), str(st["state"]), statusStanding(str(st["state"])), str(st["target_url"])})
 		}
 		s.Targets[i].Checks, s.Targets[i].Read = checks, true
-	}
-	// Settled, as ci-status's wait-min: a check failed, or none is pending.
-	failing, pending := false, false
-	for _, t := range s.Targets {
-		switch verdict(t.Checks) {
-		case "failing":
-			failing = true
-		case "pending":
-			pending = true
-		}
-	}
-	settled := failing || !pending
-	if !settled && time.Now().Unix() < s.Deadline {
-		time.Sleep(min(15*time.Second, time.Until(time.Unix(s.Deadline, 0))))
-		readCI(s)
-		return
 	}
 	decide(s)
 }

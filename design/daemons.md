@@ -403,6 +403,8 @@ Declared by the image, read by the runner from its own environment:
 - `CAOS_RESIDENT=1`: `caos next` is allowed
 - `CAOS_RESIDENT_MAX_SECS`: hard lifetime cap
 - `CAOS_RESIDENT_GRACE_SECS`: SIGTERM to SIGKILL
+- `CAOS_RESIDENT_IDLE_SECS`: how long the worker must be idle before it may
+  be evicted for a waiting job (above), capped by the server
 
 A caller cannot set any of these.
 

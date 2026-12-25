@@ -8,7 +8,7 @@
 //! ```text
 //! docker run --name caos-worker-<nonce> --label caos.runnerd.owner=<id> \
 //!     --network <net> -e CAOS_SERVER_URL=<url> [-e CAOS_WORKER_REDIS_ADDR=<a>] \
-//!     --entrypoint /bin/caos <image_ref> runner --job=<json>
+//!     --interactive --entrypoint /bin/caos <image_ref> runner --job=- <<< <json>
 //! ```
 //!
 //! and waits for the container to exit, then removes it itself (`docker rm -f`)
@@ -24,6 +24,10 @@
 //! Forcing `--entrypoint /bin/caos` means any image carrying the `caos` binary
 //! and a `/worker` works as a compute image, regardless of its own configured
 //! entrypoint/command.
+//!
+//! The job's JSON goes in on the container's stdin, never on the command line:
+//! it carries the job's secrets and bearer token, and any argv on the host is
+//! readable by every user through `ps`.
 //!
 //! Configuration (env): `CAOS_SERVER_URL` (default `http://caos-server`; also
 //! injected into the containers), `CAOS_RUNNER_TOKEN` (bearer token, if the
@@ -54,12 +58,17 @@
 //! the nix store run on the nix runner.
 
 use std::collections::HashMap;
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The caos binary inside every compute image, forced as the entrypoint.
 const CAOS_BIN: &str = "/bin/caos";
+
+/// `caos runner`'s flag for "read the job payload from stdin". The payload
+/// holds the job's secrets, so it is never an argument (see `run_container`).
+const JOB_FROM_STDIN: &str = "--job=-";
 
 /// Fixed in-container path where a granted engine socket is bind-mounted
 /// (`CAOS_RUNNER_SOCKET`); advertised to the worker as `CAOS_ENGINE_SOCKET`.
@@ -672,13 +681,41 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
     if let Some(addr) = &config.worker_redis_addr {
         command.args(["-e", &format!("CAOS_WORKER_REDIS_ADDR={addr}")]);
     }
+    // The job rides on the container's stdin (`--interactive`, `--job=-`),
+    // never in an argument. The payload carries the job's granted secrets and
+    // its bearer token, and an argument is world-readable twice over: in the
+    // `docker run` client's argv here, and in the container's PID 1 argv,
+    // which the host's `ps` lists like any other process. Nor in `-e`: an
+    // environment variable shows in `docker inspect`, and the unprivileged
+    // `/worker` would inherit it.
     let out = command
         .args(["-e", &format!("CAOS_SERVER_URL={}", config.server_url)])
+        .arg("--interactive")
         .args(["--entrypoint", CAOS_BIN])
         .arg(&job.image_ref)
         .arg("runner")
-        .arg(format!("--job={}", job.payload))
-        .output();
+        .arg(JOB_FROM_STDIN)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            // From a thread, so a container that writes before it has read
+            // all of its stdin cannot deadlock against us; `wait_with_output`
+            // drains its stdout and stderr meanwhile. Dropping the handle when
+            // the write ends is the EOF `caos runner` reads up to.
+            let mut stdin = child.stdin.take().expect("stdin is piped");
+            let payload = job.payload.clone();
+            let writer = std::thread::spawn(move || stdin.write_all(payload.as_bytes()));
+            let out = child.wait_with_output();
+            // A failed write is a container that never got its job, so it
+            // exits nonzero and is reported below with its log; this only
+            // says why.
+            if let Ok(Err(e)) = writer.join() {
+                eprintln!("runnerd slot {slot}: writing the job to the container's stdin: {e}");
+            }
+            out
+        });
     // Delete it ourselves, now that we hold its exit status and its log. A
     // plain `rm -f` is one DELETE the engine answers synchronously — none of
     // the auto-remove machinery, and nothing polls.

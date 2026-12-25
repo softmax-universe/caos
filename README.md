@@ -314,7 +314,7 @@ match on the worker alongside the rest, and a worker, seeing its args at
    `/runner/poll`s (a runner's required args are name → oid pairs the
    ArgTree's top level must equal; most specific match wins, so a warm runner
    already running this image beats the generic `caos-runnerd`, which starts a
-   fresh container `/bin/caos runner --job=<json>`);
+   fresh container `/bin/caos runner --job=-` with the job's JSON on stdin);
 7. the runner posts back either the result, `"<type> <hash>"`, or a
    **promise**, `"promise <hash>"`: a map-then continuation the worker recorded
    instead of a value (see
@@ -842,12 +842,15 @@ parse arm and a case in each resolver. The worker `caos` has no host filesystem
   `base` entry) — so a request only ever carries a plain args tree. Currying
   flattens, so it's canonical. On `caos-cli`, path args are host paths to
   ingest.
-- `runner --job=<json>` (`caos`) — the container runner; see below.
+- `runner --job=-` (`caos`) — the container runner, job JSON on stdin; see below.
 
 ### `runner`
 
-`caos runner --job=<json>` runs jobs inside the container until an idle TTL
-passes (see `design/runner-protocol.md`). Per job:
+`caos runner --job=-` runs jobs inside the container until an idle TTL
+passes (see `design/runner-protocol.md`). It reads the first job's JSON from
+stdin, never from an argument: the job carries its secrets and bearer token,
+and a container's argv is visible to every user on the host through `ps`.
+(`--job=<json>` is still accepted, from an older runnerd.) Per job:
 
 1. **unpack** — fetch the request tree named by the job's `req` (it IS the
    ArgTree) and read its reserved `salt` entry (image and salt both ride inside

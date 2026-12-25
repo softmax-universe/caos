@@ -1032,6 +1032,7 @@ fn create_owner(st: &mut State, id: u64, key: String) {
             current: Some(id),
             parked: None,
             idle_since: None,
+            evict_after_idle: None,
         },
     );
     st.by_key.insert(key, tenure.clone());

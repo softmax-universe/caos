@@ -9,8 +9,10 @@ repository = "https://github.com/tiny-http/tiny-http"
 publish = false
 
 # Upstream's name, so its own doc examples and `use tiny_http::` still hold.
+# An example needs one of upstream's dev-dependencies, which are left out.
 [lib]
 name = "tiny_http"
+doctest = false
 
 # Upstream's, minus the optional TLS crates, which caos never enabled.
 [dependencies]

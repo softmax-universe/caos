@@ -385,6 +385,8 @@ stack 367: unchanged
   is done by unstacking and recreating the stack, with a new stack number.
   Base COMMITS follow the branches on their own: merging a new trunk tip up
   and republishing needs no API call.
+- After publishing, check the stack number, trunk and PR order on GitHub.
+  Verify each PR's base branch and review its diff against that base.
 - A repository that is not on github.com gets its branches pushed and no PRs.
 
 ### By hand, one commit
@@ -486,15 +488,6 @@ squashMergeCommitMessage }` should read `PR_TITLE` and `PR_BODY`.
 softmax-universe/caos has been set this way since 2026-10-30. If someone asks why a
 squash commit on the trunk is a list of "Edit source tree" lines, this
 setting is the answer, or the PR was merged some way that bypassed it.
-
-### Why not Graphite
-
-Graphite only knows a stack that its own CLI submitted (`gt track`, `gt
-submit`), and has no public API, so stacks published from caos show in it
-as separate PRs. Making them Graphite stacks would need a checkout and `gt
-submit`, which force-pushes and so fights `stack-publish`'s leased
-fast-forwards. GitHub's own stacks plus `stack-merge-to-master` cover what
-Graphite's merge would give.
 
 ## Reading and answering PR comments
 
@@ -624,7 +617,7 @@ reach usually means the grant is missing.
 
 - `design/stacks.md` – the stack model and the full operation walk-through.
 - `design/stack-publish.md` – `stack-publish` and `move-sed`: the stack
-  directory as the specification, pins, GitHub stacks, resuming.
+  directory as the specification, leases, GitHub stacks, resuming.
 - `design/agent-publish.md` – `publish-source`: leases, `force`, `.gitignore`
   rejection, uncertain results.
 - `design/agent-github.md` – import, `caos-std/github`, PRs for a stack, the

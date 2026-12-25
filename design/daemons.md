@@ -388,6 +388,14 @@ which adds load, which keeps jobs waiting, which evicts more owners. It is the
 same trade as a warm runner's idle TTL (keep it about as long as a restart
 costs). A waiting job still gets its slot, at most that much later.
 
+What a restart costs differs by image: a few seconds for a stack of small
+services, a minute and a reinstall for an Android emulator. An image says so
+with `CAOS_RESIDENT_IDLE_SECS`, which its runner sends with each result that
+keeps the instance (`evict_after_idle_secs`). The server uses it for that
+owner in place of `CAOS_EVICT_AFTER_IDLE_SECS`, cut to
+`CAOS_EVICT_AFTER_IDLE_MAX_SECS` (default 3600): the image knows its restart
+cost, and the server decides how long a waiting job may be kept from a slot.
+
 ## Opt-in and limits
 
 Declared by the image, read by the runner from its own environment:
@@ -395,6 +403,8 @@ Declared by the image, read by the runner from its own environment:
 - `CAOS_RESIDENT=1`: `caos next` is allowed
 - `CAOS_RESIDENT_MAX_SECS`: hard lifetime cap
 - `CAOS_RESIDENT_GRACE_SECS`: SIGTERM to SIGKILL
+- `CAOS_RESIDENT_IDLE_SECS`: how long the worker must be idle before it may
+  be evicted for a waiting job (above), capped by the server
 
 A caller cannot set any of these.
 

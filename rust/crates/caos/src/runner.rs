@@ -60,6 +60,11 @@ const DEFAULT_RUNNER_TTL_MS: u32 = 2000;
 const RESIDENT_ENV: &str = "CAOS_RESIDENT";
 const RESIDENT_MAX_SECS_ENV: &str = "CAOS_RESIDENT_MAX_SECS";
 const RESIDENT_GRACE_SECS_ENV: &str = "CAOS_RESIDENT_GRACE_SECS";
+/// How long the worker must have been idle before the server may evict it for
+/// a waiting job, in place of the server's CAOS_EVICT_AFTER_IDLE_SECS: about
+/// what a restart costs this image. Sent with each result that keeps the
+/// instance; the server caps it (CAOS_EVICT_AFTER_IDLE_MAX_SECS).
+const RESIDENT_IDLE_SECS_ENV: &str = "CAOS_RESIDENT_IDLE_SECS";
 /// How long one resident poll hangs before it is repeated. Short, because it is
 /// also how quickly a worker that died between jobs is noticed.
 const RESIDENT_POLL_MS_ENV: &str = "CAOS_RESIDENT_POLL_MS";
@@ -146,6 +151,8 @@ struct Config {
     max_life: Option<Duration>,
     /// SIGTERM to SIGKILL.
     grace: Duration,
+    /// The image's idle period before eviction, if it declares one.
+    idle: Option<u32>,
     poll_ms: u32,
     renew: Duration,
     uid: u32,
@@ -161,6 +168,7 @@ impl Config {
             grace: Duration::from_secs(u64::from(
                 crate::env_u32(RESIDENT_GRACE_SECS_ENV).unwrap_or(DEFAULT_RESIDENT_GRACE_SECS),
             )),
+            idle: crate::env_u32(RESIDENT_IDLE_SECS_ENV),
             poll_ms: crate::env_u32(RESIDENT_POLL_MS_ENV).unwrap_or(DEFAULT_RESIDENT_POLL_MS),
             renew: Duration::from_millis(u64::from(
                 crate::env_u32(LEASE_RENEW_MS_ENV).unwrap_or(DEFAULT_LEASE_RENEW_MS),
@@ -726,6 +734,9 @@ impl Runner {
         }
         if keep {
             body["keep"] = serde_json::Value::Bool(true);
+            if let Some(secs) = self.cfg.idle {
+                body["evict_after_idle_secs"] = serde_json::Value::from(secs);
+            }
         }
         let url = runner_url(&self.t, "result")?;
         let resp = runner_post(&url, &body.to_string(), &job.token, 30)?;

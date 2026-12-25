@@ -210,6 +210,21 @@ fn evict_after_idle() -> Duration {
     )
 }
 
+/// The longest idle period an image may ask for with its own
+/// `CAOS_RESIDENT_IDLE_SECS`, which its runner sends with each result that
+/// keeps the instance (`evict_after_idle_secs`). A longer ask is cut to this:
+/// the image decides how long a restart costs it, the server decides how long a
+/// waiting job may be kept from a slot. Override with
+/// CAOS_EVICT_AFTER_IDLE_MAX_SECS.
+fn evict_after_idle_max() -> Duration {
+    Duration::from_secs(
+        std::env::var("CAOS_EVICT_AFTER_IDLE_MAX_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3600),
+    )
+}
+
 /// A poll stops matching this close to its TTL, so a job isn't handed to a
 /// connection the runner is about to abandon. Proportional for short polls
 /// (a fifth of the TTL), capped at this for long ones.
@@ -378,6 +393,10 @@ struct Owner {
     /// It may be evicted only once it has been idle for
     /// [`State::evict_after_idle`] (see [`evictable`]).
     idle_since: Option<Instant>,
+    /// The image's own idle period, in place of [`State::evict_after_idle`]:
+    /// what its runner sent with its last result that kept the instance, cut
+    /// to [`evict_after_idle_max`]. `None` for an image that declares none.
+    evict_after_idle: Option<Duration>,
 }
 
 /// The rendezvous state: parked polls and dispatched jobs, one lock.
@@ -1013,6 +1032,7 @@ fn create_owner(st: &mut State, id: u64, key: String) {
             current: Some(id),
             parked: None,
             idle_since: None,
+            evict_after_idle: None,
         },
     );
     st.by_key.insert(key, tenure.clone());
@@ -1075,13 +1095,22 @@ fn take_next(st: &mut State, tenure: &str) -> Option<u64> {
     st.owners.get_mut(tenure)?.queue.remove(position)
 }
 
-/// The owner's job has finished. With `keep` the runner stays the owner and is
-/// about to poll for its queue; otherwise it is done with the key.
+/// [`settle_owner_idle`] for an image that declares no idle period.
+#[cfg(test)]
 fn settle_owner(st: &mut State, tenure: &str, keep: bool) {
+    settle_owner_idle(st, tenure, keep, None);
+}
+
+/// The owner's job has finished. With `keep` the runner stays the owner and is
+/// about to poll for its queue, and `idle` is its image's own idle period, if
+/// it declares one (already cut to [`evict_after_idle_max`]); otherwise it is
+/// done with the key.
+fn settle_owner_idle(st: &mut State, tenure: &str, keep: bool, idle: Option<Duration>) {
     if keep {
         if let Some(owner) = st.owners.get_mut(tenure) {
             owner.current = None;
             owner.idle_since = Some(Instant::now());
+            owner.evict_after_idle = idle;
         }
     } else {
         release_owner(st, tenure);
@@ -1403,12 +1432,15 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
 }
 
 /// Whether `tenure`'s owner may be evicted at `now`: it is idle, and has been
-/// for at least `evict_after_idle`.
+/// for at least its image's idle period, or `evict_after_idle` when its image
+/// declares none.
 fn evictable(st: &State, tenure: &str, now: Instant) -> bool {
-    st.owners
-        .get(tenure)
-        .and_then(|owner| owner.idle_since)
-        .is_some_and(|since| now.saturating_duration_since(since) >= st.evict_after_idle)
+    st.owners.get(tenure).is_some_and(|owner| {
+        let keep = owner.evict_after_idle.unwrap_or(st.evict_after_idle);
+        owner
+            .idle_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= keep)
+    })
 }
 
 /// The pending job first in dispatch order (priority, then age), not already
@@ -1566,8 +1598,13 @@ pub(crate) fn result(authorization: Option<&str>, body: &str) -> Result<Vec<u8>,
     // resident worker's `caos next` posts with `keep` and then polls for its
     // queue, and anything else is a runner that is done with the key, so the
     // key is released and whatever queued behind this job is offered afresh.
+    // The image's own idle period rides with `keep` (its runner reads
+    // CAOS_RESIDENT_IDLE_SECS); the server caps it.
     if let Some(tenure) = &job.tenure {
-        settle_owner(&mut st, tenure, v["keep"].as_bool() == Some(true));
+        let idle = v["evict_after_idle_secs"]
+            .as_u64()
+            .map(|secs| Duration::from_secs(secs).min(evict_after_idle_max()));
+        settle_owner_idle(&mut st, tenure, v["keep"].as_bool() == Some(true), idle);
     }
     drop(st);
     // Sent before the outcome, and on the failing path too: perf data from a
@@ -1638,6 +1675,7 @@ mod tests {
                     current: None,
                     parked: None,
                     idle_since: None,
+                    evict_after_idle: None,
                 },
             );
         }
@@ -2490,6 +2528,29 @@ mod tests {
         evict_idle_owners(&mut st);
         assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
         assert!(st.owners.is_empty() && st.by_key.is_empty());
+        assert!(st.jobs[&other].kicked);
+    }
+
+    /// An image's own idle period replaces the server's for its owner: here
+    /// the server keeps nobody, and the owner is kept for its two minutes.
+    #[test]
+    fn an_image_idle_period_replaces_the_servers() {
+        let mut st = State::default();
+        let first = park_generic(&mut st);
+        let (j1, _r1) = submit(&mut st, keyed("a"), "one");
+        let tenure = answered_job(&first)["tenure"].as_str().unwrap().to_string();
+        st.jobs.remove(&j1);
+        settle_owner_idle(&mut st, &tenure, true, Some(Duration::from_secs(120)));
+        let (parked, rx) = owner_polls(&mut st, &tenure);
+        assert!(parked);
+        let (other, _r) = submit(&mut st, args(&[("base", "other")]), "other");
+        assert!(rx.try_recv().is_err(), "kicked inside the image's keep");
+        idle_for(&mut st, &tenure, Duration::from_secs(61));
+        evict_idle_owners(&mut st);
+        assert!(rx.try_recv().is_err(), "swept inside the image's keep");
+        idle_for(&mut st, &tenure, Duration::from_secs(121));
+        evict_idle_owners(&mut st);
+        assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
         assert!(st.jobs[&other].kicked);
     }
 

@@ -168,6 +168,7 @@ impl Config {
             grace: Duration::from_secs(u64::from(
                 crate::env_u32(RESIDENT_GRACE_SECS_ENV).unwrap_or(DEFAULT_RESIDENT_GRACE_SECS),
             )),
+            idle: crate::env_u32(RESIDENT_IDLE_SECS_ENV),
             poll_ms: crate::env_u32(RESIDENT_POLL_MS_ENV).unwrap_or(DEFAULT_RESIDENT_POLL_MS),
             renew: Duration::from_millis(u64::from(
                 crate::env_u32(LEASE_RENEW_MS_ENV).unwrap_or(DEFAULT_LEASE_RENEW_MS),

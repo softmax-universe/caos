@@ -34,8 +34,8 @@ A caller that sends the header `X-Caos-Probe` is a probe. The series that have a
 
 | series | type | labels | Datadog name |
 |---|---|---|---|
-| `caos_runner_jobs` | gauge | `phase`, `priority` | `caos.runner.jobs` |
-| `caos_runner_parked_polls` | gauge | none | `caos.runner.parked_polls` |
+| `caos_runner_jobs` | gauge | `phase`, `priority`, `pool` | `caos.runner.jobs` |
+| `caos_runner_parked_polls` | gauge | `pool` | `caos.runner.parked_polls` |
 | `caos_git_reads_total` | counter | `probe` | `caos.git.reads.count` |
 | `caos_git_writes_total` | counter | `probe` | `caos.git.writes.count` |
 | `caos_work_requests_total` | counter | `from`, `probe` | `caos.work.requests.count` |
@@ -54,7 +54,7 @@ upper bound (`le`, in seconds, cumulative), a `_sum` of the durations and a
 seconds, so a percentile read from them is right to within one such step. The
 mean over any period is exact: the change in `_sum` over the change in `_count`.
 
-### `caos_runner_jobs{phase, priority}`
+### `caos_runner_jobs{phase, priority, pool}`
 
 Jobs the server has dispatched to runners and not yet had answered, by phase:
 
@@ -62,26 +62,38 @@ Jobs the server has dispatched to runners and not yet had answered, by phase:
 - `queued`: it is waiting for a runner that owns its key and is busy.
 - `inflight`: a runner holds it.
 
-and by the band of the job's requested priority (design/runner-protocol.md,
+by the band of the job's requested priority (design/runner-protocol.md,
 "Priority"; aging does not move a job between bands):
 
 - `high`: above 0.
 - `normal`: 0, the default.
 - `low`: below 0.
 
-Every phase reports all three bands, zeros included, so a phase is nine series
-from three. A query or a graph that wants the total for a phase sums over
-`priority` (`sum by (phase)`, or Datadog's `sum by {phase}`).
+and by runner pool, classified from the job's `required-*` entries using the
+same classifier as parked polls (a fixed set so no tenant or profile names
+appear in `/metrics`):
+
+- `linux`: generic pool (no pool-selecting `required-*` entry).
+- `linux-nix`: `required-nix=true`.
+- `macos`: any `required-mac` entry.
+- `other`: any other `required-*` entry (excluding the server-bound native
+  worker identity).
+
+Every `(phase, priority, pool)` combination is reported, zeros included. A
+query or a graph that wants the total for a phase sums over `priority` and
+`pool` (`sum by (phase)`, or Datadog's `sum by {phase}`).
 
 A work request served from the cache, or one that joins an identical run already
 in flight, never becomes a job, so this is smaller than the work arriving. The
 server does not count workers (`design/runner-protocol.md`); `pending` staying
 above zero is the sign that there are too few.
 
-### `caos_runner_parked_polls`
+### `caos_runner_parked_polls{pool}`
 
-Runner polls waiting on the server for a job: the idle capacity. Zero while
-`pending` is above zero means every runner is busy.
+Runner polls waiting on the server for a job, by `pool` (`linux`, `linux-nix`,
+`macos`, `other`): the idle capacity of each pool. Zero while `pending` is
+above zero for that pool means every runner in the pool is busy. Sum over
+`pool` for the cluster total.
 
 ### `caos_git_reads_total` and `caos_git_writes_total`
 

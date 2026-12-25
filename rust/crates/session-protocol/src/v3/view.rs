@@ -348,10 +348,7 @@ impl<'s> Session<'s> {
     }
 
     pub fn transcript_len(&self) -> Result<u64, String> {
-        let index = self.transcript_index(
-            paths::TRANSCRIPT_DIR,
-            &self.list_optional(paths::TRANSCRIPT_DIR)?,
-        )?;
+        let index = self.transcript_index()?;
         Ok(index
             .last_key_value()
             .map(|(ordinal, _)| ordinal + 1)
@@ -362,10 +359,7 @@ impl<'s> Session<'s> {
         &self,
         ordinal: u64,
     ) -> Result<Option<(String, TranscriptEntry)>, String> {
-        let index = self.transcript_index(
-            paths::TRANSCRIPT_DIR,
-            &self.list_optional(paths::TRANSCRIPT_DIR)?,
-        )?;
+        let index = self.transcript_index()?;
         index
             .get(&ordinal)
             .map(|(id, path)| self.read_transcript_entry(path, id))
@@ -377,10 +371,7 @@ impl<'s> Session<'s> {
     /// one listing and reads no entry. A caller that asks which message is
     /// where, or whether one exists, has no reason to read them all.
     pub fn transcript_ids(&self) -> Result<Vec<(u64, String)>, String> {
-        let index = self.transcript_index(
-            paths::TRANSCRIPT_DIR,
-            &self.list_optional(paths::TRANSCRIPT_DIR)?,
-        )?;
+        let index = self.transcript_index()?;
         Ok(index
             .into_iter()
             .map(|(ordinal, (message_id, _))| (ordinal, message_id))
@@ -396,20 +387,49 @@ impl<'s> Session<'s> {
             .map(|(ordinal, _)| ordinal))
     }
 
-    fn transcript_index(
-        &self,
-        dir: &str,
-        entries: &[TreeEntry],
-    ) -> Result<BTreeMap<u64, (String, String)>, String> {
+    /// Where the payloads of the entry at `ordinal` are: beside it, in
+    /// whichever layout it was written. `None` when there is no such entry.
+    pub fn transcript_payload_dir(&self, ordinal: u64) -> Result<Option<String>, String> {
+        self.transcript_index()?
+            .get(&ordinal)
+            .map(|(_, path)| paths::payload_dir_of(path))
+            .transpose()
+    }
+
+    /// Where a message appended to this session as `message_id` will keep its
+    /// payloads: what its entry's payload paths must name.
+    pub fn next_payload_dir(&self, message_id: &str) -> Result<String, String> {
+        Ok(paths::transcript_payload_dir(
+            self.format()?,
+            self.transcript_len()?,
+            message_id,
+        ))
+    }
+
+    /// Every transcript entry by ordinal: its message id and its path. Read
+    /// from the names alone, in either layout (`paths::transcript_entry_path`):
+    /// the entries directly in the transcript directory, and those in its
+    /// buckets. A v9 fork of a v8 session has both. Other directories hold
+    /// payloads.
+    fn transcript_index(&self) -> Result<BTreeMap<u64, (String, String)>, String> {
         let mut index = BTreeMap::new();
-        for entry in entries {
-            if entry.mode == Mode::Tree {
-                continue;
-            }
-            let path = format!("{dir}/{}", entry.name);
+        let mut add = |path: String| -> Result<(), String> {
             let (ordinal, message_id) = paths::parse_transcript_entry_path(&path)?;
             if index.insert(ordinal, (message_id, path)).is_some() {
                 return Err(format!("multiple transcript entries for ordinal {ordinal}"));
+            }
+            Ok(())
+        };
+        for entry in self.list_optional(paths::TRANSCRIPT_DIR)? {
+            let path = format!("{}/{}", paths::TRANSCRIPT_DIR, entry.name);
+            if entry.mode != Mode::Tree {
+                add(path)?;
+            } else if paths::is_transcript_bucket(&entry.name) {
+                for inner in self.list_optional(&path)? {
+                    if inner.mode != Mode::Tree {
+                        add(format!("{path}/{}", inner.name))?;
+                    }
+                }
             }
         }
         Ok(index)
@@ -437,10 +457,7 @@ impl<'s> Session<'s> {
         if from > to {
             return Err("invalid transcript range".into());
         }
-        let index = self.transcript_index(
-            paths::TRANSCRIPT_DIR,
-            &self.list_optional(paths::TRANSCRIPT_DIR)?,
-        )?;
+        let index = self.transcript_index()?;
         (from..to)
             .map(|ordinal| {
                 let (id, path) = index
@@ -585,9 +602,10 @@ impl<'s> Session<'s> {
 
     /// Whether this session keeps the latest record of every call, task,
     /// subagent and publication in its tree (`paths::RECORDS_DIR`), so that
-    /// reading one does not read the session's history. A v8 session does.
+    /// reading one does not read the session's history. A v8 or v9 session
+    /// does.
     pub fn indexed(&self) -> Result<bool, String> {
-        Ok(self.format()? == paths::Format::V8)
+        Ok(self.format()? >= paths::Format::V8)
     }
 
     fn record<T>(

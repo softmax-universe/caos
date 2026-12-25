@@ -2,7 +2,15 @@ use super::oid::hex_lower;
 
 pub const FORMAT: &str = ".caos/format";
 /// The format this build writes into every new session.
-pub const FORMAT_BYTES: &str = "caos-session-v8\n";
+pub const FORMAT_BYTES: &str = "caos-session-v9\n";
+/// v8 is v9 with every transcript entry in one directory. Each new message
+/// rewrites that directory's listing, so an append costs more the longer the
+/// session is, in bytes stored and sent (a thousand entries are a listing of
+/// some 90 KB). v9 keeps a hundred entries to a directory
+/// ([`transcript_entry_path`]). A v8 session is read and appended to as v8;
+/// forking one makes a v9 session whose inherited entries stay where they
+/// are, so a v9 reader takes both layouts.
+pub const V8_FORMAT_BYTES: &str = "caos-session-v8\n";
 /// v7 is v8 without the records in the tree: what a call, a task, a subagent
 /// or a publication last was is found only by reading the commit messages of
 /// the session's whole history. A v7 session is read and appended to as v7;
@@ -14,11 +22,12 @@ pub const V7_FORMAT_BYTES: &str = "caos-session-v7\n";
 /// makes a v7 session.
 pub const V6_FORMAT_BYTES: &str = "caos-conversation-v6\n";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Format {
     V6,
     V7,
     V8,
+    V9,
 }
 pub const IDENTITY: &str = ".caos/identity.json";
 pub const TITLE: &str = ".caos/title";
@@ -39,11 +48,12 @@ pub fn validate_format(bytes: &[u8]) -> Result<(), String> {
 
 pub fn parse_format(bytes: &[u8]) -> Result<Format, String> {
     match bytes {
-        bytes if bytes == FORMAT_BYTES.as_bytes() => Ok(Format::V8),
+        bytes if bytes == FORMAT_BYTES.as_bytes() => Ok(Format::V9),
+        bytes if bytes == V8_FORMAT_BYTES.as_bytes() => Ok(Format::V8),
         bytes if bytes == V7_FORMAT_BYTES.as_bytes() => Ok(Format::V7),
         bytes if bytes == V6_FORMAT_BYTES.as_bytes() => Ok(Format::V6),
-        b"caos-conversation-v5\n" => Err("unsupported session format v5 (turn records); this build reads v6, v7 and v8, a flat transcript. Open it with an earlier v5 build".into()),
-        b"caos-conversation-v4\n" => Err("unsupported session format v4; this build reads v6, v7 and v8. Open it with the earlier v4 build".into()),
+        b"caos-conversation-v5\n" => Err("unsupported session format v5 (turn records); this build reads v6 to v9. Open it with an earlier v5 build".into()),
+        b"caos-conversation-v4\n" => Err("unsupported session format v4; this build reads v6 to v9. Open it with the earlier v4 build".into()),
         _ => Err("session format is invalid".into()),
     }
 }
@@ -120,12 +130,47 @@ pub fn source_tree_commit_path(name: &str) -> String {
     name.to_string()
 }
 
-pub fn transcript_entry_path(ordinal: u64, message_id: &str) -> String {
-    format!("{TRANSCRIPT_DIR}/{ordinal:012}-{message_id}.json")
+/// How many transcript entries a v9 session keeps to a directory.
+pub const TRANSCRIPT_BUCKET: u64 = 100;
+
+/// Where a session of `format` writes the entry at `ordinal`. v9:
+/// `.caos/transcript/<bucket>/<ordinal>-<id>.json`, the bucket being the
+/// ordinal divided by [`TRANSCRIPT_BUCKET`], in ten digits, so that the
+/// buckets, like the entries in each, list in order. Earlier formats: one
+/// directory, `.caos/transcript/<ordinal>-<id>.json`.
+pub fn transcript_entry_path(format: Format, ordinal: u64, message_id: &str) -> String {
+    format!(
+        "{}.json",
+        transcript_payload_dir(format, ordinal, message_id)
+    )
 }
 
-pub fn transcript_payload_dir(ordinal: u64, message_id: &str) -> String {
-    format!("{TRANSCRIPT_DIR}/{ordinal:012}-{message_id}")
+/// Where a session of `format` writes the payloads of the entry at
+/// `ordinal`: beside it, under its name without `.json`
+/// ([`payload_dir_of`]).
+pub fn transcript_payload_dir(format: Format, ordinal: u64, message_id: &str) -> String {
+    if format >= Format::V9 {
+        let bucket = ordinal / TRANSCRIPT_BUCKET;
+        format!("{TRANSCRIPT_DIR}/{bucket:010}/{ordinal:012}-{message_id}")
+    } else {
+        format!("{TRANSCRIPT_DIR}/{ordinal:012}-{message_id}")
+    }
+}
+
+/// The payload directory of the transcript entry at `entry_path`, in either
+/// layout: the path without `.json`.
+pub fn payload_dir_of(entry_path: &str) -> Result<String, String> {
+    parse_transcript_entry_path(entry_path)?;
+    Ok(entry_path
+        .strip_suffix(".json")
+        .expect("an entry path ends in .json")
+        .to_string())
+}
+
+/// Whether `name`, under [`TRANSCRIPT_DIR`], is a v9 bucket of entries
+/// rather than an entry or an entry's payloads.
+pub fn is_transcript_bucket(name: &str) -> bool {
+    name.len() == 10 && name.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Where a call's payloads live: under its id alone, which is unique within a
@@ -138,12 +183,24 @@ pub fn files_path(relative: &str) -> String {
     relative.to_string()
 }
 
+/// The ordinal and message id of the transcript entry at `path`, in either
+/// layout. A bucketed entry must be in its ordinal's bucket.
 pub fn parse_transcript_entry_path(path: &str) -> Result<(u64, String), String> {
     let invalid = || format!("invalid transcript entry path {path:?}");
     let rest = path
         .strip_prefix(&format!("{TRANSCRIPT_DIR}/"))
         .ok_or_else(invalid)?;
-    let filename = rest;
+    let (bucket, filename) = match rest.split_once('/') {
+        Some((bucket, filename)) if is_transcript_bucket(bucket) => (
+            Some(bucket.parse::<u64>().map_err(|_| invalid())?),
+            filename,
+        ),
+        Some(_) => return Err(invalid()),
+        None => (None, rest),
+    };
+    if filename.contains('/') {
+        return Err(invalid());
+    }
     let stem = filename.strip_suffix(".json").ok_or_else(invalid)?;
     let (ordinal, message_id) = stem.split_once('-').ok_or_else(invalid)?;
     if ordinal.len() != 12
@@ -153,6 +210,9 @@ pub fn parse_transcript_entry_path(path: &str) -> Result<(u64, String), String> 
         return Err(invalid());
     }
     let ordinal = ordinal.parse::<u64>().map_err(|_| invalid())?;
+    if bucket.is_some_and(|bucket| bucket != ordinal / TRANSCRIPT_BUCKET) {
+        return Err(invalid());
+    }
     Ok((ordinal, message_id.to_string()))
 }
 

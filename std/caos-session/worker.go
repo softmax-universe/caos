@@ -5,7 +5,8 @@
 // as text for an agent that is reviewing how a session went.
 //
 // WHERE A SESSION LIVES (design/chat.md, v3/events.rs, v3/paths.rs):
-//   - the TIP'S TREE holds the transcript: `.caos/transcript/<n>-<id>.json`, one
+//   - the TIP'S TREE holds the transcript: `.caos/transcript/<n>-<id>.json`, or
+//     from v9 `.caos/transcript/<n/100>/<n>-<id>.json`, one
 //     entry per message, and beside it `<n>-<id>/args-<call>.json`, the arguments
 //     of the tool calls that message declared.
 //   - the COMMIT MESSAGES hold everything about execution, on the first-parent
@@ -597,8 +598,19 @@ func read() {
 		}
 		fetch("/cas/tree/.caos/transcript", true)
 	}
+	// Flat (v8 and before), and in buckets of a hundred (v9); a v9 fork of a
+	// v8 session has both. The file name starts with the zero-padded
+	// ordinal, so it alone gives the order.
 	files, _ := filepath.Glob("/cas/tree/.caos/transcript/*.json")
-	sort.Strings(files)
+	bucketed, _ := filepath.Glob("/cas/tree/.caos/transcript/[0-9]*/*.json")
+	for _, file := range bucketed {
+		if len(filepath.Base(filepath.Dir(file))) == 10 {
+			files = append(files, file)
+		}
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return filepath.Base(files[i]) < filepath.Base(files[j])
+	})
 	loadTimings(files)
 
 	if want != "" {

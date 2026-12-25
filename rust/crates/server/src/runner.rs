@@ -916,7 +916,8 @@ fn offer_job(st: &mut State, id: u64) {
         // is handed to a parked owner at once, so a parked owner never has one.
         if let Some(tenure) = &poll.tenure {
             eprintln!(
-                "caos-server: evicting parked owner {tenure} for waiting job {}",
+                "caos-server: evicting parked owner {tenure} (key {}) for waiting job {}",
+                owner_key(st, tenure),
                 st.jobs[&id].arg_tree
             );
             release_owner(st, tenure);
@@ -1048,6 +1049,14 @@ fn settle_owner(st: &mut State, tenure: &str, keep: bool) {
     } else {
         release_owner(st, tenure);
     }
+}
+
+/// The key `tenure` owns, for a log line: `<base>/<affinity>`, by oid, so an
+/// eviction can be told apart by instance. `?` if the owner is already gone.
+fn owner_key(st: &State, tenure: &str) -> String {
+    st.owners
+        .get(tenure)
+        .map_or_else(|| "?".to_string(), |owner| owner.key.clone())
 }
 
 /// End an ownership without failing anything: the key is free, and every job
@@ -1339,7 +1348,8 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
     if let Some(id) = waiting {
         st.jobs.get_mut(&id).expect("job present under lock").kicked = true;
         eprintln!(
-            "caos-server: evicting owner {tenure} as it parks, for waiting job {}",
+            "caos-server: evicting owner {tenure} (key {}) as it parks, for waiting job {}",
+            owner_key(st, tenure),
             st.jobs[&id].arg_tree
         );
         release_owner(st, tenure);

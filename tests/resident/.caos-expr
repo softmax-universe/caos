@@ -3,5 +3,6 @@
 #
 # A WORKER TEST of resident workers (design/daemons.md). `--resident` is the
 # BUILT image of dev/resident-test, which declares CAOS_RESIDENT=1; `--bash` is
-# a plain std/bash, the image that must refuse `caos next`.
-curry --base:@=DEEP-DEPS/bash --worker1:@=worker.sh --bash:@=DEEP-DEPS/bash --resident:@=DEEP-DEPS/resident-test --daemon:@=daemon.sh --refuse:@=refuse.sh
+# a plain std/bash, the image that must refuse `caos next`. `--evictor` runs on
+# the test's own pool to force one eviction (worker.sh's header).
+curry --base:@=DEEP-DEPS/bash --worker1:@=worker.sh --bash:@=DEEP-DEPS/bash --resident:@=DEEP-DEPS/resident-test --daemon:@=daemon.sh --refuse:@=refuse.sh --evictor:@=evictor.sh

@@ -151,6 +151,8 @@ struct Config {
     max_life: Option<Duration>,
     /// SIGTERM to SIGKILL.
     grace: Duration,
+    /// The image's idle period before eviction, if it declares one.
+    idle: Option<u32>,
     poll_ms: u32,
     renew: Duration,
     uid: u32,

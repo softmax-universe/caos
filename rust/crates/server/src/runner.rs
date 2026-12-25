@@ -2529,6 +2529,29 @@ mod tests {
         assert!(st.jobs[&other].kicked);
     }
 
+    /// An image's own idle period replaces the server's for its owner: here
+    /// the server keeps nobody, and the owner is kept for its two minutes.
+    #[test]
+    fn an_image_idle_period_replaces_the_servers() {
+        let mut st = State::default();
+        let first = park_generic(&mut st);
+        let (j1, _r1) = submit(&mut st, keyed("a"), "one");
+        let tenure = answered_job(&first)["tenure"].as_str().unwrap().to_string();
+        st.jobs.remove(&j1);
+        settle_owner_idle(&mut st, &tenure, true, Some(Duration::from_secs(120)));
+        let (parked, rx) = owner_polls(&mut st, &tenure);
+        assert!(parked);
+        let (other, _r) = submit(&mut st, args(&[("base", "other")]), "other");
+        assert!(rx.try_recv().is_err(), "kicked inside the image's keep");
+        idle_for(&mut st, &tenure, Duration::from_secs(61));
+        evict_idle_owners(&mut st);
+        assert!(rx.try_recv().is_err(), "swept inside the image's keep");
+        idle_for(&mut st, &tenure, Duration::from_secs(121));
+        evict_idle_owners(&mut st);
+        assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
+        assert!(st.jobs[&other].kicked);
+    }
+
     /// An owner that parks inside the keep with a job waiting parks; it does
     /// not leave until it has been idle long enough. A message for it in the
     /// meantime is its own, and resets the clock.

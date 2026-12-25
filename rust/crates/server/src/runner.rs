@@ -210,6 +210,21 @@ fn evict_after_idle() -> Duration {
     )
 }
 
+/// The longest idle period an image may ask for with its own
+/// `CAOS_RESIDENT_IDLE_SECS`, which its runner sends with each result that
+/// keeps the instance (`evict_after_idle_secs`). A longer ask is cut to this:
+/// the image decides how long a restart costs it, the server decides how long a
+/// waiting job may be kept from a slot. Override with
+/// CAOS_EVICT_AFTER_IDLE_MAX_SECS.
+fn evict_after_idle_max() -> Duration {
+    Duration::from_secs(
+        std::env::var("CAOS_EVICT_AFTER_IDLE_MAX_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3600),
+    )
+}
+
 /// A poll stops matching this close to its TTL, so a job isn't handed to a
 /// connection the runner is about to abandon. Proportional for short polls
 /// (a fifth of the TTL), capped at this for long ones.

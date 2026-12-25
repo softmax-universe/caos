@@ -1095,15 +1095,16 @@ fn take_next(st: &mut State, tenure: &str) -> Option<u64> {
     st.owners.get_mut(tenure)?.queue.remove(position)
 }
 
-/// The owner's job has finished. With `keep` the runner stays the owner and is
-/// about to poll for its queue; otherwise it is done with the key.
+/// [`settle_owner_idle`] for an image that declares no idle period.
 #[cfg(test)]
 fn settle_owner(st: &mut State, tenure: &str, keep: bool) {
     settle_owner_idle(st, tenure, keep, None);
 }
 
-/// [`settle_owner`], with the image's own idle period when it declares one
-/// (already cut to [`evict_after_idle_max`]).
+/// The owner's job has finished. With `keep` the runner stays the owner and is
+/// about to poll for its queue, and `idle` is its image's own idle period, if
+/// it declares one (already cut to [`evict_after_idle_max`]); otherwise it is
+/// done with the key.
 fn settle_owner_idle(st: &mut State, tenure: &str, keep: bool, idle: Option<Duration>) {
     if keep {
         if let Some(owner) = st.owners.get_mut(tenure) {

@@ -101,9 +101,10 @@ new caosd starts with no claims.
    ```
 
 3. **Each runner**, over SSM, on every instance of the `caos-runner`
-   autoscaling group (a host that booted since the last rollout started at
-   whatever `main` was then), and on `nix-prod` with `#nix-prod` in place of
-   `#runner-prod`:
+   autoscaling group, and on `nix-prod` with `#nix-prod` in place of
+   `#runner-prod`. A host that booted since the last rollout runs that
+   rollout's revision: first boot switches to the `/caos/deployed-revision`
+   SSM parameter, which step 4 writes.
 
    ```sh
    systemd-run --wait --collect --setenv=HOME=/root \
@@ -126,7 +127,10 @@ new caosd starts with no claims.
      nix run "github:softmax-universe/caos/$REV#deploy-caosd-prod" --refresh
    ```
 
-   About 45 s. If `systemctl is-active caosd` is not `active` afterwards,
+   About 45 s. After the switch the driver writes `REV` to the
+   `/caos/deployed-revision` SSM parameter, through the instance role. It
+   refuses a flake with no git revision, since no runner could boot that.
+   If `systemctl is-active caosd` is not `active` afterwards,
    `systemctl start caosd`. Then check that the three `iroh-vhost` lines in
    each runner's `journalctl -u caos-runner` are current.
 

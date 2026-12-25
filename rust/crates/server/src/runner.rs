@@ -1658,6 +1658,7 @@ mod tests {
                     current: None,
                     parked: None,
                     idle_since: None,
+                    evict_after_idle: None,
                 },
             );
         }

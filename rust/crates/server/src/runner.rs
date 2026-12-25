@@ -1596,8 +1596,13 @@ pub(crate) fn result(authorization: Option<&str>, body: &str) -> Result<Vec<u8>,
     // resident worker's `caos next` posts with `keep` and then polls for its
     // queue, and anything else is a runner that is done with the key, so the
     // key is released and whatever queued behind this job is offered afresh.
+    // The image's own idle period rides with `keep` (its runner reads
+    // CAOS_RESIDENT_IDLE_SECS); the server caps it.
     if let Some(tenure) = &job.tenure {
-        settle_owner(&mut st, tenure, v["keep"].as_bool() == Some(true));
+        let idle = v["evict_after_idle_secs"]
+            .as_u64()
+            .map(|secs| Duration::from_secs(secs).min(evict_after_idle_max()));
+        settle_owner_idle(&mut st, tenure, v["keep"].as_bool() == Some(true), idle);
     }
     drop(st);
     // Sent before the outcome, and on the failing path too: perf data from a

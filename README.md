@@ -453,6 +453,14 @@ identity is not inherited by a Docker/Git handler. Docker/Git receipts are
 unchanged. Native identity discovery is in-process; after a server restart workers
 must advertise again before native requests can be served.
 
+A native runner that takes a job with an `affinity` holds a **lease** on that key,
+as a container's runner does, and has to renew it with `POST /runner/lease` from
+the moment it gets the job. There is no longer first lease for it, since the
+process that polled is already running: without a renewal within
+`CAOS_LEASE_SECS` (15 s) the job in flight fails and the key goes to another
+runner. The failure is not cached, so the caller can retry
+(`design/runner-protocol.md`).
+
 ### Git images
 
 A non-`docker://` image is the git hash of an image in **git-docker form** — a

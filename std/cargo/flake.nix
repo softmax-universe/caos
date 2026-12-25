@@ -72,25 +72,11 @@
               inherit system;
               overlays = [ (import rust-overlay) ];
             };
-            bake = import ./bake.nix { inherit pkgs crane src toolchain; };
           in
-          {
-            contents = [
-              bake.rootEnv
-            ];
-            config = {
-              # runnerd forces the entrypoint anyway; set it so the streamed
-              # compose (which renders config.Entrypoint into a Dockerfile)
-              # always has one — same reason the runner image sets it.
-              Entrypoint = [
-                "/bin/caos"
-                "runner"
-              ];
-              # The /bin on this PATH is the caos the additions layer brings.
-              Env = bake.env;
-            };
-            fakeRootCommands = bake.inflate;
-          };
+          # The whole image definition lives in bake.nix (`image`), so the
+          # root flake, which imports bake.nix once for `cargoArtifacts`
+          # anyway, builds the same image without a second import through here.
+          (import ./bake.nix { inherit pkgs crane src toolchain; }).image;
       });
     };
 }

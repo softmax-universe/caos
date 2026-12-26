@@ -2054,6 +2054,7 @@ sandbox = false''
           ./prod/runner/configuration.nix
           {
             networking.hostName = "runner-prod";
+            caos.runner.autoscaled = true;
             caos.runner.runnerd = self.packages.x86_64-linux.runnerd;
             caos.runner.irohVhost = self.packages.x86_64-linux.iroh-vhost;
           }

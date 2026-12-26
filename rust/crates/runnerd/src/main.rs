@@ -60,6 +60,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -247,12 +248,22 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+/// Set by `SIGUSR1`: take no more jobs. A host about to be terminated
+/// (prod/README.md, "Autoscaling") drains this way. runnerd keeps running,
+/// because the jobs already in its containers still reach the server through
+/// it, and it never polls again: the slots park, and the containers finish and
+/// exit on their own.
+static DRAINING: AtomicBool = AtomicBool::new(false);
+
 /// Install handlers so the process terminates on `SIGINT`/`SIGTERM` — as PID 1
 /// in a container the kernel applies no default disposition, so without these
-/// `docker stop` would hang until the 10s `SIGKILL`.
+/// `docker stop` would hang until the 10s `SIGKILL` — and drains on `SIGUSR1`.
 fn install_termination_handlers() {
     extern "C" fn terminate(_signum: std::ffi::c_int) {
         unsafe { exit_now(0) }
+    }
+    extern "C" fn drain(_signum: std::ffi::c_int) {
+        DRAINING.store(true, Ordering::SeqCst);
     }
     extern "C" {
         fn signal(signum: std::ffi::c_int, handler: extern "C" fn(std::ffi::c_int)) -> usize;
@@ -261,9 +272,11 @@ fn install_termination_handlers() {
     }
     const SIGINT: std::ffi::c_int = 2;
     const SIGTERM: std::ffi::c_int = 15;
+    const SIGUSR1: std::ffi::c_int = 10;
     unsafe {
         signal(SIGINT, terminate);
         signal(SIGTERM, terminate);
+        signal(SIGUSR1, drain);
     }
 }
 
@@ -462,8 +475,16 @@ fn image_grants(config: &Config, image_ref: &str) -> ImageGrants {
 /// One slot: poll for a job, run its container, wait for the container to die,
 /// poll again. The container (a warm runner) may serve many jobs before dying;
 /// this slot stays parked on `wait` the whole time — one poll per slot lineage.
+/// Once draining it polls no more; a poll already out when the drain began may
+/// still bring a job, which is run, because the server has handed it over.
 fn slot_loop(config: &Config, slot: u32) {
     loop {
+        if DRAINING.load(Ordering::SeqCst) {
+            eprintln!("runnerd slot {slot}: draining, taking no more jobs");
+            loop {
+                std::thread::park();
+            }
+        }
         match poll(config) {
             Ok(Some(job)) => run_container(config, slot, &job),
             Ok(None) => {} // idle (or evicted, which we ignore): poll again

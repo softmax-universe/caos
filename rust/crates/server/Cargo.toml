@@ -9,8 +9,9 @@ path = "src/main.rs"
 
 [dependencies]
 # Minimal synchronous HTTP server: no async runtime, no TLS, pure Rust — same
-# as object-server.
-tiny_http = "0.12"
+# as object-server. Our copy of 0.12.0, with a fix for connections that arrive
+# together (crates/tiny-http/README.md).
+tiny_http = { package = "caos-tiny-http", path = "../tiny-http" }
 # Serve and read the git object database in-process (storage is merged in here).
 # `parallel` makes gix's shared pointers `Arc`, so `ThreadSafeRepository` is
 # genuinely `Send + Sync` — needed because storage is served on the per-request

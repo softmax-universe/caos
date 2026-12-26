@@ -180,8 +180,8 @@ in
 
     # Queue depth and traffic: caosd's own GET /metrics. The server publishes
     # :9090 on the host, so the agent scrapes the loopback. Yields the gauges
-    # caos.runner.jobs{phase}, caos.runner.parked_polls and
-    # caos.secret_reader_keys.active, and the counters
+    # caos.runner.jobs{phase}, caos.runner.parked_polls,
+    # caos.runner.generic_slots{state} and caos.secret_reader_keys.active, and the counters
     # caos.git.reads.count, caos.git.writes.count and
     # caos.work.requests.count{from}. The check names a counter without its
     # `_total` and appends `.count`.
@@ -204,6 +204,7 @@ in
           metrics = [
             { caos_runner_jobs = "runner.jobs"; }
             { caos_runner_parked_polls = "runner.parked_polls"; }
+            { caos_runner_generic_slots = "runner.generic_slots"; }
             { caos_git_reads = "git.reads"; }
             { caos_git_writes = "git.writes"; }
             { caos_work_requests = "work.requests"; }
@@ -215,6 +216,38 @@ in
           collect_counters_with_distributions = true;
         }
       ];
+    };
+
+    # The runner-prod autoscaling group's signal (prod/README.md,
+    # "Autoscaling"): the generic pool's busy and idle slots, from the same
+    # GET /metrics, put to CloudWatch every minute through the instance role.
+    # The group targets busy / (busy + idle). A minute with no data (caosd
+    # down, a failed put) holds the group where it is.
+    systemd.services.caos-runner-slots = {
+      description = "Publish the generic runner pool's slots to CloudWatch";
+      path = [ pkgs.curl pkgs.gnugrep pkgs.awscli2 ];
+      serviceConfig.Type = "oneshot";
+      script = ''
+        set -euo pipefail
+        metrics=$(curl -sf --max-time 10 http://127.0.0.1:9090/metrics)
+        slots() {
+          grep -E "^caos_runner_generic_slots\\{state=\"$1\"\\} " <<<"$metrics" | grep -oE '[0-9]+$'
+        }
+        busy=$(slots busy)
+        idle=$(slots idle)
+        aws cloudwatch put-metric-data --region us-east-1 --namespace caos \
+          --metric-data \
+          "MetricName=GenericSlotsBusy,Value=$busy,Unit=Count" \
+          "MetricName=GenericSlotsIdle,Value=$idle,Unit=Count"
+      '';
+    };
+    systemd.timers.caos-runner-slots = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "2min";
+        OnUnitActiveSec = "1min";
+        AccuracySec = "5s";
+      };
     };
 
     virtualisation.docker.daemon.settings.data-root = "/data/docker";

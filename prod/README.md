@@ -481,6 +481,32 @@ so work that lands on a different machine starts those cold. And its runnerd is
 the revision the HOST was deployed at, not the server's; redeploy runners with
 the server when the runner protocol changes.
 
+### Autoscaling
+
+The runner-prod hosts are an autoscaling group (metta, `devops/tf/caos/runner.tf`)
+that tracks the generic pool's utilization, `busy / (busy + idle)` from
+`caos_runner_generic_slots` (spec/metrics.md). caosd-prod puts the two counts to
+CloudWatch every minute (`caos-runner-slots` in `caosd/configuration.nix`), and
+the group adds hosts while utilization stays above its target and removes them
+while it stays well below. A busy slot is one running a job; an idle resident
+worker does not count, because a waiting job can evict it. caosd-prod's own
+runnerd is part of the pool but not of the group, so it shifts the ratio and
+never scales. Jobs pinned to another pool, such as the nix runner's, are in
+neither count.
+
+Scale-in drains first. The group's termination hook holds the host while
+`caos-runner-drain` (in `runner/configuration.nix`) sends runnerd `SIGUSR1`,
+which stops it taking jobs. The host then waits up to 45 minutes for its
+workers to finish, stops the resident ones that remain, and completes the hook;
+after an hour the hook lets termination go on regardless.
+`journalctl -u caos-runner-drain` on the host shows how far it got. Draining
+matters because a claimed job has no deadline: a host that vanished mid-job
+would leave its caller waiting forever.
+
+A new host takes some minutes to join: first boot switches to the deployed
+revision from the nix cache, then pulls worker images as jobs need them. Bursts
+shorter than that are absorbed by the hosts already running.
+
 ## The binary cache
 
 Hosts never build caos. `s3://caos-nix-cache-109251245574` is a private

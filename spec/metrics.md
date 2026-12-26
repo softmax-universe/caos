@@ -36,6 +36,7 @@ A caller that sends the header `X-Caos-Probe` is a probe. The series that have a
 |---|---|---|---|
 | `caos_runner_jobs` | gauge | `phase`, `priority` | `caos.runner.jobs` |
 | `caos_runner_parked_polls` | gauge | none | `caos.runner.parked_polls` |
+| `caos_runner_generic_slots` | gauge | `state` | `caos.runner.generic_slots` |
 | `caos_git_reads_total` | counter | `probe` | `caos.git.reads.count` |
 | `caos_git_writes_total` | counter | `probe` | `caos.git.writes.count` |
 | `caos_work_requests_total` | counter | `from`, `probe` | `caos.work.requests.count` |
@@ -82,6 +83,21 @@ above zero is the sign that there are too few.
 
 Runner polls waiting on the server for a job: the idle capacity. Zero while
 `pending` is above zero means every runner is busy.
+
+### `caos_runner_generic_slots{state}`
+
+The slots of the generic pool, the runners that require no `required-*` arg:
+
+- `busy`: running a job that names no pool.
+- `idle`: parked on a poll whose outermost runner names no pool. That is a
+  runnerd slot waiting for work, or a warm or resident container between jobs,
+  which a waiting job can evict.
+
+A slot is one or the other except for the moment between a job's result and
+the next poll, so `busy / (busy + idle)` is the pool's utilization wherever its
+slots run. The runner-prod hosts scale on it (prod/README.md, "Autoscaling").
+Pool-pinned work, such as the nix runner's, is in neither count: adding generic
+hosts cannot serve it.
 
 ### `caos_git_reads_total` and `caos_git_writes_total`
 

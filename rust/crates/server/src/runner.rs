@@ -483,10 +483,34 @@ pub(crate) fn metrics() -> String {
             ));
         }
     }
+    // The generic pool's slots, busy and idle: what the runner-prod hosts
+    // scale on. A slot that names no pool is either running a job or parked on
+    // a poll (runnerd's own, or a warm or resident container's between jobs), so
+    // the two together are the pool's size wherever its slots are. A poll
+    // belongs to the pool of its outermost runner, and a job to the pool it
+    // names; one that names a pool runs elsewhere and is left out of both.
+    let generic = |set: &ArgTree| {
+        !set.keys()
+            .any(|name| name.starts_with(caos_world::REQUIRED_ARG_PREFIX))
+    };
+    let busy = st
+        .jobs
+        .values()
+        .filter(|job| matches!(job.phase, Phase::Inflight) && generic(&job.arg_entries))
+        .count();
+    let idle = st
+        .parked
+        .iter()
+        .filter(|p| generic(p.lineage.first().unwrap_or(&p.required)))
+        .count();
     text + &format!(
         "# HELP caos_runner_parked_polls Runner polls parked on the server: idle capacity.\n\
          # TYPE caos_runner_parked_polls gauge\n\
-         caos_runner_parked_polls {}\n",
+         caos_runner_parked_polls {}\n\
+         # HELP caos_runner_generic_slots Slots of the generic pool (no required-* pool): busy (running a job) or idle (parked on a poll).\n\
+         # TYPE caos_runner_generic_slots gauge\n\
+         caos_runner_generic_slots{{state=\"busy\"}} {busy}\n\
+         caos_runner_generic_slots{{state=\"idle\"}} {idle}\n",
         st.parked.len()
     ) + &QUEUE_SECONDS.render(
         "caos_job_queue_seconds",
@@ -1772,7 +1796,7 @@ mod tests {
     /// `/metrics` is what the Datadog agent's openmetrics check parses: a gauge
     /// per phase and the parked-poll gauge, each declared with its TYPE.
     #[test]
-    fn metrics_expose_every_phase_and_the_parked_polls() {
+    fn metrics_expose_every_phase_the_parked_polls_and_the_generic_slots() {
         let text = metrics();
         for phase in ["pending", "queued", "inflight"] {
             for band in ["high", "normal", "low"] {
@@ -1789,6 +1813,12 @@ mod tests {
             text.contains("# TYPE caos_runner_parked_polls gauge"),
             "{text}"
         );
+        for state in ["busy", "idle"] {
+            assert!(
+                text.contains(&format!("caos_runner_generic_slots{{state=\"{state}\"}} ")),
+                "{text}"
+            );
+        }
     }
 
     /// A job that names a pool is invisible to the generic runner, which is the

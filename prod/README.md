@@ -78,6 +78,16 @@ switched the server first and a runner 30 s later; a `systemctl restart caosd`
 cleared it). With the server stopped, a runner has nothing to claim, and the
 new caosd starts with no claims.
 
+**Apply metta's `devops/tf/caos` first when `REV` needs something from it**:
+a permission, a secret, a parameter. A unit that fails while the server
+switches fails the whole switch (status 4), and the driver stops before it
+records `/caos/deployed-revision`, so new runner hosts keep booting the
+previous revision. On 2026-12-26, #683's `caos-runner-slots` got `AccessDenied`
+putting metrics to CloudWatch because metta#33670, which grants it, was planned
+to land after the rollout. caosd came up, but the deploy had to be run again
+once the grant was applied. A revision's PR should say when it depends on a
+metta change.
+
 1. **Build the release for that commit, and wait for it.** Nothing builds it
    on a push: the `release` workflow's `client` job runs when dispatched.
 
@@ -186,6 +196,17 @@ new caosd starts with no claims.
    tree ran, and the pin, the bump and the fresh-session check were done that
    way. The push is still owed: a tool at `REV` is granted no secret
    until it happens, and `drive` at `REV` running is the check that it did.
+
+   **The fallback fails when `REV` changes what a runner hands a worker.** The
+   previous tree's `drive` runs on images built at that tree, so their `caos`
+   is the old one, and the new runners may not speak to it. On 2026-12-26,
+   after #672 (the job on stdin, not argv), it failed with
+   `caos: invalid job json: EOF while parsing a value at line 1 column 1`, and
+   so did every other client still on an older image. Then step 7 waits for
+   the push, and sessions are broken until it is done: an old session's jobs
+   fail on the new runners, and the moved pin alone leaves a new one on
+   `STALE INSTALL`. Before such a rollout, make sure the holder can push in
+   the same sitting.
 
    `drive` answering `OAuth access token has expired` is a different fault:
    the token lasts 30 days. Mint one with `integrations/claude-code/drive/authorize.go`,

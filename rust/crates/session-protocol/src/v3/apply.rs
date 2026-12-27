@@ -115,12 +115,12 @@ pub fn apply(
     parent_head: Option<&Oid>,
     transition: &Transition,
 ) -> Result<Applied, String> {
-    apply_writing(store, parent_head, transition, paths::Format::V8)
+    apply_writing(store, parent_head, transition, paths::Format::V9)
 }
 
-/// What `apply` does, writing a fork in `fork_format`: v8 for a fork made now.
-/// Validation re-applies a fork that an earlier build wrote as v7, and has to
-/// arrive at the tree that build wrote.
+/// What `apply` does, writing a fork in `fork_format`: v9 for a fork made now.
+/// Validation re-applies a fork that an earlier build wrote as v7 or v8, and
+/// has to arrive at the tree that build wrote.
 pub(crate) fn apply_writing(
     store: &mut dyn ObjectStore,
     parent_head: Option<&Oid>,
@@ -207,8 +207,8 @@ pub(crate) fn apply_writing(
             // Forking a v6 session (recorded before the rename) makes a v7
             // one: the history it starts from is re-spelled the v7 way, so
             // nothing written after the fork has to know about v6.
-            if fork_format == paths::Format::V8 {
-                index_fork(&mut builder, &session, parent_head)?;
+            if fork_format >= paths::Format::V8 {
+                index_fork(&mut builder, &session, parent_head, fork_format)?;
             }
             if session.format()? == paths::Format::V6 {
                 builder.put(
@@ -218,8 +218,9 @@ pub(crate) fn apply_writing(
                 );
                 let len = session.transcript_len()?;
                 for (ordinal, message_id, entry) in session.transcript(0, len)? {
+                    // Re-spelled where it is: a v6 transcript is flat.
                     builder.put(
-                        &paths::transcript_entry_path(ordinal, &message_id),
+                        &paths::transcript_entry_path(paths::Format::V6, ordinal, &message_id),
                         Mode::Blob,
                         entry.encode_as(paths::Format::V7),
                     );
@@ -565,12 +566,12 @@ fn put_transcript(
     paths::validate_protocol_id_component(&entry.message_id)?;
     let payload_paths = put_payloads(
         builder,
-        &paths::transcript_payload_dir(ordinal, &entry.message_id),
+        &paths::transcript_payload_dir(format, ordinal, &entry.message_id),
         payloads,
     )?;
     validate_entry_payloads(entry, &payload_paths)?;
     builder.put(
-        &paths::transcript_entry_path(ordinal, &entry.message_id),
+        &paths::transcript_entry_path(format, ordinal, &entry.message_id),
         Mode::Blob,
         entry.encode_as(format),
     );
@@ -871,7 +872,8 @@ fn require_child(session: &Session<'_>, child: &str) -> Result<ChildRecord, Stri
 /// format keeps the marker it has.
 fn fork_format_bytes(format: paths::Format) -> &'static [u8] {
     match format {
-        paths::Format::V8 => paths::FORMAT_BYTES.as_bytes(),
+        paths::Format::V9 => paths::FORMAT_BYTES.as_bytes(),
+        paths::Format::V8 => paths::V8_FORMAT_BYTES.as_bytes(),
         _ => paths::V7_FORMAT_BYTES.as_bytes(),
     }
 }
@@ -954,16 +956,18 @@ fn index_fork(
     builder: &mut TreeBuilder,
     session: &Session<'_>,
     source: Option<&Oid>,
+    format: paths::Format,
 ) -> Result<(), String> {
     let source = source.ok_or("a fork has a source")?;
+    // A v6 source is re-spelled and marked by the caller.
+    if !matches!(session.format()?, paths::Format::V6) && session.format()? != format {
+        builder.put(
+            paths::FORMAT,
+            Mode::Blob,
+            fork_format_bytes(format).to_vec(),
+        );
+    }
     if !session.indexed()? {
-        if session.format()? == paths::Format::V7 {
-            builder.put(
-                paths::FORMAT,
-                Mode::Blob,
-                paths::FORMAT_BYTES.as_bytes().to_vec(),
-            );
-        }
         for record in session.tools()? {
             builder.put(
                 &paths::call_record_path(&record.id),

@@ -129,7 +129,18 @@ the head, and the ones a step wants are a commit or two behind it.
 
 A v7 session has no index. It is read and appended to as v7, its records found
 by reading its history (newest first, stopping at the answer), and forking it
-makes a v8 session whose fork commit writes the index once.
+makes a v9 session whose fork commit writes the index once.
+
+A v9 session (`caos-session-v9`, what this build writes) is v8 with its
+transcript in buckets of a hundred:
+`.caos/transcript/<ordinal / 100, in ten digits>/<ordinal>-<id>.json`, with each
+entry's payloads beside it, under its name without `.json`. In v8 every entry is
+directly under `.caos/transcript`, so each message rewrote a listing that grew
+with the session: a thousand entries are some 90 KB, sent and stored again on
+every append. A v8 session is read and appended to as v8. Forking one makes a v9
+session whose inherited entries stay where they are and whose new ones go into
+buckets, so a v9 reader takes both layouts; an entry's ordinal is in its file
+name either way.
 
 For a user message and an agent turn:
 

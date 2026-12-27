@@ -858,10 +858,10 @@ fn context_messages(view: &Session<'_>) -> Result<Vec<Value>, String> {
                 messages.push(user_text(&text));
             }
             Role::Assistant => {
-                let response_path = format!(
-                    "{}/response.json",
-                    paths::transcript_payload_dir(ordinal, &entry.message_id)
-                );
+                let dir = view
+                    .transcript_payload_dir(ordinal)?
+                    .ok_or_else(|| format!("missing transcript ordinal {ordinal}"))?;
+                let response_path = format!("{dir}/response.json");
                 let response: Value = serde_json::from_slice(&view.payload(&response_path)?)
                     .map_err(|error| format!("parsing {response_path}: {error}"))?;
                 let blocks = response
@@ -1107,8 +1107,7 @@ fn model_transition_by(
         Some(message_id) => message_id,
         None => client_key()?,
     };
-    let ordinal = state.session()?.transcript_len()?;
-    let dir = paths::transcript_payload_dir(ordinal, &message_id);
+    let dir = state.session()?.next_payload_dir(&message_id)?;
     let mut payloads = vec![(
         "response.json".to_string(),
         canonical_payload_bytes(&Value::Array(blocks.to_vec()))?,
@@ -4274,11 +4273,11 @@ mod tests {
         let request = Oid::parse(&"a".repeat(40), "request")?;
         let first_args = format!(
             "{}/args-first.json",
-            paths::transcript_payload_dir(1, ASSISTANT_ID)
+            paths::transcript_payload_dir(paths::Format::V9, 1, ASSISTANT_ID)
         );
         let second_args = format!(
             "{}/args-second.json",
-            paths::transcript_payload_dir(1, ASSISTANT_ID)
+            paths::transcript_payload_dir(paths::Format::V9, 1, ASSISTANT_ID)
         );
         let response = vec![
             json!({"type":"text", "text":"I will inspect it."}),

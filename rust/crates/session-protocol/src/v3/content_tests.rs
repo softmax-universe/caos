@@ -351,7 +351,7 @@ fn a_root_parents_its_content_commit_and_a_fork_merges_a_newer_one_in() {
 /// commit, transcript entries keyed `conversation` -- still validates, is
 /// appended to as v6, and forks into a v7 session that carries its history.
 #[test]
-fn a_v6_session_appends_as_v6_and_forks_into_v8() {
+fn a_v6_session_appends_as_v6_and_forks_into_v9() {
     let mut store = MemoryStore::new();
     let genesis = super::oid::ensure_genesis(&mut store).unwrap();
     let signature = client_signature("Old", "old@example.com", 1_700_000_000);
@@ -417,7 +417,7 @@ fn a_v6_session_appends_as_v6_and_forks_into_v8() {
     validate_spine(&store, &head, &mut HashSet::new()).unwrap();
     let view = Session::open(&store, &head).unwrap();
     assert_eq!(view.format().unwrap(), paths::Format::V6);
-    let entry_path = paths::transcript_entry_path(0, "user-0");
+    let entry_path = paths::transcript_entry_path(paths::Format::V6, 0, "user-0");
     let stored = String::from_utf8(view.snapshot().read(&entry_path).unwrap().unwrap()).unwrap();
     assert!(stored.contains("\"conversation\":\"old-talk\""), "{stored}");
     assert_eq!(
@@ -426,8 +426,13 @@ fn a_v6_session_appends_as_v6_and_forks_into_v8() {
     );
 
     // A call the old session ran: its record is only in that session's history.
-    let declare =
-        fixtures::assistant_message(1, "assistant-0", &[("old-call", "read")], "old-talk");
+    let declare = fixtures::assistant_message_in(
+        paths::Format::V6,
+        1,
+        "assistant-0",
+        &[("old-call", "read")],
+        "old-talk",
+    );
     let applied = apply(&mut store, Some(&head), &declare).unwrap();
     let head = mint(&mut store, &head, &applied, declare.kind(), &signature).unwrap();
     let observation = format!("{}/observation", paths::call_payload_dir("old-call"));
@@ -476,7 +481,7 @@ fn a_v6_session_appends_as_v6_and_forks_into_v8() {
     let forked = mint(&mut store, &head, &applied, fork.kind(), &signature).unwrap();
     validate_spine(&store, &forked, &mut HashSet::new()).unwrap();
     let view = Session::open(&store, &forked).unwrap();
-    assert_eq!(view.format().unwrap(), paths::Format::V8);
+    assert_eq!(view.format().unwrap(), paths::Format::V9);
     // The fork wrote the index once: the old call is a file of the new tree,
     // and its payload is still found in the history behind the fork.
     assert!(view
@@ -493,4 +498,216 @@ fn a_v6_session_appends_as_v6_and_forks_into_v8() {
         .unwrap()
         .message
         .starts_with(b"session.fork\n"));
+}
+
+fn user_message(session: &str, id: &str, payload_dir: Option<&str>) -> Transition {
+    let (blocks, payloads) = match payload_dir {
+        Some(dir) => (
+            vec![Block::Payload {
+                path: format!("{dir}/body"),
+            }],
+            vec![("body".to_string(), format!("body of {id}").into_bytes())],
+        ),
+        None => (
+            vec![Block::Text {
+                text: format!("text of {id}"),
+            }],
+            Vec::new(),
+        ),
+    };
+    Transition::MessageAppend {
+        entry: TranscriptEntry {
+            message_id: id.to_string(),
+            session: session.to_string(),
+            role: Role::User,
+            actor: "user".to_string(),
+            model: None,
+            blocks,
+            proposal: None,
+            source_tree_resolution: None,
+        },
+        payloads,
+    }
+}
+
+/// Append `count` user messages, every tenth with a payload.
+fn append_messages(
+    store: &mut MemoryStore,
+    mut head: Oid,
+    session: &str,
+    from: u64,
+    count: u64,
+) -> Oid {
+    let signature = client_signature("T", "t@example.com", 1_700_000_000);
+    for n in from..from + count {
+        let id = format!("m-{n}");
+        let dir = (n % 10 == 0).then(|| {
+            Session::open(store, &head)
+                .unwrap()
+                .next_payload_dir(&id)
+                .unwrap()
+        });
+        let append = user_message(session, &id, dir.as_deref());
+        let applied = apply(store, Some(&head), &append).unwrap();
+        head = mint(store, &head, &applied, append.kind(), &signature).unwrap();
+    }
+    head
+}
+
+fn root_session(store: &mut MemoryStore, id: &str) -> Oid {
+    let genesis = super::oid::ensure_genesis(store).unwrap();
+    let signature = client_signature("T", "t@example.com", 1_700_000_000);
+    let root = Transition::SessionRoot {
+        identity: Identity {
+            id: id.to_string(),
+            kind: IdentityKind::Root,
+            owner: None,
+        },
+        title: "T".to_string(),
+        content: None,
+    };
+    let applied = apply(store, None, &root).unwrap();
+    mint(store, &genesis, &applied, root.kind(), &signature).unwrap()
+}
+
+/// A v9 session keeps a hundred entries to a directory, and reads them, with
+/// their payloads, in order.
+#[test]
+fn a_v9_transcript_is_kept_in_buckets_of_a_hundred() {
+    let mut store = MemoryStore::new();
+    let root = root_session(&mut store, "long");
+    let head = append_messages(&mut store, root, "long", 0, 205);
+    validate_spine(&store, &head, &mut HashSet::new()).unwrap();
+    let view = Session::open(&store, &head).unwrap();
+    assert_eq!(view.format().unwrap(), paths::Format::V9);
+    let listing: Vec<(String, Mode)> = view
+        .snapshot()
+        .list(paths::TRANSCRIPT_DIR)
+        .unwrap()
+        .into_iter()
+        .map(|entry| (entry.name, entry.mode))
+        .collect();
+    assert_eq!(
+        listing,
+        [
+            ("0000000000".to_string(), Mode::Tree),
+            ("0000000001".to_string(), Mode::Tree),
+            ("0000000002".to_string(), Mode::Tree),
+        ]
+    );
+    assert!(view
+        .snapshot()
+        .exists(".caos/transcript/0000000001/000000000150-m-150.json")
+        .unwrap());
+    assert_eq!(view.transcript_len().unwrap(), 205);
+    let ids: Vec<String> = view
+        .transcript_ids()
+        .unwrap()
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect();
+    let expected: Vec<String> = (0..205).map(|n| format!("m-{n}")).collect();
+    assert_eq!(ids, expected);
+    assert_eq!(view.transcript_ordinal("m-199").unwrap(), Some(199));
+    let (_, entry) = view.transcript_entry(200).unwrap().unwrap();
+    let Block::Payload { path } = &entry.blocks[0] else {
+        panic!("{entry:?}");
+    };
+    assert_eq!(path, ".caos/transcript/0000000002/000000000200-m-200/body");
+    assert_eq!(view.payload(path).unwrap(), b"body of m-200");
+    assert_eq!(
+        view.transcript_payload_dir(200).unwrap().as_deref(),
+        Some(".caos/transcript/0000000002/000000000200-m-200")
+    );
+    // An entry is only ever in its own ordinal's bucket, and a payload is
+    // never taken for an entry.
+    for path in [
+        ".caos/transcript/0000000001/000000000005-m-5.json",
+        ".caos/transcript/000000000005-m-5/x.json",
+        ".caos/transcript/0000000000/000000000005-m-5/x.json",
+        ".caos/transcript/000000000/000000000005-m-5.json",
+    ] {
+        assert!(paths::parse_transcript_entry_path(path).is_err(), "{path}");
+    }
+}
+
+/// A v8 session is appended to as v8, flat. Forked, it makes a v9 session
+/// whose inherited entries stay where they were and whose new ones go into
+/// buckets; it reads as one transcript, in order.
+#[test]
+fn a_v8_session_stays_flat_and_its_v9_fork_buckets_what_comes_after() {
+    let mut store = MemoryStore::new();
+    let root = root_session(&mut store, "older");
+    // What a v8 build wrote: the same root, under the v8 marker.
+    let info = store.read_commit(&root).unwrap();
+    let mut v8 = tree::TreeBuilder::from(Some(info.tree.clone()));
+    v8.put(
+        paths::FORMAT,
+        Mode::Blob,
+        paths::V8_FORMAT_BYTES.as_bytes().to_vec(),
+    );
+    let tree = v8.build(&mut store).unwrap();
+    let root = store
+        .write_commit(&tree::CommitInfo { tree, ..info })
+        .unwrap();
+    let head = append_messages(&mut store, root, "older", 0, 11);
+    validate_spine(&store, &head, &mut HashSet::new()).unwrap();
+    let view = Session::open(&store, &head).unwrap();
+    assert_eq!(view.format().unwrap(), paths::Format::V8);
+    assert!(view
+        .snapshot()
+        .exists(".caos/transcript/000000000010-m-10.json")
+        .unwrap());
+    assert!(view
+        .snapshot()
+        .exists(".caos/transcript/000000000010-m-10/body")
+        .unwrap());
+
+    let signature = client_signature("T", "t@example.com", 1_700_000_000);
+    let fork = Transition::SessionFork {
+        identity: Identity {
+            id: "newer".to_string(),
+            kind: IdentityKind::Fork {
+                source: head.clone(),
+            },
+            owner: None,
+        },
+        title: "T".to_string(),
+        content: None,
+    };
+    let applied = apply(&mut store, Some(&head), &fork).unwrap();
+    let forked = mint(&mut store, &head, &applied, fork.kind(), &signature).unwrap();
+    let head = append_messages(&mut store, forked, "newer", 11, 100);
+    validate_spine(&store, &head, &mut HashSet::new()).unwrap();
+    let view = Session::open(&store, &head).unwrap();
+    assert_eq!(view.format().unwrap(), paths::Format::V9);
+    assert!(view
+        .snapshot()
+        .exists(".caos/transcript/000000000010-m-10.json")
+        .unwrap());
+    assert!(view
+        .snapshot()
+        .exists(".caos/transcript/0000000000/000000000020-m-20.json")
+        .unwrap());
+    assert!(view
+        .snapshot()
+        .exists(".caos/transcript/0000000001/000000000110-m-110/body")
+        .unwrap());
+    let ids: Vec<String> = view
+        .transcript(0, view.transcript_len().unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|(_, id, _)| id)
+        .collect();
+    let expected: Vec<String> = (0..111).map(|n| format!("m-{n}")).collect();
+    assert_eq!(ids, expected);
+    assert_eq!(
+        view.transcript_payload_dir(10).unwrap().as_deref(),
+        Some(".caos/transcript/000000000010-m-10")
+    );
+    assert_eq!(
+        view.payload(".caos/transcript/000000000010-m-10/body")
+            .unwrap(),
+        b"body of m-10"
+    );
 }

@@ -769,14 +769,12 @@ fn declare(input: DeclareInput) -> Result<(), ToolError> {
 
     let view = Session::open(&store, &head)?;
     let session = view.identity()?.id;
-    let ordinal = view.transcript_len()?;
-    drop(view);
-
     let message_id = match input.message_id {
         Some(id) => id,
         None => client_key()?,
     };
-    let dir = paths::transcript_payload_dir(ordinal, &message_id);
+    let dir = view.next_payload_dir(&message_id)?;
+    drop(view);
     let payload_name = format!("args-{}.json", paths::admit_external_id(&input.id));
     let entry = TranscriptEntry {
         message_id: message_id.clone(),

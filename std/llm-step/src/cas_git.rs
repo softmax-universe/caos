@@ -115,6 +115,14 @@ impl RefStore for CasGit {
             new: new.cloned(),
         }])
     }
+
+    fn defer_writes(&mut self) {
+        self.cas.defer_writes();
+    }
+
+    fn publish_deferred(&mut self, heads: &[Oid]) -> Result<(), String> {
+        self.cas.publish_deferred(heads)
+    }
 }
 
 impl CodeOps for CasGit {

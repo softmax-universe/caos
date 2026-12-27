@@ -35,6 +35,17 @@ pub trait RefStore: ObjectStore {
         expected: Option<&Oid>,
         new: Option<&Oid>,
     ) -> Result<(), String>;
+
+    /// Hold back the objects written from here on until
+    /// [`RefStore::publish_deferred`], for a store that can send them more
+    /// cheaply together. A store that cannot writes them as it always does.
+    fn defer_writes(&mut self) {}
+
+    /// Send what `heads` need of the objects held back, and drop the rest;
+    /// writes are no longer held back.
+    fn publish_deferred(&mut self, _heads: &[Oid]) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl RefStore for GitStore {
@@ -178,18 +189,16 @@ impl State<CasGit> {
             return Ok(TryAppend::HeadChanged(self.head.clone()));
         }
         let kind = transition.kind();
-        let applied = apply(&mut self.store, Some(expected), &transition)?;
-        if applied.ordinal.is_some() {
-            return Err("subagent.spawn unexpectedly appended a transcript entry".to_string());
-        }
-        let signature = inherited_signature(&self.store, expected)?;
-        let candidate = mint(
-            &mut self.store,
-            expected,
-            &applied,
-            transition.kind(),
-            &signature,
-        )?;
+        // As for any append: the objects go just before the refs move.
+        self.store.defer_writes();
+        let minted = self.mint_spawn(expected, &transition);
+        let heads = match &minted {
+            Ok(candidate) => vec![candidate.clone()],
+            Err(_) => Vec::new(),
+        };
+        let published = self.store.publish_deferred(&heads);
+        let candidate = minted?;
+        published?;
         let child_ref = session_protocol::v3::refs::head_ref(&child.id)?;
         let updates = [
             RefUpdate {
@@ -272,6 +281,24 @@ impl State<CasGit> {
             )),
             (None, None) => Ok(TryAppend::HeadChanged(observed_parent)),
         }
+    }
+}
+
+impl State<CasGit> {
+    /// The commit of a spawn on `expected`.
+    fn mint_spawn(&mut self, expected: &Oid, transition: &Transition) -> Result<Oid, String> {
+        let applied = apply(&mut self.store, Some(expected), transition)?;
+        if applied.ordinal.is_some() {
+            return Err("subagent.spawn unexpectedly appended a transcript entry".to_string());
+        }
+        let signature = inherited_signature(&self.store, expected)?;
+        mint(
+            &mut self.store,
+            expected,
+            &applied,
+            transition.kind(),
+            &signature,
+        )
     }
 }
 
@@ -401,6 +428,32 @@ impl<S: RefStore> State<S> {
         if transitions.is_empty() {
             return Err("an append needs a transition".into());
         }
+        // What the commits are made of reaches the server just before the ref
+        // moves to them, in a few commands, not object by object.
+        self.store.defer_writes();
+        let minted = self.mint_all(expected, transitions);
+        let heads = match &minted {
+            Ok((candidate, _, _)) => vec![candidate.clone()],
+            Err(_) => Vec::new(),
+        };
+        let published = self.store.publish_deferred(&heads);
+        let (candidate, ordinal, kinds) = minted?;
+        published?;
+        crate::timing::phase("publish objects");
+        let pushed = self
+            .store
+            .push_ref_value(&self.refname, Some(expected), Some(&candidate));
+        crate::timing::phase(&format!("push {}", kinds.join("+")));
+        self.finish_append(expected, candidate, ordinal, pushed)
+    }
+
+    /// The commits of `transitions` on `expected`, one on the next: the last,
+    /// the first transcript ordinal one of them appended, and their kinds.
+    fn mint_all(
+        &mut self,
+        expected: &Oid,
+        transitions: Vec<Transition>,
+    ) -> Result<(Oid, Option<u64>, Vec<&'static str>), String> {
         let mut candidate = expected.clone();
         let mut ordinal = None;
         let mut kinds = Vec::new();
@@ -419,11 +472,7 @@ impl<S: RefStore> State<S> {
             ordinal = ordinal.or(applied.ordinal);
             kinds.push(transition.kind().as_str());
         }
-        let pushed = self
-            .store
-            .push_ref_value(&self.refname, Some(expected), Some(&candidate));
-        crate::timing::phase(&format!("push {}", kinds.join("+")));
-        self.finish_append(expected, candidate, ordinal, pushed)
+        Ok((candidate, ordinal, kinds))
     }
 
     // A failed response is ambiguous: the push may have landed, and another

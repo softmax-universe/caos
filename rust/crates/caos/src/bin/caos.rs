@@ -113,6 +113,13 @@ fn run(args: &[String]) -> Result<(), String> {
             [kind, src] => caos::put_object_file(&http()?, kind, src),
             _ => Err(usage(args)),
         },
+        // `put-objects <src-file>` — store a stream of serialized objects
+        // (`<kind> <size>\0<content>`...) in one request, and print their
+        // hashes, one a line.
+        Some("put-objects") => match &args[2..] {
+            [src] => caos::put_objects_file(&http()?, src),
+            _ => Err(usage(args)),
+        },
         // `hash <cas-path>` — print the git hash recorded on a CAS path (e.g. a
         // commit-valued arg whose hash becomes the next commit's parent).
         Some("hash") => match (args.get(2), args.get(3)) {
@@ -236,6 +243,7 @@ fn usage(args: &[String]) -> String {
          {prog} put-commit <cas-path> (--tree=<hash> | --tree:@=<cas-path>)\n      [--parent=<hash> | --parent:@=<cas-path>]... --author=<ident> [--committer=<ident>]\n      (--message=<text> | --message-file=<file>)\n  \
          {prog} cat-object <hash>\n  \
          {prog} put-object <blob|tree|commit> <src-file>\n  \
+         {prog} put-objects <src-file>\n  \
          {prog} hash <cas-path>\n  \
          {prog} forward <src-cas-path> <dst-cas-path>\n  \
          {prog} map-then <in-cas-path> [--map:<type>=<image>] [--then:<type>=<image>]\n      [--max-parallel=<n>]\n  \

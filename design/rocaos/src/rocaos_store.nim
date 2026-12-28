@@ -1,0 +1,2407 @@
+## RoCAOS 4 KiB-Aligned `EpochBand` Cell Store + CAOS-Owned Standard Git Pack-Delta Slab,
+## Canonical-`c` Deduplication, Handle-Pinned Merge Reducers, Two-Gear `Liquid -> Sealed`
+## Checkpointing, Two-Stage Tombstone/Revival GC, and Native Git `tree` / `.pack` v2 Export.
+##
+## Replaces custom chunking with Git's battle-tested `gitformat-pack(5)` rolling-window delta
+## format (`OBJ_BLOB` + `OBJ_OFS_DELTA` / `OBJ_REF_DELTA`) under CAOS's own immutable append-only
+## slab and two-stage grace-window GC rules (never running `git gc` or rewriting live packs).
+
+import std/[algorithm, sets, strutils, tables]
+import ./rocaos_crypto
+import ./rocaos_cell
+import ./rocaos_git_delta
+
+const
+  PageBytes* = 4096
+  CellsPerPage* = PageBytes div CellBytes ## Exactly 64 cells = 1 NVMe / Linux 4 KiB page!
+  MaxGitDeltaChainDepth* = 16             ## Bounded delta-chain depth so warm reads stay fast
+  GitModeRegularFile* = 0o100644'u32
+  GitModeTreeDir* = 0o040000'u32
+
+type
+  RoCaosPage* = array[CellsPerPage, RoCaosCell]
+
+  MergeReducerKind* = enum
+    mrAppendLog = 0'u8
+    mrLwwRegister = 1'u8
+    mrArgTreeCurry = 2'u8
+    mrStrict3Way = 3'u8
+
+  ObjectLifecycle* = enum
+    olcLive
+    olcTombstoned
+    olcReclaimed
+
+  GitObjectKind* = enum
+    gokBlob   = 0'u8
+    gokTree   = 1'u8
+    gokCommit = 2'u8
+
+  GitObjectStatus* = enum
+    gosMissing               = 0'u8
+    gosLive                  = 1'u8
+    gosTombstonedRecoverable = 2'u8
+    gosReclaimed             = 3'u8
+
+  GitTreeEntry* = object
+    mode*: string
+    name*: string
+    childOid*: Digest256
+
+  GitObject256Record* = object
+    oid256*: Digest256
+    kind*: GitObjectKind
+    lifecycle*: ObjectLifecycle
+    createdEpoch*: int
+    tombstonedEpoch*: int
+    lastTouchedEpoch*: int
+    uncompressedLen*: int
+    backedByPackBlobs*: bool
+    hasDiskLoc*: bool
+    diskSegId*: uint32
+    diskRecOffset*: uint64
+    contentLoaded*: bool
+    rawContent*: seq[byte]
+    treeEntries*: seq[GitTreeEntry]
+    commitTreeOid*: Digest256
+    commitParents*: seq[Digest256]
+
+  PackPayloadLoader* = proc(segId: uint32, offset: uint64, expectedOid: Digest256,
+                            outKind: var uint8, outBytes: var seq[byte]): bool {.closure.}
+  CellSpanLoader* = proc(startIdx: uint64, count: uint16,
+                         outCells: var seq[RoCaosCell]): bool {.closure.}
+
+  CanonicalObjectRecord* = object
+    c*: CanonicalC32
+    lifecycle*: ObjectLifecycle
+    refCount*: int
+    createdEpoch*: int
+    tombstonedEpoch*: int
+    hasDiskCellSpan*: bool
+    diskCellStartIdx*: uint64
+    diskCellCount*: uint16
+    cellsLoaded*: bool
+    rawCells*: seq[RoCaosCell]
+    invariantBytes*: seq[byte]
+    invariantDigest*: Digest256
+
+  PackStorageKind* = enum
+    pskFullBaseBlob
+    pskGitDelta
+
+  PackBlobRecord* = object
+    gitBlobOid*: Digest256
+    lifecycle*: ObjectLifecycle
+    refCount*: int
+    createdEpoch*: int
+    tombstonedEpoch*: int
+    lastTouchedEpoch*: int
+    chainDepth*: int
+    uncompressedLen*: int
+    storedInCellSlabs*: bool ## True when bytes already live inside 64B cell pages (`<= 864 B` or inline `uvDeltaPut`)
+    carrierCells*: seq[CanonicalC32] ## Backing cell-slab records when `storedInCellSlabs == true`
+    packSlabEntryBytes*: int ## Non-zero only for external pack-slab records (`> 864 B` base or `> 832 B` delta)
+    hasDiskLoc*: bool
+    diskSegId*: uint32
+    diskRecOffset*: uint64
+    payloadLoaded*: bool
+    case kind*: PackStorageKind
+    of pskFullBaseBlob:
+      rawBlob*: seq[byte]
+    of pskGitDelta:
+      baseBlobOid*: Digest256
+      deltaBytes*: seq[byte]
+      hasPinnedBaseCell*: bool
+      pinnedBaseCellC*: CanonicalC32
+
+  EpochPageSlab* = object
+    epoch*: int
+    pages*: seq[RoCaosPage]
+    usedInLastPage*: int
+    totalCellsAppended*: int
+
+  PendingKeyDiff* = object
+    hadAtLastSeal*: bool
+    digestAtLastSeal*: Digest256
+    hasNow*: bool
+    digestNow*: Digest256
+
+  HandleEntry* = object
+    path*: string
+    argCoords*: ArgTreeCoords5
+    cell*: RoCaosCell
+    canonical*: CanonicalC32
+    hasGitBlob*: bool
+    gitBlobOid*: Digest256
+    payloadDigest*: Digest256
+    hlcTick*: uint64
+
+  RoCaosHandle* = ref object
+    handleId*: string
+    coreKey*: Digest256 ## Stable local core identity (never invalidated by seal()!)
+    pinnedReducer*: MergeReducerKind
+    ownerAcl*: uint32
+    ringKind*: RingModulusKind
+    liquidRing*: LiquidRing16
+    solidRing*: SolidSisRing1024
+    logSl2*: Sl2Matrix64
+    entries*: Table[string, HandleEntry]
+    nextLogSeq*: uint64
+    flatArgCells*: seq[RoCaosCell]
+    headCommitC*: CanonicalC32
+    hasHeadCommit*: bool
+    pendingDiffs*: Table[string, PendingKeyDiff]
+    liquidOpsSinceSeal*: int
+    solidDiffsExpandedTotal*: int
+    sealCells*: seq[RoCaosCell]
+    conflictCells*: seq[RoCaosCell]
+
+  RoCaosStoreStats* = object
+    packetsIngested*: int
+    wirePayloadBytesIngested*: int
+    cellsAppendedToSlabs*: int
+    pagesAllocated*: int
+    packSlabEntriesAppended*: int
+    packSlabBytesAppended*: int   ## Live + historical bytes appended to CAOS Git-pack-delta slab
+    packSlabLiveBytes*: int       ## Currently non-reclaimed bytes in CAOS Git-pack-delta slab
+    singlePacketGitDeltasApplied*: int
+    packSlabGitDeltasApplied*: int
+    uniqueCanonicalObjects*: int
+    canonicalDedupHits*: int
+    interiorGitTreesCreated*: int ## Always 0 inside RoCAOS hot path!
+    reducerHijacksRejected*: int
+    corruptedCellsIsolated*: int
+    sealsEmitted*: int
+    conflictsEmitted*: int
+    tombstonedObjects*: int
+    revivedObjects*: int
+    reclaimedObjects*: int
+
+  RoCaosStore* = ref object
+    currentEpoch*: int
+    graceEpochs*: int
+    ringKind*: RingModulusKind
+    objects*: Table[CanonicalC32, CanonicalObjectRecord]
+    packBlobs*: Table[Digest256, PackBlobRecord]
+    gitObjects256*: Table[Digest256, GitObject256Record]
+    gitRefs256*: Table[string, Digest256]
+    handles*: Table[string, RoCaosHandle]
+    slabs*: seq[EpochPageSlab]
+    stats*: RoCaosStoreStats
+    packPayloadLoader*: PackPayloadLoader
+    cellSpanLoader*: CellSpanLoader
+
+  ApplyResult* = object
+    ok*: bool
+    conflictEmitted*: bool
+    dedupHit*: bool
+    usedGitDelta*: bool
+    wireCells*: seq[RoCaosCell]
+    appliedCell*: RoCaosCell
+    conflictCell*: RoCaosCell
+    err*: string
+
+  MaterializedGitExport* = object
+    rootTreeDigest*: Digest256
+    treeObjects*: Table[Digest256, seq[byte]]
+    blobObjects*: Table[Digest256, seq[byte]]
+
+static:
+  doAssert sizeof(RoCaosPage) == 4096
+
+func gitKindString*(kind: GitObjectKind): string {.inline.} =
+  case kind
+  of gokBlob: "blob"
+  of gokTree: "tree"
+  of gokCommit: "commit"
+
+func gitObjectDigest*(kindTag: string, body: openArray[byte]): tuple[digest: Digest256, rawObj: seq[byte]] =
+  ## Canonical SHA-256 Git object framing: `"<kindTag> <len>\0" || body`.
+  let hdr = kindTag & " " & $body.len & "\x00"
+  var raw = newSeq[byte](hdr.len + body.len)
+  for i in 0 ..< hdr.len: raw[i] = byte(ord(hdr[i]))
+  for i in 0 ..< body.len: raw[hdr.len + i] = body[i]
+  (sha256Digest(raw), raw)
+
+func gitBlobDigestOnly*(body: openArray[byte]): Digest256 =
+  let hdr = "blob " & $body.len & "\x00"
+  var raw = newSeq[byte](hdr.len + body.len)
+  for i in 0 ..< hdr.len: raw[i] = byte(ord(hdr[i]))
+  for i in 0 ..< body.len: raw[hdr.len + i] = body[i]
+  sha256Digest(raw)
+
+func newRoCaosStore*(graceEpochs: int = 2,
+                     ringKind: RingModulusKind = rmkCunningham65521): RoCaosStore =
+  new(result)
+  result.currentEpoch = 0
+  result.graceEpochs = max(1, graceEpochs)
+  result.ringKind = ringKind
+  result.objects = initTable[CanonicalC32, CanonicalObjectRecord]()
+  result.packBlobs = initTable[Digest256, PackBlobRecord]()
+  result.gitObjects256 = initTable[Digest256, GitObject256Record]()
+  result.gitRefs256 = initTable[string, Digest256]()
+  result.handles = initTable[string, RoCaosHandle]()
+  result.slabs = @[EpochPageSlab(epoch: 0, pages: @[], usedInLastPage: CellsPerPage, totalCellsAppended: 0)]
+
+proc appendCellsToSlab*(store: RoCaosStore, cells: openArray[RoCaosCell]) =
+  ## Appends `64-byte` cells directly into `4,096-byte` (`64`-cell) pages with zero page-crossing tears.
+  var slabIdx = store.slabs.high
+  for cell in cells:
+    if store.slabs[slabIdx].usedInLastPage == CellsPerPage:
+      var blankPage: RoCaosPage
+      store.slabs[slabIdx].pages.add(blankPage)
+      store.slabs[slabIdx].usedInLastPage = 0
+      inc store.stats.pagesAllocated
+    let pIdx = store.slabs[slabIdx].pages.high
+    let slot = store.slabs[slabIdx].usedInLastPage
+    store.slabs[slabIdx].pages[pIdx][slot] = cell
+    inc store.slabs[slabIdx].usedInLastPage
+    inc store.slabs[slabIdx].totalCellsAppended
+    inc store.stats.cellsAppendedToSlabs
+
+proc advanceEpoch*(store: RoCaosStore) =
+  inc store.currentEpoch
+  store.slabs.add(EpochPageSlab(
+    epoch: store.currentEpoch,
+    pages: @[],
+    usedInLastPage: CellsPerPage,
+    totalCellsAppended: 0
+  ))
+
+proc registerHandle*(store: RoCaosStore, handleId: string,
+                     pinnedReducer: MergeReducerKind,
+                     ownerAcl: uint32): RoCaosHandle =
+  doAssert handleId notin store.handles, "Handle already registered: " & handleId
+  new(result)
+  result.handleId = handleId
+  result.coreKey = sha256String("rocaos:handle:core:v1:" & handleId)
+  result.pinnedReducer = pinnedReducer
+  result.ownerAcl = ownerAcl
+  result.ringKind = store.ringKind
+  result.liquidRing = initLiquidRing16(store.ringKind)
+  result.solidRing = initSolidSisRing1024(store.ringKind)
+  result.logSl2 = sl2Identity()
+  result.entries = initTable[string, HandleEntry]()
+  result.pendingDiffs = initTable[string, PendingKeyDiff]()
+  store.handles[handleId] = result
+
+proc cellAsBytes(cell: RoCaosCell): seq[byte] =
+  result = newSeq[byte](CellBytes)
+  for i in 0 ..< CellBytes:
+    result[i] = byte(ord(cell[i]))
+
+# ---------------------------------------------------------------------------
+# 1. Canonical-`c` Cell Object Index & CAOS Git Pack-Delta Blob Table
+# ---------------------------------------------------------------------------
+
+proc ensureCanonicalCellsLoaded*(store: RoCaosStore, c: CanonicalC32): bool =
+  if c notin store.objects:
+    return false
+  var rec = store.objects[c]
+  if rec.lifecycle == olcReclaimed:
+    return false
+  if rec.cellsLoaded and rec.rawCells.len > 0:
+    return true
+  if rec.hasDiskCellSpan and store.cellSpanLoader != nil:
+    var loaded: seq[RoCaosCell]
+    if not store.cellSpanLoader(rec.diskCellStartIdx, rec.diskCellCount, loaded):
+      return false
+    if loaded.len == 0:
+      return false
+    rec.rawCells = loaded
+    let scan = scanAndUnpackCells(loaded)
+    if scan.commits.len == 1:
+      let cm = scan.commits[0]
+      if cm.headInfo.kind == ckProtectedInline:
+        rec.invariantBytes = cellAsBytes(loaded[0])
+      elif not (cm.headInfo.kind == ckHeadPointer and cm.headInfo.theta[0] == ThetaHeadExternalRef):
+        rec.invariantBytes = cm.payload
+    rec.cellsLoaded = true
+    store.objects[c] = rec
+    return true
+  false
+
+proc ensurePackBlobLoaded*(store: RoCaosStore, blobOid: Digest256): bool =
+  if blobOid notin store.packBlobs:
+    return false
+  var rec = store.packBlobs[blobOid]
+  if rec.lifecycle == olcReclaimed:
+    return false
+  if rec.payloadLoaded:
+    return true
+  if rec.hasDiskLoc and store.packPayloadLoader != nil:
+    var rpkKind: uint8
+    var loadedBytes: seq[byte]
+    if not store.packPayloadLoader(rec.diskSegId, rec.diskRecOffset, blobOid, rpkKind, loadedBytes):
+      return false
+    case rec.kind
+    of pskFullBaseBlob:
+      rec.rawBlob = loadedBytes
+    of pskGitDelta:
+      rec.deltaBytes = loadedBytes
+    rec.payloadLoaded = true
+    store.packBlobs[blobOid] = rec
+    return true
+  if rec.storedInCellSlabs:
+    for cc in rec.carrierCells:
+      if store.ensureCanonicalCellsLoaded(cc):
+        let orec = store.objects[cc]
+        let scan = scanAndUnpackCells(orec.rawCells)
+        if scan.commits.len == 1 and scan.commits[0].commitVerified:
+          let cm = scan.commits[0]
+          case rec.kind
+          of pskFullBaseBlob:
+            rec.rawBlob = cm.payload
+            rec.payloadLoaded = true
+            store.packBlobs[blobOid] = rec
+            return true
+          of pskGitDelta:
+            var dBase: Digest256
+            var dBytes: seq[byte]
+            if decodeGitRefDeltaPayload(cm.payload, dBase, dBytes) and dBase == rec.baseBlobOid:
+              rec.deltaBytes = dBytes
+              rec.payloadLoaded = true
+              store.packBlobs[blobOid] = rec
+              return true
+  false
+
+proc syncBlobToGitObjects256*(store: RoCaosStore, blobOid: Digest256, uncompressedLen: int) =
+  if blobOid in store.gitObjects256:
+    var grec = store.gitObjects256[blobOid]
+    grec.kind = gokBlob
+    grec.lifecycle = olcLive
+    grec.tombstonedEpoch = -1
+    if store.currentEpoch > grec.lastTouchedEpoch:
+      grec.lastTouchedEpoch = store.currentEpoch
+    grec.uncompressedLen = uncompressedLen
+    grec.backedByPackBlobs = true
+    store.gitObjects256[blobOid] = grec
+  else:
+    store.gitObjects256[blobOid] = GitObject256Record(
+      oid256: blobOid,
+      kind: gokBlob,
+      lifecycle: olcLive,
+      createdEpoch: store.currentEpoch,
+      tombstonedEpoch: -1,
+      lastTouchedEpoch: store.currentEpoch,
+      uncompressedLen: uncompressedLen,
+      backedByPackBlobs: true,
+      contentLoaded: true
+    )
+
+proc retainCanonicalObject(store: RoCaosStore, c: CanonicalC32,
+                           rawCells: seq[RoCaosCell],
+                           invariantBytes: seq[byte]): tuple[dedupHit: bool, digest: Digest256] =
+  let d = sha256Digest(invariantBytes)
+  if c in store.objects:
+    var rec = store.objects[c]
+    if rec.lifecycle == olcReclaimed:
+      rec.lifecycle = olcLive
+      rec.refCount = 1
+      rec.createdEpoch = store.currentEpoch
+      rec.tombstonedEpoch = -1
+      rec.cellsLoaded = true
+      rec.rawCells = rawCells
+      rec.invariantBytes = invariantBytes
+      rec.invariantDigest = d
+      store.objects[c] = rec
+      store.appendCellsToSlab(rawCells)
+      return (false, d)
+    doAssert rec.invariantDigest == d, "Canonical-c collision or invariant mismatch detected!"
+    if not rec.cellsLoaded:
+      rec.rawCells = rawCells
+      rec.invariantBytes = invariantBytes
+      rec.cellsLoaded = true
+    if rec.lifecycle == olcTombstoned:
+      rec.lifecycle = olcLive
+      dec store.stats.tombstonedObjects
+      inc store.stats.revivedObjects
+    inc rec.refCount
+    store.objects[c] = rec
+    inc store.stats.canonicalDedupHits
+    return (true, rec.invariantDigest)
+  else:
+    store.objects[c] = CanonicalObjectRecord(
+      c: c,
+      lifecycle: olcLive,
+      refCount: 1,
+      createdEpoch: store.currentEpoch,
+      tombstonedEpoch: -1,
+      cellsLoaded: true,
+      rawCells: rawCells,
+      invariantBytes: invariantBytes,
+      invariantDigest: d
+    )
+    inc store.stats.uniqueCanonicalObjects
+    store.appendCellsToSlab(rawCells)
+    return (false, d)
+
+proc releaseCanonicalRef(store: RoCaosStore, c: CanonicalC32) =
+  if c in store.objects:
+    var rec = store.objects[c]
+    if rec.refCount > 0:
+      dec rec.refCount
+    store.objects[c] = rec
+
+proc resolveGitBlobBytes*(store: RoCaosStore, blobOid: Digest256, outBytes: var seq[byte]): bool =
+  ## Reconstructs a blob by walking bounded `OBJ_REF_DELTA` / `OBJ_OFS_DELTA` chains (`<= 16` hops)
+  ## in CAOS's unified `packBlobs` table (lazily `pread`ing snapshot-backed records when needed)
+  ## and running Git's `patch-delta.c` `applyGitDelta`.
+  if blobOid notin store.packBlobs:
+    return false
+  var chain: seq[Digest256]
+  var cur = blobOid
+  while true:
+    if cur notin store.packBlobs:
+      return false
+    if not store.ensurePackBlobLoaded(cur):
+      return false
+    let rec = store.packBlobs[cur]
+    if rec.lifecycle == olcReclaimed:
+      return false
+    chain.add(cur)
+    if rec.kind == pskFullBaseBlob:
+      outBytes = rec.rawBlob
+      break
+    if chain.len > MaxGitDeltaChainDepth:
+      return false
+    cur = rec.baseBlobOid
+
+  for idx in countdown(chain.high - 1, 0):
+    let drec = store.packBlobs[chain[idx]]
+    var nextBuf: seq[byte]
+    if not applyGitDelta(outBytes, drec.deltaBytes, nextBuf):
+      return false
+    outBytes = nextBuf
+  if outBytes.len != store.packBlobs[blobOid].uncompressedLen:
+    return false
+  if gitBlobDigestOnly(outBytes) != blobOid:
+    return false
+  true
+
+proc retainExistingPackBlobRef(store: RoCaosStore, blobOid: Digest256) =
+  doAssert blobOid in store.packBlobs
+  var rec = store.packBlobs[blobOid]
+  doAssert rec.lifecycle != olcReclaimed, "Cannot pin reclaimed base blob"
+  if rec.lifecycle == olcTombstoned:
+    rec.lifecycle = olcLive
+    rec.tombstonedEpoch = -1
+    dec store.stats.tombstonedObjects
+    inc store.stats.revivedObjects
+  rec.lastTouchedEpoch = max(rec.lastTouchedEpoch, store.currentEpoch)
+  inc rec.refCount
+  store.packBlobs[blobOid] = rec
+  store.syncBlobToGitObjects256(blobOid, rec.uncompressedLen)
+
+proc releasePackBlobRef(store: RoCaosStore, blobOid: Digest256) =
+  if blobOid in store.packBlobs:
+    var rec = store.packBlobs[blobOid]
+    if rec.refCount > 0:
+      dec rec.refCount
+    store.packBlobs[blobOid] = rec
+
+proc retainExistingCellPin(store: RoCaosStore, c: CanonicalC32) =
+  doAssert c in store.objects
+  var rec = store.objects[c]
+  doAssert rec.lifecycle != olcReclaimed, "Cannot pin reclaimed backing cell record"
+  if rec.lifecycle == olcTombstoned:
+    rec.lifecycle = olcLive
+    dec store.stats.tombstonedObjects
+    inc store.stats.revivedObjects
+  inc rec.refCount
+  store.objects[c] = rec
+
+proc packEntryFramingOverhead(uncompressedLen: int, isRefDelta: bool): int {.inline.} =
+  ## Exact Pack v2 per-entry framing bytes: type+size varint + optional 32B `REF_DELTA` baseOid
+  ## + RFC 1950 zlib stored-block framing (`2B` header + `5B * numBlocks` + `4B` Adler-32).
+  var szBytes = 1
+  var rem = uncompressedLen shr 4
+  while rem > 0:
+    inc szBytes
+    rem = rem shr 7
+  let numZlibBlocks = max(1, (uncompressedLen + 65534) div 65535)
+  szBytes + (if isRefDelta: 32 else: 0) + (6 + 5 * numZlibBlocks)
+
+proc promoteCellBlobToPackSlabIfNeeded(store: RoCaosStore, blobOid: Digest256, rec: var PackBlobRecord) =
+  ## When an external-ref (`Mode 0 ExtRef`, `storedInCellSlabs == false`) commit deduplicates onto
+  ## a blob previously backed only by inline cell pages (`rec.storedInCellSlabs == true`), promote
+  ## the record into the pack-delta slab so `Mode 0 ExtRef` pointers never rely on an unpinned cell!
+  if rec.storedInCellSlabs:
+    if not rec.payloadLoaded:
+      discard store.ensurePackBlobLoaded(blobOid)
+      rec = store.packBlobs[blobOid]
+    let pBytes =
+      case rec.kind
+      of pskFullBaseBlob:
+        packEntryFramingOverhead(rec.rawBlob.len, isRefDelta = false) + rec.rawBlob.len
+      of pskGitDelta:
+        packEntryFramingOverhead(rec.deltaBytes.len, isRefDelta = true) + rec.deltaBytes.len
+    rec.storedInCellSlabs = false
+    rec.carrierCells = @[]
+    rec.packSlabEntryBytes = pBytes
+    inc store.stats.packSlabEntriesAppended
+    store.stats.packSlabBytesAppended += pBytes
+    store.stats.packSlabLiveBytes += pBytes
+
+proc retainFullPackBlob(store: RoCaosStore, blobOid: Digest256,
+                        rawBytes: seq[byte], storedInCellSlabs: bool,
+                        carrierC: CanonicalC32 = default(CanonicalC32),
+                        addRef: bool = true): bool =
+  ## Returns `true` if `blobOid` hit an existing live/tombstoned record.
+  let entryBytes =
+    if storedInCellSlabs: 0
+    else: packEntryFramingOverhead(rawBytes.len, isRefDelta = false) + rawBytes.len
+  if blobOid in store.packBlobs:
+    var rec = store.packBlobs[blobOid]
+    if rec.lifecycle != olcReclaimed:
+      if rec.lifecycle == olcTombstoned:
+        rec.lifecycle = olcLive
+        rec.tombstonedEpoch = -1
+        dec store.stats.tombstonedObjects
+        inc store.stats.revivedObjects
+      rec.lastTouchedEpoch = max(rec.lastTouchedEpoch, store.currentEpoch)
+      if not rec.payloadLoaded and rec.kind == pskFullBaseBlob:
+        rec.rawBlob = rawBytes
+        rec.payloadLoaded = true
+      if storedInCellSlabs:
+        if rec.storedInCellSlabs and carrierC notin rec.carrierCells:
+          rec.carrierCells.add(carrierC)
+      else:
+        store.promoteCellBlobToPackSlabIfNeeded(blobOid, rec)
+      if addRef:
+        inc rec.refCount
+      store.packBlobs[blobOid] = rec
+      store.syncBlobToGitObjects256(blobOid, rec.uncompressedLen)
+      return true
+  store.packBlobs[blobOid] = PackBlobRecord(
+    gitBlobOid: blobOid,
+    lifecycle: olcLive,
+    refCount: (if addRef: 1 else: 0),
+    createdEpoch: store.currentEpoch,
+    tombstonedEpoch: -1,
+    lastTouchedEpoch: store.currentEpoch,
+    chainDepth: 0,
+    uncompressedLen: rawBytes.len,
+    storedInCellSlabs: storedInCellSlabs,
+    carrierCells: (if storedInCellSlabs: @[carrierC] else: @[]),
+    packSlabEntryBytes: entryBytes,
+    payloadLoaded: true,
+    kind: pskFullBaseBlob,
+    rawBlob: rawBytes
+  )
+  store.syncBlobToGitObjects256(blobOid, rawBytes.len)
+  if entryBytes > 0:
+    inc store.stats.packSlabEntriesAppended
+    store.stats.packSlabBytesAppended += entryBytes
+    store.stats.packSlabLiveBytes += entryBytes
+  false
+
+proc retainDeltaPackBlob(store: RoCaosStore, targetBlobOid, baseBlobOid: Digest256,
+                         deltaBytes: seq[byte], uncompressedLen: int,
+                         storedInCellSlabs: bool,
+                         carrierC: CanonicalC32 = default(CanonicalC32)): bool =
+  doAssert targetBlobOid != baseBlobOid, "Self-referential Git delta rejected"
+  let entryBytes =
+    if storedInCellSlabs: 0
+    else: packEntryFramingOverhead(deltaBytes.len, isRefDelta = true) + deltaBytes.len
+  if targetBlobOid in store.packBlobs:
+    var rec = store.packBlobs[targetBlobOid]
+    if rec.lifecycle != olcReclaimed:
+      if rec.lifecycle == olcTombstoned:
+        rec.lifecycle = olcLive
+        rec.tombstonedEpoch = -1
+        dec store.stats.tombstonedObjects
+        inc store.stats.revivedObjects
+      rec.lastTouchedEpoch = max(rec.lastTouchedEpoch, store.currentEpoch)
+      if storedInCellSlabs:
+        if rec.storedInCellSlabs and carrierC notin rec.carrierCells:
+          rec.carrierCells.add(carrierC)
+      else:
+        store.promoteCellBlobToPackSlabIfNeeded(targetBlobOid, rec)
+      inc rec.refCount
+      store.packBlobs[targetBlobOid] = rec
+      store.syncBlobToGitObjects256(targetBlobOid, rec.uncompressedLen)
+      return true
+
+  # Pin the base blob (AND its backing cell-slab carrier if `baseRec.storedInCellSlabs == true`)
+  # until this delta record itself is Stage-2 reclaimed!
+  store.retainExistingPackBlobRef(baseBlobOid)
+  let baseRec = store.packBlobs[baseBlobOid]
+  var pinCell = false
+  var pinnedC: CanonicalC32
+  if baseRec.storedInCellSlabs:
+    for cc in baseRec.carrierCells:
+      if cc in store.objects and store.objects[cc].lifecycle != olcReclaimed:
+        store.retainExistingCellPin(cc)
+        pinCell = true
+        pinnedC = cc
+        break
+    doAssert pinCell, "storedInCellSlabs base blob lacks a non-reclaimed carrier cell record"
+
+  store.packBlobs[targetBlobOid] = PackBlobRecord(
+    gitBlobOid: targetBlobOid,
+    lifecycle: olcLive,
+    refCount: 1,
+    createdEpoch: store.currentEpoch,
+    tombstonedEpoch: -1,
+    lastTouchedEpoch: store.currentEpoch,
+    chainDepth: baseRec.chainDepth + 1,
+    uncompressedLen: uncompressedLen,
+    storedInCellSlabs: storedInCellSlabs,
+    carrierCells: (if storedInCellSlabs: @[carrierC] else: @[]),
+    packSlabEntryBytes: entryBytes,
+    payloadLoaded: true,
+    kind: pskGitDelta,
+    baseBlobOid: baseBlobOid,
+    deltaBytes: deltaBytes,
+    hasPinnedBaseCell: pinCell,
+    pinnedBaseCellC: pinnedC
+  )
+  store.syncBlobToGitObjects256(targetBlobOid, uncompressedLen)
+  if entryBytes > 0:
+    inc store.stats.packSlabEntriesAppended
+    store.stats.packSlabBytesAppended += entryBytes
+    store.stats.packSlabLiveBytes += entryBytes
+  false
+
+# ---------------------------------------------------------------------------
+# 2. Handle Map Mutations, Reducers, Currying, Sealing & Two-Stage GC
+# ---------------------------------------------------------------------------
+
+proc recordHandleMapPut(store: RoCaosStore, h: RoCaosHandle,
+                        path: string, argCoords: ArgTreeCoords5,
+                        cell: RoCaosCell, c: CanonicalC32,
+                        hasGitBlob: bool, gitBlobOid: Digest256,
+                        payloadDigest: Digest256,
+                        hlcTick: uint64) =
+  if path in h.entries:
+    let old = h.entries[path]
+    h.liquidRing.removeEntry(path, old.payloadDigest)
+    store.releaseCanonicalRef(old.canonical)
+    if old.hasGitBlob:
+      store.releasePackBlobRef(old.gitBlobOid)
+    if path notin h.pendingDiffs:
+      h.pendingDiffs[path] = PendingKeyDiff(
+        hadAtLastSeal: true,
+        digestAtLastSeal: old.payloadDigest,
+        hasNow: true,
+        digestNow: payloadDigest
+      )
+    else:
+      var pd = h.pendingDiffs[path]
+      pd.hasNow = true
+      pd.digestNow = payloadDigest
+      h.pendingDiffs[path] = pd
+  else:
+    if path notin h.pendingDiffs:
+      h.pendingDiffs[path] = PendingKeyDiff(
+        hadAtLastSeal: false,
+        hasNow: true,
+        digestNow: payloadDigest
+      )
+    else:
+      var pd = h.pendingDiffs[path]
+      pd.hasNow = true
+      pd.digestNow = payloadDigest
+      h.pendingDiffs[path] = pd
+
+  h.liquidRing.addEntry(path, payloadDigest)
+  inc h.liquidOpsSinceSeal
+  h.entries[path] = HandleEntry(
+    path: path,
+    argCoords: argCoords,
+    cell: cell,
+    canonical: c,
+    hasGitBlob: hasGitBlob,
+    gitBlobOid: gitBlobOid,
+    payloadDigest: payloadDigest,
+    hlcTick: hlcTick
+  )
+
+proc rebuildFlatArgCells(h: RoCaosHandle) =
+  var keys: seq[string]
+  for k in h.entries.keys: keys.add(k)
+  keys.sort()
+  h.flatArgCells = newSeqOfCap[RoCaosCell](keys.len)
+  for k in keys:
+    h.flatArgCells.add(h.entries[k].cell)
+
+proc emitStrict3WayConflictCell(store: RoCaosStore, h: RoCaosHandle,
+                                incomingC: CanonicalC32, path: string): ApplyResult =
+  var mat = newSeq[byte](64 + path.len)
+  for i in 0 ..< 32: mat[i] = h.headCommitC[i]
+  for i in 0 ..< 32: mat[32 + i] = incomingC[i]
+  for i in 0 ..< path.len: mat[64 + i] = byte(ord(path[i]))
+  var parentCheck16: array[16, byte]
+  let ph = sha256Digest(incomingC)
+  for i in 0 ..< 16: parentCheck16[i] = ph[i]
+
+  let conflictCell = makeSealOrConflictCell(
+    ThetaConflictException,
+    reducerId = uint8(ord(h.pinnedReducer)),
+    readerAcl = h.ownerAcl,
+    sealMaterial = mat,
+    auxCheck16 = parentCheck16,
+    epochOrSyndrome = uint32(h.conflictCells.len + 1)
+  )
+  h.conflictCells.add(conflictCell)
+  store.appendCellsToSlab([conflictCell])
+  inc store.stats.conflictsEmitted
+  ApplyResult(
+    ok: false,
+    conflictEmitted: true,
+    conflictCell: conflictCell,
+    err: "Concurrent 3-way edit conflict emitted as Mode 4 Exception Cell"
+  )
+
+proc applyCommitToHandle*(store: RoCaosStore, handleId: string,
+                          commit: UnpackedCommit, path: string = "/",
+                          hlcTick: uint64 = 0'u64,
+                          claimedReducer: MergeReducerKind = mrAppendLog,
+                          checkClaimedReducer: bool = false,
+                          expectedParentC: CanonicalC32 = default(CanonicalC32),
+                          hasExpectedParent: bool = false,
+                          ingressSrcIpv6: OverlayIPv6 = default(OverlayIPv6),
+                          sealIngressIpv6: bool = false): ApplyResult =
+  ## Applies a cryptographically verified single-packet RoCAOS commit (including `uvDeltaPut`
+  ## single-packet standard Git `OBJ_REF_DELTA` edits to arbitrarily large files!) to `handleId`.
+  if handleId notin store.handles:
+    return ApplyResult(ok: false, err: "Unknown handle: " & handleId)
+  let h = store.handles[handleId]
+
+  if checkClaimedReducer and claimedReducer != h.pinnedReducer:
+    inc store.stats.reducerHijacksRejected
+    return ApplyResult(ok: false, err: "Reducer hijack rejected: handle pins " & $h.pinnedReducer)
+
+  if commit.headInfo.kind in {ckSisSeal, ckMergeConflict}:
+    if commit.headInfo.reducerId != uint8(ord(h.pinnedReducer)):
+      inc store.stats.reducerHijacksRejected
+      return ApplyResult(ok: false, err: "Mode 4 cell reducerId mismatch against pinned handle reducer")
+
+  if not commit.commitVerified:
+    return ApplyResult(ok: false, err: "Detached external/seal cell requires verified target or seal material")
+
+  if h.pinnedReducer == mrArgTreeCurry and commit.headInfo.kind notin {ckHeadPointer, ckArgTreeInline}:
+    return ApplyResult(ok: false, err: "mrArgTreeCurry requires rotatable Mode 0 or Mode 50 cells")
+
+  var isGitRefDelta = false
+  var deltaBaseOid: Digest256
+  var gitDeltaBytes: seq[byte]
+  var resolvedPayload: seq[byte]
+  var targetGitBlobOid: Digest256
+  var hasGitBlob = false
+
+  if commit.headInfo.verb == uvDeltaPut:
+    if commit.headInfo.kind != ckHeadPointer or commit.headInfo.trailingDataCells == 0:
+      return ApplyResult(ok: false, err: "uvDeltaPut requires Mode 0 Head + >=1 Mode 3 Data cells")
+    if not decodeGitRefDeltaPayload(commit.payload, deltaBaseOid, gitDeltaBytes):
+      return ApplyResult(ok: false, err: "Malformed uvDeltaPut Git REF_DELTA payload")
+    var baseBytes: seq[byte]
+    if not store.resolveGitBlobBytes(deltaBaseOid, baseBytes):
+      return ApplyResult(ok: false, err: "Unknown or reclaimed Git REF_DELTA base blob")
+    if store.packBlobs[deltaBaseOid].chainDepth >= MaxGitDeltaChainDepth:
+      return ApplyResult(ok: false, err: "Git REF_DELTA chain depth exceeds MaxGitDeltaChainDepth")
+    if not applyGitDelta(baseBytes, gitDeltaBytes, resolvedPayload):
+      return ApplyResult(ok: false, err: "Git patch-delta verification failed on uvDeltaPut")
+    targetGitBlobOid = gitBlobDigestOnly(resolvedPayload)
+    if targetGitBlobOid == deltaBaseOid:
+      return ApplyResult(ok: false, err: "Self-referential uvDeltaPut delta rejected")
+    isGitRefDelta = true
+    hasGitBlob = true
+  elif commit.hasPlainPayload:
+    resolvedPayload = commit.payload
+    hasGitBlob = true
+    targetGitBlobOid = gitBlobDigestOnly(resolvedPayload)
+
+  var headCell = commit.headCell
+  var rawCells = commit.rawCells
+  if sealIngressIpv6 and commit.headInfo.kind == ckHeadPointer:
+    headCell = rehomeCellIpv6(headCell, ingressSrcIpv6, commit.headInfo.routeFlags)
+    rawCells[0] = headCell
+
+  let c = canonicalC(headCell)
+  doAssert c == commit.headInfo.c, "Ingress IPv6 counter-rotation must preserve canonical c!"
+  let invariantBytes =
+    if commit.headInfo.kind == ckProtectedInline:
+      cellAsBytes(headCell)
+    else:
+      commit.payload
+
+  # Pre-check reducer preconditions BEFORE retaining objects or delta blobs!
+  var targetPath = path
+  case h.pinnedReducer
+  of mrAppendLog:
+    targetPath = "log:" & $h.nextLogSeq
+    inc h.nextLogSeq
+  of mrLwwRegister:
+    if path in h.entries:
+      let cur = h.entries[path]
+      if hlcTick < cur.hlcTick or
+         (hlcTick == cur.hlcTick and lexLess(c, cur.canonical)) or
+         (hlcTick == cur.hlcTick and c == cur.canonical and cellToString(headCell) <= cellToString(cur.cell)):
+        let liveDup = (c in store.objects and store.objects[c].lifecycle != olcReclaimed)
+        return ApplyResult(ok: true, dedupHit: liveDup, appliedCell: cur.cell)
+  of mrArgTreeCurry:
+    discard
+  of mrStrict3Way:
+    if h.hasHeadCommit and (not hasExpectedParent or expectedParentC != h.headCommitC):
+      return store.emitStrict3WayConflictCell(h, c, path)
+
+  let (cellDedup, invDigest) = store.retainCanonicalObject(c, rawCells, invariantBytes)
+  var blobDedup = false
+  if hasGitBlob:
+    if isGitRefDelta:
+      blobDedup = store.retainDeltaPackBlob(targetGitBlobOid, deltaBaseOid, gitDeltaBytes,
+                                            resolvedPayload.len, storedInCellSlabs = true, carrierC = c)
+      inc store.stats.singlePacketGitDeltasApplied
+    else:
+      blobDedup = store.retainFullPackBlob(targetGitBlobOid, resolvedPayload,
+                                           storedInCellSlabs = true, carrierC = c)
+
+  let ringDigest = if hasGitBlob: sha256Digest(resolvedPayload) else: invDigest
+  store.recordHandleMapPut(h, targetPath, commit.headInfo.argPath, headCell, c,
+                           hasGitBlob, targetGitBlobOid, ringDigest, hlcTick)
+  if h.pinnedReducer == mrAppendLog:
+    h.logSl2 = sl2Mul(h.logSl2, sl2FromBytes(c))
+  elif h.pinnedReducer == mrArgTreeCurry:
+    rebuildFlatArgCells(h)
+  h.headCommitC = c
+  h.hasHeadCommit = true
+  ApplyResult(
+    ok: true,
+    dedupHit: (cellDedup or blobDedup),
+    usedGitDelta: isGitRefDelta,
+    wireCells: rawCells,
+    appliedCell: headCell
+  )
+
+proc ingestPacket*(store: RoCaosStore, handleId: string, pkt: RoCaosPacket,
+                   defaultPathPrefix: string = "pkt/",
+                   sealIngressIpv6: bool = true): seq[ApplyResult] =
+  doAssert pkt.cells.len >= 1 and pkt.cells.len <= MaxCellsPerPacket
+  inc store.stats.packetsIngested
+  store.stats.wirePayloadBytesIngested += packetPayloadBytes(pkt)
+
+  let scan = scanAndUnpackCells(pkt.cells)
+  store.stats.corruptedCellsIsolated += scan.corruptedCellIndices.len
+
+  for idx, cm in scan.commits:
+    let p = defaultPathPrefix & $store.stats.packetsIngested & "_" & $idx
+    result.add(store.applyCommitToHandle(
+      handleId = handleId,
+      commit = cm,
+      path = p,
+      hlcTick = uint64(store.stats.packetsIngested * 32 + idx),
+      ingressSrcIpv6 = pkt.srcIpv6,
+      sealIngressIpv6 = sealIngressIpv6
+    ))
+
+proc putBulkOrGitDeltaToHandle*(store: RoCaosStore, handleId: string,
+                                path: string, fullPayload: seq[byte],
+                                argCoords: ArgTreeCoords5,
+                                dstIpv6: OverlayIPv6,
+                                hlcTick: uint64 = 0'u64,
+                                preferArgTreeInline: bool = true,
+                                explicitBaseOid: Digest256 = default(Digest256),
+                                hasExplicitBase: bool = false,
+                                claimedReducer: MergeReducerKind = mrAppendLog,
+                                checkClaimedReducer: bool = false,
+                                expectedParentC: CanonicalC32 = default(CanonicalC32),
+                                hasExpectedParent: bool = false): ApplyResult =
+  ## Unified write path combining `RoCAOS` rotary packet cells with standard Git pack-deltas:
+  ##   1. Small writes (`<= 28 B` / `<= 32 B`) -> 1 body-less inline rotary cell.
+  ##   2. Edits to an existing file (or `explicitBaseOid`) -> runs Git's 16-byte rolling-window
+  ##      `createGitDelta(base, fullPayload)`:
+  ##      - If `32 + delta.len <= 864 B` and shrinks payload: sends ONE single-packet `uvDeltaPut`
+  ##        rotary commit (`0` external pack-slab bytes!).
+  ##      - Else if `fullPayload.len > 864 B` and `delta.len < 75%` of `fullPayload.len`: appends
+  ##        a Git `OBJ_REF_DELTA` entry to CAOS's immutable pack-delta slab + `1` `Mode 0` ExtRef cell.
+  ##   3. Fresh `<= 864 B` writes -> single-packet `Mode 0 + Mode 3` cell commit.
+  ##   4. Fresh `> 864 B` base blobs (or chain depth == 16 anchor) -> appends `OBJ_BLOB` to CAOS's
+  ##      immutable pack-delta slab + `1` `Mode 0` ExtRef rotary cell.
+  if handleId notin store.handles:
+    return ApplyResult(ok: false, err: "Unknown handle: " & handleId)
+  let h = store.handles[handleId]
+
+  if checkClaimedReducer and claimedReducer != h.pinnedReducer:
+    inc store.stats.reducerHijacksRejected
+    return ApplyResult(ok: false, err: "Reducer hijack rejected: handle pins " & $h.pinnedReducer)
+
+  # Determine candidate Git delta base if available and under chain depth cap
+  var haveCandidateBase = false
+  var candBaseOid: Digest256
+  var candBaseBytes: seq[byte]
+  if hasExplicitBase and explicitBaseOid in store.packBlobs:
+    if store.packBlobs[explicitBaseOid].chainDepth < MaxGitDeltaChainDepth and
+       store.resolveGitBlobBytes(explicitBaseOid, candBaseBytes):
+      haveCandidateBase = true
+      candBaseOid = explicitBaseOid
+  elif path in h.entries and h.entries[path].hasGitBlob:
+    let prevOid = h.entries[path].gitBlobOid
+    if prevOid in store.packBlobs and
+       store.packBlobs[prevOid].chainDepth < MaxGitDeltaChainDepth and
+       store.resolveGitBlobBytes(prevOid, candBaseBytes):
+      haveCandidateBase = true
+      candBaseOid = prevOid
+
+  let targetBlobOid = gitBlobDigestOnly(fullPayload)
+  if haveCandidateBase and targetBlobOid != candBaseOid and fullPayload.len > MaxWideInlineBytes:
+    let delta = createGitDelta(candBaseBytes, fullPayload)
+    # Fast single-packet `uvDeltaPut` rotary commit whenever `32B base + delta <= 864 B`!
+    if delta.len >= 2 and delta.len <= MaxInlineGitRefDeltaBytes and (32 + delta.len) < fullPayload.len:
+      let cells = encodeGitRefDeltaCommit(h.ownerAcl, candBaseOid, delta, dstIpv6, argCoords)
+      let cm = scanAndUnpackCells(cells).commits[0]
+      return store.applyCommitToHandle(
+        handleId = handleId,
+        commit = cm,
+        path = path,
+        hlcTick = hlcTick,
+        claimedReducer = claimedReducer,
+        checkClaimedReducer = checkClaimedReducer,
+        expectedParentC = expectedParentC,
+        hasExpectedParent = hasExpectedParent
+      )
+    # Larger delta (`> 832 B`) against an existing external pack-slab base that saves >= 25%
+    # over a fresh bulk blob -> CAOS pack-delta slab! (Cell-slab bases `<= 864 B` emit a clean
+    # `PackKindFullBase` anchor rather than an unlogged side-channel promotion.)
+    if fullPayload.len > MaxSinglePacketPayloadBytes and
+       (not store.packBlobs[candBaseOid].storedInCellSlabs) and
+       delta.len < (fullPayload.len * 3) div 4:
+      let headPtr = makeHeadCell(uvPut, h.ownerAcl, 0, 32'u16, targetBlobOid, dstIpv6, argCoords, externalRef = true)
+      doAssert verifyHeadExternalCell(headPtr, 32'u16, targetBlobOid)
+      let headC = canonicalC(headPtr)
+
+      var targetPath = path
+      case h.pinnedReducer
+      of mrAppendLog:
+        targetPath = "log:" & $h.nextLogSeq
+        inc h.nextLogSeq
+      of mrLwwRegister:
+        if path in h.entries:
+          let cur = h.entries[path]
+          if hlcTick < cur.hlcTick or
+             (hlcTick == cur.hlcTick and lexLess(headC, cur.canonical)) or
+             (hlcTick == cur.hlcTick and headC == cur.canonical and cellToString(headPtr) <= cellToString(cur.cell)):
+            let liveDup = (headC in store.objects and store.objects[headC].lifecycle != olcReclaimed)
+            return ApplyResult(ok: true, dedupHit: liveDup, appliedCell: cur.cell)
+      of mrArgTreeCurry:
+        discard
+      of mrStrict3Way:
+        if h.hasHeadCommit and (not hasExpectedParent or expectedParentC != h.headCommitC):
+          return store.emitStrict3WayConflictCell(h, headC, path)
+
+      let (headDedup, _) = store.retainCanonicalObject(headC, @[headPtr], @(targetBlobOid))
+      let blobDedup = store.retainDeltaPackBlob(targetBlobOid, candBaseOid, delta,
+                                                fullPayload.len, storedInCellSlabs = false)
+      inc store.stats.packSlabGitDeltasApplied
+      let ringDigest = sha256Digest(fullPayload)
+      store.recordHandleMapPut(h, targetPath, argCoords, headPtr, headC,
+                               true, targetBlobOid, ringDigest, hlcTick)
+      if h.pinnedReducer == mrAppendLog:
+        h.logSl2 = sl2Mul(h.logSl2, sl2FromBytes(headC))
+      elif h.pinnedReducer == mrArgTreeCurry:
+        rebuildFlatArgCells(h)
+      h.headCommitC = headC
+      h.hasHeadCommit = true
+      return ApplyResult(
+        ok: true,
+        dedupHit: (headDedup or blobDedup),
+        usedGitDelta: true,
+        wireCells: @[headPtr],
+        appliedCell: headPtr
+      )
+
+  # Non-delta path: `<= 864 B` single-packet commit, or `> 864 B` base blob in CAOS pack-delta slab
+  if fullPayload.len <= MaxSinglePacketPayloadBytes:
+    let cells = encodeSinglePacketCommit(uvPut, h.ownerAcl, fullPayload, dstIpv6, argCoords,
+                                         preferArgTreeInline = preferArgTreeInline)
+    let cm = scanAndUnpackCells(cells).commits[0]
+    return store.applyCommitToHandle(
+      handleId = handleId,
+      commit = cm,
+      path = path,
+      hlcTick = hlcTick,
+      claimedReducer = claimedReducer,
+      checkClaimedReducer = checkClaimedReducer,
+      expectedParentC = expectedParentC,
+      hasExpectedParent = hasExpectedParent
+    )
+
+  # Bulk base blob `> 864 B` stored in CAOS pack-delta slab + 1 `Mode 0` ExtRef rotary cell:
+  let headPtr = makeHeadCell(uvPut, h.ownerAcl, 0, 32'u16, targetBlobOid, dstIpv6, argCoords, externalRef = true)
+  doAssert verifyHeadExternalCell(headPtr, 32'u16, targetBlobOid)
+  let headC = canonicalC(headPtr)
+
+  var targetPath = path
+  case h.pinnedReducer
+  of mrAppendLog:
+    targetPath = "log:" & $h.nextLogSeq
+    inc h.nextLogSeq
+  of mrLwwRegister:
+    if path in h.entries:
+      let cur = h.entries[path]
+      if hlcTick < cur.hlcTick or
+         (hlcTick == cur.hlcTick and lexLess(headC, cur.canonical)) or
+         (hlcTick == cur.hlcTick and headC == cur.canonical and cellToString(headPtr) <= cellToString(cur.cell)):
+        let liveDup = (headC in store.objects and store.objects[headC].lifecycle != olcReclaimed)
+        return ApplyResult(ok: true, dedupHit: liveDup, appliedCell: cur.cell)
+  of mrArgTreeCurry:
+    discard
+  of mrStrict3Way:
+    if h.hasHeadCommit and (not hasExpectedParent or expectedParentC != h.headCommitC):
+      return store.emitStrict3WayConflictCell(h, headC, path)
+
+  let (headDedup, _) = store.retainCanonicalObject(headC, @[headPtr], @(targetBlobOid))
+  let blobDedup = store.retainFullPackBlob(targetBlobOid, fullPayload, storedInCellSlabs = false)
+  let ringDigest = sha256Digest(fullPayload)
+  store.recordHandleMapPut(h, targetPath, argCoords, headPtr, headC,
+                           true, targetBlobOid, ringDigest, hlcTick)
+  if h.pinnedReducer == mrAppendLog:
+    h.logSl2 = sl2Mul(h.logSl2, sl2FromBytes(headC))
+  elif h.pinnedReducer == mrArgTreeCurry:
+    rebuildFlatArgCells(h)
+  h.headCommitC = headC
+  h.hasHeadCommit = true
+  ApplyResult(
+    ok: true,
+    dedupHit: (headDedup or blobDedup),
+    usedGitDelta: false,
+    wireCells: @[headPtr],
+    appliedCell: headPtr
+  )
+
+proc curryArgTreeHandles*(store: RoCaosStore, dstHandleId, baseHandleId, overlayHandleId: string,
+                          mountPrefix: string, mountLevel: int, shiftOffset: int): RoCaosHandle =
+  ## Curries `overlay` onto `base` into `dst` by counter-rotating `theta[27 + mountLevel]`
+  ## on every overlay cell (`Mode 50` inline or `Mode 0` pointer) in O(1) per cell (~19 ns):
+  ##   - Safe under self-aliasing (`dstHandleId == baseHandleId` or `overlayHandleId`),
+  ##   - Zero rehashing of `c[0..31]` (`100%` canonical-`c` deduplication hit on every cell!),
+  ##   - Zero interior Git `tree` objects ever minted!
+  let baseH = store.handles[baseHandleId]
+  let overH = store.handles[overlayHandleId]
+  doAssert baseH.pinnedReducer == mrArgTreeCurry and overH.pinnedReducer == mrArgTreeCurry
+
+  var baseSnap: seq[HandleEntry]
+  for _, ent in baseH.entries: baseSnap.add(ent)
+  var overSnap: seq[HandleEntry]
+  for _, ent in overH.entries: overSnap.add(ent)
+
+  result =
+    if dstHandleId in store.handles:
+      store.handles[dstHandleId]
+    else:
+      store.registerHandle(dstHandleId, mrArgTreeCurry, baseH.ownerAcl)
+  doAssert result.pinnedReducer == mrArgTreeCurry, "Destination handle must pin mrArgTreeCurry"
+
+  if dstHandleId != baseHandleId:
+    for ent in baseSnap:
+      doAssert store.ensureCanonicalCellsLoaded(ent.canonical)
+      let rec = store.objects[ent.canonical]
+      discard store.retainCanonicalObject(ent.canonical, rec.rawCells, rec.invariantBytes)
+      if ent.hasGitBlob:
+        store.retainExistingPackBlobRef(ent.gitBlobOid)
+      store.recordHandleMapPut(result, ent.path, ent.argCoords, ent.cell, ent.canonical,
+                               ent.hasGitBlob, ent.gitBlobOid, ent.payloadDigest, ent.hlcTick)
+
+  let cleanPrefix = if mountPrefix.endsWith("/"): mountPrefix else: mountPrefix & "/"
+  for ent in overSnap:
+    let rotatedCell = curryCellArgPath(ent.cell, mountLevel, shiftOffset)
+    let rotInfo = inspectCell(rotatedCell)
+    doAssert rotInfo.integrityOk, "Rotated ArgTree cell must preserve full integrity"
+    doAssert rotInfo.c == ent.canonical, "Rotated ArgTree cell must preserve canonical c identically!"
+    let mountedPath = cleanPrefix & (if ent.path.startsWith("/"): ent.path[1 .. ^1] else: ent.path)
+    doAssert store.ensureCanonicalCellsLoaded(ent.canonical)
+    let origRec = store.objects[ent.canonical]
+    var rotCells = origRec.rawCells
+    if rotCells.len > 0: rotCells[0] = rotatedCell else: rotCells = @[rotatedCell]
+    let (dedup, _) = store.retainCanonicalObject(ent.canonical, rotCells, origRec.invariantBytes)
+    doAssert dedup, "Curried ArgTree cell must hit canonical-c deduplication!"
+    if ent.hasGitBlob:
+      store.retainExistingPackBlobRef(ent.gitBlobOid)
+    store.recordHandleMapPut(result, mountedPath, rotInfo.argPath, rotatedCell,
+                             ent.canonical, ent.hasGitBlob, ent.gitBlobOid,
+                             ent.payloadDigest, ent.hlcTick + 1'u64)
+
+  rebuildFlatArgCells(result)
+
+proc sealHandle*(store: RoCaosStore, handleId: string): tuple[sealCell: RoCaosCell, netDiffCount: int] =
+  let h = store.handles[handleId]
+  var netDiffs: seq[RingDiffItem]
+
+  for key, pd in h.pendingDiffs:
+    if pd.hadAtLastSeal and pd.hasNow:
+      if pd.digestAtLastSeal != pd.digestNow:
+        netDiffs.add(RingDiffItem(key: key, sign: -1, valueDigest: pd.digestAtLastSeal))
+        netDiffs.add(RingDiffItem(key: key, sign: +1, valueDigest: pd.digestNow))
+    elif pd.hadAtLastSeal and not pd.hasNow:
+      netDiffs.add(RingDiffItem(key: key, sign: -1, valueDigest: pd.digestAtLastSeal))
+    elif (not pd.hadAtLastSeal) and pd.hasNow:
+      netDiffs.add(RingDiffItem(key: key, sign: +1, valueDigest: pd.digestNow))
+
+  applyNetDiffsToSolid(h.solidRing, netDiffs)
+  h.solidDiffsExpandedTotal += netDiffs.len
+  h.pendingDiffs.clear()
+  h.liquidOpsSinceSeal = 0
+
+  let projected = projectSolidToLiquid(h.solidRing)
+  doAssert projected.lanes == h.liquidRing.lanes,
+    "Two-Gear invariant violated: pi(SolidSisRing1024) must equal LiquidRing16!"
+
+  let solidBytes = serializeSolidRing(h.solidRing)
+  let liqCheck16 = liquidRingCheck16(h.liquidRing)
+  let sealCell = makeSealOrConflictCell(
+    ThetaSealSis,
+    reducerId = uint8(ord(h.pinnedReducer)),
+    readerAcl = h.ownerAcl,
+    sealMaterial = solidBytes,
+    auxCheck16 = liqCheck16,
+    epochOrSyndrome = uint32(store.currentEpoch)
+  )
+  h.sealCells.add(sealCell)
+  store.appendCellsToSlab([sealCell])
+  inc store.stats.sealsEmitted
+  (sealCell, netDiffs.len)
+
+proc deleteHandleEntry*(store: RoCaosStore, handleId: string, path: string): bool =
+  let h = store.handles[handleId]
+  if h.pinnedReducer == mrAppendLog:
+    return false
+  if path notin h.entries:
+    return false
+  let old = h.entries[path]
+  h.liquidRing.removeEntry(path, old.payloadDigest)
+  inc h.liquidOpsSinceSeal
+  store.releaseCanonicalRef(old.canonical)
+  if old.hasGitBlob:
+    store.releasePackBlobRef(old.gitBlobOid)
+  if path notin h.pendingDiffs:
+    h.pendingDiffs[path] = PendingKeyDiff(
+      hadAtLastSeal: true,
+      digestAtLastSeal: old.payloadDigest,
+      hasNow: false
+    )
+  else:
+    var pd = h.pendingDiffs[path]
+    pd.hasNow = false
+    h.pendingDiffs[path] = pd
+  h.entries.del(path)
+  if h.pinnedReducer == mrArgTreeCurry:
+    rebuildFlatArgCells(h)
+  true
+
+# ---------------------------------------------------------------------------
+# 2B. First-Class Full `256-Bit` Git Objects (`blob`, `tree`, `commit`, `160000` Gitlinks)
+# ---------------------------------------------------------------------------
+
+func parseRawGitObjectHeader*(rawGitObj: openArray[byte]): tuple[
+    ok: bool, kind: GitObjectKind, bodyOffset: int, bodyLen: int, err: string] =
+  var spaceIdx = -1
+  var nulIdx = -1
+  let scanCap = min(rawGitObj.len, 64)
+  for i in 0 ..< scanCap:
+    if rawGitObj[i] == byte(ord(' ')) and spaceIdx < 0:
+      spaceIdx = i
+    elif rawGitObj[i] == 0'u8:
+      nulIdx = i
+      break
+  if spaceIdx <= 0 or nulIdx <= spaceIdx + 1:
+    return (false, gokBlob, 0, 0, "Malformed Git object header: expected '<type> <size>\\0'")
+  var kindStr = newString(spaceIdx)
+  for i in 0 ..< spaceIdx:
+    kindStr[i] = char(rawGitObj[i])
+  var kind: GitObjectKind
+  case kindStr
+  of "blob":   kind = gokBlob
+  of "tree":   kind = gokTree
+  of "commit": kind = gokCommit
+  else:
+    return (false, gokBlob, 0, 0, "Unsupported Git object type: " & kindStr)
+
+  let sizeLen = nulIdx - (spaceIdx + 1)
+  if sizeLen > 12:
+    return (false, kind, 0, 0, "Git object size header exceeds maximum digits")
+  if sizeLen > 1 and rawGitObj[spaceIdx + 1] == byte(ord('0')):
+    return (false, kind, 0, 0, "Non-canonical leading zero in Git object size header")
+  var parsedSize = 0'i64
+  for i in (spaceIdx + 1) ..< nulIdx:
+    let ch = char(rawGitObj[i])
+    if ch notin {'0' .. '9'}:
+      return (false, kind, 0, 0, "Invalid digit in Git object size header")
+    parsedSize = parsedSize * 10'i64 + int64(ord(ch) - ord('0'))
+  let bodyOff = nulIdx + 1
+  let actualBodyLen = rawGitObj.len - bodyOff
+  if parsedSize != int64(actualBodyLen):
+    return (false, kind, 0, 0, "Git object size mismatch: header=" & $parsedSize & " actual=" & $actualBodyLen)
+  (true, kind, bodyOff, actualBodyLen, "")
+
+func gitTreeEntryCmp*(mode1, name1, mode2, name2: string): int =
+  ## Exact unsigned-byte comparator matching Git `tree.c` `base_name_compare`:
+  ## ONLY `40000` (`S_ISDIR`) compares with an implicit trailing `'/'` (`0x2F`);
+  ## `160000` gitlinks and regular/executable/symlink files compare by bare `name`.
+  let minLen = min(name1.len, name2.len)
+  for i in 0 ..< minLen:
+    let b1 = ord(name1[i])
+    let b2 = ord(name2[i])
+    if b1 != b2:
+      return if b1 < b2: -1 else: 1
+  let c1 =
+    if name1.len > minLen: ord(name1[minLen])
+    elif mode1 == "40000": ord('/')
+    else: 0
+  let c2 =
+    if name2.len > minLen: ord(name2[minLen])
+    elif mode2 == "40000": ord('/')
+    else: 0
+  if c1 < c2: -1
+  elif c1 > c2: 1
+  else: 0
+
+func validateGitIdentTimestampTz(identVal: string): bool =
+  ## Validates canonical Git `<name> <<email>> <unix-seconds> <+|-><4-digits>` format.
+  let lt = identVal.find('<')
+  if lt < 0:
+    return false
+  let gt = identVal.find('>', lt + 1)
+  if gt < 0 or identVal.find('<', lt + 1) >= 0 or identVal.find('>', gt + 1) >= 0:
+    return false
+  if gt + 2 >= identVal.len or identVal[gt + 1] != ' ':
+    return false
+  let tail = identVal[(gt + 2) .. ^1]
+  let sp = tail.find(' ')
+  if sp <= 0 or sp > 16:
+    return false
+  for i in 0 ..< sp:
+    if tail[i] notin {'0' .. '9'}:
+      return false
+  let tz = tail[(sp + 1) .. ^1]
+  if tz.len != 5 or tz[0] notin {'+', '-'}:
+    return false
+  for i in 1 ..< 5:
+    if tz[i] notin {'0' .. '9'}:
+      return false
+  true
+
+func parseGitTreeBody*(body: openArray[byte],
+                       outEntries: var seq[GitTreeEntry],
+                       outErr: var string): bool =
+  outEntries = @[]
+  var seenNames = initHashSet[string]()
+  var hasPrev = false
+  var prevMode = ""
+  var prevName = ""
+  var pos = 0
+  while pos < body.len:
+    var sp = pos
+    while sp < body.len and body[sp] != byte(ord(' ')) and (sp - pos) <= 8:
+      inc sp
+    if sp >= body.len or body[sp] != byte(ord(' ')) or sp == pos:
+      outErr = "Malformed Git tree entry mode"
+      return false
+    var mode = newString(sp - pos)
+    for i in 0 ..< (sp - pos):
+      mode[i] = char(body[pos + i])
+    if mode notin ["40000", "100644", "100755", "120000", "160000"]:
+      outErr = "Invalid Git tree entry mode: " & mode
+      return false
+
+    let nameStart = sp + 1
+    var nul = nameStart
+    while nul < body.len and body[nul] != 0'u8:
+      if body[nul] == byte(ord('/')):
+        outErr = "Invalid '/' inside Git tree entry name"
+        return false
+      inc nul
+    if nul >= body.len or nul == nameStart:
+      outErr = "Empty or unterminated Git tree entry name"
+      return false
+    var name = newString(nul - nameStart)
+    for i in 0 ..< (nul - nameStart):
+      name[i] = char(body[nameStart + i])
+    if name == "." or name == ".." or name.toLowerAscii() == ".git":
+      outErr = "Reserved '.', '..', or '.git' Git tree entry name rejected"
+      return false
+    if name in seenNames:
+      outErr = "Duplicate Git tree entry name: " & name
+      return false
+    if hasPrev and gitTreeEntryCmp(prevMode, prevName, mode, name) >= 0:
+      outErr = "Non-canonical Git tree entry sort order at '" & name & "'"
+      return false
+    seenNames.incl(name)
+    hasPrev = true
+    prevMode = mode
+    prevName = name
+
+    let oidStart = nul + 1
+    if oidStart + 32 > body.len:
+      outErr = "Truncated 32-byte SHA-256 OID in Git tree entry"
+      return false
+    var childOid: Digest256
+    for i in 0 ..< 32:
+      childOid[i] = body[oidStart + i]
+    outEntries.add(GitTreeEntry(mode: mode, name: name, childOid: childOid))
+    pos = oidStart + 32
+  outErr = ""
+  true
+
+func parseGitCommitBody*(body: openArray[byte],
+                         outTreeOid: var Digest256,
+                         outParents: var seq[Digest256],
+                         outErr: var string): bool =
+  outParents = @[]
+  if body.len == 0:
+    outErr = "Empty Git commit body"
+    return false
+  var headerEnd = body.len
+  for i in 0 ..< body.len:
+    if body[i] == 0'u8:
+      outErr = "NUL byte forbidden in Git commit object"
+      return false
+    if i + 1 < body.len and body[i] == byte(ord('\n')) and body[i + 1] == byte(ord('\n')):
+      headerEnd = i
+      break
+  var headerStr = newString(headerEnd)
+  for i in 0 ..< headerEnd:
+    headerStr[i] = char(body[i])
+
+  var hasTree = false
+  var hasAuthor = false
+  var hasCommitter = false
+  let lines = headerStr.split('\n')
+  for idx, line in lines:
+    if line.len == 0:
+      continue
+    if line.startsWith(" "):
+      # Multi-line continuation header (e.g. gpgsig)
+      continue
+    let sp = line.find(' ')
+    if sp <= 0:
+      outErr = "Malformed Git commit header line"
+      return false
+    let key = line[0 ..< sp]
+    let val = line[(sp + 1) .. ^1]
+    case key
+    of "tree":
+      if hasTree or idx != 0:
+        outErr = "Git commit must begin with exactly one 'tree <64-hex>' header"
+        return false
+      if not parseHexDigest256(val, outTreeOid):
+        outErr = "Invalid 64-hex tree OID in Git commit header"
+        return false
+      hasTree = true
+    of "parent":
+      if hasAuthor or hasCommitter:
+        outErr = "Git commit 'parent' header must precede 'author'/'committer'"
+        return false
+      var pOid: Digest256
+      if not parseHexDigest256(val, pOid):
+        outErr = "Invalid 64-hex parent OID in Git commit header"
+        return false
+      outParents.add(pOid)
+    of "author":
+      if hasAuthor or hasCommitter:
+        outErr = "Duplicate or out-of-order 'author' header in Git commit"
+        return false
+      if not validateGitIdentTimestampTz(val):
+        outErr = "Malformed 'author' identity/timestamp/timezone in Git commit header"
+        return false
+      hasAuthor = true
+    of "committer":
+      if (not hasAuthor) or hasCommitter:
+        outErr = "Duplicate or out-of-order 'committer' header in Git commit"
+        return false
+      if not validateGitIdentTimestampTz(val):
+        outErr = "Malformed 'committer' identity/timestamp/timezone in Git commit header"
+        return false
+      hasCommitter = true
+    else:
+      discard
+
+  if not hasTree:
+    outErr = "Missing 'tree' header in Git commit"
+    return false
+  if not hasAuthor or not hasCommitter:
+    outErr = "Missing 'author' or 'committer' header in Git commit"
+    return false
+  outErr = ""
+  true
+
+proc ensureGitObjectContentLoaded*(store: RoCaosStore, oid256: Digest256): bool =
+  if oid256 notin store.gitObjects256:
+    return false
+  var grec = store.gitObjects256[oid256]
+  if grec.lifecycle == olcReclaimed:
+    return false
+  if grec.kind == gokBlob:
+    return store.ensurePackBlobLoaded(oid256)
+  if grec.contentLoaded:
+    return true
+  if grec.hasDiskLoc and store.packPayloadLoader != nil:
+    var rpkKind: uint8
+    var loadedBytes: seq[byte]
+    if not store.packPayloadLoader(grec.diskSegId, grec.diskRecOffset, oid256, rpkKind, loadedBytes):
+      return false
+    if loadedBytes.len != grec.uncompressedLen:
+      return false
+    if gitObjectDigest(gitKindString(grec.kind), loadedBytes).digest != oid256:
+      return false
+    grec.rawContent = loadedBytes
+    grec.contentLoaded = true
+    store.gitObjects256[oid256] = grec
+    return true
+  false
+
+proc reviveSingleBlobAndBaseChain(store: RoCaosStore, blobOid: Digest256) =
+  var cur = blobOid
+  var depth = 0
+  while cur in store.packBlobs and depth <= MaxGitDeltaChainDepth + 1:
+    inc depth
+    var brec = store.packBlobs[cur]
+    if brec.lifecycle == olcReclaimed:
+      break
+    if brec.lifecycle == olcTombstoned:
+      brec.lifecycle = olcLive
+      brec.tombstonedEpoch = -1
+      dec store.stats.tombstonedObjects
+      inc store.stats.revivedObjects
+    brec.lastTouchedEpoch = max(brec.lastTouchedEpoch, store.currentEpoch)
+    store.packBlobs[cur] = brec
+    store.syncBlobToGitObjects256(cur, brec.uncompressedLen)
+    if brec.storedInCellSlabs:
+      for cc in brec.carrierCells:
+        if cc in store.objects and store.objects[cc].lifecycle == olcTombstoned:
+          var orec = store.objects[cc]
+          orec.lifecycle = olcLive
+          orec.tombstonedEpoch = -1
+          store.objects[cc] = orec
+          dec store.stats.tombstonedObjects
+          inc store.stats.revivedObjects
+    if brec.kind == pskGitDelta:
+      cur = brec.baseBlobOid
+    else:
+      break
+
+proc reviveGitObjectClosure*(store: RoCaosStore, rootOid: Digest256): bool =
+  ## Transitively revives `rootOid` and any `olcTombstoned` descendants/parents/gitlinks/delta-bases
+  ## back to `olcLive` (`P5` tombstone revival preserving `P2` write-barrier closure).
+  if rootOid notin store.gitObjects256:
+    return false
+  if store.gitObjects256[rootOid].lifecycle == olcReclaimed:
+    return false
+  var stack = @[rootOid]
+  var visited = initHashSet[Digest256]()
+  var revivedAny = false
+  while stack.len > 0:
+    let oid = stack.pop()
+    if oid in visited or oid notin store.gitObjects256:
+      continue
+    visited.incl(oid)
+    var grec = store.gitObjects256[oid]
+    if grec.lifecycle == olcReclaimed:
+      continue
+    if grec.kind == gokBlob:
+      if grec.lifecycle == olcTombstoned:
+        revivedAny = true
+      store.reviveSingleBlobAndBaseChain(oid)
+    else:
+      if grec.lifecycle == olcTombstoned:
+        grec.lifecycle = olcLive
+        grec.tombstonedEpoch = -1
+        dec store.stats.tombstonedObjects
+        inc store.stats.revivedObjects
+        revivedAny = true
+      grec.lastTouchedEpoch = max(grec.lastTouchedEpoch, store.currentEpoch)
+      store.gitObjects256[oid] = grec
+      case grec.kind
+      of gokTree:
+        for te in grec.treeEntries:
+          if te.childOid in store.gitObjects256 and
+             store.gitObjects256[te.childOid].lifecycle != olcReclaimed:
+            stack.add(te.childOid)
+      of gokCommit:
+        stack.add(grec.commitTreeOid)
+        for p in grec.commitParents:
+          stack.add(p)
+      of gokBlob:
+        discard
+  revivedAny
+
+proc validateParsedGitGraphClosureP2*(store: RoCaosStore, kind: GitObjectKind,
+                                      treeEntries: openArray[GitTreeEntry],
+                                      commitTreeOid: Digest256,
+                                      commitParents: openArray[Digest256],
+                                      outErr: var string): bool =
+  outErr = ""
+  case kind
+  of gokBlob:
+    return true
+  of gokTree:
+    for te in treeEntries:
+      if te.mode == "160000":
+        if te.childOid in store.gitObjects256 and
+           store.gitObjects256[te.childOid].lifecycle != olcReclaimed:
+          if store.gitObjects256[te.childOid].kind != gokCommit:
+            outErr = "P2 closure violation: 160000 gitlink '" & te.name & "' targets non-commit object"
+            return false
+      elif te.mode == "40000":
+        if te.childOid notin store.gitObjects256 or
+           store.gitObjects256[te.childOid].lifecycle == olcReclaimed:
+          outErr = "P2 closure violation: missing subtree " & digestToHex(te.childOid) &
+                   " for '" & te.name & "'"
+          return false
+        if store.gitObjects256[te.childOid].kind != gokTree:
+          outErr = "P2 closure violation: directory entry '" & te.name & "' targets non-tree object"
+          return false
+      else:
+        if te.childOid notin store.gitObjects256 or
+           store.gitObjects256[te.childOid].lifecycle == olcReclaimed:
+          outErr = "P2 closure violation: missing blob " & digestToHex(te.childOid) &
+                   " for '" & te.name & "'"
+          return false
+        if store.gitObjects256[te.childOid].kind != gokBlob:
+          outErr = "P2 closure violation: file entry '" & te.name & "' targets non-blob object"
+          return false
+    return true
+  of gokCommit:
+    if commitTreeOid notin store.gitObjects256 or
+       store.gitObjects256[commitTreeOid].lifecycle == olcReclaimed:
+      outErr = "P2 closure violation: commit references missing root tree " & digestToHex(commitTreeOid)
+      return false
+    if store.gitObjects256[commitTreeOid].kind != gokTree:
+      outErr = "P2 closure violation: commit 'tree' header targets non-tree object"
+      return false
+    for pOid in commitParents:
+      if pOid notin store.gitObjects256 or
+         store.gitObjects256[pOid].lifecycle == olcReclaimed:
+        outErr = "P2 closure violation: commit references missing parent commit " & digestToHex(pOid)
+        return false
+      if store.gitObjects256[pOid].kind != gokCommit:
+        outErr = "P2 closure violation: commit 'parent' header targets non-commit object"
+        return false
+    return true
+
+proc validateGitObjectClosureP2*(store: RoCaosStore, kind: GitObjectKind,
+                                 body: openArray[byte],
+                                 outTreeEntries: var seq[GitTreeEntry],
+                                 outCommitTree: var Digest256,
+                                 outCommitParents: var seq[Digest256],
+                                 outErr: var string): bool =
+  ## Enforces CAOS `P2` write-barrier referential closure before persisting `tree` or `commit`.
+  outTreeEntries = @[]
+  outCommitTree = default(Digest256)
+  outCommitParents = @[]
+  outErr = ""
+  case kind
+  of gokBlob:
+    return true
+  of gokTree:
+    if not parseGitTreeBody(body, outTreeEntries, outErr):
+      return false
+  of gokCommit:
+    if not parseGitCommitBody(body, outCommitTree, outCommitParents, outErr):
+      return false
+  store.validateParsedGitGraphClosureP2(kind, outTreeEntries, outCommitTree, outCommitParents, outErr)
+
+proc probeGitObject256*(store: RoCaosStore, oid256: Digest256,
+                        countTouch: bool = false): tuple[status: GitObjectStatus, epochAdvanced: bool] =
+  if oid256 notin store.gitObjects256:
+    return (gosMissing, false)
+  var grec = store.gitObjects256[oid256]
+  case grec.lifecycle
+  of olcReclaimed:
+    return (gosReclaimed, false)
+  of olcTombstoned:
+    var advanced = false
+    if countTouch and store.currentEpoch > grec.lastTouchedEpoch:
+      grec.lastTouchedEpoch = store.currentEpoch
+      store.gitObjects256[oid256] = grec
+      if oid256 in store.packBlobs:
+        var brec = store.packBlobs[oid256]
+        brec.lastTouchedEpoch = store.currentEpoch
+        store.packBlobs[oid256] = brec
+      advanced = true
+    return (gosTombstonedRecoverable, advanced)
+  of olcLive:
+    var advanced = false
+    if countTouch and store.currentEpoch > grec.lastTouchedEpoch:
+      grec.lastTouchedEpoch = store.currentEpoch
+      store.gitObjects256[oid256] = grec
+      if oid256 in store.packBlobs:
+        var brec = store.packBlobs[oid256]
+        brec.lastTouchedEpoch = store.currentEpoch
+        store.packBlobs[oid256] = brec
+      advanced = true
+    return (gosLive, advanced)
+
+proc getGitObject256InMemory*(store: RoCaosStore, oid256: Digest256,
+                              allowTombstoned: bool = false,
+                              countTouch: bool = true): tuple[
+                                ok: bool, kind: GitObjectKind, content: seq[byte],
+                                serializedGitObject: seq[byte], epochAdvanced: bool] =
+  if oid256 notin store.gitObjects256:
+    return
+  let grec = store.gitObjects256[oid256]
+  if grec.lifecycle == olcReclaimed:
+    return
+  if grec.lifecycle == olcTombstoned and (not allowTombstoned):
+    return
+
+  var body: seq[byte]
+  case grec.kind
+  of gokBlob:
+    if not store.resolveGitBlobBytes(oid256, body):
+      return
+  of gokTree, gokCommit:
+    if not store.ensureGitObjectContentLoaded(oid256):
+      return
+    body = store.gitObjects256[oid256].rawContent
+
+  let (computedOid, fullRaw) = gitObjectDigest(gitKindString(grec.kind), body)
+  if computedOid != oid256:
+    return
+
+  let (_, advanced) = store.probeGitObject256(oid256, countTouch = countTouch)
+  (true, grec.kind, body, fullRaw, advanced)
+
+proc setPackBlobDiskLoc*(store: RoCaosStore, oid256: Digest256, segId: uint32, offset: uint64) =
+  if oid256 in store.packBlobs:
+    var brec = store.packBlobs[oid256]
+    brec.hasDiskLoc = true
+    brec.diskSegId = segId
+    brec.diskRecOffset = offset
+    store.packBlobs[oid256] = brec
+  if oid256 in store.gitObjects256:
+    var grec = store.gitObjects256[oid256]
+    grec.hasDiskLoc = true
+    grec.diskSegId = segId
+    grec.diskRecOffset = offset
+    store.gitObjects256[oid256] = grec
+
+proc setCanonicalCellDiskSpan*(store: RoCaosStore, c: CanonicalC32, startIdx: uint64, count: uint16) =
+  if c in store.objects:
+    var orec = store.objects[c]
+    orec.hasDiskCellSpan = true
+    orec.diskCellStartIdx = startIdx
+    orec.diskCellCount = count
+    store.objects[c] = orec
+
+proc registerDirectGitObject256*(store: RoCaosStore,
+                                 kind: GitObjectKind,
+                                 oid256: Digest256,
+                                 content: seq[byte],
+                                 treeEntries: seq[GitTreeEntry],
+                                 commitTreeOid: Digest256,
+                                 commitParents: seq[Digest256],
+                                 hasDiskLoc: bool = false,
+                                 diskSegId: uint32 = 0'u32,
+                                 diskRecOffset: uint64 = 0'u64): bool =
+  ## Persists a validated `blob`, `tree`, or `commit` in `store.gitObjects256` (and `store.packBlobs`
+  ## for `gokBlob`), reviving any `olcTombstoned` referenced children/parents (`P5`).
+  ## Returns `true` if `oid256` already existed as a non-reclaimed object (dedup/revival hit).
+  case kind
+  of gokTree:
+    for te in treeEntries:
+      if te.childOid in store.gitObjects256 and
+         store.gitObjects256[te.childOid].lifecycle != olcReclaimed:
+        discard store.reviveGitObjectClosure(te.childOid)
+  of gokCommit:
+    discard store.reviveGitObjectClosure(commitTreeOid)
+    for p in commitParents:
+      discard store.reviveGitObjectClosure(p)
+  of gokBlob:
+    discard
+
+  if kind == gokBlob:
+    let existed = (oid256 in store.packBlobs and store.packBlobs[oid256].lifecycle != olcReclaimed)
+    discard store.retainFullPackBlob(oid256, content, storedInCellSlabs = false, addRef = false)
+    if hasDiskLoc:
+      store.setPackBlobDiskLoc(oid256, diskSegId, diskRecOffset)
+    return existed
+
+  if oid256 in store.gitObjects256 and store.gitObjects256[oid256].lifecycle != olcReclaimed:
+    discard store.reviveGitObjectClosure(oid256)
+    var grec = store.gitObjects256[oid256]
+    if not grec.contentLoaded:
+      grec.rawContent = content
+      grec.contentLoaded = true
+    if hasDiskLoc and (not grec.hasDiskLoc):
+      grec.hasDiskLoc = true
+      grec.diskSegId = diskSegId
+      grec.diskRecOffset = diskRecOffset
+    store.gitObjects256[oid256] = grec
+    return true
+
+  store.gitObjects256[oid256] = GitObject256Record(
+    oid256: oid256,
+    kind: kind,
+    lifecycle: olcLive,
+    createdEpoch: store.currentEpoch,
+    tombstonedEpoch: -1,
+    lastTouchedEpoch: store.currentEpoch,
+    uncompressedLen: content.len,
+    backedByPackBlobs: false,
+    hasDiskLoc: hasDiskLoc,
+    diskSegId: diskSegId,
+    diskRecOffset: diskRecOffset,
+    contentLoaded: true,
+    rawContent: content,
+    treeEntries: treeEntries,
+    commitTreeOid: commitTreeOid,
+    commitParents: commitParents
+  )
+  false
+
+proc registerGhostHistoricalGitPostForUnlinkedSeg*(store: RoCaosStore,
+                                                   kind: GitObjectKind,
+                                                   oid256: Digest256,
+                                                   uncompressedLen: int,
+                                                   treeEntries: seq[GitTreeEntry] = @[],
+                                                   commitTreeOid: Digest256 = default(Digest256),
+                                                   commitParents: seq[Digest256] = @[]) =
+  ## Used strictly during byte-0 WAL replay for an early `walPostGitObject256` record whose
+  ## backing segment was later Stage-2 reclaimed and physically unlinked. Preserves full
+  ## `tree` / `commit` graph edges and `P5` child revivals across historical GC epochs!
+  case kind
+  of gokTree:
+    for te in treeEntries:
+      if te.childOid in store.gitObjects256 and
+         store.gitObjects256[te.childOid].lifecycle != olcReclaimed:
+        discard store.reviveGitObjectClosure(te.childOid)
+  of gokCommit:
+    discard store.reviveGitObjectClosure(commitTreeOid)
+    for p in commitParents:
+      discard store.reviveGitObjectClosure(p)
+  of gokBlob:
+    discard
+
+  if kind == gokBlob:
+    if oid256 notin store.packBlobs or store.packBlobs[oid256].lifecycle == olcReclaimed:
+      let pBytes = packEntryFramingOverhead(uncompressedLen, isRefDelta = false) + uncompressedLen
+      store.packBlobs[oid256] = PackBlobRecord(
+        gitBlobOid: oid256,
+        lifecycle: olcLive,
+        refCount: 0,
+        createdEpoch: store.currentEpoch,
+        tombstonedEpoch: -1,
+        lastTouchedEpoch: store.currentEpoch,
+        chainDepth: 0,
+        uncompressedLen: uncompressedLen,
+        storedInCellSlabs: false,
+        packSlabEntryBytes: pBytes,
+        payloadLoaded: false,
+        kind: pskFullBaseBlob
+      )
+      inc store.stats.packSlabEntriesAppended
+      store.stats.packSlabBytesAppended += pBytes
+      store.stats.packSlabLiveBytes += pBytes
+    else:
+      discard store.reviveGitObjectClosure(oid256)
+    store.syncBlobToGitObjects256(oid256, uncompressedLen)
+  else:
+    if oid256 in store.gitObjects256 and store.gitObjects256[oid256].lifecycle != olcReclaimed:
+      discard store.reviveGitObjectClosure(oid256)
+    else:
+      store.gitObjects256[oid256] = GitObject256Record(
+        oid256: oid256,
+        kind: kind,
+        lifecycle: olcLive,
+        createdEpoch: store.currentEpoch,
+        tombstonedEpoch: -1,
+        lastTouchedEpoch: store.currentEpoch,
+        uncompressedLen: uncompressedLen,
+        backedByPackBlobs: false,
+        contentLoaded: false,
+        treeEntries: treeEntries,
+        commitTreeOid: commitTreeOid,
+        commitParents: commitParents
+      )
+
+proc applyGhostHistoricalBulkPutForUnlinkedSeg*(store: RoCaosStore,
+                                                handleId, path: string,
+                                                headPtr: RoCaosCell,
+                                                blobOid, payloadDigest: Digest256,
+                                                uncompressedLen: int,
+                                                isDelta: bool,
+                                                baseBlobOid: Digest256,
+                                                deltaPayloadLen: int,
+                                                argCoords: ArgTreeCoords5,
+                                                hlcTick: uint64,
+                                                claimedReducer: MergeReducerKind,
+                                                checkClaimedReducer: bool,
+                                                expectedParentC: CanonicalC32,
+                                                hasExpectedParent: bool,
+                                                expectConflict: bool): ApplyResult =
+  ## Replays an early `wpskBulkOrPackDelta` write whose backing slab segment was later
+  ## Stage-2 reclaimed and physically unlinked, preserving exact `LiquidRing16`,
+  ## `SolidSisRing1024`, and cascading GC invariants across intermediate epochs.
+  if handleId notin store.handles:
+    return ApplyResult(ok: false, err: "Unknown handle")
+  let h = store.handles[handleId]
+  if checkClaimedReducer and claimedReducer != h.pinnedReducer:
+    inc store.stats.reducerHijacksRejected
+    return ApplyResult(ok: false, err: "Reducer hijack rejected")
+  let headC = canonicalC(headPtr)
+  var targetPath = path
+  case h.pinnedReducer
+  of mrAppendLog:
+    targetPath = "log:" & $h.nextLogSeq
+    inc h.nextLogSeq
+  of mrLwwRegister:
+    if path in h.entries:
+      let cur = h.entries[path]
+      if hlcTick < cur.hlcTick or
+         (hlcTick == cur.hlcTick and lexLess(headC, cur.canonical)) or
+         (hlcTick == cur.hlcTick and headC == cur.canonical and cellToString(headPtr) <= cellToString(cur.cell)):
+        return ApplyResult(ok: true, appliedCell: cur.cell)
+  of mrArgTreeCurry:
+    discard
+  of mrStrict3Way:
+    if expectConflict or (h.hasHeadCommit and (not hasExpectedParent or expectedParentC != h.headCommitC)):
+      return store.emitStrict3WayConflictCell(h, headC, path)
+
+  let (headDedup, _) = store.retainCanonicalObject(headC, @[headPtr], @(blobOid))
+  var blobDedup = false
+  if blobOid in store.packBlobs and store.packBlobs[blobOid].lifecycle != olcReclaimed:
+    store.retainExistingPackBlobRef(blobOid)
+    blobDedup = true
+  elif isDelta and baseBlobOid in store.packBlobs and store.packBlobs[baseBlobOid].lifecycle != olcReclaimed:
+    let pBytes = packEntryFramingOverhead(deltaPayloadLen, isRefDelta = true) + deltaPayloadLen
+    store.retainExistingPackBlobRef(baseBlobOid)
+    let baseRec = store.packBlobs[baseBlobOid]
+    var pinCell = false
+    var pinnedC: CanonicalC32
+    if baseRec.storedInCellSlabs:
+      for cc in baseRec.carrierCells:
+        if cc in store.objects and store.objects[cc].lifecycle != olcReclaimed:
+          store.retainExistingCellPin(cc)
+          pinCell = true
+          pinnedC = cc
+          break
+    store.packBlobs[blobOid] = PackBlobRecord(
+      gitBlobOid: blobOid,
+      lifecycle: olcLive,
+      refCount: 1,
+      createdEpoch: store.currentEpoch,
+      tombstonedEpoch: -1,
+      lastTouchedEpoch: store.currentEpoch,
+      chainDepth: baseRec.chainDepth + 1,
+      uncompressedLen: uncompressedLen,
+      storedInCellSlabs: false,
+      packSlabEntryBytes: pBytes,
+      payloadLoaded: false,
+      kind: pskGitDelta,
+      baseBlobOid: baseBlobOid,
+      hasPinnedBaseCell: pinCell,
+      pinnedBaseCellC: pinnedC
+    )
+    store.syncBlobToGitObjects256(blobOid, uncompressedLen)
+    inc store.stats.packSlabEntriesAppended
+    store.stats.packSlabBytesAppended += pBytes
+    store.stats.packSlabLiveBytes += pBytes
+    inc store.stats.packSlabGitDeltasApplied
+  else:
+    let pBytes = packEntryFramingOverhead(uncompressedLen, isRefDelta = false) + uncompressedLen
+    store.packBlobs[blobOid] = PackBlobRecord(
+      gitBlobOid: blobOid,
+      lifecycle: olcLive,
+      refCount: 1,
+      createdEpoch: store.currentEpoch,
+      tombstonedEpoch: -1,
+      lastTouchedEpoch: store.currentEpoch,
+      chainDepth: 0,
+      uncompressedLen: uncompressedLen,
+      storedInCellSlabs: false,
+      packSlabEntryBytes: pBytes,
+      payloadLoaded: false,
+      kind: pskFullBaseBlob
+    )
+    store.syncBlobToGitObjects256(blobOid, uncompressedLen)
+    inc store.stats.packSlabEntriesAppended
+    store.stats.packSlabBytesAppended += pBytes
+    store.stats.packSlabLiveBytes += pBytes
+
+  store.recordHandleMapPut(h, targetPath, argCoords, headPtr, headC,
+                           true, blobOid, payloadDigest, hlcTick)
+  if h.pinnedReducer == mrAppendLog:
+    h.logSl2 = sl2Mul(h.logSl2, sl2FromBytes(headC))
+  elif h.pinnedReducer == mrArgTreeCurry:
+    rebuildFlatArgCells(h)
+  h.headCommitC = headC
+  h.hasHeadCommit = true
+  ApplyResult(
+    ok: true,
+    dedupHit: (headDedup or blobDedup),
+    usedGitDelta: isDelta,
+    wireCells: @[headPtr],
+    appliedCell: headPtr
+  )
+
+proc applyGhostHistoricalUvDeltaForUnlinkedBase*(store: RoCaosStore,
+                                                 handleId, path: string,
+                                                 commit: UnpackedCommit,
+                                                 deltaBaseOid, targetGitBlobOid, payloadDigest: Digest256,
+                                                 uncompressedLen: int,
+                                                 hlcTick: uint64,
+                                                 claimedReducer: MergeReducerKind,
+                                                 checkClaimedReducer: bool,
+                                                 expectedParentC: CanonicalC32,
+                                                 hasExpectedParent: bool,
+                                                 ingressSrcIpv6: OverlayIPv6,
+                                                 sealIngressIpv6: bool): ApplyResult =
+  ## Replays a `uvDeltaPut` cell commit whose historical base blob lived in an early segment
+  ## that was later Stage-2 reclaimed and physically unlinked.
+  if handleId notin store.handles or deltaBaseOid notin store.packBlobs:
+    return ApplyResult(ok: false, err: "Unknown handle or base")
+  let h = store.handles[handleId]
+  if checkClaimedReducer and claimedReducer != h.pinnedReducer:
+    inc store.stats.reducerHijacksRejected
+    return ApplyResult(ok: false, err: "Reducer hijack rejected")
+  var dBase: Digest256
+  var gitDeltaBytes: seq[byte]
+  if not decodeGitRefDeltaPayload(commit.payload, dBase, gitDeltaBytes) or dBase != deltaBaseOid:
+    return ApplyResult(ok: false, err: "Invalid uvDeltaPut payload")
+  var headCell = commit.headCell
+  var rawCells = commit.rawCells
+  if sealIngressIpv6 and commit.headInfo.kind == ckHeadPointer:
+    headCell = rehomeCellIpv6(headCell, ingressSrcIpv6, commit.headInfo.routeFlags)
+    rawCells[0] = headCell
+  let c = canonicalC(headCell)
+  var targetPath = path
+  case h.pinnedReducer
+  of mrAppendLog:
+    targetPath = "log:" & $h.nextLogSeq
+    inc h.nextLogSeq
+  of mrLwwRegister:
+    if path in h.entries:
+      let cur = h.entries[path]
+      if hlcTick < cur.hlcTick or
+         (hlcTick == cur.hlcTick and lexLess(c, cur.canonical)) or
+         (hlcTick == cur.hlcTick and c == cur.canonical and cellToString(headCell) <= cellToString(cur.cell)):
+        return ApplyResult(ok: true, appliedCell: cur.cell)
+  of mrArgTreeCurry:
+    discard
+  of mrStrict3Way:
+    if h.hasHeadCommit and (not hasExpectedParent or expectedParentC != h.headCommitC):
+      return store.emitStrict3WayConflictCell(h, c, path)
+
+  let (cellDedup, _) = store.retainCanonicalObject(c, rawCells, commit.payload)
+  let blobDedup = store.retainDeltaPackBlob(targetGitBlobOid, deltaBaseOid, gitDeltaBytes,
+                                            uncompressedLen, storedInCellSlabs = true, carrierC = c)
+  var brec = store.packBlobs[targetGitBlobOid]
+  brec.payloadLoaded = false
+  store.packBlobs[targetGitBlobOid] = brec
+  inc store.stats.singlePacketGitDeltasApplied
+  store.recordHandleMapPut(h, targetPath, commit.headInfo.argPath, headCell, c,
+                           true, targetGitBlobOid, payloadDigest, hlcTick)
+  if h.pinnedReducer == mrAppendLog:
+    h.logSl2 = sl2Mul(h.logSl2, sl2FromBytes(c))
+  elif h.pinnedReducer == mrArgTreeCurry:
+    rebuildFlatArgCells(h)
+  h.headCommitC = c
+  h.hasHeadCommit = true
+  ApplyResult(
+    ok: true,
+    dedupHit: (cellDedup or blobDedup),
+    usedGitDelta: true,
+    wireCells: rawCells,
+    appliedCell: headCell
+  )
+
+proc collectReachableGitClosure(store: RoCaosStore): tuple[
+    gitOids: HashSet[Digest256], carrierCells: HashSet[CanonicalC32]] =
+  var stack: seq[Digest256]
+  for _, targetOid in store.gitRefs256:
+    stack.add(targetOid)
+  for _, h in store.handles:
+    for _, ent in h.entries:
+      if ent.hasGitBlob:
+        stack.add(ent.gitBlobOid)
+
+  while stack.len > 0:
+    let oid = stack.pop()
+    if oid in result.gitOids:
+      continue
+    result.gitOids.incl(oid)
+
+    if oid in store.packBlobs and store.packBlobs[oid].lifecycle != olcReclaimed:
+      let brec = store.packBlobs[oid]
+      if brec.storedInCellSlabs:
+        for cc in brec.carrierCells:
+          result.carrierCells.incl(cc)
+      if brec.kind == pskGitDelta:
+        stack.add(brec.baseBlobOid)
+
+    if oid in store.gitObjects256 and store.gitObjects256[oid].lifecycle != olcReclaimed:
+      let grec = store.gitObjects256[oid]
+      case grec.kind
+      of gokBlob:
+        discard
+      of gokTree:
+        for te in grec.treeEntries:
+          if te.childOid in store.gitObjects256 and
+             store.gitObjects256[te.childOid].lifecycle != olcReclaimed:
+            stack.add(te.childOid)
+      of gokCommit:
+        stack.add(grec.commitTreeOid)
+        for p in grec.commitParents:
+          stack.add(p)
+
+proc sweepGcStage1Tombstone*(store: RoCaosStore): int =
+  ## Stage 1 of two-stage EpochBand GC: walks `handles` AND `gitRefs256` (`commit -> tree + parents
+  ## -> subtrees + blobs + 160000 gitlinks`) and moves unreachable `olcLive` records to
+  ## `olcTombstoned` (holding base-blob pins intact for atomic `P5` revival!).
+  let (reachableGit, reachableCarriers) = store.collectReachableGitClosure()
+
+  var cellKeys: seq[CanonicalC32]
+  for k in store.objects.keys: cellKeys.add(k)
+  for k in cellKeys:
+    var rec = store.objects[k]
+    if rec.lifecycle == olcLive and rec.refCount == 0 and k notin reachableCarriers:
+      rec.lifecycle = olcTombstoned
+      rec.tombstonedEpoch = store.currentEpoch
+      store.objects[k] = rec
+      inc store.stats.tombstonedObjects
+      inc result
+
+  var blobKeys: seq[Digest256]
+  for k in store.packBlobs.keys: blobKeys.add(k)
+  for k in blobKeys:
+    var brec = store.packBlobs[k]
+    if brec.lifecycle == olcLive and brec.refCount == 0 and k notin reachableGit:
+      brec.lifecycle = olcTombstoned
+      brec.tombstonedEpoch = store.currentEpoch
+      store.packBlobs[k] = brec
+      if k in store.gitObjects256:
+        var grec = store.gitObjects256[k]
+        grec.lifecycle = olcTombstoned
+        grec.tombstonedEpoch = store.currentEpoch
+        store.gitObjects256[k] = grec
+      inc store.stats.tombstonedObjects
+      inc result
+
+  var gitKeys: seq[Digest256]
+  for k in store.gitObjects256.keys: gitKeys.add(k)
+  for k in gitKeys:
+    var grec = store.gitObjects256[k]
+    if grec.kind != gokBlob and grec.lifecycle == olcLive and k notin reachableGit:
+      grec.lifecycle = olcTombstoned
+      grec.tombstonedEpoch = store.currentEpoch
+      store.gitObjects256[k] = grec
+      inc store.stats.tombstonedObjects
+      inc result
+
+proc sweepGcStage2Reclaim*(store: RoCaosStore): int =
+  ## Stage 2 of two-stage EpochBand GC: reclaims `olcTombstoned` objects whose grace window
+  ## (`currentEpoch - max(tombstonedEpoch, lastTouchedEpoch) >= graceEpochs`) has elapsed,
+  ## preserving transitive closure of any surviving `olcLive` or non-expired `olcTombstoned` object!
+  let (reachableGit, reachableCarriers) = store.collectReachableGitClosure()
+
+  # Transitively protect every `olcLive` or non-expired `olcTombstoned` Git object and its closure
+  # so a non-expired recoverable tree/commit/delta NEVER loses a child, parent, gitlink, or base!
+  var protectedGit = reachableGit
+  var protectedCarriers = reachableCarriers
+  var protectStack: seq[Digest256]
+  for oid, grec in store.gitObjects256:
+    if grec.lifecycle == olcLive:
+      protectStack.add(oid)
+    elif grec.lifecycle == olcTombstoned:
+      let inactiveStart = max(grec.tombstonedEpoch, grec.lastTouchedEpoch)
+      if (store.currentEpoch - inactiveStart) < store.graceEpochs:
+        protectStack.add(oid)
+  for oid, brec in store.packBlobs:
+    if brec.lifecycle == olcLive:
+      protectStack.add(oid)
+    elif brec.lifecycle == olcTombstoned:
+      let inactiveStart = max(brec.tombstonedEpoch, brec.lastTouchedEpoch)
+      if (store.currentEpoch - inactiveStart) < store.graceEpochs:
+        protectStack.add(oid)
+
+  while protectStack.len > 0:
+    let oid = protectStack.pop()
+    if oid in protectedGit:
+      # Still inspect children if added via reachableGit seed? `reachableGit` already expanded!
+      discard
+    else:
+      protectedGit.incl(oid)
+    if oid in store.packBlobs and store.packBlobs[oid].lifecycle != olcReclaimed:
+      let brec = store.packBlobs[oid]
+      if brec.storedInCellSlabs:
+        for cc in brec.carrierCells:
+          protectedCarriers.incl(cc)
+      if brec.kind == pskGitDelta and brec.baseBlobOid notin protectedGit:
+        protectStack.add(brec.baseBlobOid)
+    if oid in store.gitObjects256 and store.gitObjects256[oid].lifecycle != olcReclaimed:
+      let grec = store.gitObjects256[oid]
+      case grec.kind
+      of gokBlob: discard
+      of gokTree:
+        for te in grec.treeEntries:
+          if te.childOid notin protectedGit and te.childOid in store.gitObjects256:
+            protectStack.add(te.childOid)
+      of gokCommit:
+        if grec.commitTreeOid notin protectedGit:
+          protectStack.add(grec.commitTreeOid)
+        for p in grec.commitParents:
+          if p notin protectedGit:
+            protectStack.add(p)
+
+  # Reclaim expired non-blob Git objects (`tree`, `commit`) first
+  var gitKeys: seq[Digest256]
+  for k in store.gitObjects256.keys: gitKeys.add(k)
+  for k in gitKeys:
+    var grec = store.gitObjects256[k]
+    if grec.kind != gokBlob and grec.lifecycle == olcTombstoned and k notin protectedGit:
+      let inactiveStart = max(grec.tombstonedEpoch, grec.lastTouchedEpoch)
+      if (store.currentEpoch - inactiveStart) >= store.graceEpochs:
+        grec.lifecycle = olcReclaimed
+        grec.rawContent = @[]
+        grec.treeEntries = @[]
+        grec.commitParents = @[]
+        grec.contentLoaded = false
+        store.gitObjects256[k] = grec
+        dec store.stats.tombstonedObjects
+        inc store.stats.reclaimedObjects
+        inc result
+
+  # Reclaim expired pack blobs (releasing delta-base pins only on actual Stage-2 reclamation)
+  var blobKeys: seq[Digest256]
+  for k in store.packBlobs.keys: blobKeys.add(k)
+  for k in blobKeys:
+    var brec = store.packBlobs[k]
+    let inactiveStart = max(brec.tombstonedEpoch, brec.lastTouchedEpoch)
+    if brec.lifecycle == olcTombstoned and brec.refCount == 0 and k notin protectedGit and
+       (store.currentEpoch - inactiveStart) >= store.graceEpochs:
+      if brec.kind == pskGitDelta:
+        store.releasePackBlobRef(brec.baseBlobOid)
+        if brec.hasPinnedBaseCell:
+          store.releaseCanonicalRef(brec.pinnedBaseCellC)
+      if brec.packSlabEntryBytes > 0:
+        store.stats.packSlabLiveBytes -= brec.packSlabEntryBytes
+      brec.lifecycle = olcReclaimed
+      brec.carrierCells = @[]
+      brec.payloadLoaded = false
+      if brec.kind == pskFullBaseBlob:
+        brec.rawBlob = @[]
+      else:
+        brec.deltaBytes = @[]
+      store.packBlobs[k] = brec
+      if k in store.gitObjects256:
+        var grec = store.gitObjects256[k]
+        grec.lifecycle = olcReclaimed
+        grec.contentLoaded = false
+        store.gitObjects256[k] = grec
+      dec store.stats.tombstonedObjects
+      inc store.stats.reclaimedObjects
+      inc result
+
+  # Reclaim expired cell records (after delta `pinnedBaseCellC` releases above!)
+  var cellKeys: seq[CanonicalC32]
+  for k in store.objects.keys: cellKeys.add(k)
+  for k in cellKeys:
+    var rec = store.objects[k]
+    if rec.lifecycle == olcTombstoned and rec.refCount == 0 and k notin protectedCarriers and
+       (store.currentEpoch - rec.tombstonedEpoch) >= store.graceEpochs:
+      rec.lifecycle = olcReclaimed
+      rec.rawCells = @[]
+      rec.invariantBytes = @[]
+      rec.cellsLoaded = false
+      store.objects[k] = rec
+      dec store.stats.tombstonedObjects
+      inc store.stats.reclaimedObjects
+      inc result
+
+# ---------------------------------------------------------------------------
+# 3. On-Demand Git `tree` & Precomputed-Delta `.pack` v2 Edge Export
+# ---------------------------------------------------------------------------
+
+type GitDirNode = ref object
+  files: Table[string, Digest256]
+  subdirs: Table[string, GitDirNode]
+
+func newGitDirNode(): GitDirNode =
+  new(result)
+  result.files = initTable[string, Digest256]()
+  result.subdirs = initTable[string, GitDirNode]()
+
+func gitTreeSortKey(name: string, isDir: bool): string {.inline.} =
+  if isDir: name & "/" else: name
+
+proc serializeGitDirRec(node: GitDirNode,
+                        treeObjects: var Table[Digest256, seq[byte]]): Digest256 =
+  type ChildItem = tuple[sortKey, name: string, isDir: bool, digest: Digest256]
+  var items: seq[ChildItem]
+  for fname, fdig in node.files:
+    items.add((gitTreeSortKey(fname, false), fname, false, fdig))
+  for dname, sub in node.subdirs:
+    let subDig = serializeGitDirRec(sub, treeObjects)
+    items.add((gitTreeSortKey(dname, true), dname, true, subDig))
+
+  items.sort(proc(a, b: ChildItem): int = cmp(a.sortKey, b.sortKey))
+
+  var body: seq[byte]
+  for it in items:
+    let modeOct = if it.isDir: "40000" else: "100644"
+    let prefix = modeOct & " " & it.name & "\x00"
+    for ch in prefix: body.add(byte(ord(ch)))
+    for b in it.digest: body.add(b)
+
+  let (dig, rawObj) = gitObjectDigest("tree", body)
+  treeObjects[dig] = rawObj
+  dig
+
+func splitCleanGitPath(rawPath: string): seq[string] =
+  for seg in rawPath.strip(chars = {'/'}).split('/'):
+    if seg.len > 0:
+      result.add(seg)
+
+func materializeGitTreeFromEntries*(entries: Table[string, seq[byte]]): MaterializedGitExport =
+  result.treeObjects = initTable[Digest256, seq[byte]]()
+  result.blobObjects = initTable[Digest256, seq[byte]]()
+  let root = newGitDirNode()
+
+  for rawPath, payload in entries:
+    let parts = splitCleanGitPath(rawPath)
+    if parts.len == 0:
+      continue
+    let (blobDig, blobObj) = gitObjectDigest("blob", payload)
+    result.blobObjects[blobDig] = blobObj
+
+    var cur = root
+    for i in 0 ..< parts.high:
+      let seg = parts[i]
+      if seg notin cur.subdirs:
+        cur.subdirs[seg] = newGitDirNode()
+      cur = cur.subdirs[seg]
+    cur.files[parts[^1]] = blobDig
+
+  result.rootTreeDigest = serializeGitDirRec(root, result.treeObjects)
+
+proc materializeGitTreeForHandle*(store: RoCaosStore, handleId: string): MaterializedGitExport =
+  let h = store.handles[handleId]
+  var flat = initTable[string, seq[byte]]()
+  for path, ent in h.entries:
+    if ent.hasGitBlob:
+      var bytes: seq[byte]
+      let ok = store.resolveGitBlobBytes(ent.gitBlobOid, bytes)
+      doAssert ok, "Failed to resolve Git blob bytes for handle path: " & path
+      flat[path] = bytes
+  materializeGitTreeFromEntries(flat)
+
+proc emitPackBlobChainRec(store: RoCaosStore, oid: Digest256,
+                          emittedIdx: var Table[Digest256, int],
+                          packInputs: var seq[GitPackInputEntry]) =
+  if oid in emittedIdx:
+    return
+  doAssert store.ensurePackBlobLoaded(oid), "Failed to load pack blob for Git PACK v2 export"
+  let rec = store.packBlobs[oid]
+  doAssert rec.lifecycle != olcReclaimed
+  case rec.kind
+  of pskFullBaseBlob:
+    emittedIdx[oid] = packInputs.len
+    packInputs.add(GitPackInputEntry(
+      kind: gpikRawObject,
+      objType: GitObjBlob,
+      rawBody: rec.rawBlob
+    ))
+  of pskGitDelta:
+    store.emitPackBlobChainRec(rec.baseBlobOid, emittedIdx, packInputs)
+    let baseIdx = emittedIdx[rec.baseBlobOid]
+    emittedIdx[oid] = packInputs.len
+    # Emit compact in-pack `OBJ_OFS_DELTA` reusing our stored precomputed Git delta bytecode verbatim!
+    packInputs.add(GitPackInputEntry(
+      kind: gpikOfsDelta,
+      baseEntryIndex: baseIdx,
+      ofsDeltaBytes: rec.deltaBytes
+    ))
+
+proc exportHandleAsGitPackV2*(store: RoCaosStore, handleId: string): tuple[rootTreeOid: Digest256, packBytes: seq[byte]] =
+  ## Streams a handle's live closure—reusing precomputed Git delta bytecodes directly from
+  ## `store.packBlobs` as `OBJ_OFS_DELTA` entries without recomputing deltas—into a standard
+  ## SHA-256 Git `.pack` v2 binary accepted by `git index-pack --strict`!
+  let h = store.handles[handleId]
+  var packInputs: seq[GitPackInputEntry]
+  var emittedIdx = initTable[Digest256, int]()
+
+  let rootNode = newGitDirNode()
+  for rawPath, ent in h.entries:
+    if not ent.hasGitBlob:
+      continue
+    let parts = splitCleanGitPath(rawPath)
+    if parts.len == 0:
+      continue
+    store.emitPackBlobChainRec(ent.gitBlobOid, emittedIdx, packInputs)
+    var cur = rootNode
+    for i in 0 ..< parts.high:
+      let seg = parts[i]
+      if seg notin cur.subdirs:
+        cur.subdirs[seg] = newGitDirNode()
+      cur = cur.subdirs[seg]
+    cur.files[parts[^1]] = ent.gitBlobOid
+
+  var treeRawObjects = initTable[Digest256, seq[byte]]()
+  let rootOid = serializeGitDirRec(rootNode, treeRawObjects)
+
+  # Strip `"tree <len>\0"` header when packing `OBJ_TREE` into PACK v2!
+  var emittedTrees = initHashSet[Digest256]()
+  for tOid, fullGitObj in treeRawObjects:
+    if tOid notin emittedTrees:
+      emittedTrees.incl(tOid)
+      var nulIdx = 0
+      while nulIdx < fullGitObj.len and fullGitObj[nulIdx] != 0'u8:
+        inc nulIdx
+      let rawTreeBody =
+        if nulIdx + 1 < fullGitObj.len:
+          fullGitObj[(nulIdx + 1) .. ^1]
+        else:
+          @[]
+      packInputs.add(GitPackInputEntry(
+        kind: gpikRawObject,
+        objType: GitObjTree,
+        rawBody: rawTreeBody
+      ))
+
+  (rootOid, buildGitPackV2Sha256(packInputs))
+
+proc exportGitObjectsClosureAsPackV2*(store: RoCaosStore,
+                                      rootOids: openArray[Digest256]): seq[byte] =
+  ## Exports the reachable `commit -> tree + parents -> subtrees + blobs + stored 160000 gitlinks`
+  ## closure from `rootOids` (reusing precomputed `OBJ_OFS_DELTA` chains for blobs) into a standard
+  ## SHA-256 Git `.pack` v2 binary verifiable by `/usr/bin/git index-pack --strict` & `git fsck --full`.
+  var packInputs: seq[GitPackInputEntry]
+  var emittedIdx = initTable[Digest256, int]()
+  var stack: seq[Digest256]
+  for r in rootOids:
+    stack.add(r)
+  while stack.len > 0:
+    let oid = stack.pop()
+    if oid in emittedIdx or oid notin store.gitObjects256:
+      continue
+    let grec = store.gitObjects256[oid]
+    if grec.lifecycle == olcReclaimed:
+      continue
+    case grec.kind
+    of gokBlob:
+      store.emitPackBlobChainRec(oid, emittedIdx, packInputs)
+    of gokTree:
+      doAssert store.ensureGitObjectContentLoaded(oid)
+      emittedIdx[oid] = packInputs.len
+      packInputs.add(GitPackInputEntry(
+        kind: gpikRawObject,
+        objType: GitObjTree,
+        rawBody: store.gitObjects256[oid].rawContent
+      ))
+      for te in grec.treeEntries:
+        if te.childOid in store.gitObjects256 and
+           store.gitObjects256[te.childOid].lifecycle != olcReclaimed:
+          stack.add(te.childOid)
+    of gokCommit:
+      doAssert store.ensureGitObjectContentLoaded(oid)
+      emittedIdx[oid] = packInputs.len
+      packInputs.add(GitPackInputEntry(
+        kind: gpikRawObject,
+        objType: GitObjCommit,
+        rawBody: store.gitObjects256[oid].rawContent
+      ))
+      stack.add(grec.commitTreeOid)
+      for p in grec.commitParents:
+        stack.add(p)
+  buildGitPackV2Sha256(packInputs)

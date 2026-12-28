@@ -1,0 +1,67 @@
+{
+  "study": "rocaos-ext4-durable-disk",
+  "filesystem": {
+    "mount_probe_stat_f": "ext2/ext3 block=4096",
+    "statfs_magic_hex": "0xef53",
+    "is_ext4": true,
+    "block_size_bytes": 4096
+  },
+  "workload": {
+    "total_writes": 500,
+    "tree_depth": 5,
+    "group_commit_batch_size": 16,
+    "seal_and_gc_interval": 100,
+    "rocaos_commit_breakdown": {
+      "inline_bodyless_cells": 290,
+      "single_packet_raw_commits": 158,
+      "single_packet_git_ref_delta_commits": 44,
+      "pack_slab_bulk_base_commits": 8
+    }
+  },
+  "rocaos_ext4_store": {
+    "apparent_bytes_st_size": 295989,
+    "physical_bytes_st_blocks_512": 311296,
+    "inode_count": 4,
+    "regular_file_count": 3,
+    "directory_count": 1,
+    "file_sizes_bytes": {
+      "pack_delta_slab": 94952,
+      "cells_slab": 131072,
+      "handles_wal": 65869
+    },
+    "batch16_elapsed_ms": 343.669,
+    "batch16_writes_per_sec": 1454.8882791290457,
+    "batch16_fsync_calls": 69,
+    "interior_git_trees_created": 0
+  },
+  "loose_git_ext4_control": {
+    "apparent_bytes_st_size": 2113204,
+    "physical_bytes_st_blocks_512": 13950976,
+    "inode_count": 3259,
+    "regular_file_count": 3000,
+    "directory_count": 259,
+    "unique_git_objects_written": 3000,
+    "unique_git_blobs_written": 500,
+    "interior_git_trees_written": 2000,
+    "root_git_trees_written": 500,
+    "tree_wrapper_object_share_pct": 83.33333333333333,
+    "batch16_elapsed_ms": 10210.195,
+    "batch16_writes_per_sec": 48.970661187176155,
+    "batch16_fsync_calls": 5494
+  },
+  "unbatched_single_op_fsync_sample_32_writes": {
+    "rocaos_elapsed_ms": 216.66,
+    "rocaos_writes_per_sec": 147.69685221083725,
+    "loose_write_durable_elapsed_ms": 1234.875,
+    "loose_write_durable_writes_per_sec": 25.913554003441643,
+    "single_op_speedup_x": 5.699598449183052
+  },
+  "comparisons": {
+    "physical_ext4_disk_reduction_x": 44.81578947368421,
+    "inode_reduction_x": 814.75,
+    "batch16_durable_throughput_speedup_x": 29.709386066243972,
+    "exact_git_root_sha256_match": true,
+    "git_root_tree_sha256": "84a894a25e3f9fa760e5d150ce95bda5474a9bed50b740ac8ea66cfb4b365912",
+    "power_cut_campaigns_passed": "38/38"
+  }
+}

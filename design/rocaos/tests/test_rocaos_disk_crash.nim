@@ -582,9 +582,9 @@ proc runSuiteB38PowerCutCampaigns() =
             targetCellsLen: endSnap.cellsBytes - 33,
             targetWalLen: endSnap.walBytes - 7,
             continueWritesAfter: true),
-    CutSpec(name: "37_cells_mid_slab_bitflip_wal_rollback",
+    CutSpec(name: "37_cells_tail_commit_bitflip_wal_rollback",
             targetPackLen: -1, targetCellsLen: -1, targetWalLen: -1,
-            flipFile: "cells", flipOffset: steps[5].cellsBytes + 10)
+            flipFile: "cells", flipOffset: steps[13].cellsBytes + 10)
   ]
 
   let orphanBlob = makeRandBytes(rng, 2048)
@@ -1139,11 +1139,210 @@ proc runSuiteCExt4DurableBenchmark(jsonOutPath: string) =
   echo &"     Unbatched 1-op fsync = {(float(SingleOpSample)*1000.0)/singleOpRocaosMs:.0f} writes/s vs {(float(SingleOpSample)*1000.0)/singleOpLooseMs:.1f} writes/s [{singleOpSpeedup:.2f}x faster]"
   echo &"     Saved JSON -> {jsonOutPath}"
 
+# ---------------------------------------------------------------------------
+# Suite D: Mid-File Corruption Refusal & Zero-Mutation Disk Invariant
+# ---------------------------------------------------------------------------
+
+type
+  DirFileFingerprint = tuple[name: string, size: int64, sha256Hex: string]
+
+proc snapshotDirectoryBytes(dir: string): seq[DirFileFingerprint] =
+  for kind, path in walkDir(dir):
+    if kind == pcFile:
+      let raw = readFile(path)
+      var bytes = newSeq[byte](raw.len)
+      for i in 0 ..< raw.len:
+        bytes[i] = byte(ord(raw[i]))
+      result.add((extractFilename(path), int64(raw.len), digestToHex(sha256Digest(bytes))))
+  result.sort(proc (a, b: DirFileFingerprint): int = cmp(a.name, b.name))
+
+proc assertRefusesWithZeroDiskChanges(dir: string, label: string, maxSegBytes: int64 = 4096'i64) =
+  let beforeSnap = snapshotDirectoryBytes(dir)
+  var caught = false
+  try:
+    var ds = openRoCaosDiskStore(dir, maxSegmentBytes = maxSegBytes)
+    ds.close()
+  except RoCaosCorruptionError:
+    caught = true
+  doAssert caught, &"Expected RoCaosCorruptionError on {label}, but open succeeded!"
+  let afterSnap = snapshotDirectoryBytes(dir)
+  doAssert afterSnap == beforeSnap,
+    &"Disk mutation detected on {label}! Before={beforeSnap} After={afterSnap}"
+
+proc zeroByteRangeAt(path: string, byteOff: int64, count: int) =
+  var f = open(path, fmReadWriteExisting)
+  f.setFilePos(byteOff)
+  var z = newSeq[byte](count)
+  doAssert f.writeBytes(z, 0, count) == count
+  f.flushFile()
+  f.close()
+
+proc runSuiteDMidFileCorruptionRefusal() =
+  echo "[Suite D] Running deterministic mid-file corruption refusal & zero-mutation checks (WAL, cells.slab, rolled pack_delta.*.slab, missing/invalid index.snap)..."
+  let baseDir = getTempDir() / (&"rocaos_mid_corrupt_{getCurrentProcessId()}")
+  removeDir(baseDir)
+  createDir(baseDir)
+  defer: removeDir(baseDir)
+
+  var rng = initRand(0xD15C_C0DE'i64)
+  let ipPeer: OverlayIPv6 = [
+    0xfd'u8, 0xca'u8, 0x05'u8, 0x01'u8, 0'u8, 0'u8, 0'u8, 0'u8,
+    0'u8, 0'u8, 0'u8, 0'u8, 0'u8, 0'u8, 0'u8, 0x77'u8
+  ]
+
+  let masterDir = baseDir / "master_rolled"
+  var walOffsets: seq[int64]
+  var cellsOffsets: seq[int64]
+  var seg1Rec2Off = 0'i64
+  block buildMaster:
+    var ds = openRoCaosDiskStore(masterDir, graceEpochs = 2, syncEveryCommit = true, maxSegmentBytes = 4096'i64)
+    discard ds.registerHandle("work/corrupt", mrArgTreeCurry, ownerAcl = 55'u32)
+    walOffsets.add(int64(ds.walEndOffset))
+    cellsOffsets.add(int64(ds.cellsEndCount) * int64(CellBytes))
+
+    # Write 2 pack blobs (~1,800 B each) into `pack_delta.000001.slab` (so Seg 1 has 2 records!),
+    # then 4 more pack blobs (~1,800 B each) rolling across `pack_delta.000002.slab` and `pack_delta.000003.slab`,
+    # interleaved with inline & multi-cell `cells.slab` commits.
+    for i in 0 ..< 6:
+      let blob = makeRandBytes(rng, 1800)
+      let rBulk = ds.putBulkOrGitDelta(
+        "work/corrupt", &"pkg/blob_{i}.bin", blob,
+        [1'u8, 1'u8, 1'u8, 1'u8, uint8(i)], ipPeer, hlcTick = uint64(10 + i * 2)
+      )
+      doAssert rBulk.ok
+      if i == 0:
+        seg1Rec2Off = int64(ds.segments[1'u32].committedBytes)
+      walOffsets.add(int64(ds.walEndOffset))
+      cellsOffsets.add(int64(ds.cellsEndCount) * int64(CellBytes))
+
+      let cellPay = makeRandBytes(rng, if (i mod 2) == 0: 24 else: 320)
+      let rCell = ds.putBulkOrGitDelta(
+        "work/corrupt", &"cfg/cell_{i}.dat", cellPay,
+        [2'u8, 1'u8, 1'u8, 1'u8, uint8(i)], ipPeer, hlcTick = uint64(11 + i * 2)
+      )
+      doAssert rCell.ok
+      walOffsets.add(int64(ds.walEndOffset))
+      cellsOffsets.add(int64(ds.cellsEndCount) * int64(CellBytes))
+
+    doAssert ds.activeSegId >= 3'u32, &"Expected >= 3 rolled segments, got {ds.activeSegId}"
+    doAssert seg1Rec2Off > 100'i64 and int64(ds.segments[1'u32].committedBytes) > seg1Rec2Off + 100'i64
+    ds.writeIndexSnapshot()
+    ds.close(writeSnapshot = false)
+    doAssert fileExists(masterDir / IndexSnapshotFileName)
+
+  # 1. Mid-WAL bitflip (magic + tag/body) with `index.snap` missing
+  for idx, wFlip in [walOffsets[1] + 1'i64, walOffsets[3] + 24'i64]:
+    let d = baseDir / (&"c1_wal_nosnap_{idx}")
+    copyDir(masterDir, d)
+    removeFile(d / IndexSnapshotFileName)
+    flipByteAt(d / HandlesWalFileName, wFlip)
+    assertRefusesWithZeroDiskChanges(d, &"WAL mid-file bitflip #{idx} (no index.snap)")
+
+  # 2. Mid-WAL bitflip with INVALID `index.snap` + stale `index.snap.tmp.999` present on disk
+  #    (neither `index.snap` nor `index.snap.tmp.999` may be unlinked!)
+  block:
+    let d = baseDir / "c2_wal_bad_snap_and_tmp"
+    copyDir(masterDir, d)
+    flipByteAt(d / IndexSnapshotFileName, 12'i64)
+    writeFile(d / "index.snap.tmp.999", "stale_tmp_snapshot_bytes")
+    flipByteAt(d / HandlesWalFileName, walOffsets[2] + 10'i64)
+    assertRefusesWithZeroDiskChanges(d, "WAL mid-file bitflip with invalid index.snap + tmp")
+    doAssert fileExists(d / IndexSnapshotFileName) and fileExists(d / "index.snap.tmp.999")
+
+  # 3. `cells.slab` mid-file corruption (standalone cell bitflip, multi-cell commit bitflip,
+  #    AND interior 64-byte all-zero hole) with missing AND invalid `index.snap`
+  for snapMode in ["missing", "invalid"]:
+    let dBit = baseDir / (&"c3_cells_bitflip_{snapMode}")
+    copyDir(masterDir, dBit)
+    if snapMode == "missing": removeFile(dBit / IndexSnapshotFileName)
+    else: flipByteAt(dBit / IndexSnapshotFileName, 16'i64)
+    flipByteAt(dBit / CellsSlabFileName, cellsOffsets[3] + 10'i64)
+    assertRefusesWithZeroDiskChanges(dBit, &"cells.slab mid-file bitflip ({snapMode} index.snap)")
+
+    let dZero = baseDir / (&"c3_cells_zerohole_{snapMode}")
+    copyDir(masterDir, dZero)
+    if snapMode == "missing": removeFile(dZero / IndexSnapshotFileName)
+    else: flipByteAt(dZero / IndexSnapshotFileName, 16'i64)
+    zeroByteRangeAt(dZero / CellsSlabFileName, cellsOffsets[3], CellBytes)
+    assertRefusesWithZeroDiskChanges(dZero, &"cells.slab 64B zero-hole ({snapMode} index.snap)")
+
+  # 4. Same-segment mid-file corruption in `pack_delta.000001.slab` (Record 1 corrupt, Record 2 intact)
+  for snapMode in ["missing", "invalid"]:
+    let d = baseDir / (&"c4_pack_same_seg_{snapMode}")
+    copyDir(masterDir, d)
+    if snapMode == "missing": removeFile(d / IndexSnapshotFileName)
+    else: flipByteAt(d / IndexSnapshotFileName, 20'i64)
+    flipByteAt(packSegmentPath(d, 1'u32), 48'i64)
+    assertRefusesWithZeroDiskChanges(d, &"pack_delta.000001.slab Record-1 bitflip before Record-2 ({snapMode} index.snap)")
+
+  # 5. Cross-segment corruption: last record of `pack_delta.000001.slab` corrupt (0 valid records after it
+  #    in Seg 1) while `pack_delta.000002.slab` & `000003.slab` hold valid `RPK1` records — tested BOTH
+  #    with full WAL AND with WAL truncated before rollover (plus wiped 0-byte Seg 1 before populated Seg 2)!
+  block:
+    let dFullWal = baseDir / "c5_pack_cross_seg_full_wal"
+    copyDir(masterDir, dFullWal)
+    flipByteAt(dFullWal / IndexSnapshotFileName, 8'i64)
+    flipByteAt(packSegmentPath(dFullWal, 1'u32), seg1Rec2Off + 40'i64)
+    assertRefusesWithZeroDiskChanges(dFullWal, "Seg 1 tail record bitflip followed by valid Seg 2 (full WAL)")
+
+    let dShortWal = baseDir / "c5_pack_cross_seg_short_wal"
+    copyDir(masterDir, dShortWal)
+    removeFile(dShortWal / IndexSnapshotFileName)
+    truncateFileExact(dShortWal / HandlesWalFileName, walOffsets[2])
+    flipByteAt(packSegmentPath(dShortWal, 1'u32), seg1Rec2Off + 40'i64)
+    assertRefusesWithZeroDiskChanges(dShortWal, "Seg 1 tail record bitflip followed by valid Seg 2 (short WAL)")
+
+    let dWipedSeg1 = baseDir / "c5_pack_wiped_seg1"
+    copyDir(masterDir, dWipedSeg1)
+    removeFile(dWipedSeg1 / IndexSnapshotFileName)
+    truncateFileExact(dWipedSeg1 / HandlesWalFileName, walOffsets[1])
+    truncateFileExact(packSegmentPath(dWipedSeg1, 1'u32), 0'i64)
+    assertRefusesWithZeroDiskChanges(dWipedSeg1, "Wiped 0-byte Seg 1 before populated Seg 2")
+
+  # 6. Missing `handles.wal` or missing `cells.slab` in non-empty store refuses WITHOUT O_CREAT recreating it
+  for missingName in [HandlesWalFileName, CellsSlabFileName]:
+    let d = baseDir / (&"c6_missing_{missingName}")
+    copyDir(masterDir, d)
+    removeFile(d / IndexSnapshotFileName)
+    removeFile(d / missingName)
+    assertRefusesWithZeroDiskChanges(d, &"Missing {missingName} in populated store")
+    doAssert not fileExists(d / missingName)
+
+  # 6b. Warm `index.snap` present + missing or truncated committed sealed `pack_delta.000001.slab`
+  #     refuses with `RoCaosCorruptionError` (not plain `IOError`) and zero disk mutations
+  block:
+    let dMissingSeg = baseDir / "c6b_valid_snap_missing_sealed_seg1"
+    copyDir(masterDir, dMissingSeg)
+    removeFile(packSegmentPath(dMissingSeg, 1'u32))
+    assertRefusesWithZeroDiskChanges(dMissingSeg, "Valid index.snap + missing sealed Seg 1")
+    doAssert fileExists(dMissingSeg / IndexSnapshotFileName)
+
+    let dTruncSeg = baseDir / "c6b_valid_snap_truncated_sealed_seg1"
+    copyDir(masterDir, dTruncSeg)
+    truncateFileExact(packSegmentPath(dTruncSeg, 1'u32), 64'i64)
+    assertRefusesWithZeroDiskChanges(dTruncSeg, "Valid index.snap + truncated sealed Seg 1")
+    doAssert fileExists(dTruncSeg / IndexSnapshotFileName)
+
+  # 7. Positive control: genuine torn tail on active head segment + WAL recovers cleanly
+  block:
+    let dTail = baseDir / "c7_genuine_tail_tear_control"
+    copyDir(masterDir, dTail)
+    removeFile(dTail / IndexSnapshotFileName)
+    let walSz = getFileSize(dTail / HandlesWalFileName)
+    truncateFileExact(dTail / HandlesWalFileName, walSz - 9'i64)
+    var rec = openRoCaosDiskStore(dTail, maxSegmentBytes = 4096'i64)
+    doAssert rec.lastRecovery.hadTruncation
+    rec.verifyDiskStoreClosure()
+    rec.close()
+
+  echo "  -> Suite D PASS: 16/16 mid-file WAL, cells.slab, and pack_delta.*.slab corruption cases refused with RoCaosCorruptionError and 0 disk mutations (+ 1/1 torn-tail control recovered)."
+
 when isMainModule:
   let repoResultsJson = currentSourcePath().parentDir().parentDir() / "results" / "rocaos_ext4_benchmark.json"
   let tAll0 = getMonoTime()
   runSuiteAUdpAndColdDiskPersistence()
   runSuiteB38PowerCutCampaigns()
   runSuiteCExt4DurableBenchmark(repoResultsJson)
+  runSuiteDMidFileCorruptionRefusal()
   let totalSec = float(inMilliseconds(getMonoTime() - tAll0)) / 1000.0
-  echo &"ALL ROCAOS EXT4 DISK + UDP + 38 POWER-CUT + BENCHMARK SUITES PASSED IN {totalSec:.2f}s."
+  echo &"ALL ROCAOS EXT4 DISK + UDP + 38 POWER-CUT + MID-FILE CORRUPTION + BENCHMARK SUITES PASSED IN {totalSec:.2f}s."

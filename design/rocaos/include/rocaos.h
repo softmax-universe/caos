@@ -23,6 +23,7 @@ typedef struct rocaos_store rocaos_store_t;
 #define ROCAOS_ERR_CLOSURE      -3
 #define ROCAOS_ERR_CAS_CONFLICT -4
 #define ROCAOS_ERR_IO           -5
+#define ROCAOS_ERR_CORRUPTION   -6
 
 /* `rocaos_head_object_sha256` existence & lifecycle codes */
 #define ROCAOS_HEAD_MISSING      0
@@ -52,7 +53,9 @@ typedef struct rocaos_recovery_info {
 } rocaos_recovery_info_t;
 
 /* Opens or creates a `RoCaosDiskStore` at `dir_path`.
- * Pass `max_segment_bytes <= 0` for the default 256 MiB rolling segment cap. */
+ * Pass `max_segment_bytes <= 0` for the default 256 MiB rolling segment cap.
+ * Refuses mid-file corruption across WAL, cells, or rolled pack segments with
+ * `ROCAOS_ERR_CORRUPTION` (-6) while leaving all on-disk files unchanged. */
 int32_t rocaos_open(const char* dir_path,
                     int32_t grace_epochs,
                     int64_t max_segment_bytes,

@@ -17,6 +17,7 @@ const
   ROCAOS_ERR_CLOSURE*       = -3'i32
   ROCAOS_ERR_CAS_CONFLICT*  = -4'i32
   ROCAOS_ERR_IO*            = -5'i32
+  ROCAOS_ERR_CORRUPTION*    = -6'i32
 
   ROCAOS_HEAD_MISSING*      = 0'i32
   ROCAOS_HEAD_LIVE*         = 1'i32
@@ -105,6 +106,10 @@ proc rocaos_open*(dir_path: cstring,
     gLiveHandles.incl(rawPtr)
     out_store[] = rawPtr
     return ROCAOS_OK
+  except RoCaosCorruptionError as e:
+    setLastError(e.msg)
+    out_store[] = nil
+    return ROCAOS_ERR_CORRUPTION
   except CatchableError as e:
     setLastError(e.msg)
     out_store[] = nil

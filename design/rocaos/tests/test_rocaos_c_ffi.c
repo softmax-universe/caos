@@ -14,6 +14,7 @@
  */
 
 #include <assert.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -280,6 +281,104 @@ int main(int argc, char** argv) {
     /* Double-close or use-after-close on stale handle pointer must return ROCAOS_ERR_INVALID_ARG without double-GC_unref! */
     assert(rocaos_close(store, 0) == ROCAOS_ERR_INVALID_ARG);
     assert(rocaos_get_recovery_info(store, &rinfo) == ROCAOS_ERR_INVALID_ARG);
-    printf("  -> C FFI test_rocaos_c_ffi PASS (rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 index.snap reopen, ABI hardening).\n");
+
+    /* 9. Mid-file corruption refusal (`ROCAOS_ERR_CORRUPTION` == -6) with zero on-disk changes:
+     *    Corrupt `index.snap` (forcing cold fallback) AND flip a byte inside an early `handles.wal`
+     *    frame followed by valid frames; verify `rocaos_open` returns `ROCAOS_ERR_CORRUPTION`
+     *    without unlinking `index.snap` or truncating any slab/WAL file! */
+    {
+        char snap_path[320], wal_path[320];
+        snprintf(snap_path, sizeof(snap_path), "%s/index.snap", dir_buf);
+        snprintf(wal_path, sizeof(wal_path), "%s/handles.wal", dir_buf);
+
+        FILE* fsnap = fopen(snap_path, "r+b");
+        assert(fsnap != NULL);
+        uint8_t b0 = 0;
+        assert(fseek(fsnap, 10L, SEEK_SET) == 0 && fread(&b0, 1, 1, fsnap) == 1);
+        b0 ^= 0xFFu;
+        assert(fseek(fsnap, 10L, SEEK_SET) == 0 && fwrite(&b0, 1, 1, fsnap) == 1);
+        fclose(fsnap);
+
+        FILE* fwal = fopen(wal_path, "r+b");
+        assert(fwal != NULL);
+        uint8_t bw = 0;
+        assert(fseek(fwal, 20L, SEEK_SET) == 0 && fread(&bw, 1, 1, fwal) == 1);
+        bw ^= 0x55u;
+        assert(fseek(fwal, 20L, SEEK_SET) == 0 && fwrite(&bw, 1, 1, fwal) == 1);
+        fclose(fwal);
+
+        /* Order-independent XOR/sum of per-file FNV-1a(name + size + content) across `dir_buf` */
+        uint64_t xor_before = 0, sum_before = 0;
+        int files_before = 0;
+        DIR* dp = opendir(dir_buf);
+        assert(dp != NULL);
+        struct dirent* ent;
+        while ((ent = readdir(dp)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+            char p[512];
+            snprintf(p, sizeof(p), "%s/%s", dir_buf, ent->d_name);
+            struct stat st;
+            assert(stat(p, &st) == 0);
+            if (!S_ISREG(st.st_mode)) continue;
+            files_before++;
+            uint64_t fh = 1469598103934665603ULL;
+            for (const char* s = ent->d_name; *s; ++s) {
+                fh = (fh ^ (uint8_t)(*s)) * 1099511628211ULL;
+            }
+            fh = (fh ^ (uint64_t)st.st_size) * 1099511628211ULL;
+            FILE* fp = fopen(p, "rb");
+            assert(fp != NULL);
+            int ch;
+            while ((ch = fgetc(fp)) != EOF) {
+                fh = (fh ^ (uint8_t)ch) * 1099511628211ULL;
+            }
+            fclose(fp);
+            xor_before ^= fh;
+            sum_before += fh;
+        }
+        closedir(dp);
+        assert(files_before >= 3);
+
+        rocaos_store_t* bad_store = NULL;
+        int32_t bad_rc = rocaos_open(dir_buf, 2, 4096, 1, &bad_store);
+        assert(bad_rc == ROCAOS_ERR_CORRUPTION);
+        assert(bad_store == NULL);
+        assert(strlen(rocaos_last_error()) > 0);
+
+        uint64_t xor_after = 0, sum_after = 0;
+        int files_after = 0;
+        dp = opendir(dir_buf);
+        assert(dp != NULL);
+        while ((ent = readdir(dp)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+            char p[512];
+            snprintf(p, sizeof(p), "%s/%s", dir_buf, ent->d_name);
+            struct stat st;
+            assert(stat(p, &st) == 0);
+            if (!S_ISREG(st.st_mode)) continue;
+            files_after++;
+            uint64_t fh = 1469598103934665603ULL;
+            for (const char* s = ent->d_name; *s; ++s) {
+                fh = (fh ^ (uint8_t)(*s)) * 1099511628211ULL;
+            }
+            fh = (fh ^ (uint64_t)st.st_size) * 1099511628211ULL;
+            FILE* fp = fopen(p, "rb");
+            assert(fp != NULL);
+            int ch;
+            while ((ch = fgetc(fp)) != EOF) {
+                fh = (fh ^ (uint8_t)ch) * 1099511628211ULL;
+            }
+            fclose(fp);
+            xor_after ^= fh;
+            sum_after += fh;
+        }
+        closedir(dp);
+        struct stat st_snap;
+        assert(stat(snap_path, &st_snap) == 0);
+        assert(files_after == files_before);
+        assert(xor_after == xor_before && sum_after == sum_before);
+    }
+
+    printf("  -> C FFI test_rocaos_c_ffi PASS (rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 index.snap reopen, ROCAOS_ERR_CORRUPTION zero-mutation refusal, ABI hardening).\n");
     return 0;
 }

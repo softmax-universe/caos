@@ -61,6 +61,10 @@ const
   Ext4SuperMagic* = 0xEF53'i64
 
 type
+  RoCaosCorruptionError* = object of IOError
+    ## Raised when mid-file on-disk corruption (or missing committed slab files) is detected
+    ## ahead of valid trailing frames/records; startup refuses with zero on-disk mutations.
+
   PackSlabLoc* = tuple[segId: uint32, offset: uint64]
 
   WalOpKind* = enum
@@ -680,6 +684,13 @@ proc checkDiskInvariant(cond: bool, msg: string) {.inline.} =
   if not cond:
     raiseDiskInvariant(msg)
 
+proc raiseDiskCorruption(msg: string) {.noinline.} =
+  raise newException(RoCaosCorruptionError, msg)
+
+proc checkNoDiskCorruption(cond: bool, msg: string) {.inline.} =
+  if not cond:
+    raiseDiskCorruption(msg)
+
 proc syncOrdered*(ds: RoCaosDiskStore) =
   ## Enforces the strict `ext4` ordered crash-closure barrier across rolling slab segments:
   ##   1. Write & `posix.fsync` every dirty `pack_delta.<seg>.slab` segment FIRST,
@@ -1280,6 +1291,10 @@ type
     unlinkedSegs: HashSet[uint32]
     sealedSegBytes: Table[uint32, uint64]
     seg1HasPackBytes: bool
+    maxCommittedSegId: uint32
+    firstStopOffset: int
+    stoppedEarly: bool
+    hasCellCommits: bool
 
   ParsedIndexSnapshot = object
     snapWalOffset: uint64
@@ -1303,13 +1318,58 @@ func hasRemainingRecords(cnt: uint64, minBytesPerRec: int, pos, endPos: int): bo
 func safeSnapTableCap(cnt: uint64): int {.inline.} =
   max(16, int(min(cnt * 2'u64, 16_777_216'u64)))
 
+proc hasValidWalFrameAfter(walSlice: openArray[byte], searchFrom: int): bool =
+  ## Scans `walSlice[searchFrom .. ^1]` byte-by-byte for any header- and 128-bit-tag-valid
+  ## `RWL1` frame. Distinguishes mid-WAL corruption from an actual torn tail frame.
+  if searchFrom >= walSlice.len or walSlice.len - max(0, searchFrom) < WalMinRecordBytes:
+    return false
+  var off = max(0, searchFrom)
+  let limit = walSlice.len - WalMinRecordBytes
+  while off <= limit:
+    if walSlice[off] != byte(ord('R')) or walSlice[off + 1] != byte(ord('W')) or
+       walSlice[off + 2] != byte(ord('L')) or walSlice[off + 3] != byte(ord('1')):
+      inc off
+      continue
+    var hdrPos = off + 4
+    var bodyLenU32: uint32
+    if (not readU32BE(walSlice, hdrPos, bodyLenU32)) or
+       int(bodyLenU32) < WalCommonBodyHeaderBytes or
+       int64(bodyLenU32) > MaxSlabPayloadBytes:
+      inc off
+      continue
+    let bodyLen = int(bodyLenU32)
+    let recTotal = WalHeaderBytes + bodyLen + RecordTagBytes
+    if off + recTotal > walSlice.len:
+      inc off
+      continue
+    var pos = off + WalHeaderBytes
+    let opByte = walSlice[pos]; inc pos
+    let rkByte = walSlice[pos]; inc pos
+    var recGraceU16: uint16
+    var reqActiveSegId: uint32
+    if opByte > uint8(ord(high(WalOpKind))) or
+       rkByte > uint8(ord(high(RingModulusKind))) or
+       (not readU16BE(walSlice, pos, recGraceU16)) or recGraceU16 == 0'u16 or
+       (not readU32BE(walSlice, pos, reqActiveSegId)) or reqActiveSegId == 0'u32:
+      inc off
+      continue
+    let expectedTag = computeTag16(walSlice.toOpenArray(off, off + WalHeaderBytes + bodyLen - 1))
+    var gotTag: array[16, byte]
+    var tagPos = off + WalHeaderBytes + bodyLen
+    if readBytesFixed[16](walSlice, tagPos, gotTag) and gotTag == expectedTag:
+      return true
+    inc off
+  false
+
 proc preScanWalSegments(walSlice: openArray[byte]): WalSegmentPreScan =
   ## Pre-scans checksum-valid `RWL1` frames for:
   ##   - `unlinkedSegs` (`walUnlinkPackSegment` & `walEvacuatePackSegment`),
   ##   - `sealedSegBytes` (`walRollPackSegment(sealedSegId, sealedBytes, newSegId)`),
-  ##   - `seg1HasPackBytes` (whether any checksum-valid frame references pack bytes in seg `1` or rolls past seg `1`).
+  ##   - `seg1HasPackBytes` (whether any checksum-valid frame references pack bytes in seg `1` or rolls past seg `1`),
+  ##   - mid-WAL corruption lookahead (refuses with `RoCaosCorruptionError` if a valid `RWL1` frame follows a bad byte).
   result.unlinkedSegs = initHashSet[uint32]()
   result.sealedSegBytes = initTable[uint32, uint64]()
+  result.maxCommittedSegId = 1'u32
   var wOff = 0
   while wOff + WalMinRecordBytes <= walSlice.len:
     if walSlice[wOff + 0] != byte(ord('R')) or walSlice[wOff + 1] != byte(ord('W')) or
@@ -1331,11 +1391,16 @@ proc preScanWalSegments(walSlice: openArray[byte]): WalSegmentPreScan =
       break
     var hdrBodyPos = wOff + WalHeaderBytes + 4
     var reqActiveSegId: uint32
-    var reqPackEnd: uint64
+    var reqPackEnd, reqCellsEnd: uint64
     if readU32BE(walSlice, hdrBodyPos, reqActiveSegId) and
-       readU64BE(walSlice, hdrBodyPos, reqPackEnd):
+       readU64BE(walSlice, hdrBodyPos, reqPackEnd) and
+       readU64BE(walSlice, hdrBodyPos, reqCellsEnd):
       if (reqActiveSegId == 1'u32 and reqPackEnd > 0'u64) or reqActiveSegId > 1'u32:
         result.seg1HasPackBytes = true
+      if reqActiveSegId > result.maxCommittedSegId:
+        result.maxCommittedSegId = reqActiveSegId
+      if reqCellsEnd > 0'u64:
+        result.hasCellCommits = true
     let opByte = walSlice[wOff + WalHeaderBytes]
     if opByte <= uint8(ord(high(WalOpKind))):
       let op = WalOpKind(opByte)
@@ -1349,6 +1414,8 @@ proc preScanWalSegments(walSlice: openArray[byte]): WalSegmentPreScan =
            readU32BE(walSlice, payloadPos, newSegId) and
            sealedSegId >= 1'u32 and newSegId == sealedSegId + 1'u32:
           result.sealedSegBytes[sealedSegId] = sealedBytes
+          if newSegId > result.maxCommittedSegId:
+            result.maxCommittedSegId = newSegId
           if sealedSegId == 1'u32:
             result.seg1HasPackBytes = true
       elif op == walUnlinkPackSegment and payloadPos + 4 == bodyEnd:
@@ -1360,19 +1427,25 @@ proc preScanWalSegments(walSlice: openArray[byte]): WalSegmentPreScan =
         if readU32BE(walSlice, payloadPos, oldSeg) and oldSeg >= 1'u32:
           result.unlinkedSegs.incl(oldSeg)
     wOff += recTotal
+  result.firstStopOffset = wOff
+  result.stoppedEarly = (wOff < walSlice.len)
+  if result.stoppedEarly and hasValidWalFrameAfter(walSlice, wOff + 1):
+    raiseDiskCorruption(
+      "Mid-file corruption in handles.wal: valid RWL1 frame follows corrupt byte at offset " & $wOff
+    )
 
 proc verifyCommittedSegmentsPresentOnDisk(scan: WalSegmentPreScan,
                                           diskSegSizes: Table[uint32, int64],
                                           checkSeg1: bool = true) =
   for sid, reqBytes in scan.sealedSegBytes:
     if sid notin scan.unlinkedSegs:
-      checkDiskInvariant(
+      checkNoDiskCorruption(
         sid in diskSegSizes and diskSegSizes[sid] >= int64(reqBytes),
         "Missing or truncated committed sealed pack segment " & packSegmentFileName(sid)
       )
   if checkSeg1 and (1'u32 notin scan.unlinkedSegs):
     if scan.seg1HasPackBytes or (diskSegSizes.len > 0 and 1'u32 notin diskSegSizes):
-      checkDiskInvariant(
+      checkNoDiskCorruption(
         1'u32 in diskSegSizes,
         "Missing committed pack segment " & packSegmentFileName(1'u32)
       )
@@ -1426,7 +1499,7 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, walFd: cint,
   if outSnap.snapCellsCount > uint64(origCellsBytes div int64(CellBytes)):
     return false
   if outSnap.snapWalOffset > 0'u64:
-    if outSnap.snapWalOffset < uint64(WalMinRecordBytes):
+    if walFd < 0 or outSnap.snapWalOffset < uint64(WalMinRecordBytes):
       return false
     let diskTag = preadExactFd(walFd, int64(outSnap.snapWalOffset) - int64(RecordTagBytes), RecordTagBytes)
     if diskTag.len != RecordTagBytes:
@@ -1438,6 +1511,8 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, walFd: cint,
   # Pre-scan post-snapshot WAL tail (`O(tail)`) so any post-snapshot unlinks or newly sealed
   # segments are accounted for before verifying on-disk segment files (`design/caos-store-and-gc.md:83`).
   let tailWalLen = int(origWalBytes - int64(outSnap.snapWalOffset))
+  if tailWalLen > 0 and walFd < 0:
+    return false
   outTailWalBuf =
     if tailWalLen > 0: preadExactFd(walFd, int64(outSnap.snapWalOffset), tailWalLen)
     else: @[]
@@ -1497,7 +1572,7 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, walFd: cint,
     let isUnlinked = (sflags and 0x02'u8) != 0'u8
     if (not isUnlinked) and (sid notin outTailScan.unlinkedSegs):
       if isSealed:
-        checkDiskInvariant(
+        checkNoDiskCorruption(
           sid in diskSegSizes and uint64(diskSegSizes[sid]) >= commBytes,
           "Missing or truncated committed sealed pack segment " & packSegmentFileName(sid)
         )
@@ -1506,12 +1581,12 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, walFd: cint,
       else:
         if sid in outTailScan.sealedSegBytes:
           let reqSealed = outTailScan.sealedSegBytes[sid]
-          checkDiskInvariant(
+          checkNoDiskCorruption(
             sid in diskSegSizes and uint64(diskSegSizes[sid]) >= reqSealed,
             "Missing or truncated committed sealed pack segment " & packSegmentFileName(sid)
           )
         else:
-          checkDiskInvariant(
+          checkNoDiskCorruption(
             sid in diskSegSizes,
             "Missing active pack segment " & packSegmentFileName(sid)
           )
@@ -2113,6 +2188,112 @@ proc adjustSegCountersOnReclaim(segments: var Table[uint32, PackSegmentInfo],
     packObjectLocs.del(oid)
     packBlobLocs.del(oid)
 
+proc openExistingRdWrOrMinusOne(path: string): cint =
+  let fd = posix.open(path.cstring, O_RDWR)
+  if fd >= 0:
+    return fd
+  if errno == ENOENT:
+    return cint(-1)
+  raiseOSError(osLastError(), "Failed to open " & path)
+
+proc fdHasValidPackRecordAfter(fd: cint, searchFrom: int64, totalBytes: int64): bool =
+  ## Scans `fd` byte-by-byte from `max(0, searchFrom)` up to `totalBytes` in bounded `1 MiB`
+  ## windows for any header- and 128-bit-tag-valid `RPK1` record. Distinguishes mid-segment /
+  ## earlier-segment corruption from an actual torn tail record without allocating full segments.
+  const WindowStride = 1024 * 1024
+  let startPos = max(0'i64, searchFrom)
+  if fd < 0 or startPos >= totalBytes or (totalBytes - startPos) < int64(PackMinRecordBytes):
+    return false
+  var winStart = startPos
+  let lastValidStart = totalBytes - int64(PackMinRecordBytes)
+  while winStart <= lastValidStart:
+    let winLen = int(min(int64(WindowStride + PackMinRecordBytes - 1), totalBytes - winStart))
+    let buf = preadExactFd(fd, winStart, winLen)
+    if buf.len < PackMinRecordBytes:
+      return false
+    let maxOff = min(WindowStride - 1, buf.len - PackMinRecordBytes)
+    var off = 0
+    while off <= maxOff:
+      if buf[off] != byte(ord('R')) or buf[off + 1] != byte(ord('P')) or
+         buf[off + 2] != byte(ord('K')) or buf[off + 3] != byte(ord('1')):
+        inc off
+        continue
+      let kind = buf[off + 4]
+      if kind notin {PackKindFullBase, PackKindRefDelta, PackKindFullGitTree, PackKindFullGitCommit}:
+        inc off
+        continue
+      var pos = off + 5
+      var uncompU32, payLenU32: uint32
+      if (not readU32BE(buf, pos, uncompU32)) or
+         (not readU32BE(buf, pos, payLenU32)) or
+         int64(uncompU32) > MaxSlabPayloadBytes or
+         int64(payLenU32) > MaxSlabPayloadBytes:
+        inc off
+        continue
+      let payLen = int(payLenU32)
+      let recTotal = PackHeaderBytes + payLen + RecordTagBytes
+      let absOff = winStart + int64(off)
+      if absOff + int64(recTotal) > totalBytes:
+        inc off
+        continue
+      if off + recTotal <= buf.len:
+        let expectedTag = computeTag16(buf.toOpenArray(off, off + PackHeaderBytes + payLen - 1))
+        var gotTag: array[16, byte]
+        var tagPos = off + PackHeaderBytes + payLen
+        if readBytesFixed[16](buf, tagPos, gotTag) and gotTag == expectedTag:
+          return true
+      else:
+        let fullRec = preadExactFd(fd, absOff, recTotal)
+        if fullRec.len == recTotal:
+          let expectedTag = computeTag16(fullRec.toOpenArray(0, PackHeaderBytes + payLen - 1))
+          var gotTag: array[16, byte]
+          var tagPos = PackHeaderBytes + payLen
+          if readBytesFixed[16](fullRec, tagPos, gotTag) and gotTag == expectedTag:
+            return true
+      inc off
+    winStart += int64(WindowStride)
+  false
+
+proc hasValidCellCommitAfter(cells: openArray[RoCaosCell], searchFromIdx: int): bool =
+  ## Scans `cells[searchFromIdx .. ^1]` for any valid standalone cell or verified `(1 + m)`
+  ## multi-cell commit group. Orphan `ckDataContinuation` cells from a torn trailing multi-cell
+  ## commit are skipped so genuine tail tears still roll back cleanly.
+  var idx = max(0, searchFromIdx)
+  while idx < cells.len:
+    if isZeroPadCell(cells[idx]):
+      inc idx
+      continue
+    let info = inspectCell(cells[idx])
+    if (not info.validAlphabet) or (not info.integrityOk):
+      inc idx
+      continue
+    case info.kind
+    of ckDataContinuation, ckCorruptOrUnknown:
+      inc idx
+    of ckProtectedInline, ckWideInline, ckArgTreeInline:
+      if info.standaloneVerified:
+        return true
+      inc idx
+    of ckSisSeal, ckMergeConflict:
+      return true
+    of ckHeadPointer:
+      if info.theta[0] == ThetaHeadExternalRef:
+        return true
+      elif info.trailingDataCells == 0:
+        if info.standaloneVerified:
+          return true
+        inc idx
+      else:
+        let m = info.trailingDataCells
+        if idx + m < cells.len:
+          let grpScan = scanAndUnpackCells(cells.toOpenArray(idx, idx + m))
+          if grpScan.commits.len == 1 and grpScan.corruptedCellIndices.len == 0 and
+             grpScan.orphanDataCellIndices.len == 0 and grpScan.commits[0].commitVerified and
+             grpScan.commits[0].rawCells.len == 1 + m:
+            return true
+        inc idx
+  false
+
 proc openRoCaosDiskStore*(dir: string,
                           graceEpochs: int = 2,
                           ringKind: RingModulusKind = rmkCunningham65521,
@@ -2130,34 +2311,32 @@ proc openRoCaosDiskStore*(dir: string,
   if not dirExists(dir):
     createDir(dir)
 
-  # Sweep stale `index.snap.tmp.*` files and discover existing `pack_delta.<seg>.slab` files
-  var sweptTmp = false
+  # Discover existing `pack_delta.<seg>.slab` and stale `index.snap.tmp.*` files WITHOUT mutating
+  # anything on disk prior to Phase 4 (so mid-file corruption refusal leaves 0 unlinks / 0 truncates).
+  var staleTmpPaths: seq[string]
   var diskSegSizes = initTable[uint32, int64]()
   for kind, childPath in walkDir(dir):
     if kind == pcFile:
       let fname = extractFilename(childPath)
       if fname.startsWith(IndexSnapshotTmpPrefix):
-        if unlinkIdempotent(childPath):
-          sweptTmp = true
+        staleTmpPaths.add(childPath)
       else:
         var sid: uint32
         if parsePackSegmentIdFromFileName(fname, sid):
           diskSegSizes[sid] = getFileSize(childPath)
-  if sweptTmp:
-    fsyncDirectory(dir)
 
   let cellsPath = dir / CellsSlabFileName
   let walPath   = dir / HandlesWalFileName
   let snapPath  = dir / IndexSnapshotFileName
 
-  let flags = O_RDWR or O_CREAT
-  let cellsFd = posix.open(cellsPath.cstring, flags, 0o644)
-  if cellsFd < 0:
-    raiseOSError(osLastError(), "Failed to open " & cellsPath)
-  let walFd = posix.open(walPath.cstring, flags, 0o644)
-  if walFd < 0:
-    discard posix.close(cellsFd)
-    raiseOSError(osLastError(), "Failed to open " & walPath)
+  let createFlags = O_RDWR or O_CREAT
+  var cellsFd = openExistingRdWrOrMinusOne(cellsPath)
+  var walFd: cint = -1
+  try:
+    walFd = openExistingRdWrOrMinusOne(walPath)
+  except CatchableError:
+    if cellsFd >= 0: discard posix.close(cellsFd)
+    raise
 
   var openSegFds = initTable[uint32, cint]()
   var openSucceeded = false
@@ -2165,19 +2344,25 @@ proc openRoCaosDiskStore*(dir: string,
     if not openSucceeded:
       for _, sfd in openSegFds:
         if sfd >= 0: discard posix.close(sfd)
-      discard posix.close(walFd)
-      discard posix.close(cellsFd)
+      if walFd >= 0: discard posix.close(walFd)
+      if cellsFd >= 0: discard posix.close(cellsFd)
 
-  let origCellsBytes = fdSizeChecked(cellsFd)
-  let origWalBytes   = fdSizeChecked(walFd)
+  let origCellsBytes = if cellsFd >= 0: fdSizeChecked(cellsFd) else: 0'i64
+  let origWalBytes   = if walFd >= 0: fdSizeChecked(walFd) else: 0'i64
+  let hadSnapOnEntry = fileExists(snapPath)
+
+  if walFd < 0 and (hadSnapOnEntry or origCellsBytes > 0'i64 or diskSegSizes.len > 0):
+    raiseDiskCorruption("Missing handles.wal in non-empty RoCAOS store: " & walPath)
+  if cellsFd < 0 and (hadSnapOnEntry or origWalBytes > 0'i64 or diskSegSizes.len > 0):
+    raiseDiskCorruption("Missing cells.slab in non-empty RoCAOS store: " & cellsPath)
 
   var report: DiskRecoveryReport
   var usedSnapshot = false
+  var unlinkInvalidSnapInPhase4 = false
   var parsedSnap: ParsedIndexSnapshot
   var walBuf: seq[byte]
   var activeWalScan: WalSegmentPreScan
 
-  let hadSnapOnEntry = fileExists(snapPath)
   if hadSnapOnEntry:
     if tryDecodeAndValidateIndexSnapshot(dir, walFd, origWalBytes, origCellsBytes,
                                          diskSegSizes, parsedSnap, walBuf, activeWalScan):
@@ -2185,30 +2370,19 @@ proc openRoCaosDiskStore*(dir: string,
       report.usedIndexSnapshot = true
 
   if not usedSnapshot:
-    # Cold byte-0 open or snapshot fallback: read full `handles.wal` and verify that EVERY
-    # WAL-committed non-unlinked sealed segment is present on disk BEFORE unlinking `index.snap`
-    # or running any Phase 4 truncation (`design/caos-store-and-gc.md:83`).
+    # Cold byte-0 open or snapshot fallback: read full `handles.wal`, check mid-WAL corruption,
+    # and verify that EVERY WAL-committed non-unlinked sealed segment is present on disk BEFORE
+    # unlinking `index.snap` or running any Phase 4 truncation (`design/caos-store-and-gc.md:83`).
     walBuf =
-      if origWalBytes > 0'i64: readEntireFd(walFd)
+      if origWalBytes > 0'i64 and walFd >= 0: readEntireFd(walFd)
       else: @[]
     activeWalScan = preScanWalSegments(walBuf)
     verifyCommittedSegmentsPresentOnDisk(activeWalScan, diskSegSizes, checkSeg1 = true)
     if hadSnapOnEntry:
-      discard unlinkIdempotent(snapPath)
-      fsyncDirectory(dir)
+      unlinkInvalidSnapInPhase4 = true
       report.snapshotFallbackUsed = true
 
-  # Ensure segment 1 exists ONLY for a brand-new empty store
-  if (not usedSnapshot) and diskSegSizes.len == 0 and origWalBytes == 0'i64 and origCellsBytes == 0'i64:
-    let seg1Path = packSegmentPath(dir, 1'u32)
-    let fd1 = posix.open(seg1Path.cstring, flags, 0o644)
-    if fd1 < 0:
-      raiseOSError(osLastError(), "Failed to create " & seg1Path)
-    openSegFds[1'u32] = fd1
-    diskSegSizes[1'u32] = 0'i64
-    fsyncDirectory(dir)
-
-  # Open all existing segment files on disk
+  # Open all existing segment files on disk read-write without creating new files before Phase 4
   var existingSegIds: seq[uint32]
   for sid in diskSegSizes.keys:
     existingSegIds.add(sid)
@@ -2334,11 +2508,51 @@ proc openRoCaosDiskStore*(dir: string,
   for loc in clampedLocs:
     packByLoc.del(loc)
 
-  # Refuse to start (`IOError`) if any WAL-committed non-unlinked sealed segment suffered
-  # mid-segment `RPK1` corruption below its committed `sealedBytes` (`design/caos-store-and-gc.md:83`)
+  proc isSegKnownUnlinked(sid: uint32): bool =
+    (sid in activeWalScan.unlinkedSegs) or (usedSnapshot and sid in segments and segments[sid].unlinked)
+
+  # Refuse to start (`RoCaosCorruptionError`) if a corrupt byte in any scanned `pack_delta.<sid>.slab`
+  # is followed by any valid `RPK1` record later in the SAME segment OR in any LATER non-unlinked segment.
+  for sid in existingSegIds:
+    if isSegKnownUnlinked(sid) or (usedSnapshot and sid < committedActiveSegId):
+      continue
+    let validEnd = int64(validSegLen.getOrDefault(sid, 0'u64))
+    let totalSegLen = diskSegSizes[sid]
+    if validEnd < totalSegLen:
+      if fdHasValidPackRecordAfter(openSegFds[sid], validEnd + 1'i64, totalSegLen):
+        raiseDiskCorruption(
+          "Mid-file corruption in " & packSegmentFileName(sid) &
+          ": valid RPK1 record follows corrupt byte at offset " & $validEnd
+        )
+      for laterSid in existingSegIds:
+        if laterSid > sid and (not isSegKnownUnlinked(laterSid)):
+          if fdHasValidPackRecordAfter(openSegFds[laterSid], 0'i64, diskSegSizes[laterSid]):
+            raiseDiskCorruption(
+              "Mid-store pack corruption in " & packSegmentFileName(sid) & " at offset " & $validEnd &
+              " followed by valid RPK1 records in later segment " & packSegmentFileName(laterSid)
+            )
+
+  if not usedSnapshot:
+    var maxPopulatedSid = 0'u32
+    for sid in existingSegIds:
+      if (not isSegKnownUnlinked(sid)) and
+         (validSegLen.getOrDefault(sid, 0'u64) > 0'u64 or
+          fdHasValidPackRecordAfter(openSegFds[sid], 0'i64, diskSegSizes[sid])):
+        if sid > maxPopulatedSid:
+          maxPopulatedSid = sid
+    if maxPopulatedSid >= 2'u32:
+      for prevSid in 1'u32 ..< maxPopulatedSid:
+        if (not isSegKnownUnlinked(prevSid)) and validSegLen.getOrDefault(prevSid, 0'u64) == 0'u64:
+          raiseDiskCorruption(
+            "Missing or wiped earlier pack segment " & packSegmentFileName(prevSid) &
+            " before populated later segment " & packSegmentFileName(maxPopulatedSid)
+          )
+
+  # Refuse to start (`RoCaosCorruptionError`) if any WAL-committed non-unlinked sealed segment suffered
+  # `RPK1` corruption/truncation below its committed `sealedBytes` (`design/caos-store-and-gc.md:83`)
   for sid, reqBytes in activeWalScan.sealedSegBytes:
     if sid notin activeWalScan.unlinkedSegs and sid in validSegLen:
-      checkDiskInvariant(
+      checkNoDiskCorruption(
         validSegLen[sid] >= reqBytes,
         "Corrupted committed sealed pack segment " & packSegmentFileName(sid)
       )
@@ -2383,6 +2597,13 @@ proc openRoCaosDiskStore*(dir: string,
           break
         relIdx += 1 + m
 
+  if relIdx < tailCells.len and hasValidCellCommitAfter(tailCells, relIdx + 1):
+    let badCellAbs = startCellsIdx + uint64(relIdx)
+    raiseDiskCorruption(
+      "Mid-file corruption in cells.slab: valid cell commit follows corrupt cell at index " &
+      $badCellAbs & " (byte offset " & $(int64(badCellAbs) * int64(CellBytes)) & ")"
+    )
+
   let validCellsCount = startCellsIdx + uint64(relIdx)
   report.cellsValid = int(validCellsCount)
   let dsForReplay = result
@@ -2397,7 +2618,12 @@ proc openRoCaosDiskStore*(dir: string,
   var replayedUnlinks = initHashSet[uint32]()
 
   var wOff = 0
+  var stoppedOnSlabShortage = false
+  var stoppedFrameWasTagValid = false
+  var stoppedFrameRecTotal = 0
   while wOff < walBuf.len:
+    stoppedFrameWasTagValid = false
+    stoppedFrameRecTotal = 0
     if wOff + WalMinRecordBytes > walBuf.len:
       break
     if walBuf[wOff + 0] != byte(ord('R')) or walBuf[wOff + 1] != byte(ord('W')) or
@@ -2419,6 +2645,9 @@ proc openRoCaosDiskStore*(dir: string,
     if not readBytesFixed[16](walBuf, tagPos, gotTag) or gotTag != expectedTag:
       break
 
+    stoppedFrameWasTagValid = true
+    stoppedFrameRecTotal = recTotal
+
     var pos = wOff + WalHeaderBytes
     let bodyEnd = pos + bodyLen
     let opByte = walBuf[pos]; inc pos
@@ -2438,7 +2667,10 @@ proc openRoCaosDiskStore*(dir: string,
     if not readU64BE(walBuf, pos, reqPackEnd): break
     if not readU64BE(walBuf, pos, reqCellsEnd): break
 
-    if reqCellsEnd > validCellsCount or reqCellsEnd < committedCellsCount:
+    if reqCellsEnd < committedCellsCount:
+      break
+    if reqCellsEnd > validCellsCount:
+      stoppedOnSlabShortage = true
       break
 
     if op != walRollPackSegment:
@@ -2447,6 +2679,7 @@ proc openRoCaosDiskStore*(dir: string,
       let segIsUnlinkedLater = (reqActiveSegId in futureUnlinkedSegs) and (reqActiveSegId notin openSegFds)
       if not segIsUnlinkedLater:
         if reqActiveSegId notin validSegLen or reqPackEnd > validSegLen[reqActiveSegId]:
+          stoppedOnSlabShortage = true
           break
 
     if not configuredFromWal:
@@ -2475,6 +2708,9 @@ proc openRoCaosDiskStore*(dir: string,
           let oldLenOk = oldUnlinkedLater or
                          (sealedSegId in validSegLen and sealedBytes <= validSegLen[sealedSegId])
           let newExistsOk = newUnlinkedLater or (newSegId in openSegFds)
+          if not (oldLenOk and newExistsOk):
+            stoppedOnSlabShortage = true
+            break
           if oldLenOk and newExistsOk:
             var oldSeg = segments.getOrDefault(sealedSegId, PackSegmentInfo(segId: sealedSegId, fd: -1))
             oldSeg.sealed = true
@@ -3130,6 +3366,22 @@ proc openRoCaosDiskStore*(dir: string,
     inc report.walRecordsReplayed
     wOff += recTotal
 
+  if wOff < walBuf.len and (not stoppedOnSlabShortage):
+    let lookFrom =
+      if stoppedFrameWasTagValid: wOff + stoppedFrameRecTotal
+      else: wOff + 1
+    if hasValidWalFrameAfter(walBuf, lookFrom):
+      raiseDiskCorruption(
+        "Mid-file corruption during WAL replay: valid RWL1 frame follows failed/corrupt frame at offset " &
+        $(int64(startWalOffset) + int64(wOff))
+      )
+
+  if origWalBytes > 0'i64 and activeWalScan.maxCommittedSegId > committedActiveSegId:
+    raiseDiskCorruption(
+      "Mid-store slab loss before WAL-committed segment rollover (committed seg " &
+      $activeWalScan.maxCommittedSegId & " > replayed seg " & $committedActiveSegId & ")"
+    )
+
   let validWalBytes = int64(startWalOffset) + int64(wOff)
   # Count intact WAL frames past `wOff` rolled back due to missing/corrupted slab dependencies
   var scanOff = wOff
@@ -3153,7 +3405,42 @@ proc openRoCaosDiskStore*(dir: string,
 
   let targetCellsBytes = int64(committedCellsCount) * int64(CellBytes)
 
-  # --- Phase 4: Truncate Torn Tails & Complete Unlinks in Reverse Order (`wal` -> `cells` -> `segments`) ---
+  # --- Phase 4: Deferred Empty-Store Creations, Truncate Torn Tails & Complete Unlinks (`wal` -> `cells` -> `segments`) ---
+  var dirMutated = false
+  for tmpPath in staleTmpPaths:
+    if unlinkIdempotent(tmpPath):
+      dirMutated = true
+  if unlinkInvalidSnapInPhase4:
+    if unlinkIdempotent(snapPath):
+      dirMutated = true
+
+  if cellsFd < 0:
+    cellsFd = posix.open(cellsPath.cstring, createFlags, 0o644)
+    if cellsFd < 0:
+      raiseOSError(osLastError(), "Failed to create " & cellsPath)
+    result.cellsFd = cellsFd
+    dirMutated = true
+  if walFd < 0:
+    walFd = posix.open(walPath.cstring, createFlags, 0o644)
+    if walFd < 0:
+      raiseOSError(osLastError(), "Failed to create " & walPath)
+    result.walFd = walFd
+    dirMutated = true
+  if (not usedSnapshot) and diskSegSizes.len == 0 and origWalBytes == 0'i64 and origCellsBytes == 0'i64 and
+     (1'u32 notin openSegFds):
+    let seg1Path = packSegmentPath(dir, 1'u32)
+    let fd1 = posix.open(seg1Path.cstring, createFlags, 0o644)
+    if fd1 < 0:
+      raiseOSError(osLastError(), "Failed to create " & seg1Path)
+    openSegFds[1'u32] = fd1
+    diskSegSizes[1'u32] = 0'i64
+    existingSegIds.add(1'u32)
+    if 1'u32 in segments:
+      var s1 = segments[1'u32]
+      s1.fd = fd1
+      segments[1'u32] = s1
+    dirMutated = true
+
   if origWalBytes != validWalBytes:
     ftruncateChecked(walFd, validWalBytes)
     fsyncChecked(walFd)
@@ -3166,7 +3453,6 @@ proc openRoCaosDiskStore*(dir: string,
     report.cellsBytesTruncated = origCellsBytes - targetCellsBytes
     report.hadTruncation = true
 
-  var dirMutated = false
   for sid in existingSegIds:
     let sfd = openSegFds[sid]
     let origSegLen = diskSegSizes[sid]

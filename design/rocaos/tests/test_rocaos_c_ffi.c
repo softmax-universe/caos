@@ -995,6 +995,113 @@ int main(int argc, char** argv) {
     snprintf(active_corrupt_dir, sizeof(active_corrupt_dir), "%s/active_corrupt", dir_buf);
     test_active_seg_last_pack_corrupt_with_later_wal(active_corrupt_dir);
 
-    printf("  -> C FFI test_rocaos_c_ffi PASS (SHA-1 ABI, rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 index.snap reopen, ROCAOS_ERR_CORRUPTION zero-mutation refusal, ABI hardening).\n");
+    /* --- LtHash1024 Workspaces, O(1) Sub-Handle Mounts, 3-Way Merge, Checkpoint & Rateless IBLT --- */
+    {
+        char ws_dir[320];
+        snprintf(ws_dir, sizeof(ws_dir), "%s/ws_ffi", dir_buf);
+        mkdir(ws_dir, 0755);
+
+        rocaos_store_t* ws_store = NULL;
+        assert(rocaos_open(ws_dir, 2, 0, 1, &ws_store) == ROCAOS_OK && ws_store != NULL);
+
+        const char* raw1 = "blob 5\0alpha";
+        const char* raw2 = "blob 4\0beta";
+        const char* raw3 = "blob 5\0gamma";
+        char b1[65], b2[65], b3[65];
+        assert(rocaos_post_object_sha256(ws_store, (const uint8_t*)raw1, 12, b1) == ROCAOS_OK);
+        assert(rocaos_post_object_sha256(ws_store, (const uint8_t*)raw2, 11, b2) == ROCAOS_OK);
+        assert(rocaos_post_object_sha256(ws_store, (const uint8_t*)raw3, 12, b3) == ROCAOS_OK);
+
+        assert(rocaos_workspace_create(ws_store, "child_ds", 0) == ROCAOS_OK);
+        assert(rocaos_workspace_put_leaf(ws_store, "child_ds", "shards/s0.bin", "100644", b1) == ROCAOS_OK);
+
+        assert(rocaos_workspace_create(ws_store, "base_ws", 0) == ROCAOS_OK);
+        assert(rocaos_workspace_put_leaf(ws_store, "base_ws", "README.md", "100644", b2) == ROCAOS_OK);
+        assert(rocaos_workspace_mount(ws_store, "base_ws", "inputs/ds", "child_ds") == ROCAOS_OK);
+        /* Shadowing rejection inside mounted prefix */
+        assert(rocaos_workspace_put_leaf(ws_store, "base_ws", "inputs/ds/conflict.txt", "100644", b2) == ROCAOS_ERR_INVALID_ARG);
+
+        /* Copy base_ws into br_a and br_b via identity 3-way merge, then make disjoint edits */
+        char step_a[65], step_b[65], step_merged1[65], step_merged2[65];
+        assert(rocaos_workspace_merge_3way(ws_store, "base_ws", "base_ws", "base_ws", "br_a", step_a) == ROCAOS_OK);
+        assert(rocaos_workspace_merge_3way(ws_store, "base_ws", "base_ws", "base_ws", "br_b", step_b) == ROCAOS_OK);
+        assert(strcmp(step_a, step_b) == 0);
+
+        assert(rocaos_workspace_move_mount(ws_store, "br_a", "inputs/ds", "cached/ds") == ROCAOS_OK);
+        assert(rocaos_workspace_put_leaf(ws_store, "br_b", "src/main.c", "100644", b3) == ROCAOS_OK);
+
+        assert(rocaos_workspace_merge_3way(ws_store, "base_ws", "br_a", "br_b", "merged_ab", step_merged1) == ROCAOS_OK);
+        assert(rocaos_workspace_merge_3way(ws_store, "base_ws", "br_b", "br_a", "merged_ba", step_merged2) == ROCAOS_OK);
+        assert(strcmp(step_merged1, step_merged2) == 0);
+
+        /* In-place 3-way merge regressions: dst_id aliasing branch_a_id, branch_b_id, and base_id */
+        char step_ip[65];
+        assert(rocaos_workspace_merge_3way(ws_store, "base_ws", "br_a", "br_a", "ip_a", step_ip) == ROCAOS_OK);
+        assert(rocaos_workspace_merge_3way(ws_store, "base_ws", "ip_a", "br_b", "ip_a", step_ip) == ROCAOS_OK);
+        assert(strcmp(step_ip, step_merged1) == 0);
+        assert(rocaos_workspace_merge_3way(ws_store, "base_ws", "br_b", "br_b", "ip_b", step_ip) == ROCAOS_OK);
+        assert(rocaos_workspace_merge_3way(ws_store, "base_ws", "br_a", "ip_b", "ip_b", step_ip) == ROCAOS_OK);
+        assert(strcmp(step_ip, step_merged1) == 0);
+        assert(rocaos_workspace_merge_3way(ws_store, "base_ws", "base_ws", "base_ws", "ip_base", step_ip) == ROCAOS_OK);
+        assert(rocaos_workspace_merge_3way(ws_store, "ip_base", "br_a", "br_b", "ip_base", step_ip) == ROCAOS_OK);
+        assert(strcmp(step_ip, step_merged1) == 0);
+
+        /* Spliced checkpoint tree + pre-WAL namespace guard + lock-free snapshot reader verification */
+        char root_tree[65];
+        char wal_p[384];
+        snprintf(wal_p, sizeof(wal_p), "%s/handles.wal", ws_dir);
+        struct stat st_wal_before, st_wal_after;
+        assert(stat(wal_p, &st_wal_before) == 0);
+        assert(rocaos_workspace_checkpoint_tree(ws_store, 1, "merged_ab", root_tree) == ROCAOS_ERR_INVALID_ARG);
+        assert(stat(wal_p, &st_wal_after) == 0 && st_wal_before.st_size == st_wal_after.st_size);
+        assert(rocaos_workspace_checkpoint_tree(ws_store, 0, "merged_ab", root_tree) == ROCAOS_OK);
+        assert(strlen(root_tree) == 64);
+        rocaos_reader_t* rdr = NULL;
+        assert(rocaos_reader_open(ws_store, &rdr) == ROCAOS_OK && rdr != NULL);
+        assert(rocaos_reader_head_object_sha256(rdr, root_tree) == ROCAOS_HEAD_LIVE);
+        rocaos_reader_close(rdr);
+
+        /* 1-RTT Rateless IBLT encode & reconcile br_a -> merged_ab, plus 0-byte & Byzantine tamper refusal */
+        uint8_t* sketch_buf = NULL;
+        size_t sketch_len = 0;
+        assert(rocaos_workspace_iblt_encode(ws_store, "merged_ab", 24, &sketch_buf, &sketch_len) == ROCAOS_OK);
+        assert(sketch_buf != NULL && sketch_len > 236);
+
+        int32_t added = -1, removed = -1;
+        assert(rocaos_workspace_iblt_reconcile(ws_store, "br_a", NULL, 16, 1, &added, &removed) == ROCAOS_ERR_INVALID_ARG);
+        assert(rocaos_workspace_iblt_reconcile(ws_store, "br_a", sketch_buf, 0, 1, &added, &removed) == ROCAOS_ERR_CORRUPTION);
+
+        /* Flip 1 bit in wire sketch -> ROCAOS_ERR_CORRUPTION with zero mutation to br_a */
+        char br_a_before[65], br_a_after[65];
+        assert(rocaos_workspace_step_id(ws_store, "br_a", br_a_before) == ROCAOS_OK);
+        sketch_buf[20] ^= 0x01;
+        assert(rocaos_workspace_iblt_reconcile(ws_store, "br_a", sketch_buf, sketch_len, 1, &added, &removed) == ROCAOS_ERR_CORRUPTION);
+        assert(rocaos_workspace_step_id(ws_store, "br_a", br_a_after) == ROCAOS_OK);
+        assert(strcmp(br_a_before, br_a_after) == 0);
+
+        /* Restore bit and apply cleanly -> br_a matches merged_ab */
+        sketch_buf[20] ^= 0x01;
+        assert(rocaos_workspace_iblt_reconcile(ws_store, "br_a", sketch_buf, sketch_len, 1, &added, &removed) == ROCAOS_OK);
+        assert(added == 1 && removed == 0);
+        assert(rocaos_workspace_step_id(ws_store, "br_a", br_a_after) == ROCAOS_OK);
+        assert(strcmp(br_a_after, step_merged1) == 0);
+        rocaos_free_buffer(sketch_buf);
+
+        /* Close with RIS1 v5 index.snap and verify reopen */
+        assert(rocaos_close(ws_store, 1) == ROCAOS_OK);
+        ws_store = NULL;
+        assert(rocaos_open(ws_dir, 2, 0, 1, &ws_store) == ROCAOS_OK && ws_store != NULL);
+        rocaos_recovery_info_t rinfo;
+        assert(rocaos_get_recovery_info(ws_store, &rinfo) == ROCAOS_OK);
+        assert(rinfo.used_index_snapshot == 1);
+        char reopened_step[65];
+        assert(rocaos_workspace_step_id(ws_store, "br_a", reopened_step) == ROCAOS_OK);
+        assert(strcmp(reopened_step, step_merged1) == 0);
+        assert(rocaos_workspace_unmount(ws_store, "br_a", "cached/ds") == ROCAOS_OK);
+        assert(rocaos_workspace_delete_leaf(ws_store, "br_a", "src/main.c") == ROCAOS_OK);
+        assert(rocaos_close(ws_store, 0) == ROCAOS_OK);
+    }
+
+    printf("  -> C FFI test_rocaos_c_ffi PASS (SHA-1 ABI, LtHash1024 workspaces/mounts/IBLT, rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 v5 index.snap reopen, ROCAOS_ERR_CORRUPTION zero-mutation refusal, ABI hardening).\n");
     return 0;
 }

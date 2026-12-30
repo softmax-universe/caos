@@ -10,12 +10,16 @@ import std/[algorithm, sets, strutils, tables]
 import ./rocaos_crypto
 import ./rocaos_cell
 import ./rocaos_git_delta
+import ./rocaos_iblt
+export rocaos_iblt
 
 const
   PageBytes* = 4096
   CellsPerPage* = PageBytes div CellBytes ## Exactly 64 cells = 1 NVMe / Linux 4 KiB page!
   MaxGitDeltaChainDepth* = 16             ## Bounded delta-chain depth so warm reads stay fast
   MaxCheckpointPathDepth* = 256           ## Path components a tree-free checkpoint accepts
+  MaxMountDepth* = 64                     ## Bounded nested sub-handle mount depth
+  MaxWorkspaceIdBytes* = 4096
   GitModeRegularFile* = 0o100644'u32
   GitModeTreeDir* = 0o040000'u32
 
@@ -182,6 +186,39 @@ type
     revivedObjects*: int
     reclaimedObjects*: int
 
+  LtWorkspaceLeafVal* = tuple[mode: string, oid: Digest256]
+  LtWorkspaceMountVal* = tuple[childStepId: Digest256, childHintId: string]
+
+  LtWorkspaceState* = ref object
+    sha1Namespace*: bool
+    frozen*: bool
+    leaves*: Table[string, LtWorkspaceLeafVal]
+    mounts*: Table[string, LtWorkspaceMountVal]
+    dirChildCounts*: Table[string, int]
+    ltHash*: LtHash1024
+    cachedStepId*: Digest256
+    stepIdValid*: bool
+
+  LtWorkspace* = ref object
+    workspaceId*: string
+    state*: LtWorkspaceState
+
+  WorkspaceOpStatus* = enum
+    wosOk
+    wosInvalidArg
+    wosNotFound
+    wosClosure
+    wosConflict
+    wosCorruption
+
+  WorkspaceBatchDelta* = object
+    cloneFromWorkspaceId*: string ## Non-empty for 3-way merge (`cloneFrom -> dst`); empty for in-place delta
+    delMounts*: seq[string]
+    delLeaves*: seq[string]
+    putLeaves*: seq[tuple[path, mode: string, oid: Digest256]]
+    putMounts*: seq[tuple[prefix: string, childStepId: Digest256, childHintId: string]]
+    expectedFinalStepId*: Digest256
+
   RoCaosStore* = ref object
     currentEpoch*: int
     graceEpochs*: int
@@ -191,6 +228,8 @@ type
     gitObjects256*: Table[Digest256, GitObject256Record]
     gitRefs256*: Table[string, Digest256]
     handles*: Table[string, RoCaosHandle]
+    workspaces*: Table[string, LtWorkspace]
+    pinnedMountSnapshots*: Table[Digest256, LtWorkspaceState]
     ghostBases*: HashSet[Digest256]
       ## Reclaimed ids whose slab record is kept because other records delta against it.
     slabs*: seq[EpochPageSlab]
@@ -287,6 +326,8 @@ func newRoCaosStore*(graceEpochs: int = 2,
   result.gitObjects256 = initTable[Digest256, GitObject256Record]()
   result.gitRefs256 = initTable[string, Digest256]()
   result.handles = initTable[string, RoCaosHandle]()
+  result.workspaces = initTable[string, LtWorkspace]()
+  result.pinnedMountSnapshots = initTable[Digest256, LtWorkspaceState]()
   result.slabs = @[EpochPageSlab(epoch: 0, pages: @[], usedInLastPage: CellsPerPage, totalCellsAppended: 0)]
 
 proc appendCellsToSlab*(store: RoCaosStore, cells: openArray[RoCaosCell]) =
@@ -2158,6 +2199,38 @@ proc applyGhostHistoricalUvDeltaForUnlinkedBase*(store: RoCaosStore,
     appliedCell: headCell
   )
 
+proc collectReachablePinnedMountSnapshots*(store: RoCaosStore,
+                                           includeLiveFrozenWorkspaces: bool = false): HashSet[Digest256] =
+  var stack: seq[Digest256]
+  for _, ws in store.workspaces:
+    if ws == nil or ws.state == nil:
+      continue
+    if includeLiveFrozenWorkspaces and ws.state.frozen:
+      let sid = if ws.state.stepIdValid: ws.state.cachedStepId else: ltHashStepId(ws.state.ltHash)
+      if sid in store.pinnedMountSnapshots:
+        stack.add(sid)
+    for _, mVal in ws.state.mounts:
+      stack.add(mVal.childStepId)
+  while stack.len > 0:
+    let sid = stack.pop()
+    if sid in result:
+      continue
+    result.incl(sid)
+    if sid in store.pinnedMountSnapshots:
+      let snap = store.pinnedMountSnapshots[sid]
+      for _, mVal in snap.mounts:
+        if mVal.childStepId notin result:
+          stack.add(mVal.childStepId)
+
+proc pruneUnreachablePinnedMountSnapshots*(store: RoCaosStore) =
+  let keep = store.collectReachablePinnedMountSnapshots(includeLiveFrozenWorkspaces = true)
+  var stale: seq[Digest256]
+  for sid in store.pinnedMountSnapshots.keys:
+    if sid notin keep:
+      stale.add(sid)
+  for sid in stale:
+    store.pinnedMountSnapshots.del(sid)
+
 proc collectReachableGitClosure(store: RoCaosStore): tuple[
     gitOids: HashSet[Digest256], carrierCells: HashSet[CanonicalC32]] =
   var stack: seq[Digest256]
@@ -2167,6 +2240,17 @@ proc collectReachableGitClosure(store: RoCaosStore): tuple[
     for _, ent in h.entries:
       if ent.hasGitBlob:
         stack.add(ent.gitBlobOid)
+  for _, ws in store.workspaces:
+    if ws != nil and ws.state != nil:
+      for _, leaf in ws.state.leaves:
+        if leaf.mode != "160000" or leaf.oid in store.gitObjects256:
+          stack.add(leaf.oid)
+  let reachableMountSnaps = store.collectReachablePinnedMountSnapshots()
+  for sid in reachableMountSnaps:
+    if sid in store.pinnedMountSnapshots:
+      for _, leaf in store.pinnedMountSnapshots[sid].leaves:
+        if leaf.mode != "160000" or leaf.oid in store.gitObjects256:
+          stack.add(leaf.oid)
 
   while stack.len > 0:
     let oid = stack.pop()
@@ -2360,6 +2444,8 @@ proc sweepGcStage2Reclaim*(store: RoCaosStore): int =
       dec store.stats.tombstonedObjects
       inc store.stats.reclaimedObjects
       inc result
+
+  store.pruneUnreachablePinnedMountSnapshots()
 
 # ---------------------------------------------------------------------------
 # 3. On-Demand Git `tree` & Precomputed-Delta `.pack` v2 Edge Export
@@ -2640,3 +2726,869 @@ proc planTreeRecipes*(leaves: openArray[GitTreeLeaf], sha1: bool): TreeRecipePla
   result.root = visit(root, "")
   result.recipes = recipes
   result.ok = true
+
+# ---------------------------------------------------------------------------
+# 5. First-Class `LtWorkspace` Handles, `O(1)` Sub-Handle Mounts, 3-Way Merge & Rateless IBLT
+# ---------------------------------------------------------------------------
+
+func isValidWorkspaceId*(id: string): bool {.inline.} =
+  id.len >= 1 and id.len <= MaxWorkspaceIdBytes and ('\0' notin id)
+
+func isValidLeafMode*(mode: string): bool {.inline.} =
+  mode in ["100644", "100755", "120000", "160000"]
+
+func newLtWorkspaceState*(sha1Namespace: bool): LtWorkspaceState =
+  new(result)
+  result.sha1Namespace = sha1Namespace
+  result.frozen = false
+  result.leaves = initTable[string, LtWorkspaceLeafVal]()
+  result.mounts = initTable[string, LtWorkspaceMountVal]()
+  result.dirChildCounts = initTable[string, int]()
+  result.ltHash = ltHashZero()
+  result.stepIdValid = false
+
+proc stepId*(state: LtWorkspaceState): Digest256 {.inline.} =
+  if not state.stepIdValid:
+    state.cachedStepId = ltHashStepId(state.ltHash)
+    state.stepIdValid = true
+  state.cachedStepId
+
+func cloneWorkspaceState*(src: LtWorkspaceState): LtWorkspaceState =
+  new(result)
+  result.sha1Namespace = src.sha1Namespace
+  result.frozen = false
+  result.leaves = src.leaves
+  result.mounts = src.mounts
+  result.dirChildCounts = src.dirChildCounts
+  result.ltHash = src.ltHash
+  result.cachedStepId = src.cachedStepId
+  result.stepIdValid = src.stepIdValid
+
+proc ensureWritable*(ws: LtWorkspace) {.inline.} =
+  if ws.state.frozen:
+    ws.state = cloneWorkspaceState(ws.state)
+
+func isStrictAncestorPrefix(anc, child: string): bool {.inline.} =
+  child.len > anc.len and child[anc.len] == '/' and child.startsWith(anc)
+
+proc addAncestorDirCounts*(state: LtWorkspaceState, canonicalPath: string) =
+  for i in 0 ..< canonicalPath.len:
+    if canonicalPath[i] == '/':
+      let anc = canonicalPath[0 ..< i]
+      state.dirChildCounts[anc] = state.dirChildCounts.getOrDefault(anc, 0) + 1
+
+proc removeAncestorDirCounts*(state: LtWorkspaceState, canonicalPath: string) =
+  for i in 0 ..< canonicalPath.len:
+    if canonicalPath[i] == '/':
+      let anc = canonicalPath[0 ..< i]
+      let rem = state.dirChildCounts.getOrDefault(anc, 0) - 1
+      if rem <= 0:
+        state.dirChildCounts.del(anc)
+      else:
+        state.dirChildCounts[anc] = rem
+
+func canPlaceLeafAt*(state: LtWorkspaceState, canonicalPath: string): bool =
+  if canonicalPath in state.mounts or canonicalPath in state.dirChildCounts:
+    return false
+  for i in 0 ..< canonicalPath.len:
+    if canonicalPath[i] == '/':
+      let anc = canonicalPath[0 ..< i]
+      if anc in state.leaves or anc in state.mounts:
+        return false
+  true
+
+func canPlaceMountAt*(state: LtWorkspaceState, canonicalPrefix: string,
+                      allowReplaceSameMount: bool = true): bool =
+  if canonicalPrefix in state.leaves or canonicalPrefix in state.dirChildCounts:
+    return false
+  if (not allowReplaceSameMount) and canonicalPrefix in state.mounts:
+    return false
+  for i in 0 ..< canonicalPrefix.len:
+    if canonicalPrefix[i] == '/':
+      let anc = canonicalPrefix[0 ..< i]
+      if anc in state.leaves or anc in state.mounts:
+        return false
+  true
+
+proc computeMountedSubtreeDepth(store: RoCaosStore, state: LtWorkspaceState,
+                                extraPinned: Table[Digest256, LtWorkspaceState],
+                                memo: var Table[Digest256, int],
+                                visiting: var HashSet[Digest256],
+                                okOut: var bool): int =
+  if state.mounts.len == 0:
+    return 0
+  var maxSub = 0
+  for _, mVal in state.mounts:
+    let cid = mVal.childStepId
+    let inStore = cid in store.pinnedMountSnapshots
+    let inExtra = (not inStore) and (cid in extraPinned)
+    if cid in visiting or ((not inStore) and (not inExtra)):
+      okOut = false
+      return MaxMountDepth + 1
+    var subD: int
+    if cid in memo:
+      subD = memo[cid]
+    else:
+      let childSnap = if inStore: store.pinnedMountSnapshots[cid] else: extraPinned[cid]
+      visiting.incl(cid)
+      subD = computeMountedSubtreeDepth(store, childSnap, extraPinned, memo, visiting, okOut)
+      visiting.excl(cid)
+      if not okOut:
+        return MaxMountDepth + 1
+      memo[cid] = subD
+    maxSub = max(maxSub, 1 + subD)
+  maxSub
+
+proc checkSnapshotMountClosureAndDepth*(store: RoCaosStore, state: LtWorkspaceState,
+                                        outDepth: var int, outErr: var string,
+                                        extraPinned: Table[Digest256, LtWorkspaceState] =
+                                          initTable[Digest256, LtWorkspaceState]()): bool =
+  var memo = initTable[Digest256, int]()
+  var visiting = initHashSet[Digest256]()
+  var ok = true
+  let d = computeMountedSubtreeDepth(store, state, extraPinned, memo, visiting, ok)
+  if not ok:
+    outErr = "Mounted sub-handle references missing or cyclic pinned snapshot"
+    return false
+  if d > MaxMountDepth:
+    outErr = "Mounted sub-handle depth exceeds MaxMountDepth (" & $MaxMountDepth & ")"
+    return false
+  outDepth = d
+  true
+
+proc reviveMountedSnapshotClosure(store: RoCaosStore, rootSnap: LtWorkspaceState) =
+  var visited = initHashSet[Digest256]()
+  var stack: seq[LtWorkspaceState] = @[rootSnap]
+  while stack.len > 0:
+    let st = stack.pop()
+    for _, leaf in st.leaves:
+      if leaf.oid in store.gitObjects256 and
+         store.gitObjects256[leaf.oid].lifecycle != olcReclaimed:
+        discard store.reviveGitObjectClosure(leaf.oid)
+    for _, mVal in st.mounts:
+      if mVal.childStepId notin visited and mVal.childStepId in store.pinnedMountSnapshots:
+        visited.incl(mVal.childStepId)
+        stack.add(store.pinnedMountSnapshots[mVal.childStepId])
+
+proc validateMountedSnapshotP2Closure*(store: RoCaosStore, rootSnap: LtWorkspaceState,
+                                       expectedSha1: bool, outErr: var string): bool =
+  var depth = 0
+  if not store.checkSnapshotMountClosureAndDepth(rootSnap, depth, outErr):
+    return false
+  var visited = initHashSet[Digest256]()
+  var stack: seq[LtWorkspaceState] = @[rootSnap]
+  while stack.len > 0:
+    let st = stack.pop()
+    if st.sha1Namespace != expectedSha1:
+      outErr = "P2 closure violation: mounted snapshot hash namespace mismatch"
+      return false
+    for path, leaf in st.leaves:
+      if isSha1Key(leaf.oid) != expectedSha1:
+        outErr = "P2 closure violation: mounted leaf namespace mismatch at '" & path & "'"
+        return false
+      let ent = GitTreeEntry(mode: leaf.mode, name: "leaf", childOid: leaf.oid)
+      if not store.validateParsedGitGraphClosureP2(gokTree, [ent], default(Digest256), @[], outErr):
+        return false
+    for _, mVal in st.mounts:
+      if mVal.childStepId notin store.pinnedMountSnapshots:
+        outErr = "P2 closure violation: missing pinned mount snapshot " & digestToHex(mVal.childStepId)
+        return false
+      if mVal.childStepId notin visited:
+        visited.incl(mVal.childStepId)
+        stack.add(store.pinnedMountSnapshots[mVal.childStepId])
+  true
+
+proc createWorkspace*(store: RoCaosStore, workspaceId: string,
+                      sha1: bool = false): tuple[status: WorkspaceOpStatus, createdNew: bool, err: string] =
+  if not isValidWorkspaceId(workspaceId):
+    return (wosInvalidArg, false, "Invalid workspace_id")
+  if workspaceId in store.workspaces:
+    if store.workspaces[workspaceId].state.sha1Namespace != sha1:
+      return (wosInvalidArg, false, "Workspace '" & workspaceId & "' already exists in a different hash namespace")
+    return (wosOk, false, "")
+  let ws = LtWorkspace(workspaceId: workspaceId, state: newLtWorkspaceState(sha1))
+  store.workspaces[workspaceId] = ws
+  (wosOk, true, "")
+
+proc putWorkspaceLeaf*(store: RoCaosStore, workspaceId, path, mode: string,
+                       oid: Digest256): tuple[status: WorkspaceOpStatus, err: string] =
+  if not isValidWorkspaceId(workspaceId):
+    return (wosInvalidArg, "Invalid workspace_id")
+  if workspaceId notin store.workspaces:
+    return (wosNotFound, "Workspace not found: " & workspaceId)
+  var cpath: string
+  if not normalizeCanonicalGitPath(path, cpath) or not isValidLeafMode(mode):
+    return (wosInvalidArg, "Invalid canonical Git leaf path or mode")
+  let ws = store.workspaces[workspaceId]
+  let sha1 = ws.state.sha1Namespace
+  if isSha1Key(oid) != sha1:
+    return (wosInvalidArg, "Leaf OID hash namespace mismatches workspace")
+  if not canPlaceLeafAt(ws.state, cpath):
+    return (wosInvalidArg, "Prefix shadowing or file/directory conflict at '" & cpath & "'")
+  var p2Err: string
+  let ent = GitTreeEntry(mode: mode, name: "leaf", childOid: oid)
+  if not store.validateParsedGitGraphClosureP2(gokTree, [ent], default(Digest256), @[], p2Err):
+    return (wosClosure, p2Err)
+  if oid in store.gitObjects256 and store.gitObjects256[oid].lifecycle != olcReclaimed:
+    discard store.reviveGitObjectClosure(oid)
+
+  ensureWritable(ws)
+  if cpath in ws.state.leaves:
+    let old = ws.state.leaves[cpath]
+    if old.mode == mode and old.oid == oid:
+      return (wosOk, "")
+    ltHashSubInPlace(ws.state.ltHash, ltHashForLeaf(sha1, old.mode, cpath, old.oid))
+  else:
+    ws.state.addAncestorDirCounts(cpath)
+  ws.state.leaves[cpath] = (mode: mode, oid: oid)
+  ltHashAddInPlace(ws.state.ltHash, ltHashForLeaf(sha1, mode, cpath, oid))
+  ws.state.stepIdValid = false
+  (wosOk, "")
+
+proc deleteWorkspaceLeaf*(store: RoCaosStore, workspaceId, path: string): tuple[status: WorkspaceOpStatus, err: string] =
+  if not isValidWorkspaceId(workspaceId):
+    return (wosInvalidArg, "Invalid workspace_id")
+  if workspaceId notin store.workspaces:
+    return (wosNotFound, "Workspace not found: " & workspaceId)
+  var cpath: string
+  if not normalizeCanonicalGitPath(path, cpath):
+    return (wosInvalidArg, "Invalid canonical Git leaf path")
+  let ws = store.workspaces[workspaceId]
+  if cpath notin ws.state.leaves:
+    return (wosNotFound, "Leaf not found in workspace: " & cpath)
+  ensureWritable(ws)
+  let old = ws.state.leaves[cpath]
+  ltHashSubInPlace(ws.state.ltHash, ltHashForLeaf(ws.state.sha1Namespace, old.mode, cpath, old.oid))
+  ws.state.leaves.del(cpath)
+  ws.state.removeAncestorDirCounts(cpath)
+  ws.state.stepIdValid = false
+  (wosOk, "")
+
+proc mountWorkspaceSubhandle*(store: RoCaosStore, parentId, prefix, childId: string): tuple[
+    status: WorkspaceOpStatus, childStepId: Digest256, err: string] =
+  if not isValidWorkspaceId(parentId) or not isValidWorkspaceId(childId):
+    return (wosInvalidArg, default(Digest256), "Invalid workspace_id")
+  if parentId == childId:
+    return (wosInvalidArg, default(Digest256), "Cannot self-mount workspace '" & parentId & "'")
+  var cprefix: string
+  if not normalizeCanonicalGitPath(prefix, cprefix):
+    return (wosInvalidArg, default(Digest256), "Invalid canonical mount prefix")
+  if parentId notin store.workspaces or childId notin store.workspaces:
+    return (wosNotFound, default(Digest256), "Parent or child workspace not found")
+  let parent = store.workspaces[parentId]
+  let child = store.workspaces[childId]
+  let sha1 = parent.state.sha1Namespace
+  if sha1 != child.state.sha1Namespace:
+    return (wosInvalidArg, default(Digest256), "Parent and child workspaces have different hash namespaces")
+  if not canPlaceMountAt(parent.state, cprefix, allowReplaceSameMount = true):
+    return (wosInvalidArg, default(Digest256), "Mount prefix '" & cprefix & "' shadows or is shadowed by existing entry")
+
+  var childDepth = 0
+  var dErr: string
+  if not store.checkSnapshotMountClosureAndDepth(child.state, childDepth, dErr):
+    return (wosInvalidArg, default(Digest256), dErr)
+  if childDepth + 1 > MaxMountDepth:
+    return (wosInvalidArg, default(Digest256), "Mount exceeds MaxMountDepth (" & $MaxMountDepth & ")")
+
+  let cStep = child.state.stepId()
+  child.state.frozen = true
+  store.pinnedMountSnapshots[cStep] = child.state
+
+  ensureWritable(parent)
+  if cprefix in parent.state.mounts:
+    let oldM = parent.state.mounts[cprefix]
+    if oldM.childStepId == cStep:
+      parent.state.mounts[cprefix] = (childStepId: cStep, childHintId: childId)
+      return (wosOk, cStep, "")
+    ltHashSubInPlace(parent.state.ltHash, ltHashForMount(sha1, cprefix, oldM.childStepId))
+  else:
+    parent.state.addAncestorDirCounts(cprefix)
+  parent.state.mounts[cprefix] = (childStepId: cStep, childHintId: childId)
+  ltHashAddInPlace(parent.state.ltHash, ltHashForMount(sha1, cprefix, cStep))
+  parent.state.stepIdValid = false
+  (wosOk, cStep, "")
+
+proc unmountWorkspaceSubhandle*(store: RoCaosStore, parentId, prefix: string): tuple[
+    status: WorkspaceOpStatus, err: string] =
+  if not isValidWorkspaceId(parentId):
+    return (wosInvalidArg, "Invalid workspace_id")
+  if parentId notin store.workspaces:
+    return (wosNotFound, "Workspace not found: " & parentId)
+  var cprefix: string
+  if not normalizeCanonicalGitPath(prefix, cprefix):
+    return (wosInvalidArg, "Invalid canonical mount prefix")
+  let parent = store.workspaces[parentId]
+  if cprefix notin parent.state.mounts:
+    return (wosNotFound, "Mount prefix not found: " & cprefix)
+  ensureWritable(parent)
+  let oldM = parent.state.mounts[cprefix]
+  ltHashSubInPlace(parent.state.ltHash, ltHashForMount(parent.state.sha1Namespace, cprefix, oldM.childStepId))
+  parent.state.mounts.del(cprefix)
+  parent.state.removeAncestorDirCounts(cprefix)
+  parent.state.stepIdValid = false
+  (wosOk, "")
+
+proc moveWorkspaceMount*(store: RoCaosStore, parentId, oldPrefix, newPrefix: string): tuple[
+    status: WorkspaceOpStatus, err: string] =
+  ## Atomically re-prefixes an active sub-handle mount in `O(1)` (`1` subtract + `1` add on `LtHash1024`),
+  ## supporting sibling/cross-tree moves, hoists (`"foo/sub" -> "foo"`), and wraps (`"foo" -> "foo/sub"`).
+  if not isValidWorkspaceId(parentId):
+    return (wosInvalidArg, "Invalid workspace_id")
+  if parentId notin store.workspaces:
+    return (wosNotFound, "Workspace not found: " & parentId)
+  var cOld, cNew: string
+  if not normalizeCanonicalGitPath(oldPrefix, cOld) or not normalizeCanonicalGitPath(newPrefix, cNew):
+    return (wosInvalidArg, "Invalid canonical mount prefix")
+  let parent = store.workspaces[parentId]
+  if cOld notin parent.state.mounts:
+    return (wosNotFound, "Mount prefix not found: " & cOld)
+  if cOld == cNew:
+    return (wosOk, "")
+
+  # O(depth) non-shadowing preflight as if `cOld` were removed, before mutating/cloning!
+  let st = parent.state
+  if cNew in st.leaves or cNew in st.mounts:
+    return (wosInvalidArg, "Target mount prefix '" & cNew & "' collides with existing entry")
+  let effChildCnt = st.dirChildCounts.getOrDefault(cNew, 0) - (if isStrictAncestorPrefix(cNew, cOld): 1 else: 0)
+  if effChildCnt > 0:
+    return (wosInvalidArg, "Target mount prefix '" & cNew & "' shadows existing descendant entries")
+  for i in 0 ..< cNew.len:
+    if cNew[i] == '/':
+      let anc = cNew[0 ..< i]
+      if anc in st.leaves or (anc in st.mounts and anc != cOld):
+        return (wosInvalidArg, "Target mount prefix '" & cNew & "' is shadowed by ancestor '" & anc & "'")
+
+  ensureWritable(parent)
+  let sha1 = parent.state.sha1Namespace
+  let mVal = parent.state.mounts[cOld]
+  ltHashSubInPlace(parent.state.ltHash, ltHashForMount(sha1, cOld, mVal.childStepId))
+  parent.state.mounts.del(cOld)
+  parent.state.removeAncestorDirCounts(cOld)
+
+  parent.state.mounts[cNew] = mVal
+  parent.state.addAncestorDirCounts(cNew)
+  ltHashAddInPlace(parent.state.ltHash, ltHashForMount(sha1, cNew, mVal.childStepId))
+  parent.state.stepIdValid = false
+  (wosOk, "")
+
+proc tryGetWorkspaceStepId*(store: RoCaosStore, workspaceId: string,
+                            outStepId: var Digest256): WorkspaceOpStatus =
+  if not isValidWorkspaceId(workspaceId):
+    return wosInvalidArg
+  if workspaceId notin store.workspaces:
+    return wosNotFound
+  outStepId = store.workspaces[workspaceId].state.stepId()
+  wosOk
+
+proc getWorkspaceStepId*(store: RoCaosStore, workspaceId: string): Digest256 =
+  doAssert workspaceId in store.workspaces, "Workspace not found: " & workspaceId
+  store.workspaces[workspaceId].state.stepId()
+
+proc tryGetWorkspaceLtHash*(store: RoCaosStore, workspaceId: string,
+                            outLtHash: var LtHash1024): WorkspaceOpStatus =
+  if not isValidWorkspaceId(workspaceId):
+    return wosInvalidArg
+  if workspaceId notin store.workspaces:
+    return wosNotFound
+  outLtHash = store.workspaces[workspaceId].state.ltHash
+  wosOk
+
+proc getWorkspaceLtHash*(store: RoCaosStore, workspaceId: string): LtHash1024 =
+  doAssert workspaceId in store.workspaces, "Workspace not found: " & workspaceId
+  store.workspaces[workspaceId].state.ltHash
+
+proc workspaceSyncEntries*(state: LtWorkspaceState): seq[WorkspaceSyncEntry] =
+  result = newSeqOfCap[WorkspaceSyncEntry](state.leaves.len + state.mounts.len)
+  for path, leaf in state.leaves:
+    result.add(WorkspaceSyncEntry(
+      kind: wsekLeaf,
+      sha1Namespace: state.sha1Namespace,
+      mode: leaf.mode,
+      path: path,
+      targetId: leaf.oid
+    ))
+  for prefix, mVal in state.mounts:
+    result.add(WorkspaceSyncEntry(
+      kind: wsekMount,
+      sha1Namespace: state.sha1Namespace,
+      mode: "",
+      path: prefix,
+      targetId: mVal.childStepId
+    ))
+
+func verifyMountedSubhandleEntries*(expectedChildStepId: Digest256,
+                                    sha1Namespace: bool,
+                                    entries: openArray[WorkspaceSyncEntry]): bool =
+  ## Mount-boundary partial verification: checks canonical paths + prefix non-shadowing +
+  ## absence of duplicates across `entries`, sums their `LtHash1024` vectors, and verifies
+  ## `ltHashStepId(sum) == expectedChildStepId` without needing the parent's other directories.
+  var tmp = newLtWorkspaceState(sha1Namespace)
+  for e in entries:
+    if e.sha1Namespace != sha1Namespace or not validateSyncEntry(e):
+      return false
+    case e.kind
+    of wsekLeaf:
+      if e.path in tmp.leaves or not canPlaceLeafAt(tmp, e.path):
+        return false
+      tmp.leaves[e.path] = (mode: e.mode, oid: e.targetId)
+      tmp.addAncestorDirCounts(e.path)
+      ltHashAddInPlace(tmp.ltHash, ltHashForLeaf(sha1Namespace, e.mode, e.path, e.targetId))
+    of wsekMount:
+      if not canPlaceMountAt(tmp, e.path, allowReplaceSameMount = false):
+        return false
+      tmp.mounts[e.path] = (childStepId: e.targetId, childHintId: "")
+      tmp.addAncestorDirCounts(e.path)
+      ltHashAddInPlace(tmp.ltHash, ltHashForMount(sha1Namespace, e.path, e.targetId))
+  ltHashStepId(tmp.ltHash) == expectedChildStepId
+
+proc applyWorkspaceBatchDelta*(store: RoCaosStore, dstId: string, sha1: bool,
+                               delta: WorkspaceBatchDelta,
+                               outErr: var string): WorkspaceOpStatus =
+  ## Atomically validates and applies a `WorkspaceBatchDelta` (from 3-way merge or IBLT apply),
+  ## verifying `P2` closure, prefix non-shadowing, and `stepId == delta.expectedFinalStepId`
+  ## BEFORE mutating `store.workspaces`.
+  if not isValidWorkspaceId(dstId):
+    outErr = "Invalid destination workspace_id"
+    return wosInvalidArg
+
+  var trial: LtWorkspaceState
+  if delta.cloneFromWorkspaceId.len > 0:
+    if delta.cloneFromWorkspaceId notin store.workspaces:
+      outErr = "Merge clone source workspace not found: " & delta.cloneFromWorkspaceId
+      return wosNotFound
+    let srcWs = store.workspaces[delta.cloneFromWorkspaceId]
+    if srcWs.state.sha1Namespace != sha1:
+      outErr = "Source workspace hash namespace mismatch"
+      return wosInvalidArg
+    if dstId in store.workspaces and store.workspaces[dstId].state.sha1Namespace != sha1:
+      outErr = "Destination workspace already exists in a different hash namespace"
+      return wosInvalidArg
+    trial = cloneWorkspaceState(srcWs.state)
+  else:
+    if dstId notin store.workspaces:
+      outErr = "Workspace not found: " & dstId
+      return wosNotFound
+    if store.workspaces[dstId].state.sha1Namespace != sha1:
+      outErr = "Workspace hash namespace mismatch"
+      return wosInvalidArg
+    trial = cloneWorkspaceState(store.workspaces[dstId].state)
+
+  # 1. Process mount deletions & leaf deletions first so freed prefixes don't falsely shadow additions
+  for mPrefix in delta.delMounts:
+    var cp: string
+    if not normalizeCanonicalGitPath(mPrefix, cp) or cp notin trial.mounts:
+      outErr = "Batch delete references absent or invalid mount prefix '" & mPrefix & "'"
+      return wosCorruption
+    let oldM = trial.mounts[cp]
+    ltHashSubInPlace(trial.ltHash, ltHashForMount(sha1, cp, oldM.childStepId))
+    trial.mounts.del(cp)
+    trial.removeAncestorDirCounts(cp)
+
+  for lPath in delta.delLeaves:
+    var cp: string
+    if not normalizeCanonicalGitPath(lPath, cp) or cp notin trial.leaves:
+      outErr = "Batch delete references absent or invalid leaf path '" & lPath & "'"
+      return wosCorruption
+    let oldL = trial.leaves[cp]
+    ltHashSubInPlace(trial.ltHash, ltHashForLeaf(sha1, oldL.mode, cp, oldL.oid))
+    trial.leaves.del(cp)
+    trial.removeAncestorDirCounts(cp)
+
+  # 2. Validate P2 closure and apply leaf puts
+  for item in delta.putLeaves:
+    var cp: string
+    if not normalizeCanonicalGitPath(item.path, cp) or not isValidLeafMode(item.mode) or
+       isSha1Key(item.oid) != sha1:
+      outErr = "Invalid leaf in batch apply: '" & item.path & "'"
+      return wosInvalidArg
+    if not canPlaceLeafAt(trial, cp):
+      outErr = "Prefix shadowing conflict at '" & cp & "'"
+      return wosConflict
+    let ent = GitTreeEntry(mode: item.mode, name: "leaf", childOid: item.oid)
+    if not store.validateParsedGitGraphClosureP2(gokTree, [ent], default(Digest256), @[], outErr):
+      return wosClosure
+    if cp in trial.leaves:
+      let oldL = trial.leaves[cp]
+      ltHashSubInPlace(trial.ltHash, ltHashForLeaf(sha1, oldL.mode, cp, oldL.oid))
+    else:
+      trial.addAncestorDirCounts(cp)
+    trial.leaves[cp] = (mode: item.mode, oid: item.oid)
+    ltHashAddInPlace(trial.ltHash, ltHashForLeaf(sha1, item.mode, cp, item.oid))
+
+  # 3. Validate P2 closure / depth and apply mount puts (supporting bottom-up synced live workspaces!)
+  var pendingPins: seq[tuple[stepId: Digest256, state: LtWorkspaceState]]
+  var pendingPinMap = initTable[Digest256, LtWorkspaceState]()
+  for item in delta.putMounts:
+    var cp: string
+    if not normalizeCanonicalGitPath(item.prefix, cp):
+      outErr = "Invalid mount prefix in batch apply: '" & item.prefix & "'"
+      return wosInvalidArg
+    if item.childHintId.len > 0 and not isValidWorkspaceId(item.childHintId):
+      outErr = "Invalid mount childHintId in batch apply"
+      return wosInvalidArg
+    if not canPlaceMountAt(trial, cp, allowReplaceSameMount = true):
+      outErr = "Mount prefix shadowing conflict at '" & cp & "'"
+      return wosConflict
+    var snap: LtWorkspaceState = nil
+    if item.childStepId in store.pinnedMountSnapshots:
+      snap = store.pinnedMountSnapshots[item.childStepId]
+    elif item.childStepId in pendingPinMap:
+      snap = pendingPinMap[item.childStepId]
+    else:
+      for _, candWs in store.workspaces:
+        if candWs != nil and candWs.state != nil and
+           candWs.state.sha1Namespace == sha1 and
+           candWs.state.stepId() == item.childStepId:
+          snap = candWs.state
+          break
+      if snap == nil:
+        outErr = "P2 closure violation: missing pinned mount snapshot " & digestToHex(item.childStepId)
+        return wosClosure
+      pendingPinMap[item.childStepId] = snap
+      pendingPins.add((stepId: item.childStepId, state: snap))
+    if not store.validateMountedSnapshotP2Closure(snap, sha1, outErr):
+      return wosClosure
+    if cp in trial.mounts:
+      let oldM = trial.mounts[cp]
+      ltHashSubInPlace(trial.ltHash, ltHashForMount(sha1, cp, oldM.childStepId))
+    else:
+      trial.addAncestorDirCounts(cp)
+    trial.mounts[cp] = (childStepId: item.childStepId, childHintId: item.childHintId)
+    ltHashAddInPlace(trial.ltHash, ltHashForMount(sha1, cp, item.childStepId))
+
+  var totalDepth = 0
+  if not store.checkSnapshotMountClosureAndDepth(trial, totalDepth, outErr, pendingPinMap):
+    return wosInvalidArg
+
+  trial.stepIdValid = false
+  let finalStep = trial.stepId()
+  if finalStep != delta.expectedFinalStepId:
+    outErr = "Batch apply LtHash1024 step commitment mismatch"
+    return wosCorruption
+
+  # Pin any newly promoted live sub-handle workspace snapshots, revive tombstones (`P5`), and commit
+  for pin in pendingPins:
+    pin.state.frozen = true
+    store.pinnedMountSnapshots[pin.stepId] = pin.state
+  for item in delta.putLeaves:
+    if item.oid in store.gitObjects256 and store.gitObjects256[item.oid].lifecycle != olcReclaimed:
+      discard store.reviveGitObjectClosure(item.oid)
+  for item in delta.putMounts:
+    store.reviveMountedSnapshotClosure(store.pinnedMountSnapshots[item.childStepId])
+  if delta.cloneFromWorkspaceId.len > 0:
+    for _, leaf in trial.leaves:
+      if leaf.oid in store.gitObjects256 and store.gitObjects256[leaf.oid].lifecycle != olcReclaimed:
+        discard store.reviveGitObjectClosure(leaf.oid)
+    for _, mVal in trial.mounts:
+      if mVal.childStepId in store.pinnedMountSnapshots:
+        store.reviveMountedSnapshotClosure(store.pinnedMountSnapshots[mVal.childStepId])
+
+  if dstId in store.workspaces:
+    store.workspaces[dstId].state = trial
+  else:
+    store.workspaces[dstId] = LtWorkspace(workspaceId: dstId, state: trial)
+  outErr = ""
+  wosOk
+
+type
+  UniformWsEntry = object
+    present: bool
+    isMount: bool
+    mode: string
+    targetId: Digest256
+    hintId: string
+
+func lookupUniformEntry(st: LtWorkspaceState, key: string): UniformWsEntry {.inline.} =
+  if key in st.leaves:
+    let l = st.leaves[key]
+    return UniformWsEntry(present: true, isMount: false, mode: l.mode, targetId: l.oid)
+  if key in st.mounts:
+    let m = st.mounts[key]
+    return UniformWsEntry(present: true, isMount: true, mode: "", targetId: m.childStepId, hintId: m.childHintId)
+  UniformWsEntry(present: false)
+
+func sameUniformTarget(a, b: UniformWsEntry): bool {.inline.} =
+  if a.present != b.present: return false
+  if not a.present: return true
+  a.isMount == b.isMount and a.mode == b.mode and a.targetId == b.targetId
+
+func ltHashForUniformEntry(sha1: bool, key: string, u: UniformWsEntry): LtHash1024 =
+  if not u.present:
+    return ltHashZero()
+  if u.isMount:
+    ltHashForMount(sha1, key, u.targetId)
+  else:
+    ltHashForLeaf(sha1, u.mode, key, u.targetId)
+
+proc planMergeWorkspaces3Way*(store: RoCaosStore, baseId, branchAId, branchBId, dstId: string,
+                              outSha1: var bool,
+                              outDelta: var WorkspaceBatchDelta,
+                              outDisjoint: var bool,
+                              outErr: var string): WorkspaceOpStatus =
+  if not isValidWorkspaceId(baseId) or not isValidWorkspaceId(branchAId) or
+     not isValidWorkspaceId(branchBId) or not isValidWorkspaceId(dstId):
+    outErr = "Invalid workspace_id in 3-way merge"
+    return wosInvalidArg
+  if baseId notin store.workspaces or branchAId notin store.workspaces or branchBId notin store.workspaces:
+    outErr = "Base or branch workspace not found in 3-way merge"
+    return wosNotFound
+  let baseSt = store.workspaces[baseId].state
+  let aSt = store.workspaces[branchAId].state
+  let bSt = store.workspaces[branchBId].state
+  let sha1 = baseSt.sha1Namespace
+  if aSt.sha1Namespace != sha1 or bSt.sha1Namespace != sha1:
+    outErr = "Cannot 3-way merge workspaces across SHA-1 and SHA-256 namespaces"
+    return wosInvalidArg
+  if dstId in store.workspaces and store.workspaces[dstId].state.sha1Namespace != sha1:
+    outErr = "Destination workspace exists in a different hash namespace"
+    return wosInvalidArg
+
+  outSha1 = sha1
+  # Collect keys differing between base and B (plus keys differing between base and A for conflict check)
+  var changedB: seq[string]
+  var seenB = initHashSet[string]()
+  for k in bSt.leaves.keys:
+    if not sameUniformTarget(lookupUniformEntry(baseSt, k), lookupUniformEntry(bSt, k)):
+      changedB.add(k); seenB.incl(k)
+  for k in bSt.mounts.keys:
+    if k notin seenB and not sameUniformTarget(lookupUniformEntry(baseSt, k), lookupUniformEntry(bSt, k)):
+      changedB.add(k); seenB.incl(k)
+  for k in baseSt.leaves.keys:
+    if k notin seenB and not sameUniformTarget(lookupUniformEntry(baseSt, k), lookupUniformEntry(bSt, k)):
+      changedB.add(k); seenB.incl(k)
+  for k in baseSt.mounts.keys:
+    if k notin seenB and not sameUniformTarget(lookupUniformEntry(baseSt, k), lookupUniformEntry(bSt, k)):
+      changedB.add(k); seenB.incl(k)
+  changedB.sort()
+
+  var overlapDuplicateDelta = ltHashZero()
+  outDisjoint = true
+  outDelta = WorkspaceBatchDelta(cloneFromWorkspaceId: branchAId)
+
+  for k in changedB:
+    let uBase = lookupUniformEntry(baseSt, k)
+    let uA = lookupUniformEntry(aSt, k)
+    let uB = lookupUniformEntry(bSt, k)
+    let aChanged = not sameUniformTarget(uBase, uA)
+    if aChanged:
+      if not sameUniformTarget(uA, uB):
+        outErr = "3-way merge conflict on '" & k & "'"
+        return wosConflict
+      # Both A and B performed the exact same idempotent edit on `k`:
+      # `branchA` already carries `uA`, and `(L_A + L_B - L_base)` double-counted `(H(uA) - H(uBase))`.
+      outDisjoint = false
+      let dupStep = ltHashSub(ltHashForUniformEntry(sha1, k, uA), ltHashForUniformEntry(sha1, k, uBase))
+      ltHashAddInPlace(overlapDuplicateDelta, dupStep)
+      continue
+
+    # `A` left `k` untouched (`uA == uBase`); apply `B`'s change onto clone(A)!
+    if uA.present:
+      if uA.isMount:
+        if (not uB.present) or (not uB.isMount):
+          outDelta.delMounts.add(k)
+      else:
+        if (not uB.present) or uB.isMount:
+          outDelta.delLeaves.add(k)
+    if uB.present:
+      if uB.isMount:
+        outDelta.putMounts.add((prefix: k, childStepId: uB.targetId, childHintId: uB.hintId))
+      else:
+        outDelta.putLeaves.add((path: k, mode: uB.mode, oid: uB.targetId))
+
+  let algebraicMergedLt =
+    if outDisjoint:
+      ltHashMerge3Way(baseSt.ltHash, aSt.ltHash, bSt.ltHash)
+    else:
+      ltHashSub(ltHashMerge3Way(baseSt.ltHash, aSt.ltHash, bSt.ltHash), overlapDuplicateDelta)
+  outDelta.expectedFinalStepId = ltHashStepId(algebraicMergedLt)
+  outErr = ""
+  wosOk
+
+proc mergeWorkspaces3Way*(store: RoCaosStore, baseId, branchAId, branchBId, dstId: string): tuple[
+    status: WorkspaceOpStatus, stepId: Digest256, err: string] =
+  var sha1: bool
+  var delta: WorkspaceBatchDelta
+  var disjoint: bool
+  var err: string
+  let planSt = store.planMergeWorkspaces3Way(baseId, branchAId, branchBId, dstId, sha1, delta, disjoint, err)
+  if planSt != wosOk:
+    return (planSt, default(Digest256), err)
+  let expectedRing =
+    if disjoint:
+      ltHashMerge3Way(
+        store.workspaces[baseId].state.ltHash,
+        store.workspaces[branchAId].state.ltHash,
+        store.workspaces[branchBId].state.ltHash
+      )
+    else:
+      ltHashZero()
+  let appSt = store.applyWorkspaceBatchDelta(dstId, sha1, delta, err)
+  if appSt != wosOk:
+    return (appSt, default(Digest256), err)
+  if disjoint:
+    doAssert store.workspaces[dstId].state.ltHash == expectedRing
+  (wosOk, store.workspaces[dstId].state.stepId(), "")
+
+proc walkSplicedWorkspaceState(store: RoCaosStore, st: LtWorkspaceState,
+                               expectedSha1: bool, curPrefix: string, depth: int,
+                               accLeaves: var seq[GitTreeLeaf],
+                               outErr: var string): WorkspaceOpStatus =
+  if depth > MaxMountDepth:
+    outErr = "Mounted sub-handle depth exceeds MaxMountDepth (" & $MaxMountDepth & ")"
+    return wosInvalidArg
+  if st.sha1Namespace != expectedSha1:
+    outErr = "Mounted snapshot hash namespace mismatch"
+    return wosCorruption
+  for path, leaf in st.leaves:
+    let fullPath = if curPrefix.len == 0: path else: curPrefix & "/" & path
+    accLeaves.add(GitTreeLeaf(path: fullPath, mode: leaf.mode, oid: leaf.oid))
+  for mPrefix, mVal in st.mounts:
+    if mVal.childStepId notin store.pinnedMountSnapshots:
+      outErr = "Missing pinned mount snapshot " & digestToHex(mVal.childStepId)
+      return wosCorruption
+    let subPrefix = if curPrefix.len == 0: mPrefix else: curPrefix & "/" & mPrefix
+    let subSt = store.walkSplicedWorkspaceState(
+      store.pinnedMountSnapshots[mVal.childStepId], expectedSha1, subPrefix, depth + 1, accLeaves, outErr
+    )
+    if subSt != wosOk:
+      return subSt
+  wosOk
+
+proc collectSplicedWorkspaceLeaves*(store: RoCaosStore, workspaceId: string,
+                                    outLeaves: var seq[GitTreeLeaf],
+                                    outSha1: var bool,
+                                    outErr: var string): WorkspaceOpStatus =
+  if not isValidWorkspaceId(workspaceId):
+    outErr = "Invalid workspace_id"
+    return wosInvalidArg
+  if workspaceId notin store.workspaces:
+    outErr = "Workspace not found: " & workspaceId
+    return wosNotFound
+  let ws = store.workspaces[workspaceId]
+  outSha1 = ws.state.sha1Namespace
+  outLeaves = @[]
+  let st = store.walkSplicedWorkspaceState(ws.state, outSha1, "", 0, outLeaves, outErr)
+  if st != wosOk:
+    outLeaves = @[]
+    return st
+  outLeaves.sort(proc(a, b: GitTreeLeaf): int = cmp(a.path, b.path))
+  outErr = ""
+  wosOk
+
+proc encodeWorkspaceRatelessIblt*(store: RoCaosStore, workspaceId: string,
+                                  bucketCount: int,
+                                  outWire: var seq[byte],
+                                  outErr: var string): WorkspaceOpStatus =
+  if not isValidWorkspaceId(workspaceId) or bucketCount < 1 or bucketCount > MaxRatelessBuckets:
+    outErr = "Invalid workspace_id or bucket_count"
+    return wosInvalidArg
+  if workspaceId notin store.workspaces:
+    outErr = "Workspace not found: " & workspaceId
+    return wosNotFound
+  let ws = store.workspaces[workspaceId]
+  let entries = workspaceSyncEntries(ws.state)
+  let buckets = encodeRatelessSketch(entries, bucketCount)
+  outWire = serializeRatelessSketch(buckets, ws.state.stepId())
+  outErr = ""
+  wosOk
+
+proc planWorkspaceRatelessIbltReconcile*(store: RoCaosStore, localId: string,
+                                         remoteWireBytes: openArray[byte],
+                                         outSha1: var bool,
+                                         outDelta: var WorkspaceBatchDelta,
+                                         outAdded, outRemoved: var int,
+                                         outErr: var string): WorkspaceOpStatus =
+  if not isValidWorkspaceId(localId):
+    outErr = "Invalid local workspace_id"
+    return wosInvalidArg
+  if localId notin store.workspaces:
+    outErr = "Workspace not found: " & localId
+    return wosNotFound
+  let ws = store.workspaces[localId]
+  outSha1 = ws.state.sha1Namespace
+  let localEntries = workspaceSyncEntries(ws.state)
+  let rec = reconcileRatelessWireSketch(localEntries, ws.state.ltHash, outSha1, remoteWireBytes)
+  case rec.status
+  of rsNeedMoreBuckets:
+    outErr = rec.err
+    return wosConflict
+  of rsCorruptSketch, rsLtHashMismatch:
+    outErr = rec.err
+    return wosCorruption
+  of rsOk:
+    discard
+
+  # Verify resulting tree structure is prefix non-shadowing even when `applyToLocal == false`
+  var delta = WorkspaceBatchDelta(
+    cloneFromWorkspaceId: "",
+    expectedFinalStepId: rec.verifiedRemoteStepId
+  )
+  for e in rec.localOnly:
+    case e.kind
+    of wsekMount:
+      if e.path notin ws.state.mounts:
+        outErr = "Peeled localOnly mount does not match local state"
+        return wosCorruption
+      delta.delMounts.add(e.path)
+    of wsekLeaf:
+      if e.path notin ws.state.leaves:
+        outErr = "Peeled localOnly leaf does not match local state"
+        return wosCorruption
+      delta.delLeaves.add(e.path)
+
+  for e in rec.remoteOnly:
+    case e.kind
+    of wsekLeaf:
+      delta.putLeaves.add((path: e.path, mode: e.mode, oid: e.targetId))
+    of wsekMount:
+      delta.putMounts.add((prefix: e.path, childStepId: e.targetId, childHintId: ""))
+
+  # Structural non-shadowing check on a trial clone (independent of P2 blob presence)
+  var structural = cloneWorkspaceState(ws.state)
+  for mp in delta.delMounts:
+    structural.mounts.del(mp)
+    structural.removeAncestorDirCounts(mp)
+  for lp in delta.delLeaves:
+    structural.leaves.del(lp)
+    structural.removeAncestorDirCounts(lp)
+  for item in delta.putLeaves:
+    if item.path in structural.leaves:
+      # Overwriting existing leaf means old leaf should have been in localOnly!
+      outErr = "Byzantine remoteOnly entry overwrites un-removed local leaf '" & item.path & "'"
+      return wosCorruption
+    if not canPlaceLeafAt(structural, item.path):
+      outErr = "Byzantine remote sketch creates illegal shadowing leaf '" & item.path & "'"
+      return wosCorruption
+    structural.leaves[item.path] = (mode: item.mode, oid: item.oid)
+    structural.addAncestorDirCounts(item.path)
+  for item in delta.putMounts:
+    if not canPlaceMountAt(structural, item.prefix, allowReplaceSameMount = false):
+      outErr = "Byzantine remote sketch creates illegal shadowing mount '" & item.prefix & "'"
+      return wosCorruption
+    structural.mounts[item.prefix] = (childStepId: item.childStepId, childHintId: item.childHintId)
+    structural.addAncestorDirCounts(item.prefix)
+
+  outDelta = delta
+  outAdded = rec.remoteOnly.len
+  outRemoved = rec.localOnly.len
+  outErr = ""
+  wosOk
+
+proc reconcileWorkspaceRatelessIblt*(store: RoCaosStore, localId: string,
+                                     remoteWireBytes: openArray[byte],
+                                     applyToLocal: bool): tuple[
+                                       status: WorkspaceOpStatus,
+                                       addedCount, removedCount: int,
+                                       err: string] =
+  var sha1: bool
+  var delta: WorkspaceBatchDelta
+  var added, removed: int
+  var err: string
+  let st = store.planWorkspaceRatelessIbltReconcile(localId, remoteWireBytes, sha1, delta, added, removed, err)
+  if st != wosOk:
+    return (st, 0, 0, err)
+  if applyToLocal:
+    let appSt = store.applyWorkspaceBatchDelta(localId, sha1, delta, err)
+    if appSt != wosOk:
+      return (appSt, 0, 0, err)
+  (wosOk, added, removed, "")

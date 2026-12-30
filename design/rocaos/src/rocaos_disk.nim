@@ -42,10 +42,11 @@ const
   PackRecordMagic    = ['R', 'P', 'K', '1']
   WalRecordMagic     = ['R', 'W', 'L', '1']
   IndexSnapshotMagic = ['R', 'I', 'S', '1']
-  IndexSnapshotVersion = 1'u32     ## SHA-256-only store (readable by earlier builds)
-  IndexSnapshotVersionSha1 = 2'u32 ## Same layout; marks presence of SHA-1 keys or refs
-  IndexSnapshotVersionRecipes = 4'u32 ## Physical record table plus tree-recipe id set
-  IndexSnapshotVersionFramed = 3'u32 ## Adds the physical record table (compressed/delta records)
+  IndexSnapshotVersion = 1'u32           ## SHA-256-only store (readable by earlier builds)
+  IndexSnapshotVersionSha1 = 2'u32       ## Same layout; marks presence of SHA-1 keys or refs
+  IndexSnapshotVersionRecipes = 4'u32    ## Physical record table plus tree-recipe id set
+  IndexSnapshotVersionFramed = 3'u32     ## Adds the physical record table (compressed/delta records)
+  IndexSnapshotVersionWorkspaces = 5'u32 ## Adds pinned mount snapshots & LtHash1024 workspaces
 
   PackKindFullBase*      = 0'u8 ## Full Git blob (`gokBlob`)
   PackKindRefDelta*      = 1'u8 ## Standard Git `REF_DELTA` blob (`gokBlob`)
@@ -114,6 +115,13 @@ type
     walUnpinGitRef256      = 12'u8
     walTouchGitObjects     = 13'u8
     walPublishTreeRecipes  = 14'u8
+    walCreateWorkspace     = 15'u8
+    walWorkspacePutLeaf    = 16'u8
+    walWorkspaceDeleteLeaf = 17'u8
+    walWorkspaceMount      = 18'u8
+    walWorkspaceUnmount    = 19'u8
+    walWorkspaceMoveMount  = 20'u8
+    walWorkspaceBatchApply = 21'u8
 
   WalPutSubKind = enum
     wpskApplyCellCommit = 0'u8
@@ -1203,6 +1211,59 @@ proc verifyDiskStoreClosure*(ds: RoCaosDiskStore) =
       "Two-Gear ring projection mismatch after recovery on handle " & hid
     )
 
+  proc verifyWorkspaceStateClosure(label: string, wsSt: LtWorkspaceState) =
+    checkDiskInvariant(wsSt != nil, "Nil LtWorkspaceState on " & label)
+    if wsSt.stepIdValid:
+      checkDiskInvariant(
+        wsSt.cachedStepId == ltHashStepId(wsSt.ltHash),
+        "Cached stepId mismatch on " & label
+      )
+    var mDepth = 0
+    var dErr: string
+    checkDiskInvariant(
+      st.checkSnapshotMountClosureAndDepth(wsSt, mDepth, dErr),
+      "Workspace mount closure failure on " & label & ": " & dErr
+    )
+    for path, leaf in wsSt.leaves:
+      checkDiskInvariant(
+        isValidCanonicalGitPath(path) and isValidLeafMode(leaf.mode) and
+        isSha1Key(leaf.oid) == wsSt.sha1Namespace,
+        "Invalid leaf metadata on " & label & ": " & path
+      )
+      if leaf.mode == "160000":
+        if leaf.oid in st.gitObjects256 and st.gitObjects256[leaf.oid].lifecycle != olcReclaimed:
+          checkDiskInvariant(
+            st.gitObjects256[leaf.oid].kind == gokCommit,
+            "Workspace 160000 gitlink targets non-commit object on " & label
+          )
+      else:
+        checkDiskInvariant(
+          leaf.oid in st.gitObjects256 and
+          st.gitObjects256[leaf.oid].lifecycle == olcLive and
+          st.gitObjects256[leaf.oid].kind == gokBlob,
+          "Workspace " & label & " leaf '" & path & "' points to non-live blob " & oidHex(leaf.oid)
+        )
+    for mPrefix, mVal in wsSt.mounts:
+      checkDiskInvariant(
+        isValidCanonicalGitPath(mPrefix) and mVal.childStepId in st.pinnedMountSnapshots and
+        st.pinnedMountSnapshots[mVal.childStepId].sha1Namespace == wsSt.sha1Namespace,
+        "Workspace " & label & " mount '" & mPrefix & "' references missing/mismatched snapshot"
+      )
+
+  for wid, ws in st.workspaces.mpairs:
+    checkDiskInvariant(isValidWorkspaceId(wid) and ws != nil and ws.workspaceId == wid,
+                       "Invalid workspace record key: " & wid)
+    verifyWorkspaceStateClosure("workspace:" & wid, ws.state)
+
+  let reachableSnaps = st.collectReachablePinnedMountSnapshots(includeLiveFrozenWorkspaces = true)
+  for sid in reachableSnaps:
+    checkDiskInvariant(sid in st.pinnedMountSnapshots,
+                       "Missing reachable pinnedMountSnapshot " & digestToHex(sid))
+    let snap = st.pinnedMountSnapshots[sid]
+    checkDiskInvariant(snap.frozen and snap.stepId() == sid,
+                       "Pinned mount snapshot stepId/frozen invariant broken for " & digestToHex(sid))
+    verifyWorkspaceStateClosure("pinnedSnap:" & digestToHex(sid), snap)
+
 proc verifyCleanSnapshotFastClosure(ds: RoCaosDiskStore) =
   ## Fast `O(|handles| + |refs| + |segments|)` invariant verification for an authenticated
   ## `RIS1` snapshot reopen with `0` post-snapshot tail mutations.
@@ -1310,7 +1371,9 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
     if grec.isTreeRecipe and grec.lifecycle != olcReclaimed: recipeIds.add(oid)
   recipeIds.sort(proc(a, b: Digest256): int = cmp(oidHex(a), oidHex(b)))
   let hasRecipes = recipeIds.len > 0
-  result.putU32BE(if hasRecipes: IndexSnapshotVersionRecipes
+  let hasWorkspaces = st.workspaces.len > 0
+  result.putU32BE(if hasWorkspaces: IndexSnapshotVersionWorkspaces
+                  elif hasRecipes: IndexSnapshotVersionRecipes
                   elif hasFramed: IndexSnapshotVersionFramed
                   elif hasSha1: IndexSnapshotVersionSha1
                   else: IndexSnapshotVersion)
@@ -1566,8 +1629,8 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
       for b in item.coords: result.add(b)
       result.putString16(item.path)
 
-  # Section 9 (version 3 only): physical record table, including retained delta bases
-  if hasFramed or hasRecipes:
+  # Section 9 (version >= 3): physical record table, including retained delta bases
+  if hasFramed or hasRecipes or hasWorkspaces:
     result.putU32BE(uint32(ds.packObjectLocs.len))
     for oid, meta in ds.packObjectLocs:
       result.putBytes32(oid)
@@ -1578,9 +1641,9 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
       result.putU32BE(uint32(meta.uncompressedLen))
       result.putBytes32(meta.baseOid)
 
-  # Section 10 (v4): recipe entries as step deltas, every base before the recipes built on it.
+  # Section 10 (version >= 4): recipe entries as step deltas, every base before the recipes built on it.
   # Lifecycle fields are in section 4, which lists no entries for a recipe.
-  if hasRecipes:
+  if hasRecipes or hasWorkspaces:
     result.putU32BE(uint32(recipeIds.len))
     var written = initHashSet[Digest256]()
     for first in recipeIds:
@@ -1606,6 +1669,85 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
           result.putTreeRecipe(oid, default(Digest256), [], st.gitObjects256[oid].treeEntries)
         written.incl(oid)
 
+  # Section 11 (version >= 5): topologically ordered pinned mount snapshots + LtHash1024 workspaces
+  if hasWorkspaces:
+    proc putWorkspaceEntries(dst: var seq[byte], wsSt: LtWorkspaceState) =
+      var lpaths: seq[string]
+      for lp in wsSt.leaves.keys: lpaths.add(lp)
+      lpaths.sort()
+      dst.putU32BE(uint32(lpaths.len))
+      for lp in lpaths:
+        let lv = wsSt.leaves[lp]
+        dst.putString16(lp)
+        dst.putString16(lv.mode)
+        dst.putBytes32(lv.oid)
+      var mprefs: seq[string]
+      for mp in wsSt.mounts.keys: mprefs.add(mp)
+      mprefs.sort()
+      dst.putU32BE(uint32(mprefs.len))
+      for mp in mprefs:
+        let mv = wsSt.mounts[mp]
+        dst.putString16(mp)
+        dst.putBytes32(mv.childStepId)
+        dst.putString16(mv.childHintId)
+
+    var allSnapIds: seq[Digest256]
+    for sid in st.pinnedMountSnapshots.keys:
+      allSnapIds.add(sid)
+    allSnapIds.sort(proc(a, b: Digest256): int = cmp(digestToHex(a), digestToHex(b)))
+
+    var orderedSnaps: seq[Digest256]
+    var emittedSnaps = initHashSet[Digest256]()
+    var visitingSnaps = initHashSet[Digest256]()
+    proc emitSnapTopo(sid: Digest256) =
+      if sid in emittedSnaps:
+        return
+      doAssert sid notin visitingSnaps, "Cycle in pinnedMountSnapshots during RIS1 v5 encode"
+      doAssert sid in st.pinnedMountSnapshots, "Missing child pinnedMountSnapshot during RIS1 v5 encode"
+      visitingSnaps.incl(sid)
+      let snap = st.pinnedMountSnapshots[sid]
+      var childPrefs: seq[string]
+      for mp in snap.mounts.keys: childPrefs.add(mp)
+      childPrefs.sort()
+      for mp in childPrefs:
+        emitSnapTopo(snap.mounts[mp].childStepId)
+      visitingSnaps.excl(sid)
+      emittedSnaps.incl(sid)
+      orderedSnaps.add(sid)
+
+    for sid in allSnapIds:
+      emitSnapTopo(sid)
+
+    result.putU32BE(uint32(orderedSnaps.len))
+    for sid in orderedSnaps:
+      let snap = st.pinnedMountSnapshots[sid]
+      result.putBytes32(sid)
+      result.add(if snap.sha1Namespace: 1'u8 else: 0'u8)
+      let serLt = serializeLtHash1024(snap.ltHash)
+      for b in serLt: result.add(b)
+      putWorkspaceEntries(result, snap)
+
+    var wsIds: seq[string]
+    for wid in st.workspaces.keys: wsIds.add(wid)
+    wsIds.sort()
+    result.putU32BE(uint32(wsIds.len))
+    for wid in wsIds:
+      let ws = st.workspaces[wid]
+      let sid = ws.state.stepId()
+      let reusesPinned = ws.state.frozen and (sid in st.pinnedMountSnapshots) and
+                         (st.pinnedMountSnapshots[sid] == ws.state)
+      var wflags = 0'u8
+      if ws.state.sha1Namespace: wflags = wflags or 0x01'u8
+      if ws.state.frozen:        wflags = wflags or 0x02'u8
+      if reusesPinned:           wflags = wflags or 0x04'u8
+      result.putString16(wid)
+      result.add(wflags)
+      result.putBytes32(sid)
+      let serLt = serializeLtHash1024(ws.state.ltHash)
+      for b in serLt: result.add(b)
+      if not reusesPinned:
+        putWorkspaceEntries(result, ws.state)
+
   # Trailing 16-byte SHA-256 snapshot checksum
   let snapTag = computeTag16(result)
   for b in snapTag:
@@ -1615,6 +1757,7 @@ proc writeIndexSnapshot*(ds: RoCaosDiskStore) =
   ## Persists an atomic `RIS1` startup index snapshot (`index.snap`) after `ds.syncOrdered()`:
   ## writes `index.snap.tmp.<pid>.<seq>` -> `fsync` -> `close` -> `rename` -> `fsyncDirectory`.
   doAssert ds.isOpen, "RoCaosDiskStore is closed"
+  ds.store.pruneUnreachablePinnedMountSnapshots()
   ds.flushDirtyTouchesToWal()
   ds.syncOrdered()
 
@@ -1837,7 +1980,7 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, walFd: cint,
   var ver: uint32
   if not readU32BE(buf, pos, ver) or
      ver notin [IndexSnapshotVersion, IndexSnapshotVersionSha1, IndexSnapshotVersionFramed,
-                IndexSnapshotVersionRecipes]:
+                IndexSnapshotVersionRecipes, IndexSnapshotVersionWorkspaces]:
     return false
   if not readU64BE(buf, pos, outSnap.snapWalOffset): return false
   if not readU64BE(buf, pos, outSnap.snapCellsCount): return false
@@ -2442,6 +2585,131 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, walFd: cint,
       grec.treeEntries = entries
       grec.recipeBase = baseOid
       st.gitObjects256[oid] = grec
+
+  if ver >= IndexSnapshotVersionWorkspaces:
+    proc decodeSnapWorkspaceEntries(src: openArray[byte], p: var int, pEnd: int,
+                                    sha1Ns: bool, outState: var LtWorkspaceState): bool =
+      var wsSt = newLtWorkspaceState(sha1Ns)
+      var leafCnt: uint32
+      if not readU32BE(src, p, leafCnt) or
+         not hasRemainingRecords(uint64(leafCnt), 43, p, pEnd):
+        return false
+      for _ in 0'u32 ..< leafCnt:
+        var lpath, lmode: string
+        var loid: Digest256
+        if not readString16(src, p, lpath) or p > pEnd: return false
+        if not readString16(src, p, lmode) or p > pEnd: return false
+        if not readBytesFixed[32](src, p, loid) or p > pEnd: return false
+        if not isValidCanonicalGitPath(lpath) or not isValidLeafMode(lmode) or
+           isSha1Key(loid) != sha1Ns or lpath in wsSt.leaves or
+           not canPlaceLeafAt(wsSt, lpath):
+          return false
+        if lmode == "160000":
+          if loid in st.gitObjects256 and st.gitObjects256[loid].lifecycle != olcReclaimed:
+            if st.gitObjects256[loid].kind != gokCommit:
+              return false
+        else:
+          if loid notin st.gitObjects256 or st.gitObjects256[loid].lifecycle != olcLive or
+             st.gitObjects256[loid].kind != gokBlob:
+            return false
+        wsSt.leaves[lpath] = (mode: lmode, oid: loid)
+        wsSt.addAncestorDirCounts(lpath)
+        ltHashAddInPlace(wsSt.ltHash, ltHashForLeaf(sha1Ns, lmode, lpath, loid))
+
+      var mntCnt: uint32
+      if not readU32BE(src, p, mntCnt) or
+         not hasRemainingRecords(uint64(mntCnt), 37, p, pEnd):
+        return false
+      for _ in 0'u32 ..< mntCnt:
+        var mpref, chint: string
+        var csid: Digest256
+        if not readString16(src, p, mpref) or p > pEnd: return false
+        if not readBytesFixed[32](src, p, csid) or p > pEnd: return false
+        if not readString16(src, p, chint) or p > pEnd: return false
+        if not isValidCanonicalGitPath(mpref) or
+           (chint.len > 0 and not isValidWorkspaceId(chint)) or
+           not canPlaceMountAt(wsSt, mpref, allowReplaceSameMount = false) or
+           csid notin st.pinnedMountSnapshots or
+           st.pinnedMountSnapshots[csid].sha1Namespace != sha1Ns:
+          return false
+        wsSt.mounts[mpref] = (childStepId: csid, childHintId: chint)
+        wsSt.addAncestorDirCounts(mpref)
+        ltHashAddInPlace(wsSt.ltHash, ltHashForMount(sha1Ns, mpref, csid))
+
+      outState = wsSt
+      true
+
+    template snapSlice: untyped = buf.toOpenArray(0, payloadEnd - 1)
+    var snapCount: uint32
+    if not readU32BE(snapSlice, pos, snapCount) or
+       not hasRemainingRecords(uint64(snapCount), 2217, pos, payloadEnd):
+      return false
+    for _ in 0'u32 ..< snapCount:
+      var sid: Digest256
+      if not readBytesFixed[32](snapSlice, pos, sid) or pos >= payloadEnd: return false
+      let sha1Byte = snapSlice[pos]; inc pos
+      if sha1Byte > 1'u8 or sid in st.pinnedMountSnapshots: return false
+      var ltBytes: array[LtHashSerializedBytes, byte]
+      var storedLt: LtHash1024
+      if not readBytesFixed[LtHashSerializedBytes](snapSlice, pos, ltBytes): return false
+      if not deserializeLtHash1024(ltBytes, storedLt) or ltHashStepId(storedLt) != sid:
+        return false
+      var snapState: LtWorkspaceState
+      if not decodeSnapWorkspaceEntries(snapSlice, pos, payloadEnd, sha1Byte == 1'u8, snapState):
+        return false
+      if snapState.ltHash != storedLt:
+        return false
+      snapState.frozen = true
+      snapState.cachedStepId = sid
+      snapState.stepIdValid = true
+      var mDepth = 0
+      var dErr: string
+      if not st.checkSnapshotMountClosureAndDepth(snapState, mDepth, dErr):
+        return false
+      st.pinnedMountSnapshots[sid] = snapState
+
+    var wsCount: uint32
+    if not readU32BE(snapSlice, pos, wsCount) or wsCount == 0'u32 or
+       not hasRemainingRecords(uint64(wsCount), 2212, pos, payloadEnd):
+      return false
+    for _ in 0'u32 ..< wsCount:
+      var wid: string
+      if not readString16(snapSlice, pos, wid) or pos >= payloadEnd: return false
+      if not isValidWorkspaceId(wid) or wid in st.workspaces: return false
+      let wflags = snapSlice[pos]; inc pos
+      if (wflags and 0xF8'u8) != 0'u8: return false
+      let sha1Ns = (wflags and 0x01'u8) != 0'u8
+      let isFrozen = (wflags and 0x02'u8) != 0'u8
+      let reusesPinned = (wflags and 0x04'u8) != 0'u8
+      var sid: Digest256
+      var ltBytes: array[LtHashSerializedBytes, byte]
+      var storedLt: LtHash1024
+      if not readBytesFixed[32](snapSlice, pos, sid): return false
+      if not readBytesFixed[LtHashSerializedBytes](snapSlice, pos, ltBytes): return false
+      if not deserializeLtHash1024(ltBytes, storedLt) or ltHashStepId(storedLt) != sid:
+        return false
+      if reusesPinned:
+        if (not isFrozen) or sid notin st.pinnedMountSnapshots or
+           st.pinnedMountSnapshots[sid].sha1Namespace != sha1Ns or
+           st.pinnedMountSnapshots[sid].ltHash != storedLt:
+          return false
+        st.workspaces[wid] = LtWorkspace(workspaceId: wid, state: st.pinnedMountSnapshots[sid])
+      else:
+        var wsState: LtWorkspaceState
+        if not decodeSnapWorkspaceEntries(snapSlice, pos, payloadEnd, sha1Ns, wsState):
+          return false
+        if wsState.ltHash != storedLt:
+          return false
+        wsState.frozen = isFrozen
+        wsState.cachedStepId = sid
+        wsState.stepIdValid = true
+        var mDepth = 0
+        var dErr: string
+        if not st.checkSnapshotMountClosureAndDepth(wsState, mDepth, dErr):
+          return false
+        if isFrozen and sid notin st.pinnedMountSnapshots:
+          st.pinnedMountSnapshots[sid] = wsState
+        st.workspaces[wid] = LtWorkspace(workspaceId: wid, state: wsState)
 
   for oid in outSnap.packObjectLocs.keys:
     if (oid in st.gitObjects256 and st.gitObjects256[oid].lifecycle == olcReclaimed) or
@@ -3871,11 +4139,136 @@ proc openRoCaosDiskStore*(dir: string,
               memStore.packBlobs[toid] = brec
           replayOk = true
 
+    of walCreateWorkspace:
+      template bodySlice: untyped = walBuf.toOpenArray(0, bodyEnd - 1)
+      var wid: string
+      if readString16(bodySlice, pos, wid) and pos + 1 == bodyEnd:
+        let sha1Byte = bodySlice[pos]; inc pos
+        if sha1Byte <= 1'u8:
+          let cr = memStore.createWorkspace(wid, sha1Byte == 1'u8)
+          if cr.status == wosOk:
+            replayOk = true
+
+    of walWorkspacePutLeaf:
+      template bodySlice: untyped = walBuf.toOpenArray(0, bodyEnd - 1)
+      var wid, lpath, lmode: string
+      var loid: Digest256
+      if readString16(bodySlice, pos, wid) and
+         readString16(bodySlice, pos, lpath) and
+         readString16(bodySlice, pos, lmode) and
+         readBytesFixed[32](bodySlice, pos, loid) and pos == bodyEnd:
+        let pr = memStore.putWorkspaceLeaf(wid, lpath, lmode, loid)
+        if pr.status == wosOk:
+          replayOk = true
+
+    of walWorkspaceDeleteLeaf:
+      template bodySlice: untyped = walBuf.toOpenArray(0, bodyEnd - 1)
+      var wid, lpath: string
+      if readString16(bodySlice, pos, wid) and
+         readString16(bodySlice, pos, lpath) and pos == bodyEnd:
+        let dr = memStore.deleteWorkspaceLeaf(wid, lpath)
+        if dr.status == wosOk:
+          replayOk = true
+
+    of walWorkspaceMount:
+      template bodySlice: untyped = walBuf.toOpenArray(0, bodyEnd - 1)
+      var parentId, mprefix, childId: string
+      var expectedChildStepId: Digest256
+      if readString16(bodySlice, pos, parentId) and
+         readString16(bodySlice, pos, mprefix) and
+         readString16(bodySlice, pos, childId) and
+         readBytesFixed[32](bodySlice, pos, expectedChildStepId) and pos == bodyEnd:
+        if childId in memStore.workspaces and
+           memStore.workspaces[childId].state.stepId() == expectedChildStepId:
+          let mr = memStore.mountWorkspaceSubhandle(parentId, mprefix, childId)
+          if mr.status == wosOk and mr.childStepId == expectedChildStepId:
+            replayOk = true
+
+    of walWorkspaceUnmount:
+      template bodySlice: untyped = walBuf.toOpenArray(0, bodyEnd - 1)
+      var parentId, mprefix: string
+      if readString16(bodySlice, pos, parentId) and
+         readString16(bodySlice, pos, mprefix) and pos == bodyEnd:
+        let ur = memStore.unmountWorkspaceSubhandle(parentId, mprefix)
+        if ur.status == wosOk:
+          replayOk = true
+
+    of walWorkspaceMoveMount:
+      template bodySlice: untyped = walBuf.toOpenArray(0, bodyEnd - 1)
+      var parentId, oldPref, newPref: string
+      if readString16(bodySlice, pos, parentId) and
+         readString16(bodySlice, pos, oldPref) and
+         readString16(bodySlice, pos, newPref) and pos == bodyEnd:
+        let mvr = memStore.moveWorkspaceMount(parentId, oldPref, newPref)
+        if mvr.status == wosOk:
+          replayOk = true
+
+    of walWorkspaceBatchApply:
+      template bodySlice: untyped = walBuf.toOpenArray(0, bodyEnd - 1)
+      var dstId, cloneSrcId: string
+      var expectedFinalStep: Digest256
+      var delMntCnt, delLeafCnt, putLeafCnt, putMntCnt: uint32
+      if readString16(bodySlice, pos, dstId) and pos < bodyEnd:
+        let sha1Byte = bodySlice[pos]; inc pos
+        if sha1Byte <= 1'u8 and
+           readString16(bodySlice, pos, cloneSrcId) and
+           readBytesFixed[32](bodySlice, pos, expectedFinalStep) and
+           readU32BE(bodySlice, pos, delMntCnt) and
+           hasRemainingRecords(uint64(delMntCnt), 3, pos, bodyEnd):
+          var delta = WorkspaceBatchDelta(
+            cloneFromWorkspaceId: cloneSrcId,
+            expectedFinalStepId: expectedFinalStep
+          )
+          var parseOk = true
+          for _ in 0'u32 ..< delMntCnt:
+            var mp: string
+            if not readString16(bodySlice, pos, mp): parseOk = false; break
+            delta.delMounts.add(mp)
+          if parseOk and readU32BE(bodySlice, pos, delLeafCnt) and
+             hasRemainingRecords(uint64(delLeafCnt), 3, pos, bodyEnd):
+            for _ in 0'u32 ..< delLeafCnt:
+              var lp: string
+              if not readString16(bodySlice, pos, lp): parseOk = false; break
+              delta.delLeaves.add(lp)
+          else:
+            parseOk = false
+          if parseOk and readU32BE(bodySlice, pos, putLeafCnt) and
+             hasRemainingRecords(uint64(putLeafCnt), 43, pos, bodyEnd):
+            for _ in 0'u32 ..< putLeafCnt:
+              var lp, lm: string
+              var loid: Digest256
+              if not readString16(bodySlice, pos, lp) or
+                 not readString16(bodySlice, pos, lm) or
+                 not readBytesFixed[32](bodySlice, pos, loid):
+                parseOk = false; break
+              delta.putLeaves.add((path: lp, mode: lm, oid: loid))
+          else:
+            parseOk = false
+          if parseOk and readU32BE(bodySlice, pos, putMntCnt) and
+             hasRemainingRecords(uint64(putMntCnt), 37, pos, bodyEnd):
+            for _ in 0'u32 ..< putMntCnt:
+              var mp, chint: string
+              var csid: Digest256
+              if not readString16(bodySlice, pos, mp) or
+                 not readBytesFixed[32](bodySlice, pos, csid) or
+                 not readString16(bodySlice, pos, chint):
+                parseOk = false; break
+              delta.putMounts.add((prefix: mp, childStepId: csid, childHintId: chint))
+          else:
+            parseOk = false
+
+          if parseOk and pos == bodyEnd:
+            var bErr: string
+            if memStore.applyWorkspaceBatchDelta(dstId, sha1Byte == 1'u8, delta, bErr) == wosOk:
+              replayOk = true
+
     if not replayOk:
-      if op == walPublishTreeRecipes:
-        # A complete authenticated recipe frame is never an EOF tear. Inconsistent graph,
-        # canonical encoding or requested hash is corruption, including at the very end.
-        raiseDiskCorruption("Invalid committed tree-recipe checkpoint at WAL offset " &
+      if op in [walPublishTreeRecipes, walCreateWorkspace, walWorkspacePutLeaf,
+                walWorkspaceDeleteLeaf, walWorkspaceMount, walWorkspaceUnmount,
+                walWorkspaceMoveMount, walWorkspaceBatchApply]:
+        # A complete authenticated recipe/workspace frame is never an EOF tear. Inconsistent graph,
+        # canonical encoding, closure failure, or tampered LtHash1024 step commitment is corruption!
+        raiseDiskCorruption("Invalid committed " & $op & " frame at WAL offset " &
                             $(startWalOffset + uint64(wOff)))
       break
 
@@ -5458,3 +5851,226 @@ proc recvAndIngestPacket*(receiver: RoCaosUdpEndpoint,
     sealIngressIpv6 = sealIngressIpv6,
     hlcBaseTick = hlcBaseTick
   )
+
+# ---------------------------------------------------------------------------
+# 10. Durable `LtWorkspace` Operations, Sub-Handle Mounts, 3-Way Merge, Checkpoint & Rateless IBLT
+# ---------------------------------------------------------------------------
+
+proc encodeWorkspaceBatchWalBody(dstId: string, sha1: bool, delta: WorkspaceBatchDelta): seq[byte] =
+  result = newSeqOfCap[byte](128 + (delta.putLeaves.len + delta.putMounts.len) * 64)
+  result.putString16(dstId)
+  result.add(if sha1: 1'u8 else: 0'u8)
+  result.putString16(delta.cloneFromWorkspaceId)
+  result.putBytes32(delta.expectedFinalStepId)
+  result.putU32BE(uint32(delta.delMounts.len))
+  for mp in delta.delMounts:
+    result.putString16(mp)
+  result.putU32BE(uint32(delta.delLeaves.len))
+  for lp in delta.delLeaves:
+    result.putString16(lp)
+  result.putU32BE(uint32(delta.putLeaves.len))
+  for item in delta.putLeaves:
+    result.putString16(item.path)
+    result.putString16(item.mode)
+    result.putBytes32(item.oid)
+  result.putU32BE(uint32(delta.putMounts.len))
+  for item in delta.putMounts:
+    result.putString16(item.prefix)
+    result.putBytes32(item.childStepId)
+    result.putString16(item.childHintId)
+
+proc createWorkspace*(ds: RoCaosDiskStore, workspaceId: string,
+                      sha1: bool = false): tuple[status: WorkspaceOpStatus, err: string] =
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  let cr = ds.store.createWorkspace(workspaceId, sha1)
+  if cr.status != wosOk:
+    return (cr.status, cr.err)
+  if cr.createdNew:
+    ds.flushDirtyTouchesToWal()
+    var body: seq[byte]
+    body.putString16(workspaceId)
+    body.add(if sha1: 1'u8 else: 0'u8)
+    ds.queueWalFrame(walCreateWorkspace, body)
+    ds.maybeAutoSync()
+  (wosOk, "")
+
+proc putWorkspaceLeaf*(ds: RoCaosDiskStore, workspaceId, path, mode: string,
+                       oid: Digest256): tuple[status: WorkspaceOpStatus, err: string] =
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  let pr = ds.store.putWorkspaceLeaf(workspaceId, path, mode, oid)
+  if pr.status != wosOk:
+    return pr
+  ds.flushDirtyTouchesToWal()
+  var body: seq[byte]
+  body.putString16(workspaceId)
+  body.putString16(path)
+  body.putString16(mode)
+  body.putBytes32(oid)
+  ds.queueWalFrame(walWorkspacePutLeaf, body)
+  ds.maybeAutoSync()
+  (wosOk, "")
+
+proc deleteWorkspaceLeaf*(ds: RoCaosDiskStore, workspaceId, path: string): tuple[
+    status: WorkspaceOpStatus, err: string] =
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  let dr = ds.store.deleteWorkspaceLeaf(workspaceId, path)
+  if dr.status != wosOk:
+    return dr
+  ds.flushDirtyTouchesToWal()
+  var body: seq[byte]
+  body.putString16(workspaceId)
+  body.putString16(path)
+  ds.queueWalFrame(walWorkspaceDeleteLeaf, body)
+  ds.maybeAutoSync()
+  (wosOk, "")
+
+proc mountWorkspaceSubhandle*(ds: RoCaosDiskStore, parentId, prefix, childId: string): tuple[
+    status: WorkspaceOpStatus, childStepId: Digest256, err: string] =
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  let mr = ds.store.mountWorkspaceSubhandle(parentId, prefix, childId)
+  if mr.status != wosOk:
+    return mr
+  ds.flushDirtyTouchesToWal()
+  var body: seq[byte]
+  body.putString16(parentId)
+  body.putString16(prefix)
+  body.putString16(childId)
+  body.putBytes32(mr.childStepId)
+  ds.queueWalFrame(walWorkspaceMount, body)
+  ds.maybeAutoSync()
+  mr
+
+proc unmountWorkspaceSubhandle*(ds: RoCaosDiskStore, parentId, prefix: string): tuple[
+    status: WorkspaceOpStatus, err: string] =
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  let ur = ds.store.unmountWorkspaceSubhandle(parentId, prefix)
+  if ur.status != wosOk:
+    return ur
+  ds.flushDirtyTouchesToWal()
+  var body: seq[byte]
+  body.putString16(parentId)
+  body.putString16(prefix)
+  ds.queueWalFrame(walWorkspaceUnmount, body)
+  ds.maybeAutoSync()
+  (wosOk, "")
+
+proc moveWorkspaceMount*(ds: RoCaosDiskStore, parentId, oldPrefix, newPrefix: string): tuple[
+    status: WorkspaceOpStatus, err: string] =
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  let mvr = ds.store.moveWorkspaceMount(parentId, oldPrefix, newPrefix)
+  if mvr.status != wosOk:
+    return mvr
+  ds.flushDirtyTouchesToWal()
+  var body: seq[byte]
+  body.putString16(parentId)
+  body.putString16(oldPrefix)
+  body.putString16(newPrefix)
+  ds.queueWalFrame(walWorkspaceMoveMount, body)
+  ds.maybeAutoSync()
+  (wosOk, "")
+
+proc tryGetWorkspaceStepId*(ds: RoCaosDiskStore, workspaceId: string,
+                            outStepId: var Digest256): WorkspaceOpStatus =
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  ds.store.tryGetWorkspaceStepId(workspaceId, outStepId)
+
+proc getWorkspaceStepId*(ds: RoCaosDiskStore, workspaceId: string): Digest256 =
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  ds.store.getWorkspaceStepId(workspaceId)
+
+proc tryGetWorkspaceLtHash*(ds: RoCaosDiskStore, workspaceId: string,
+                            outLtHash: var LtHash1024): WorkspaceOpStatus =
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  ds.store.tryGetWorkspaceLtHash(workspaceId, outLtHash)
+
+proc getWorkspaceLtHash*(ds: RoCaosDiskStore, workspaceId: string): LtHash1024 =
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  ds.store.getWorkspaceLtHash(workspaceId)
+
+proc mergeWorkspaces3Way*(ds: RoCaosDiskStore, baseId, branchAId, branchBId, dstId: string): tuple[
+    status: WorkspaceOpStatus, stepId: Digest256, err: string] =
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  var sha1: bool
+  var delta: WorkspaceBatchDelta
+  var disjoint: bool
+  var err: string
+  let planSt = ds.store.planMergeWorkspaces3Way(baseId, branchAId, branchBId, dstId,
+                                                sha1, delta, disjoint, err)
+  if planSt != wosOk:
+    return (planSt, default(Digest256), err)
+  let body = encodeWorkspaceBatchWalBody(dstId, sha1, delta)
+  if body.len > MaxSlabPayloadBytes - WalCommonBodyHeaderBytes:
+    return (wosInvalidArg, default(Digest256), "3-way merge WAL frame exceeds MaxSlabPayloadBytes")
+  let expectedRing =
+    if disjoint:
+      ltHashMerge3Way(
+        ds.store.workspaces[baseId].state.ltHash,
+        ds.store.workspaces[branchAId].state.ltHash,
+        ds.store.workspaces[branchBId].state.ltHash
+      )
+    else:
+      ltHashZero()
+  let appSt = ds.store.applyWorkspaceBatchDelta(dstId, sha1, delta, err)
+  if appSt != wosOk:
+    return (appSt, default(Digest256), err)
+  if disjoint:
+    doAssert ds.store.workspaces[dstId].state.ltHash == expectedRing
+  ds.flushDirtyTouchesToWal()
+  ds.queueWalFrame(walWorkspaceBatchApply, body)
+  ds.maybeAutoSync()
+  (wosOk, ds.store.workspaces[dstId].state.stepId(), "")
+
+proc checkpointWorkspaceTreeStatus*(ds: RoCaosDiskStore, workspaceId: string): tuple[
+    status: WorkspaceOpStatus, root: Digest256, err: string] =
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  var leaves: seq[GitTreeLeaf]
+  var sha1: bool
+  var err: string
+  let colSt = ds.store.collectSplicedWorkspaceLeaves(workspaceId, leaves, sha1, err)
+  if colSt != wosOk:
+    return (colSt, default(Digest256), err)
+  let pub = ds.publishTreeCheckpoint(leaves, sha1)
+  if not pub.ok:
+    if pub.err.len >= 2 and pub.err[0..1] == "P2":
+      return (wosClosure, default(Digest256), pub.err)
+    return (wosInvalidArg, default(Digest256), pub.err)
+  (wosOk, pub.root, "")
+
+proc checkpointWorkspaceTree*(ds: RoCaosDiskStore, workspaceId: string): tuple[
+    ok: bool, root: Digest256, err: string] =
+  let res = ds.checkpointWorkspaceTreeStatus(workspaceId)
+  (res.status == wosOk, res.root, res.err)
+
+proc encodeWorkspaceRatelessIblt*(ds: RoCaosDiskStore, workspaceId: string,
+                                  bucketCount: int,
+                                  outWire: var seq[byte],
+                                  outErr: var string): WorkspaceOpStatus =
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  ds.store.encodeWorkspaceRatelessIblt(workspaceId, bucketCount, outWire, outErr)
+
+proc reconcileWorkspaceRatelessIblt*(ds: RoCaosDiskStore, localId: string,
+                                     remoteWireBytes: openArray[byte],
+                                     applyToLocal: bool): tuple[
+                                       status: WorkspaceOpStatus,
+                                       addedCount, removedCount: int,
+                                       err: string] =
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  var sha1: bool
+  var delta: WorkspaceBatchDelta
+  var added, removed: int
+  var err: string
+  let st = ds.store.planWorkspaceRatelessIbltReconcile(localId, remoteWireBytes,
+                                                       sha1, delta, added, removed, err)
+  if st != wosOk:
+    return (st, 0, 0, err)
+  if applyToLocal:
+    let body = encodeWorkspaceBatchWalBody(localId, sha1, delta)
+    if body.len > MaxSlabPayloadBytes - WalCommonBodyHeaderBytes:
+      return (wosInvalidArg, 0, 0, "Rateless IBLT batch WAL frame exceeds MaxSlabPayloadBytes")
+    let appSt = ds.store.applyWorkspaceBatchDelta(localId, sha1, delta, err)
+    if appSt != wosOk:
+      return (appSt, 0, 0, err)
+    ds.flushDirtyTouchesToWal()
+    ds.queueWalFrame(walWorkspaceBatchApply, body)
+    ds.maybeAutoSync()
+  (wosOk, added, removed, "")

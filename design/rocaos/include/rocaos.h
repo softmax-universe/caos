@@ -259,6 +259,98 @@ const char* rocaos_reader_last_error(const rocaos_reader_t* reader);
 
 int32_t rocaos_reader_apply_touches(rocaos_store_t* store, rocaos_reader_t* reader);
 
+/* ------------------------------------------------------------------------------------------
+ * First-Class `LtHash1024` Workspaces, `O(1)` Sub-Handle Mounts, 3-Way Merge & Rateless IBLT.
+ *
+ * Each workspace maintains a homomorphic `16,384`-bit (`1,024`-lane `F_65537`) `LtHash1024`
+ * accumulator over domain-separated leaf files (`"L"`) and mounted sub-handles (`"M"`),
+ * persisted durably in `handles.wal` (ops 15..21) and `RIS1` v5 `index.snap`.
+ * ------------------------------------------------------------------------------------------ */
+
+/* Creates an empty workspace (`sha1 == 0` for SHA-256, `sha1 == 1` for SHA-1). Idempotent if
+ * `workspace_id` already exists in the same namespace; `ROCAOS_ERR_INVALID_ARG` on mismatch. */
+int32_t rocaos_workspace_create(rocaos_store_t* store,
+                                const char* workspace_id,
+                                int32_t sha1);
+
+/* Inserts or updates a canonical relative Git path (`100644`/`100755`/`120000`/`160000`).
+ * Enforces `O(depth)` prefix non-shadowing against leaves & mounts and `P2` blob closure. */
+int32_t rocaos_workspace_put_leaf(rocaos_store_t* store,
+                                  const char* workspace_id,
+                                  const char* path,
+                                  const char* mode,
+                                  const char* oid_hex);
+
+/* Removes `path` from `workspace_id` (`ROCAOS_ERR_NOT_FOUND` if absent). */
+int32_t rocaos_workspace_delete_leaf(rocaos_store_t* store,
+                                     const char* workspace_id,
+                                     const char* path);
+
+/* Pins `child_workspace_id`'s current `LtWorkspaceState` snapshot (copy-on-write) and mounts it
+ * at `prefix` inside `parent_workspace_id` in `O(1)` (`~10 us` regardless of child file count). */
+int32_t rocaos_workspace_mount(rocaos_store_t* store,
+                               const char* parent_workspace_id,
+                               const char* prefix,
+                               const char* child_workspace_id);
+
+/* Unmounts `prefix` from `parent_workspace_id` in `O(1)`. */
+int32_t rocaos_workspace_unmount(rocaos_store_t* store,
+                                 const char* parent_workspace_id,
+                                 const char* prefix);
+
+/* Atomically re-prefixes an active sub-handle mount from `old_prefix` to `new_prefix` in `O(1)`. */
+int32_t rocaos_workspace_move_mount(rocaos_store_t* store,
+                                    const char* parent_workspace_id,
+                                    const char* old_prefix,
+                                    const char* new_prefix);
+
+/* Writes the 64-character lowercase hex SHA-256 `LtHash1024` step commitment id into
+ * `out_step_hex64` (65 bytes, NUL-terminated). */
+int32_t rocaos_workspace_step_id(rocaos_store_t* store,
+                                 const char* workspace_id,
+                                 char out_step_hex64[65]);
+
+/* 3-way workspace merge (`base_id -> branch_a_id`, `base_id -> branch_b_id`) into `dst_id`,
+ * writing `dst_id`'s resulting 64-hex step id into `out_step_hex64`.
+ * Returns `ROCAOS_ERR_CAS_CONFLICT` on colliding or prefix-shadowing edits. */
+int32_t rocaos_workspace_merge_3way(rocaos_store_t* store,
+                                    const char* base_id,
+                                    const char* branch_a_id,
+                                    const char* branch_b_id,
+                                    const char* dst_id,
+                                    char out_step_hex64[65]);
+
+/* Splices direct leaves and recursively mounted sub-handle snapshots into hash-consed Git tree
+ * recipes (`sha1 == 0` for 64-hex SHA-256, `sha1 == 1` for 40-hex SHA-1; returns
+ * `ROCAOS_ERR_INVALID_ARG` with zero WAL writes if `sha1` mismatches the workspace namespace). */
+int32_t rocaos_workspace_checkpoint_tree(rocaos_store_t* store,
+                                         int32_t sha1,
+                                         const char* workspace_id,
+                                         char out_root_hex[65]);
+
+/* Encodes a 1-RTT `"RIB1"` Rateless IBLT sketch (`bucket_count >= 1`) for `workspace_id`.
+ * Free `*out_sketch_buf` with `rocaos_free_buffer`. */
+int32_t rocaos_workspace_iblt_encode(rocaos_store_t* store,
+                                     const char* workspace_id,
+                                     size_t bucket_count,
+                                     uint8_t** out_sketch_buf,
+                                     size_t* out_sketch_len);
+
+/* Reconciles `remote_sketch_buf` against `local_workspace_id` and cryptographically verifies
+ * the peeled symmetric difference against `LtHash1024`:
+ *   - `ROCAOS_OK`: verified peel (`*out_added_count`, `*out_removed_count` populated if non-NULL;
+ *     applied durably to `local_workspace_id` when `apply_to_local != 0`).
+ *   - `ROCAOS_ERR_CAS_CONFLICT`: more Rateless IBLT buckets needed to peel.
+ *   - `ROCAOS_ERR_CORRUPTION`: malformed sketch or Byzantine `LtHash1024` commitment mismatch.
+ *   - `ROCAOS_ERR_CLOSURE`: `apply_to_local != 0` and an incoming blob/mounted snapshot is missing. */
+int32_t rocaos_workspace_iblt_reconcile(rocaos_store_t* store,
+                                        const char* local_workspace_id,
+                                        const uint8_t* remote_sketch_buf,
+                                        size_t remote_sketch_len,
+                                        int32_t apply_to_local,
+                                        int32_t* out_added_count,
+                                        int32_t* out_removed_count);
+
 #ifdef __cplusplus
 }
 #endif

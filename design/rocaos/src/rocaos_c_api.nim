@@ -989,3 +989,418 @@ proc rocaos_reader_head_object_sha1*(reader: pointer, hex: cstring): int32 {.exp
 proc rocaos_reader_get_object_sha1*(reader: pointer, hex: cstring, outObj: ptr ptr uint8,
     outLen: ptr csize_t, outKind: ptr int32): int32 {.exportc, cdecl, dynlib.} =
   readerGet(reader, hex, true, outObj, outLen, outKind)
+
+# ---------------------------------------------------------------------------
+# First-Class `LtHash1024` Workspaces, Sub-Handle Mounts, 3-Way Merge & Rateless IBLT
+# ---------------------------------------------------------------------------
+
+func mapWorkspaceStatus(st: WorkspaceOpStatus): int32 {.inline.} =
+  case st
+  of wosOk:         ROCAOS_OK
+  of wosInvalidArg: ROCAOS_ERR_INVALID_ARG
+  of wosNotFound:   ROCAOS_ERR_NOT_FOUND
+  of wosClosure:    ROCAOS_ERR_CLOSURE
+  of wosConflict:   ROCAOS_ERR_CAS_CONFLICT
+  of wosCorruption: ROCAOS_ERR_CORRUPTION
+
+proc rocaos_workspace_create*(storePtr: pointer,
+                              workspace_id: cstring,
+                              sha1: int32): int32 {.
+                              exportc: "rocaos_workspace_create", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or not isLive(storePtr) or workspace_id == nil or sha1 notin [0'i32, 1'i32]:
+    setLastError("Invalid arguments to rocaos_workspace_create")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    let res = ds.createWorkspace($workspace_id, sha1 == 1'i32)
+    if res.status != wosOk:
+      setLastError(res.err)
+    return mapWorkspaceStatus(res.status)
+  except RoCaosCorruptionError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_CORRUPTION
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_workspace_put_leaf*(storePtr: pointer,
+                                workspace_id: cstring,
+                                path: cstring,
+                                mode: cstring,
+                                oid_hex: cstring): int32 {.
+                                exportc: "rocaos_workspace_put_leaf", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or not isLive(storePtr) or workspace_id == nil or
+     path == nil or mode == nil or oid_hex == nil:
+    setLastError("NULL or closed argument to rocaos_workspace_put_leaf")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    let wid = $workspace_id
+    if not isValidWorkspaceId(wid):
+      setLastError("Invalid workspace_id")
+      return ROCAOS_ERR_INVALID_ARG
+    if wid notin ds.store.workspaces:
+      setLastError("Workspace not found: " & wid)
+      return ROCAOS_ERR_NOT_FOUND
+    let sha1 = ds.store.workspaces[wid].state.sha1Namespace
+    var oid: Digest256
+    if sha1:
+      var short: Digest160
+      if not parseHexDigest160($oid_hex, short):
+        setLastError("Invalid 40-hex SHA-1 leaf OID")
+        return ROCAOS_ERR_INVALID_ARG
+      oid = widenOid160(short)
+    else:
+      if not parseHexDigest256($oid_hex, oid) or isSha1Key(oid):
+        setLastError("Invalid 64-hex SHA-256 leaf OID")
+        return ROCAOS_ERR_INVALID_ARG
+    let res = ds.putWorkspaceLeaf(wid, $path, $mode, oid)
+    if res.status != wosOk:
+      setLastError(res.err)
+    return mapWorkspaceStatus(res.status)
+  except RoCaosCorruptionError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_CORRUPTION
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_workspace_delete_leaf*(storePtr: pointer,
+                                   workspace_id: cstring,
+                                   path: cstring): int32 {.
+                                   exportc: "rocaos_workspace_delete_leaf", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or not isLive(storePtr) or workspace_id == nil or path == nil:
+    setLastError("NULL or closed argument to rocaos_workspace_delete_leaf")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    let res = ds.deleteWorkspaceLeaf($workspace_id, $path)
+    if res.status != wosOk:
+      setLastError(res.err)
+    return mapWorkspaceStatus(res.status)
+  except RoCaosCorruptionError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_CORRUPTION
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_workspace_mount*(storePtr: pointer,
+                             parent_workspace_id: cstring,
+                             prefix: cstring,
+                             child_workspace_id: cstring): int32 {.
+                             exportc: "rocaos_workspace_mount", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or not isLive(storePtr) or parent_workspace_id == nil or
+     prefix == nil or child_workspace_id == nil:
+    setLastError("NULL or closed argument to rocaos_workspace_mount")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    let res = ds.mountWorkspaceSubhandle($parent_workspace_id, $prefix, $child_workspace_id)
+    if res.status != wosOk:
+      setLastError(res.err)
+    return mapWorkspaceStatus(res.status)
+  except RoCaosCorruptionError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_CORRUPTION
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_workspace_unmount*(storePtr: pointer,
+                               parent_workspace_id: cstring,
+                               prefix: cstring): int32 {.
+                               exportc: "rocaos_workspace_unmount", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or not isLive(storePtr) or parent_workspace_id == nil or prefix == nil:
+    setLastError("NULL or closed argument to rocaos_workspace_unmount")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    let res = ds.unmountWorkspaceSubhandle($parent_workspace_id, $prefix)
+    if res.status != wosOk:
+      setLastError(res.err)
+    return mapWorkspaceStatus(res.status)
+  except RoCaosCorruptionError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_CORRUPTION
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_workspace_move_mount*(storePtr: pointer,
+                                  parent_workspace_id: cstring,
+                                  old_prefix: cstring,
+                                  new_prefix: cstring): int32 {.
+                                  exportc: "rocaos_workspace_move_mount", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or not isLive(storePtr) or parent_workspace_id == nil or
+     old_prefix == nil or new_prefix == nil:
+    setLastError("NULL or closed argument to rocaos_workspace_move_mount")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    let res = ds.moveWorkspaceMount($parent_workspace_id, $old_prefix, $new_prefix)
+    if res.status != wosOk:
+      setLastError(res.err)
+    return mapWorkspaceStatus(res.status)
+  except RoCaosCorruptionError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_CORRUPTION
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_workspace_step_id*(storePtr: pointer,
+                               workspace_id: cstring,
+                               out_step_hex64: ptr char): int32 {.
+                               exportc: "rocaos_workspace_step_id", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or not isLive(storePtr) or workspace_id == nil or out_step_hex64 == nil:
+    setLastError("NULL or closed argument to rocaos_workspace_step_id")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    var sid: Digest256
+    let st = ds.tryGetWorkspaceStepId($workspace_id, sid)
+    if st != wosOk:
+      setLastError("Workspace not found or invalid workspace_id")
+      return mapWorkspaceStatus(st)
+    let hex = digestToHex(sid)
+    let dst = cast[ptr UncheckedArray[char]](out_step_hex64)
+    for i in 0 ..< 64:
+      dst[i] = hex[i]
+    dst[64] = '\0'
+    return ROCAOS_OK
+  except RoCaosCorruptionError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_CORRUPTION
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_workspace_merge_3way*(storePtr: pointer,
+                                  base_id: cstring,
+                                  branch_a_id: cstring,
+                                  branch_b_id: cstring,
+                                  dst_id: cstring,
+                                  out_step_hex64: ptr char): int32 {.
+                                  exportc: "rocaos_workspace_merge_3way", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or not isLive(storePtr) or base_id == nil or branch_a_id == nil or
+     branch_b_id == nil or dst_id == nil or out_step_hex64 == nil:
+    setLastError("NULL or closed argument to rocaos_workspace_merge_3way")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    let res = ds.mergeWorkspaces3Way($base_id, $branch_a_id, $branch_b_id, $dst_id)
+    if res.status != wosOk:
+      setLastError(res.err)
+      return mapWorkspaceStatus(res.status)
+    let hex = digestToHex(res.stepId)
+    let dst = cast[ptr UncheckedArray[char]](out_step_hex64)
+    for i in 0 ..< 64:
+      dst[i] = hex[i]
+    dst[64] = '\0'
+    return ROCAOS_OK
+  except RoCaosCorruptionError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_CORRUPTION
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_workspace_checkpoint_tree*(storePtr: pointer,
+                                       sha1: int32,
+                                       workspace_id: cstring,
+                                       out_root_hex: ptr char): int32 {.
+                                       exportc: "rocaos_workspace_checkpoint_tree", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or not isLive(storePtr) or workspace_id == nil or
+     out_root_hex == nil or sha1 notin [0'i32, 1'i32]:
+    setLastError("NULL, closed, or invalid argument to rocaos_workspace_checkpoint_tree")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    let wid = $workspace_id
+    if not isValidWorkspaceId(wid):
+      setLastError("Invalid workspace_id")
+      return ROCAOS_ERR_INVALID_ARG
+    if wid notin ds.store.workspaces:
+      setLastError("Workspace not found: " & wid)
+      return ROCAOS_ERR_NOT_FOUND
+    if ds.store.workspaces[wid].state.sha1Namespace != (sha1 == 1'i32):
+      setLastError("Requested checkpoint hash namespace mismatches workspace namespace")
+      return ROCAOS_ERR_INVALID_ARG
+    let res = ds.checkpointWorkspaceTreeStatus(wid)
+    if res.status != wosOk:
+      setLastError(res.err)
+      return mapWorkspaceStatus(res.status)
+    let text = oidHex(res.root)
+    let dst = cast[ptr UncheckedArray[char]](out_root_hex)
+    for i, ch in text:
+      dst[i] = ch
+    dst[text.len] = '\0'
+    return ROCAOS_OK
+  except RoCaosCorruptionError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_CORRUPTION
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_workspace_iblt_encode*(storePtr: pointer,
+                                   workspace_id: cstring,
+                                   bucket_count: csize_t,
+                                   out_sketch_buf: ptr ptr uint8,
+                                   out_sketch_len: ptr csize_t): int32 {.
+                                   exportc: "rocaos_workspace_iblt_encode", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if out_sketch_buf != nil: out_sketch_buf[] = nil
+  if out_sketch_len != nil: out_sketch_len[] = 0
+  if storePtr == nil or not isLive(storePtr) or workspace_id == nil or
+     out_sketch_buf == nil or out_sketch_len == nil or
+     bucket_count == 0 or uint64(bucket_count) > uint64(MaxRatelessBuckets):
+    setLastError("Invalid arguments to rocaos_workspace_iblt_encode")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    var wire: seq[byte]
+    var err: string
+    let st = ds.encodeWorkspaceRatelessIblt($workspace_id, int(bucket_count), wire, err)
+    if st != wosOk:
+      setLastError(err)
+      return mapWorkspaceStatus(st)
+    let buf = c_malloc(csize_t(max(1, wire.len)))
+    if buf == nil:
+      setLastError("malloc failed")
+      return ROCAOS_ERR_IO
+    if wire.len > 0:
+      copyMem(buf, addr wire[0], wire.len)
+    out_sketch_buf[] = cast[ptr uint8](buf)
+    out_sketch_len[] = csize_t(wire.len)
+    return ROCAOS_OK
+  except RoCaosCorruptionError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_CORRUPTION
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_workspace_iblt_reconcile*(storePtr: pointer,
+                                      local_workspace_id: cstring,
+                                      remote_sketch_buf: ptr uint8,
+                                      remote_sketch_len: csize_t,
+                                      apply_to_local: int32,
+                                      out_added_count: ptr int32,
+                                      out_removed_count: ptr int32): int32 {.
+                                      exportc: "rocaos_workspace_iblt_reconcile", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if out_added_count != nil: out_added_count[] = 0
+  if out_removed_count != nil: out_removed_count[] = 0
+  if storePtr == nil or not isLive(storePtr) or local_workspace_id == nil or
+     (remote_sketch_buf == nil and remote_sketch_len > 0) or
+     uint64(remote_sketch_len) > uint64(MaxSlabPayloadBytes):
+    setLastError("Invalid arguments to rocaos_workspace_iblt_reconcile")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    var wire = newSeq[byte](int(remote_sketch_len))
+    if remote_sketch_len > 0:
+      copyMem(addr wire[0], remote_sketch_buf, int(remote_sketch_len))
+    let res = ds.reconcileWorkspaceRatelessIblt($local_workspace_id, wire, apply_to_local != 0'i32)
+    if res.status != wosOk:
+      setLastError(res.err)
+      return mapWorkspaceStatus(res.status)
+    if out_added_count != nil:
+      out_added_count[] = int32(res.addedCount)
+    if out_removed_count != nil:
+      out_removed_count[] = int32(res.removedCount)
+    return ROCAOS_OK
+  except RoCaosCorruptionError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_CORRUPTION
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO

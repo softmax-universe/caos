@@ -89,4 +89,15 @@ extern "C" {
     pub fn rocaos_reader_get_object_sha256(reader: *const rocaos_reader_t, hex64: *const c_char, out_raw_git_obj: *mut *mut u8, out_raw_len: *mut usize, out_obj_kind: *mut i32) -> i32;
     pub fn rocaos_reader_last_error(reader: *const rocaos_reader_t) -> *const c_char;
     pub fn rocaos_reader_apply_touches(store: *mut rocaos_store_t, reader: *mut rocaos_reader_t) -> i32;
+    pub fn rocaos_workspace_create(store: *mut rocaos_store_t, workspace_id: *const c_char, sha1: i32) -> i32;
+    pub fn rocaos_workspace_put_leaf(store: *mut rocaos_store_t, workspace_id: *const c_char, path: *const c_char, mode: *const c_char, oid_hex: *const c_char) -> i32;
+    pub fn rocaos_workspace_delete_leaf(store: *mut rocaos_store_t, workspace_id: *const c_char, path: *const c_char) -> i32;
+    pub fn rocaos_workspace_mount(store: *mut rocaos_store_t, parent_workspace_id: *const c_char, prefix: *const c_char, child_workspace_id: *const c_char) -> i32;
+    pub fn rocaos_workspace_unmount(store: *mut rocaos_store_t, parent_workspace_id: *const c_char, prefix: *const c_char) -> i32;
+    pub fn rocaos_workspace_move_mount(store: *mut rocaos_store_t, parent_workspace_id: *const c_char, old_prefix: *const c_char, new_prefix: *const c_char) -> i32;
+    pub fn rocaos_workspace_step_id(store: *mut rocaos_store_t, workspace_id: *const c_char, out_step_hex64: *mut c_char) -> i32;
+    pub fn rocaos_workspace_merge_3way(store: *mut rocaos_store_t, base_id: *const c_char, branch_a_id: *const c_char, branch_b_id: *const c_char, dst_id: *const c_char, out_step_hex64: *mut c_char) -> i32;
+    pub fn rocaos_workspace_checkpoint_tree(store: *mut rocaos_store_t, sha1: i32, workspace_id: *const c_char, out_root_hex: *mut c_char) -> i32;
+    pub fn rocaos_workspace_iblt_encode(store: *mut rocaos_store_t, workspace_id: *const c_char, bucket_count: usize, out_sketch_buf: *mut *mut u8, out_sketch_len: *mut usize) -> i32;
+    pub fn rocaos_workspace_iblt_reconcile(store: *mut rocaos_store_t, local_workspace_id: *const c_char, remote_sketch_buf: *const u8, remote_sketch_len: usize, apply_to_local: i32, out_added_count: *mut i32, out_removed_count: *mut i32) -> i32;
 }

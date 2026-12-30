@@ -575,3 +575,439 @@ func foldDeepArgTreePath*(segments: openArray[int], modulus: int = 83): array[5,
       if seg < 0: seg += modulus
       acc = (2 * acc + seg + 1) mod modulus
     result[4] = uint8(acc)
+
+# ---------------------------------------------------------------------------
+# 4. Pure Zero-Dependency FIPS 202 `Keccak-f[1600]` (`SHAKE128` / `SHAKE256`)
+# ---------------------------------------------------------------------------
+
+const
+  Shake128RateBytes* = 168
+  Shake256RateBytes* = 136
+
+  KeccakRoundConstants: array[24, uint64] = [
+    0x0000000000000001'u64, 0x0000000000008082'u64, 0x800000000000808a'u64, 0x8000000080008000'u64,
+    0x000000000000808b'u64, 0x0000000080000001'u64, 0x8000000080008081'u64, 0x8000000000008009'u64,
+    0x000000000000008a'u64, 0x0000000000000088'u64, 0x0000000080008009'u64, 0x000000008000000a'u64,
+    0x000000008000808b'u64, 0x800000000000008b'u64, 0x8000000000008089'u64, 0x8000000000008003'u64,
+    0x8000000000008002'u64, 0x8000000000000080'u64, 0x000000000000800a'u64, 0x800000008000000a'u64,
+    0x8000000080008081'u64, 0x8000000000008080'u64, 0x0000000080000001'u64, 0x8000000080008008'u64
+  ]
+
+type
+  ShakeXofState* = object
+    state*: array[25, uint64]
+    buf*: array[Shake128RateBytes, byte]
+    rate*: int
+    pos*: int
+    squeezing*: bool
+
+func rotl64(x: uint64, n: uint64): uint64 {.inline.} =
+  (x shl n) or (x shr (64'u64 - n))
+
+func loadU64LE(src: openArray[byte], off: int): uint64 {.inline.} =
+  uint64(src[off]) or
+  (uint64(src[off + 1]) shl 8) or
+  (uint64(src[off + 2]) shl 16) or
+  (uint64(src[off + 3]) shl 24) or
+  (uint64(src[off + 4]) shl 32) or
+  (uint64(src[off + 5]) shl 40) or
+  (uint64(src[off + 6]) shl 48) or
+  (uint64(src[off + 7]) shl 56)
+
+func storeU64LE(dst: var openArray[byte], off: int, v: uint64) {.inline.} =
+  dst[off]     = byte(v and 0xFF'u64)
+  dst[off + 1] = byte((v shr 8) and 0xFF'u64)
+  dst[off + 2] = byte((v shr 16) and 0xFF'u64)
+  dst[off + 3] = byte((v shr 24) and 0xFF'u64)
+  dst[off + 4] = byte((v shr 32) and 0xFF'u64)
+  dst[off + 5] = byte((v shr 40) and 0xFF'u64)
+  dst[off + 6] = byte((v shr 48) and 0xFF'u64)
+  dst[off + 7] = byte((v shr 56) and 0xFF'u64)
+
+{.push checks: off.}
+func keccakF1600*(a: var array[25, uint64]) =
+  var a00 = a[0];  var a01 = a[1];  var a02 = a[2];  var a03 = a[3];  var a04 = a[4]
+  var a05 = a[5];  var a06 = a[6];  var a07 = a[7];  var a08 = a[8];  var a09 = a[9]
+  var a10 = a[10]; var a11 = a[11]; var a12 = a[12]; var a13 = a[13]; var a14 = a[14]
+  var a15 = a[15]; var a16 = a[16]; var a17 = a[17]; var a18 = a[18]; var a19 = a[19]
+  var a20 = a[20]; var a21 = a[21]; var a22 = a[22]; var a23 = a[23]; var a24 = a[24]
+
+  for round in 0 ..< 24:
+    # Theta
+    let c0 = a00 xor a05 xor a10 xor a15 xor a20
+    let c1 = a01 xor a06 xor a11 xor a16 xor a21
+    let c2 = a02 xor a07 xor a12 xor a17 xor a22
+    let c3 = a03 xor a08 xor a13 xor a18 xor a23
+    let c4 = a04 xor a09 xor a14 xor a19 xor a24
+
+    let d0 = c4 xor rotl64(c1, 1)
+    let d1 = c0 xor rotl64(c2, 1)
+    let d2 = c1 xor rotl64(c3, 1)
+    let d3 = c2 xor rotl64(c4, 1)
+    let d4 = c3 xor rotl64(c0, 1)
+
+    a00 = a00 xor d0; a05 = a05 xor d0; a10 = a10 xor d0; a15 = a15 xor d0; a20 = a20 xor d0
+    a01 = a01 xor d1; a06 = a06 xor d1; a11 = a11 xor d1; a16 = a16 xor d1; a21 = a21 xor d1
+    a02 = a02 xor d2; a07 = a07 xor d2; a12 = a12 xor d2; a17 = a17 xor d2; a22 = a22 xor d2
+    a03 = a03 xor d3; a08 = a08 xor d3; a13 = a13 xor d3; a18 = a18 xor d3; a23 = a23 xor d3
+    a04 = a04 xor d4; a09 = a09 xor d4; a14 = a14 xor d4; a19 = a19 xor d4; a24 = a24 xor d4
+
+    # Rho & Pi
+    let b00 = a00
+    let b10 = rotl64(a01, 1)
+    let b20 = rotl64(a02, 62)
+    let b05 = rotl64(a03, 28)
+    let b15 = rotl64(a04, 27)
+
+    let b16 = rotl64(a05, 36)
+    let b01 = rotl64(a06, 44)
+    let b11 = rotl64(a07, 6)
+    let b21 = rotl64(a08, 55)
+    let b06 = rotl64(a09, 20)
+
+    let b07 = rotl64(a10, 3)
+    let b17 = rotl64(a11, 10)
+    let b02 = rotl64(a12, 43)
+    let b12 = rotl64(a13, 25)
+    let b22 = rotl64(a14, 39)
+
+    let b23 = rotl64(a15, 41)
+    let b08 = rotl64(a16, 45)
+    let b18 = rotl64(a17, 15)
+    let b03 = rotl64(a18, 21)
+    let b13 = rotl64(a19, 8)
+
+    let b14 = rotl64(a20, 18)
+    let b24 = rotl64(a21, 2)
+    let b09 = rotl64(a22, 61)
+    let b19 = rotl64(a23, 56)
+    let b04 = rotl64(a24, 14)
+
+    # Chi
+    a00 = b00 xor ((not b01) and b02)
+    a01 = b01 xor ((not b02) and b03)
+    a02 = b02 xor ((not b03) and b04)
+    a03 = b03 xor ((not b04) and b00)
+    a04 = b04 xor ((not b00) and b01)
+
+    a05 = b05 xor ((not b06) and b07)
+    a06 = b06 xor ((not b07) and b08)
+    a07 = b07 xor ((not b08) and b09)
+    a08 = b08 xor ((not b09) and b05)
+    a09 = b09 xor ((not b05) and b06)
+
+    a10 = b10 xor ((not b11) and b12)
+    a11 = b11 xor ((not b12) and b13)
+    a12 = b12 xor ((not b13) and b14)
+    a13 = b13 xor ((not b14) and b10)
+    a14 = b14 xor ((not b10) and b11)
+
+    a15 = b15 xor ((not b16) and b17)
+    a16 = b16 xor ((not b17) and b18)
+    a17 = b17 xor ((not b18) and b19)
+    a18 = b18 xor ((not b19) and b15)
+    a19 = b19 xor ((not b15) and b16)
+
+    a20 = b20 xor ((not b21) and b22)
+    a21 = b21 xor ((not b22) and b23)
+    a22 = b22 xor ((not b23) and b24)
+    a23 = b23 xor ((not b24) and b20)
+    a24 = b24 xor ((not b20) and b21)
+
+    # Iota
+    a00 = a00 xor KeccakRoundConstants[round]
+
+  a[0] = a00;  a[1] = a01;  a[2] = a02;  a[3] = a03;  a[4] = a04
+  a[5] = a05;  a[6] = a06;  a[7] = a07;  a[8] = a08;  a[9] = a09
+  a[10] = a10; a[11] = a11; a[12] = a12; a[13] = a13; a[14] = a14
+  a[15] = a15; a[16] = a16; a[17] = a17; a[18] = a18; a[19] = a19
+  a[20] = a20; a[21] = a21; a[22] = a22; a[23] = a23; a[24] = a24
+{.pop.}
+
+func initShake128*(): ShakeXofState {.inline.} =
+  result.rate = Shake128RateBytes
+  result.pos = 0
+  result.squeezing = false
+
+func initShake256*(): ShakeXofState {.inline.} =
+  result.rate = Shake256RateBytes
+  result.pos = 0
+  result.squeezing = false
+
+func xorRateBlock(state: var array[25, uint64], src: openArray[byte], off, rateBytes: int) {.inline.} =
+  let lanes = rateBytes shr 3
+  for i in 0 ..< lanes:
+    state[i] = state[i] xor loadU64LE(src, off + (i shl 3))
+
+func extractRateBlock(state: array[25, uint64], dst: var array[Shake128RateBytes, byte], rateBytes: int) {.inline.} =
+  let lanes = rateBytes shr 3
+  for i in 0 ..< lanes:
+    storeU64LE(dst, i shl 3, state[i])
+
+func absorb*(st: var ShakeXofState, bytes: openArray[byte]) =
+  doAssert not st.squeezing, "Cannot absorb into finalized ShakeXofState"
+  var idx = 0
+  let n = bytes.len
+  if st.pos > 0 and st.pos + n >= st.rate:
+    let take = st.rate - st.pos
+    for i in 0 ..< take:
+      st.buf[st.pos + i] = bytes[i]
+    xorRateBlock(st.state, st.buf, 0, st.rate)
+    keccakF1600(st.state)
+    st.pos = 0
+    idx = take
+  while idx + st.rate <= n:
+    xorRateBlock(st.state, bytes, idx, st.rate)
+    keccakF1600(st.state)
+    idx += st.rate
+  while idx < n:
+    st.buf[st.pos] = bytes[idx]
+    inc st.pos
+    inc idx
+
+func absorbString*(st: var ShakeXofState, s: string) {.inline.} =
+  if s.len > 0:
+    st.absorb(s.toOpenArrayByte(0, s.high))
+
+func absorbByte*(st: var ShakeXofState, b: byte) {.inline.} =
+  let arr = [b]
+  st.absorb(arr)
+
+func finalizeAbsorb*(st: var ShakeXofState) =
+  if st.squeezing:
+    return
+  for i in st.pos ..< st.rate:
+    st.buf[i] = 0'u8
+  st.buf[st.pos] = st.buf[st.pos] xor 0x1F'u8
+  st.buf[st.rate - 1] = st.buf[st.rate - 1] xor 0x80'u8
+  xorRateBlock(st.state, st.buf, 0, st.rate)
+  keccakF1600(st.state)
+  extractRateBlock(st.state, st.buf, st.rate)
+  st.pos = 0
+  st.squeezing = true
+
+func squeeze*(st: var ShakeXofState, outBuf: var openArray[byte]) =
+  if not st.squeezing:
+    st.finalizeAbsorb()
+  var idx = 0
+  let n = outBuf.len
+  while idx < n:
+    if st.pos == st.rate:
+      keccakF1600(st.state)
+      extractRateBlock(st.state, st.buf, st.rate)
+      st.pos = 0
+    let avail = st.rate - st.pos
+    let take = min(avail, n - idx)
+    for i in 0 ..< take:
+      outBuf[idx + i] = st.buf[st.pos + i]
+    st.pos += take
+    idx += take
+
+func squeezeU32LE*(st: var ShakeXofState): uint32 {.inline.} =
+  if not st.squeezing:
+    st.finalizeAbsorb()
+  if st.pos + 4 <= st.rate:
+    let p = st.pos
+    result = uint32(st.buf[p]) or
+             (uint32(st.buf[p + 1]) shl 8) or
+             (uint32(st.buf[p + 2]) shl 16) or
+             (uint32(st.buf[p + 3]) shl 24)
+    st.pos = p + 4
+  else:
+    var raw: array[4, byte]
+    st.squeeze(raw)
+    result = uint32(raw[0]) or (uint32(raw[1]) shl 8) or
+             (uint32(raw[2]) shl 16) or (uint32(raw[3]) shl 24)
+
+func squeezeU64LE*(st: var ShakeXofState): uint64 {.inline.} =
+  if not st.squeezing:
+    st.finalizeAbsorb()
+  if st.pos + 8 <= st.rate:
+    result = loadU64LE(st.buf, st.pos)
+    st.pos += 8
+  else:
+    var raw: array[8, byte]
+    st.squeeze(raw)
+    result = loadU64LE(raw, 0)
+
+func shake128*(input: openArray[byte], outLen: int): seq[byte] =
+  doAssert outLen >= 0
+  result = newSeq[byte](outLen)
+  var st = initShake128()
+  if input.len > 0:
+    st.absorb(input)
+  st.finalizeAbsorb()
+  if outLen > 0:
+    st.squeeze(result)
+
+func shake128String*(s: string, outLen: int): seq[byte] =
+  if s.len == 0:
+    let empty: array[0, byte] = []
+    return shake128(empty, outLen)
+  shake128(s.toOpenArrayByte(0, s.high), outLen)
+
+func shake256Digest*(input: openArray[byte]): Digest256 =
+  var st = initShake256()
+  if input.len > 0:
+    st.absorb(input)
+  st.finalizeAbsorb()
+  st.squeeze(result)
+
+func shake256String*(s: string): Digest256 =
+  if s.len == 0:
+    let empty: array[0, byte] = []
+    return shake256Digest(empty)
+  shake256Digest(s.toOpenArrayByte(0, s.high))
+
+# ---------------------------------------------------------------------------
+# 5. Single-Gear `16,384`-Bit `LtHash1024` (`F_65537^1024`, Zero-Bias Division-Free)
+# ---------------------------------------------------------------------------
+
+const
+  LtHashLanes* = 1024
+  LtHashModulus* = 65537'u32
+  LtHashSerializedBytes* = 2176 ## 2048B low-16-bits LE + 128B bit-16 overflow bitmap
+
+type
+  LtHash1024* = object
+    lanes*: array[LtHashLanes, uint32] ## Every lane strictly in `0'u32 .. 65536'u32`
+
+func reduceWord32Mod65537Exact*(w: uint32): uint32 {.inline.} =
+  ## Exact zero-bias division-free reduction of `w in 0 .. 2^32 - 2` modulo `65537`:
+  ## Since `(2^16 - 1)*(2^16 + 1) = 65535 * 65537 = 2^32 - 1 = 0xFFFFFFFF` and
+  ## `2^16 === -1 (mod 65537)`, `w = lo + 2^16 * hi === lo - hi (mod 65537)`.
+  ## Every residue `0..65536` occurs exactly `65,535` times across `0 .. 0xFFFFFFFE`.
+  doAssert w != 0xFFFFFFFF'u32, "0xFFFFFFFF must be rejected before mod-65537 reduction"
+  let lo = w and 0xFFFF'u32
+  let hi = w shr 16
+  if lo >= hi: (lo - hi) else: (LtHashModulus - (hi - lo))
+
+func ltHashZero*(): LtHash1024 {.inline.} =
+  discard
+
+{.push checks: off.}
+func ltHashFromShake128(st: var ShakeXofState): LtHash1024 =
+  ## Finalizes `SHAKE128` (`rate = 168 B = 21 x uint64 = 42 x uint32 LE`) and squeezes
+  ## `1,024` zero-bias mod-`65537` lanes directly from the 64-bit Keccak lanes.
+  doAssert st.rate == Shake128RateBytes and (not st.squeezing)
+  for i in st.pos ..< Shake128RateBytes:
+    st.buf[i] = 0'u8
+  st.buf[st.pos] = st.buf[st.pos] xor 0x1F'u8
+  st.buf[Shake128RateBytes - 1] = st.buf[Shake128RateBytes - 1] xor 0x80'u8
+  xorRateBlock(st.state, st.buf, 0, Shake128RateBytes)
+  st.squeezing = true
+
+  var outLane = 0
+  while outLane < LtHashLanes:
+    keccakF1600(st.state)
+    for k in 0 ..< 21:
+      let w64 = st.state[k]
+      let w0 = uint32(w64 and 0xFFFFFFFF'u64)
+      if w0 != 0xFFFFFFFF'u32:
+        let lo0 = w0 and 0xFFFF'u32
+        let hi0 = w0 shr 16
+        result.lanes[outLane] = if lo0 >= hi0: (lo0 - hi0) else: (LtHashModulus - (hi0 - lo0))
+        inc outLane
+        if outLane == LtHashLanes:
+          break
+      let w1 = uint32(w64 shr 32)
+      if w1 != 0xFFFFFFFF'u32:
+        let lo1 = w1 and 0xFFFF'u32
+        let hi1 = w1 shr 16
+        result.lanes[outLane] = if lo1 >= hi1: (lo1 - hi1) else: (LtHashModulus - (hi1 - lo1))
+        inc outLane
+        if outLane == LtHashLanes:
+          break
+{.pop.}
+
+func ltHashForLeaf*(sha1Namespace: bool, mode: string,
+                    canonicalPath: string, blobOid: Digest256): LtHash1024 =
+  doAssert '\0' notin mode and '\0' notin canonicalPath, "NUL byte forbidden in LtHash1024 leaf fields"
+  var st = initShake128()
+  st.absorbString("rocaos:lthash:v2:L:")
+  st.absorbByte(if sha1Namespace: 1'u8 else: 0'u8)
+  st.absorbString(mode)
+  st.absorbByte(0'u8)
+  st.absorbString(canonicalPath)
+  st.absorbByte(0'u8)
+  if sha1Namespace:
+    st.absorb(blobOid.toOpenArray(0, 19))
+  else:
+    st.absorb(blobOid)
+  ltHashFromShake128(st)
+
+func ltHashForMount*(sha1Namespace: bool, canonicalPrefix: string,
+                     childStepId: Digest256): LtHash1024 =
+  doAssert '\0' notin canonicalPrefix, "NUL byte forbidden in LtHash1024 mount prefix"
+  var st = initShake128()
+  st.absorbString("rocaos:lthash:v2:M:")
+  st.absorbByte(if sha1Namespace: 1'u8 else: 0'u8)
+  st.absorbString(canonicalPrefix)
+  st.absorbByte(0'u8)
+  st.absorb(childStepId)
+  ltHashFromShake128(st)
+
+{.push checks: off.}
+func ltHashAddInPlace*(acc: var LtHash1024, x: LtHash1024) {.inline.} =
+  for i in 0 ..< LtHashLanes:
+    let s = acc.lanes[i] + x.lanes[i]
+    acc.lanes[i] = if s >= LtHashModulus: (s - LtHashModulus) else: s
+
+func ltHashSubInPlace*(acc: var LtHash1024, x: LtHash1024) {.inline.} =
+  for i in 0 ..< LtHashLanes:
+    let a = acc.lanes[i]
+    let b = x.lanes[i]
+    acc.lanes[i] = if a >= b: (a - b) else: (LtHashModulus - (b - a))
+
+func ltHashAdd*(a, b: LtHash1024): LtHash1024 {.inline.} =
+  for i in 0 ..< LtHashLanes:
+    let s = a.lanes[i] + b.lanes[i]
+    result.lanes[i] = if s >= LtHashModulus: (s - LtHashModulus) else: s
+
+func ltHashSub*(a, b: LtHash1024): LtHash1024 {.inline.} =
+  for i in 0 ..< LtHashLanes:
+    let x = a.lanes[i]
+    let y = b.lanes[i]
+    result.lanes[i] = if x >= y: (x - y) else: (LtHashModulus - (y - x))
+{.pop.}
+
+func ltHashMerge3Way*(base, branchA, branchB: LtHash1024): LtHash1024 {.inline.} =
+  ## Disjoint 3-way homomorphic merge in `F_65537^1024`: `A + (B - base) (mod 65537)`.
+  ltHashAdd(branchA, ltHashSub(branchB, base))
+
+func serializeLtHash1024*(h: LtHash1024): array[LtHashSerializedBytes, byte] =
+  for i in 0 ..< LtHashLanes:
+    let v = h.lanes[i]
+    doAssert v < LtHashModulus
+    let lo16 = uint16(v and 0xFFFF'u32)
+    result[2 * i]     = byte(lo16 and 0xFF'u16)
+    result[2 * i + 1] = byte((lo16 shr 8) and 0xFF'u16)
+    if v == 65536'u32:
+      let bIdx = 2048 + (i shr 3)
+      result[bIdx] = result[bIdx] or byte(1'u8 shl uint8(i and 7))
+
+func deserializeLtHash1024*(src: openArray[byte], outH: var LtHash1024): bool =
+  if src.len != LtHashSerializedBytes:
+    return false
+  var tmp: LtHash1024
+  for i in 0 ..< LtHashLanes:
+    let lo16 = uint16(src[2 * i]) or (uint16(src[2 * i + 1]) shl 8)
+    let bit16 = (src[2048 + (i shr 3)] shr uint8(i and 7)) and 1'u8
+    if bit16 != 0'u8:
+      if lo16 != 0'u16:
+        return false ## Illegal residue > 65536 -> corruption refusal!
+      tmp.lanes[i] = 65536'u32
+    else:
+      tmp.lanes[i] = uint32(lo16)
+  outH = tmp
+  true
+
+func ltHashStepId*(h: LtHash1024): Digest256 =
+  const dom = "rocaos:lthash:step:v2:"
+  var buf: array[dom.len + LtHashSerializedBytes, byte]
+  for i in 0 ..< dom.len:
+    buf[i] = byte(ord(dom[i]))
+  let ser = serializeLtHash1024(h)
+  for i in 0 ..< LtHashSerializedBytes:
+    buf[dom.len + i] = ser[i]
+  sha256Digest(buf)

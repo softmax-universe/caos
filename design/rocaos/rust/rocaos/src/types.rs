@@ -155,3 +155,10 @@ pub struct RecoveryInfo {
     pub active_segment_count: u32,
     pub wal_records_replayed: u32,
 }
+
+/// Verified symmetric-difference counts from 1-RTT Rateless IBLT workspace reconciliation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReconcileOutcome {
+    pub added_count: u32,
+    pub removed_count: u32,
+}

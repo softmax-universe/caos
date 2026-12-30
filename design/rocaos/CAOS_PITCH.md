@@ -41,6 +41,17 @@ costs: [docs/HISTORICAL_ARGTREE.md](docs/HISTORICAL_ARGTREE.md).
 
 ---
 
+## Ring commitments vs. Merkle trees: trusted clusters and federated peers
+
+Replacing per-step interior Merkle trees with an additive ring commitment trades tree-structured witnesses for `O(1)` step naming and algebraic linearity:
+
+- **What improves (`O(T)` vs. `O(T * depth * fanout)`):** Every intermediate computation step gets an `O(1)` state name without allocating directory trees, and disjoint or commuting worker diffs merge by vector addition (`merge(base, A, B) = A + B - base`).
+- **Wagner `k`-sum sizing & single-gear `SHAKE128` (`16,384` bits = `2,176` serialized bytes):** Against adversarial multi-collisions, `LtHash1024` in `src/rocaos_crypto.nim` uses **`1,024` lanes mod `65537`** (`0..65536`, matching Bellare–Micciancio `LtHash` for `>= 128`-bit post-quantum `SIS_{1024, 65537}` security). Squeezing all `1,024` lanes from one FIPS 202 `SHAKE128` XOF stream with exact zero-bias division-free `2^16 == -1 (mod 65537)` reduction (`lo - hi` on `w != 0xFFFFFFFF`) executes in **`10.14 us/op`** on `ext4` (**`8.66x` faster** than `87.74 us/op` 128-call SHA-256 `SolidSisRing1024`).
+- **COW `O(1)` sub-handle mounts instead of Cayley path hashes:** Full-path `LtHash1024` (`H_Lt("L", ns, mode, path, blob_oid) in F_65537^1024`) has zero `SL_2(F_p)` Cayley-hash surface, and `rocaos_workspace_mount` / `rocaos_workspace_move_mount` record child workspaces as copy-on-write domain-separated mount entries (`H_Lt("M", ns, prefix, child_step_id)`), mounting a **`50,000`-file** sub-handle durably on `ext4` in **`12.68 us`** and re-prefixing it in **`22.61 us`** (persisted via `handles.wal` ops `15..21` and `RIS1` v5 `index.snap`, and spliced into canonical SHA-1/SHA-256 Git tree recipes via `rocaos_workspace_checkpoint_tree`).
+- **1-RTT `O(Delta)` Rateless IBLT sync vs. untrusted single-file lazy reads:** `src/rocaos_iblt.nim` (`rocaos_workspace_iblt_encode` / `rocaos_workspace_iblt_reconcile`) reconciles `10,000`-entry depth-8 workspaces in 1 RTT (`7,608 B` wire sketch for `Delta = 5`, `30,264 B` for `Delta = 50`) verified against the `16,384`-bit `LtHash1024` commitment (`43` total exported C functions in `include/rocaos.h` + `rust/rocaos::Store`, `61` `Forematics`-verified Metamath theorems). For untrusted single-file lazy fetches—where an unconstrained remainder `root - H(p, x)` proves nothing on its own—callers verify at sub-handle mount boundaries (`verifyMountedSubhandleEntries`), pin boundary Merkle/op-14 checkpoints, or generate an on-demand transparent Module-SIS binary-preimage opening (*LaBRADOR* / *Greyhound* over `Z_65537[X]/(X^64 + 1)`, `~40–50 KiB`, no pairings or trusted setup) off the hot write path.
+
+---
+
 ## 1. What Hurts in `caosd` Today
 
 `caosd` currently faces a painful trade-off between **packs** and **loose files** (`design/loose-object-store.md`, `design/caos-store-and-gc.md`):

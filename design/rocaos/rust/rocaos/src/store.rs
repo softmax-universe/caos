@@ -238,6 +238,184 @@ impl Store {
             wal_records_replayed: i.wal_records_replayed as u32,
         })
     }
+
+    /// Creates or opens an `LtHash1024` workspace in object-id namespace `I`.
+    pub fn create_workspace<I: ObjectId>(&self, workspace_id: &str) -> Result<()> {
+        let wid = cstring(workspace_id.as_bytes())?;
+        self.call(|s| unsafe { sys::rocaos_workspace_create(s, wid.as_ptr(), I::ABI.sha1) })
+            .map(drop)
+    }
+
+    /// Inserts or updates a canonical relative Git path (`100644`/`100755`/`120000`/`160000`).
+    pub fn workspace_put_leaf<I: ObjectId>(
+        &self,
+        workspace_id: &str,
+        path: &str,
+        mode: &str,
+        oid: &I,
+    ) -> Result<()> {
+        let wid = cstring(workspace_id.as_bytes())?;
+        let path = cstring(path.as_bytes())?;
+        let mode = cstring(mode.as_bytes())?;
+        let hex = hex_cstring(oid)?;
+        self.call(|s| unsafe {
+            sys::rocaos_workspace_put_leaf(
+                s,
+                wid.as_ptr(),
+                path.as_ptr(),
+                mode.as_ptr(),
+                hex.as_ptr(),
+            )
+        })
+        .map(drop)
+    }
+
+    pub fn workspace_delete_leaf(&self, workspace_id: &str, path: &str) -> Result<()> {
+        let wid = cstring(workspace_id.as_bytes())?;
+        let path = cstring(path.as_bytes())?;
+        self.call(|s| unsafe {
+            sys::rocaos_workspace_delete_leaf(s, wid.as_ptr(), path.as_ptr())
+        })
+        .map(drop)
+    }
+
+    /// Pins `child_workspace_id` and mounts it under `prefix` inside `parent_workspace_id` in `O(1)`.
+    pub fn workspace_mount(
+        &self,
+        parent_workspace_id: &str,
+        prefix: &str,
+        child_workspace_id: &str,
+    ) -> Result<()> {
+        let parent = cstring(parent_workspace_id.as_bytes())?;
+        let prefix = cstring(prefix.as_bytes())?;
+        let child = cstring(child_workspace_id.as_bytes())?;
+        self.call(|s| unsafe {
+            sys::rocaos_workspace_mount(s, parent.as_ptr(), prefix.as_ptr(), child.as_ptr())
+        })
+        .map(drop)
+    }
+
+    pub fn workspace_unmount(&self, parent_workspace_id: &str, prefix: &str) -> Result<()> {
+        let parent = cstring(parent_workspace_id.as_bytes())?;
+        let prefix = cstring(prefix.as_bytes())?;
+        self.call(|s| unsafe {
+            sys::rocaos_workspace_unmount(s, parent.as_ptr(), prefix.as_ptr())
+        })
+        .map(drop)
+    }
+
+    /// Atomically re-prefixes an active sub-handle mount in `O(1)`.
+    pub fn workspace_move_mount(
+        &self,
+        parent_workspace_id: &str,
+        old_prefix: &str,
+        new_prefix: &str,
+    ) -> Result<()> {
+        let parent = cstring(parent_workspace_id.as_bytes())?;
+        let old_p = cstring(old_prefix.as_bytes())?;
+        let new_p = cstring(new_prefix.as_bytes())?;
+        self.call(|s| unsafe {
+            sys::rocaos_workspace_move_mount(s, parent.as_ptr(), old_p.as_ptr(), new_p.as_ptr())
+        })
+        .map(drop)
+    }
+
+    /// Returns the 32-byte `SHA-256` `LtHash1024` step commitment id of `workspace_id`.
+    pub fn workspace_step_id(&self, workspace_id: &str) -> Result<Sha256Oid> {
+        let wid = cstring(workspace_id.as_bytes())?;
+        let mut hex = [0 as c_char; 65];
+        self.call(|s| unsafe {
+            sys::rocaos_workspace_step_id(s, wid.as_ptr(), hex.as_mut_ptr())
+        })?;
+        parse_hex(&hex)
+    }
+
+    /// 3-way workspace merge (`base_id -> branch_a_id`, `base_id -> branch_b_id`) into `dst_id`.
+    pub fn workspace_merge_3way(
+        &self,
+        base_id: &str,
+        branch_a_id: &str,
+        branch_b_id: &str,
+        dst_id: &str,
+    ) -> Result<Sha256Oid> {
+        let base = cstring(base_id.as_bytes())?;
+        let a = cstring(branch_a_id.as_bytes())?;
+        let b = cstring(branch_b_id.as_bytes())?;
+        let dst = cstring(dst_id.as_bytes())?;
+        let mut hex = [0 as c_char; 65];
+        self.call(|s| unsafe {
+            sys::rocaos_workspace_merge_3way(
+                s,
+                base.as_ptr(),
+                a.as_ptr(),
+                b.as_ptr(),
+                dst.as_ptr(),
+                hex.as_mut_ptr(),
+            )
+        })?;
+        parse_hex(&hex)
+    }
+
+    /// Splices direct leaves and mounted sub-handles into canonical hash-consed Git tree recipes.
+    pub fn workspace_checkpoint_tree<I: ObjectId>(&self, workspace_id: &str) -> Result<I> {
+        let wid = cstring(workspace_id.as_bytes())?;
+        let mut hex = [0 as c_char; 65];
+        self.call(|s| unsafe {
+            sys::rocaos_workspace_checkpoint_tree(
+                s,
+                I::ABI.sha1,
+                wid.as_ptr(),
+                hex.as_mut_ptr(),
+            )
+        })?;
+        parse_hex(&hex)
+    }
+
+    /// Encodes a `"RIB1"` Rateless IBLT sketch (`bucket_count >= 1`) for `workspace_id`.
+    pub fn workspace_iblt_encode(&self, workspace_id: &str, bucket_count: usize) -> Result<Vec<u8>> {
+        let wid = cstring(workspace_id.as_bytes())?;
+        let raw = self.lock();
+        let (mut out, mut len) = (ptr::null_mut(), 0);
+        let rc = unsafe {
+            sys::rocaos_workspace_iblt_encode(
+                raw.0.as_ptr(),
+                wid.as_ptr(),
+                bucket_count,
+                &mut out,
+                &mut len,
+            )
+        };
+        check(rc, last_error)?;
+        let bytes = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+        unsafe { sys::rocaos_free_buffer(out.cast()) };
+        Ok(bytes)
+    }
+
+    /// Reconciles `remote_sketch` against `local_workspace_id` with `LtHash1024` verification.
+    pub fn workspace_iblt_reconcile(
+        &self,
+        local_workspace_id: &str,
+        remote_sketch: &[u8],
+        apply_to_local: bool,
+    ) -> Result<ReconcileOutcome> {
+        let wid = cstring(local_workspace_id.as_bytes())?;
+        let (mut added, mut removed) = (0i32, 0i32);
+        self.call(|s| unsafe {
+            sys::rocaos_workspace_iblt_reconcile(
+                s,
+                wid.as_ptr(),
+                remote_sketch.as_ptr(),
+                remote_sketch.len(),
+                apply_to_local.into(),
+                &mut added,
+                &mut removed,
+            )
+        })?;
+        Ok(ReconcileOutcome {
+            added_count: added as u32,
+            removed_count: removed as u32,
+        })
+    }
 }
 
 impl Drop for Raw {

@@ -185,3 +185,103 @@ fn damage_is_corruption_not_absence() {
         assert!(matches!(result, Err(RocaosError::Corruption(ref m)) if !m.is_empty()), "{result:?}");
     }
 }
+
+#[test]
+fn workspaces_mounts_3way_merge_checkpoint_and_rateless_iblt() {
+    let tmp = TempDir::new("lthash_ws");
+    let store = Store::open(&tmp.0).unwrap();
+
+    let b1: Sha256Oid = store.post(ObjectKind::Blob, b"dataset-shard-0\n").unwrap();
+    let b2: Sha256Oid = store.post(ObjectKind::Blob, b"root-config\n").unwrap();
+    let b3: Sha256Oid = store.post(ObjectKind::Blob, b"branch-b-feature\n").unwrap();
+    let b4: Sha256Oid = store.post(ObjectKind::Blob, b"conflict-edit\n").unwrap();
+
+    store.create_workspace::<Sha256Oid>("dataset").unwrap();
+    store.workspace_put_leaf("dataset", "train/s0.bin", "100644", &b1).unwrap();
+    let ds_step0 = store.workspace_step_id("dataset").unwrap();
+
+    store.create_workspace::<Sha256Oid>("base").unwrap();
+    store.workspace_put_leaf("base", "config.toml", "100644", &b2).unwrap();
+    store.workspace_mount("base", "inputs/data", "dataset").unwrap();
+
+    // COW isolation when mounted child mutates later
+    store.workspace_put_leaf("dataset", "train/s1.bin", "100644", &b2).unwrap();
+    assert_ne!(store.workspace_step_id("dataset").unwrap(), ds_step0);
+
+    // Disjoint 3-way merge commutativity
+    let base_step = store.workspace_step_id("base").unwrap();
+    assert_eq!(store.workspace_merge_3way("base", "base", "base", "branch_a").unwrap(), base_step);
+    assert_eq!(store.workspace_merge_3way("base", "base", "base", "branch_b").unwrap(), base_step);
+
+    store.workspace_move_mount("branch_a", "inputs/data", "cached/data").unwrap();
+    store.workspace_put_leaf("branch_b", "src/lib.rs", "100644", &b3).unwrap();
+
+    let merged_ab = store.workspace_merge_3way("base", "branch_a", "branch_b", "merged_ab").unwrap();
+    let merged_ba = store.workspace_merge_3way("base", "branch_b", "branch_a", "merged_ba").unwrap();
+    assert_eq!(merged_ab, merged_ba);
+
+    // In-place 3-way merge regressions (dst aliasing branch_a, branch_b, and base)
+    store.workspace_merge_3way("base", "branch_a", "branch_a", "ip_main").unwrap();
+    assert_eq!(
+        store.workspace_merge_3way("base", "ip_main", "branch_b", "ip_main").unwrap(),
+        merged_ab
+    );
+    store.workspace_merge_3way("base", "branch_b", "branch_b", "ip_feat").unwrap();
+    assert_eq!(
+        store.workspace_merge_3way("base", "branch_a", "ip_feat", "ip_feat").unwrap(),
+        merged_ab
+    );
+    store.workspace_merge_3way("base", "base", "base", "ip_base").unwrap();
+    assert_eq!(
+        store.workspace_merge_3way("ip_base", "branch_a", "branch_b", "ip_base").unwrap(),
+        merged_ab
+    );
+
+    // Colliding 3-way merge returns CasConflict
+    store.workspace_put_leaf("branch_a", "src/lib.rs", "100644", &b4).unwrap();
+    assert_eq!(
+        store.workspace_merge_3way("base", "branch_a", "branch_b", "conflict_out"),
+        Err(RocaosError::CasConflict)
+    );
+
+    // Pre-WAL namespace mismatch check on workspace_checkpoint_tree
+    let wal_path = tmp.0.join("handles.wal");
+    let wal_len_before = fs::metadata(&wal_path).unwrap().len();
+    assert!(matches!(
+        store.workspace_checkpoint_tree::<Sha1Oid>("merged_ab"),
+        Err(RocaosError::InvalidArgument(_))
+    ));
+    assert_eq!(fs::metadata(&wal_path).unwrap().len(), wal_len_before);
+
+    // Spliced Git tree checkpoint readable through concurrent snapshot Reader
+    let tree_root: Sha256Oid = store.workspace_checkpoint_tree("merged_ab").unwrap();
+    let reader = store.reader().unwrap();
+    assert_eq!(reader.get(&tree_root).unwrap().kind, ObjectKind::Tree);
+
+    // 1-RTT Rateless IBLT sync from merged_ab -> sync_peer + 0-byte & Byzantine corruption refusal
+    assert_eq!(store.workspace_merge_3way("base", "base", "base", "sync_peer").unwrap(), base_step);
+    assert!(matches!(
+        store.workspace_iblt_reconcile("sync_peer", &[], true),
+        Err(RocaosError::Corruption(_))
+    ));
+    let mut sketch = store.workspace_iblt_encode("merged_ab", 24).unwrap();
+
+    // Tampered sketch byte -> RocaosError::Corruption with zero local mutation
+    sketch[16] ^= 0x80;
+    let bad = store.workspace_iblt_reconcile("sync_peer", &sketch, true);
+    assert!(matches!(bad, Err(RocaosError::Corruption(_))), "{bad:?}");
+    assert_eq!(store.workspace_step_id("sync_peer").unwrap(), base_step);
+
+    sketch[16] ^= 0x80;
+    let outcome = store.workspace_iblt_reconcile("sync_peer", &sketch, true).unwrap();
+    assert_eq!(outcome, ReconcileOutcome { added_count: 2, removed_count: 1 });
+    assert_eq!(store.workspace_step_id("sync_peer").unwrap(), merged_ab);
+
+    // Persist RIS1 v5 index.snap and verify reopen
+    store.close(true).unwrap();
+    let reopened = Store::open(&tmp.0).unwrap();
+    assert!(reopened.recovery_info().unwrap().used_index_snapshot);
+    assert_eq!(reopened.workspace_step_id("sync_peer").unwrap(), merged_ab);
+    reopened.workspace_unmount("sync_peer", "cached/data").unwrap();
+    reopened.workspace_delete_leaf("sync_peer", "src/lib.rs").unwrap();
+}

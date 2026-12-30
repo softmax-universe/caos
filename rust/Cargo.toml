@@ -16,6 +16,7 @@ members = [
     "crates/worker-runner",
     "crates/worker-cargo",
     "crates/worker-deep-deps",
+    "crates/caos-rocaos-packet",
 ]
 
 # Name for crane's workspace-level derivations (fmt/test) so it doesn't warn

@@ -351,6 +351,105 @@ int32_t rocaos_workspace_iblt_reconcile(rocaos_store_t* store,
                                         int32_t* out_added_count,
                                         int32_t* out_removed_count);
 
+/* ------------------------------------------------------------------------------------------
+ * Phase 5 `P = 83` Rotary Packet Cells (`64 + 64*K <= 1,280 B`), `uvDeltaPut` & Pack v2 Export.
+ *
+ * Exposes `src/rocaos_cell.nim` and `src/rocaos_git_delta.nim` so distributed `CAOS` runners
+ * and `rust/rocaos-packet` can frame single-packet `uvDeltaPut` (`gitformat-pack(5)` `COPY`/
+ * `INSERT`), counter-rotate `fd00::/8` IPv6 endpoints in `O(1)` (`~272 ns`, `c[0..31]` invariant),
+ * and flush canonical SHA-1 / SHA-256 Git `.pack` v2 streams at commit/push boundaries.
+ * ------------------------------------------------------------------------------------------ */
+
+/* `UclVerb` wire codes matching `src/rocaos_cell.nim`. */
+#define ROCAOS_VERB_PUT       0
+#define ROCAOS_VERB_GET       1
+#define ROCAOS_VERB_CURRY     2
+#define ROCAOS_VERB_MOUNT     3
+#define ROCAOS_VERB_EXEC      4
+#define ROCAOS_VERB_SEAL      5
+#define ROCAOS_VERB_DELETE    6
+#define ROCAOS_VERB_MERGE     7
+#define ROCAOS_VERB_GRANT     8
+#define ROCAOS_VERB_DELTA_PUT 9
+
+/* Computes standard `gitformat-pack(5)` `COPY`/`INSERT` delta bytecode transforming
+ * `base_buf[0..base_len)` into `target_buf[0..target_len)`. Free `*out_delta_buf` via
+ * `rocaos_free_buffer`. */
+int32_t rocaos_create_git_delta(const uint8_t* base_buf,
+                                size_t base_len,
+                                const uint8_t* target_buf,
+                                size_t target_len,
+                                uint8_t** out_delta_buf,
+                                size_t* out_delta_len);
+
+/* Resolves live base blob `base_oid_hex` (`sha1 == 1` for 40-hex SHA-1, `sha1 == 0` for 64-hex
+ * SHA-256; `ROCAOS_ERR_CLOSURE` if absent/not a blob), applies `delta_buf[0..delta_len)`
+ * (`ROCAOS_ERR_CORRUPTION` on invalid delta bytecode), stores the resulting Git blob into the
+ * rolling delta slab, and writes its 40-hex or 64-hex OID into `out_target_hex` (65 bytes). */
+int32_t rocaos_apply_delta_put(rocaos_store_t* store,
+                               int32_t sha1,
+                               const char* base_oid_hex,
+                               const uint8_t* delta_buf,
+                               size_t delta_len,
+                               char out_target_hex[65]);
+
+/* Exports the reachable Git object closure (`commit -> tree + parents -> subtrees + blobs +
+ * stored 160000 gitlinks`, reusing stored `OBJ_OFS_DELTA` chains) from `root_oids_hex`
+ * (`root_count >= 1`) as a canonical Git `.pack` v2 binary (`sha1 == 1` for SHA-1, `sha1 == 0`
+ * for SHA-256) accepted by `/usr/bin/git index-pack --strict` and `git fsck --full`.
+ * Free `*out_pack_buf` via `rocaos_free_buffer`. */
+int32_t rocaos_export_pack_v2(rocaos_store_t* store,
+                              int32_t sha1,
+                              const char* const* root_oids_hex,
+                              size_t root_count,
+                              uint8_t** out_pack_buf,
+                              size_t* out_pack_len);
+
+/* Encodes a `0..864`-byte commit (`verb` in `0..9`; for `ROCAOS_VERB_DELTA_PUT`, `payload` must
+ * be `32-byte base OID || >= 2-byte gitformat-pack delta`) into `1..19` rigid `64-byte` `P = 83`
+ * printable-ASCII rotary cells written to `out_cells_buf` (capacity `max_cells * 64` bytes,
+ * `max_cells >= 19` recommended) with zero dummy padding. */
+int32_t rocaos_cell_encode_commit(uint8_t verb,
+                                  uint32_t reader_acl,
+                                  const uint8_t* payload,
+                                  size_t payload_len,
+                                  const uint8_t ipv6[16],
+                                  const uint8_t arg_path[5],
+                                  uint8_t route_flags,
+                                  int32_t prefer_arg_tree_inline,
+                                  char* out_cells_buf,
+                                  size_t max_cells,
+                                  size_t* out_cell_count);
+
+/* `O(1)` (`~272 ns`) `(u + d, v - d) mod 83` counter-rotation of pairs `6..26` on a Mode-0 Head
+ * cell (`theta[0] in 0..19`), re-homing its 128-bit `fd00::/8` IPv6 endpoint and 5-bit
+ * `new_route_flags` while leaving all 32 content sums `c[0..31]` bit-for-bit unchanged. */
+int32_t rocaos_cell_rehome_ipv6(const char in_cell[64],
+                                const uint8_t new_ipv6[16],
+                                uint8_t new_route_flags,
+                                char out_cell[64]);
+
+/* `O(1)` (`~19 ns`) counter-rotation of `ArgTree` coordinate pair `27 + mount_level`
+ * (`0 <= mount_level < 5`) on a Mode-0 or Mode-50 rotary cell (`c[0..31]` unchanged). */
+int32_t rocaos_cell_curry_path(const char in_cell[64],
+                               int32_t mount_level,
+                               int32_t shift_offset,
+                               char out_cell[64]);
+
+/* Scans and cryptographically verifies an atomic `1..19`-cell commit from `cells_buf`
+ * (`cell_count * 64` ASCII bytes), returning `ROCAOS_ERR_CORRUPTION` on any invalid alphabet
+ * byte, broken rolling continuation link, truncated cell group, or SHA-256 lock mismatch.
+ * Free `*out_payload_buf` via `rocaos_free_buffer`. */
+int32_t rocaos_cell_unpack_single(const char* cells_buf,
+                                  size_t cell_count,
+                                  uint8_t* out_verb,
+                                  uint32_t* out_reader_acl,
+                                  uint8_t out_ipv6[16],
+                                  uint8_t out_arg_path[5],
+                                  uint8_t* out_route_flags,
+                                  uint8_t** out_payload_buf,
+                                  size_t* out_payload_len);
+
 #ifdef __cplusplus
 }
 #endif

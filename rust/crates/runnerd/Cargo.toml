@@ -10,3 +10,6 @@ sha1 = "0.10"
 
 [dependencies.caos-world]
 path = "../caos-world"
+
+[dependencies.caos-rocaos-packet]
+path = "../caos-rocaos-packet"

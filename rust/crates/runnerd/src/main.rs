@@ -57,6 +57,8 @@
 //! volumes into anything and is safe to run anywhere, while the jobs that need
 //! the nix store run on the nix runner.
 
+mod packet_sync;
+
 use std::collections::HashMap;
 use std::io::Write;
 use std::process::{Command, Stdio};

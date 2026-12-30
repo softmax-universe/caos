@@ -1,3 +1,3 @@
 [workspace]
-members = ["rocaos-sys", "rocaos"]
+members = ["rocaos-sys", "rocaos", "rocaos-packet"]
 resolver = "2"

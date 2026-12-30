@@ -69,6 +69,7 @@ mod import;
 mod locator;
 mod loose;
 mod mcp;
+mod packet_plane;
 mod push;
 mod refs;
 mod remote_git;

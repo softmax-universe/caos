@@ -1,0 +1,18 @@
+[package]
+name = "caos-rocaos-packet"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rocaos = { path = "../../../design/rocaos/rust/rocaos" }
+rocaos-packet = { path = "../../../design/rocaos/rust/rocaos-packet" }
+session-protocol = { path = "../session-protocol" }
+
+[dev-dependencies]
+caos-iroh = { path = "../caos-iroh" }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+gix = { version = "0.84", default-features = false, features = ["sha1", "parallel"] }
+iroh = { version = "1", default-features = false, features = ["tls-ring", "platform-verifier"] }
+minreq = { version = "2", default-features = false }
+tiny_http = "0.12"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "io-util", "net", "time", "sync"] }

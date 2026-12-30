@@ -416,6 +416,66 @@ impl Store {
             removed_count: removed as u32,
         })
     }
+
+    /// Applies a `gitformat-pack(5)` `COPY`/`INSERT` delta against a live stored `base_oid` blob,
+    /// persisting the resulting blob into the rolling delta slab and returning its Git blob OID.
+    pub fn apply_delta_put<I: ObjectId>(&self, base_oid: &I, delta: &[u8]) -> Result<I> {
+        let base = hex_cstring(base_oid)?;
+        let mut hex = [0 as c_char; 65];
+        self.call(|s| unsafe {
+            sys::rocaos_apply_delta_put(
+                s,
+                I::ABI.sha1,
+                base.as_ptr(),
+                delta.as_ptr(),
+                delta.len(),
+                hex.as_mut_ptr(),
+            )
+        })?;
+        parse_hex(&hex)
+    }
+
+    /// Exports the reachable closure from `roots` as a canonical Git `.pack` v2 binary
+    /// verifiable by `/usr/bin/git index-pack --strict` and `git fsck --full`.
+    pub fn export_pack_v2<I: ObjectId>(&self, roots: &[I]) -> Result<Vec<u8>> {
+        let hexes: Vec<CString> = roots.iter().map(hex_cstring).collect::<Result<_>>()?;
+        let ptrs: Vec<*const c_char> = hexes.iter().map(|h| h.as_ptr()).collect();
+        let raw = self.lock();
+        let (mut out, mut len) = (ptr::null_mut(), 0);
+        let rc = unsafe {
+            sys::rocaos_export_pack_v2(
+                raw.0.as_ptr(),
+                I::ABI.sha1,
+                ptrs.as_ptr(),
+                ptrs.len(),
+                &mut out,
+                &mut len,
+            )
+        };
+        check(rc, last_error)?;
+        let bytes = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+        unsafe { sys::rocaos_free_buffer(out.cast()) };
+        Ok(bytes)
+    }
+}
+
+/// Computes `gitformat-pack(5)` `COPY`/`INSERT` delta bytecode transforming `base` -> `target`.
+pub fn create_git_delta(base: &[u8], target: &[u8]) -> Result<Vec<u8>> {
+    let (mut out, mut len) = (ptr::null_mut(), 0);
+    let rc = unsafe {
+        sys::rocaos_create_git_delta(
+            base.as_ptr(),
+            base.len(),
+            target.as_ptr(),
+            target.len(),
+            &mut out,
+            &mut len,
+        )
+    };
+    check(rc, last_error)?;
+    let bytes = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+    unsafe { sys::rocaos_free_buffer(out.cast()) };
+    Ok(bytes)
 }
 
 impl Drop for Raw {

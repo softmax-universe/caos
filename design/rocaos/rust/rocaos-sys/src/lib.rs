@@ -17,6 +17,17 @@ pub const ROCAOS_OBJ_BLOB: i32 = 0;
 pub const ROCAOS_OBJ_TREE: i32 = 1;
 pub const ROCAOS_OBJ_COMMIT: i32 = 2;
 
+pub const ROCAOS_VERB_PUT: u8 = 0;
+pub const ROCAOS_VERB_GET: u8 = 1;
+pub const ROCAOS_VERB_CURRY: u8 = 2;
+pub const ROCAOS_VERB_MOUNT: u8 = 3;
+pub const ROCAOS_VERB_EXEC: u8 = 4;
+pub const ROCAOS_VERB_SEAL: u8 = 5;
+pub const ROCAOS_VERB_DELETE: u8 = 6;
+pub const ROCAOS_VERB_MERGE: u8 = 7;
+pub const ROCAOS_VERB_GRANT: u8 = 8;
+pub const ROCAOS_VERB_DELTA_PUT: u8 = 9;
+
 #[repr(C)]
 pub struct rocaos_store_t {
     _private: [u8; 0],
@@ -100,4 +111,11 @@ extern "C" {
     pub fn rocaos_workspace_checkpoint_tree(store: *mut rocaos_store_t, sha1: i32, workspace_id: *const c_char, out_root_hex: *mut c_char) -> i32;
     pub fn rocaos_workspace_iblt_encode(store: *mut rocaos_store_t, workspace_id: *const c_char, bucket_count: usize, out_sketch_buf: *mut *mut u8, out_sketch_len: *mut usize) -> i32;
     pub fn rocaos_workspace_iblt_reconcile(store: *mut rocaos_store_t, local_workspace_id: *const c_char, remote_sketch_buf: *const u8, remote_sketch_len: usize, apply_to_local: i32, out_added_count: *mut i32, out_removed_count: *mut i32) -> i32;
+    pub fn rocaos_create_git_delta(base_buf: *const u8, base_len: usize, target_buf: *const u8, target_len: usize, out_delta_buf: *mut *mut u8, out_delta_len: *mut usize) -> i32;
+    pub fn rocaos_apply_delta_put(store: *mut rocaos_store_t, sha1: i32, base_oid_hex: *const c_char, delta_buf: *const u8, delta_len: usize, out_target_hex: *mut c_char) -> i32;
+    pub fn rocaos_export_pack_v2(store: *mut rocaos_store_t, sha1: i32, root_oids_hex: *const *const c_char, root_count: usize, out_pack_buf: *mut *mut u8, out_pack_len: *mut usize) -> i32;
+    pub fn rocaos_cell_encode_commit(verb: u8, reader_acl: u32, payload: *const u8, payload_len: usize, ipv6: *const u8, arg_path: *const u8, route_flags: u8, prefer_arg_tree_inline: i32, out_cells_buf: *mut c_char, max_cells: usize, out_cell_count: *mut usize) -> i32;
+    pub fn rocaos_cell_rehome_ipv6(in_cell: *const c_char, new_ipv6: *const u8, new_route_flags: u8, out_cell: *mut c_char) -> i32;
+    pub fn rocaos_cell_curry_path(in_cell: *const c_char, mount_level: i32, shift_offset: i32, out_cell: *mut c_char) -> i32;
+    pub fn rocaos_cell_unpack_single(cells_buf: *const c_char, cell_count: usize, out_verb: *mut u8, out_reader_acl: *mut u32, out_ipv6: *mut u8, out_arg_path: *mut u8, out_route_flags: *mut u8, out_payload_buf: *mut *mut u8, out_payload_len: *mut usize) -> i32;
 }

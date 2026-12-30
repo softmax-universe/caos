@@ -46,6 +46,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub mod http;
+pub mod packet_plane;
 
 use iroh::endpoint::{presets, Connection, Incoming};
 /// The stream halves callers splice; re-exported so they need no iroh dependency

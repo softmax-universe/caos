@@ -40,6 +40,7 @@ path = "src/bin/git-remote-caos.rs"
 tempfile = "3"
 
 [dependencies]
+caos-rocaos-packet = { path = "../caos-rocaos-packet" }
 # `default-features = false` + `tls-ring`: the same crypto backend the workspace
 # already vendors for minreq's https-rustls, and it drops metrics/portmapper/
 # apple-datapath, none of which this transport reads.

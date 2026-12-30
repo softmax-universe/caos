@@ -282,7 +282,6 @@ dependencies = [
  "caos",
  "caos-iroh",
  "caos-world",
- "session-protocol",
  "ed25519-dalek",
  "gix",
  "libc",
@@ -290,6 +289,7 @@ dependencies = [
  "ratatui-crossterm",
  "ratatui-widgets",
  "serde_json",
+ "session-protocol",
  "shell-words",
  "tempfile",
  "unicode-width",
@@ -306,10 +306,27 @@ dependencies = [
 name = "caos-iroh"
 version = "0.1.0"
 dependencies = [
+ "caos-rocaos-packet",
  "iroh",
  "iroh-relay",
  "iroh-tickets",
  "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "caos-rocaos-packet"
+version = "0.1.0"
+dependencies = [
+ "caos-iroh",
+ "flate2",
+ "gix",
+ "iroh",
+ "minreq",
+ "rocaos",
+ "rocaos-packet",
+ "session-protocol",
+ "tiny_http",
  "tokio",
 ]
 
@@ -455,18 +472,6 @@ name = "constant_time_eq"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
-
-[[package]]
-name = "session-protocol"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "git-locator",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.10.9",
-]
 
 [[package]]
 name = "convert_case"
@@ -3554,9 +3559,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rocaos"
+version = "0.1.0"
+dependencies = [
+ "rocaos-sys",
+]
+
+[[package]]
+name = "rocaos-packet"
+version = "0.1.0"
+dependencies = [
+ "rocaos",
+ "rocaos-sys",
+]
+
+[[package]]
+name = "rocaos-sys"
+version = "0.1.0"
+
+[[package]]
 name = "runnerd"
 version = "0.1.0"
 dependencies = [
+ "caos-rocaos-packet",
  "caos-world",
  "minreq",
  "serde_json",
@@ -3858,8 +3883,8 @@ name = "server"
 version = "0.1.0"
 dependencies = [
  "caos-eval",
+ "caos-rocaos-packet",
  "caos-world",
- "session-protocol",
  "ed25519-dalek",
  "flate2",
  "git-locator",
@@ -3867,8 +3892,21 @@ dependencies = [
  "minreq",
  "serde",
  "serde_json",
+ "session-protocol",
  "sha2 0.10.9",
  "tiny_http",
+]
+
+[[package]]
+name = "session-protocol"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "git-locator",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
 ]
 
 [[package]]

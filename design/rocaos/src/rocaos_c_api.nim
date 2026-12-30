@@ -11,7 +11,7 @@
 ## immutable snapshots that any thread may read without that lock (`rocaos_reader.nim`).
 
 import std/[locks, sets, tables]
-import ./[rocaos_crypto, rocaos_store, rocaos_disk, rocaos_reader]
+import ./[rocaos_crypto, rocaos_cell, rocaos_git_delta, rocaos_store, rocaos_disk, rocaos_reader]
 
 when not (compileOption("threads") and defined(gcAtomicArc) and defined(useMalloc)):
   {.error: "build the C ABI with --threads:on --mm:atomicArc -d:useMalloc".}
@@ -1404,3 +1404,431 @@ proc rocaos_workspace_iblt_reconcile*(storePtr: pointer,
   except Defect as e:
     setLastError(e.msg)
     return ROCAOS_ERR_IO
+
+# ---------------------------------------------------------------------------
+# Phase 5 Rotary Packet Cells (`P = 83`), `uvDeltaPut` & Git Pack v2 Export
+# ---------------------------------------------------------------------------
+
+proc stripGitObjectHeader(rawGitObj: openArray[byte], expectedKind: string,
+                          outBody: var seq[byte]): bool =
+  var nulIdx = -1
+  for i in 0 ..< min(rawGitObj.len, 64):
+    if rawGitObj[i] == 0'u8:
+      nulIdx = i
+      break
+  if nulIdx <= expectedKind.len + 1:
+    return false
+  for i in 0 ..< expectedKind.len:
+    if char(rawGitObj[i]) != expectedKind[i]:
+      return false
+  if char(rawGitObj[expectedKind.len]) != ' ':
+    return false
+  let bodyLen = rawGitObj.len - (nulIdx + 1)
+  outBody = newSeq[byte](bodyLen)
+  if bodyLen > 0:
+    copyMem(addr outBody[0], unsafeAddr rawGitObj[nulIdx + 1], bodyLen)
+  true
+
+proc rocaos_create_git_delta*(base_buf: ptr uint8,
+                              base_len: csize_t,
+                              target_buf: ptr uint8,
+                              target_len: csize_t,
+                              out_delta_buf: ptr ptr uint8,
+                              out_delta_len: ptr csize_t): int32 {.
+                              exportc: "rocaos_create_git_delta", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if out_delta_buf != nil: out_delta_buf[] = nil
+  if out_delta_len != nil: out_delta_len[] = 0
+  if out_delta_buf == nil or out_delta_len == nil or
+     (base_buf == nil and base_len > 0) or
+     (target_buf == nil and target_len > 0) or
+     uint64(base_len) > uint64(MaxSlabPayloadBytes) or
+     uint64(target_len) > uint64(MaxSlabPayloadBytes):
+    setLastError("Invalid arguments to rocaos_create_git_delta")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    var baseSeq = newSeq[byte](int(base_len))
+    if base_len > 0:
+      copyMem(addr baseSeq[0], base_buf, int(base_len))
+    var targetSeq = newSeq[byte](int(target_len))
+    if target_len > 0:
+      copyMem(addr targetSeq[0], target_buf, int(target_len))
+    let delta = createGitDelta(baseSeq, targetSeq)
+    let buf = c_malloc(csize_t(max(1, delta.len)))
+    if buf == nil:
+      setLastError("malloc failed")
+      return ROCAOS_ERR_IO
+    if delta.len > 0:
+      copyMem(buf, unsafeAddr delta[0], delta.len)
+    out_delta_buf[] = cast[ptr uint8](buf)
+    out_delta_len[] = csize_t(delta.len)
+    return ROCAOS_OK
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_apply_delta_put*(storePtr: pointer,
+                             sha1: int32,
+                             base_oid_hex: cstring,
+                             delta_buf: ptr uint8,
+                             delta_len: csize_t,
+                             out_target_hex: cstring): int32 {.
+                             exportc: "rocaos_apply_delta_put", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if out_target_hex != nil:
+    cast[ptr UncheckedArray[char]](out_target_hex)[0] = '\0'
+  if storePtr == nil or not isLive(storePtr) or base_oid_hex == nil or
+     out_target_hex == nil or (sha1 != 0'i32 and sha1 != 1'i32) or
+     delta_buf == nil or delta_len < 2 or
+     uint64(delta_len) > uint64(MaxSlabPayloadBytes):
+    setLastError("Invalid arguments to rocaos_apply_delta_put")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    var baseRaw: seq[byte]
+    if sha1 == 1'i32:
+      var b160: Digest160
+      if not parseHexDigest160($base_oid_hex, b160):
+        setLastError("Invalid 40-hex SHA-1 base_oid_hex")
+        return ROCAOS_ERR_INVALID_ARG
+      let got = ds.getGitObject160(b160)
+      if not got.ok:
+        if ds.probeGitObject160(b160, countTouch = false) == gosLive:
+          setLastError("Corrupt stored base blob " & $base_oid_hex)
+          return ROCAOS_ERR_CORRUPTION
+        setLastError("Missing base blob " & $base_oid_hex)
+        return ROCAOS_ERR_CLOSURE
+      if got.kind != gokBlob or not stripGitObjectHeader(got.serializedGitObject, "blob", baseRaw):
+        setLastError("Base object is not a Git blob")
+        return ROCAOS_ERR_CLOSURE
+    else:
+      var b256: Digest256
+      if not parseHexDigest256($base_oid_hex, b256) or isSha1Key(b256):
+        setLastError("Invalid 64-hex SHA-256 base_oid_hex")
+        return ROCAOS_ERR_INVALID_ARG
+      let got = ds.getGitObject256(b256)
+      if not got.ok:
+        if ds.probeGitObject256(b256, countTouch = false) == gosLive:
+          setLastError("Corrupt stored base blob " & $base_oid_hex)
+          return ROCAOS_ERR_CORRUPTION
+        setLastError("Missing base blob " & $base_oid_hex)
+        return ROCAOS_ERR_CLOSURE
+      if got.kind != gokBlob or not stripGitObjectHeader(got.serializedGitObject, "blob", baseRaw):
+        setLastError("Base object is not a Git blob")
+        return ROCAOS_ERR_CLOSURE
+
+    var deltaSeq = newSeq[byte](int(delta_len))
+    copyMem(addr deltaSeq[0], delta_buf, int(delta_len))
+    var targetBody: seq[byte]
+    if not applyGitDelta(baseRaw, deltaSeq, targetBody, MaxSlabPayloadBytes):
+      setLastError("Invalid gitformat-pack(5) delta stream against base blob")
+      return ROCAOS_ERR_CORRUPTION
+
+    let dst = cast[ptr UncheckedArray[char]](out_target_hex)
+    if sha1 == 1'i32:
+      let posted = ds.postGitObject160(gokBlob, targetBody)
+      if not posted.ok:
+        setLastError(posted.err)
+        return ROCAOS_ERR_IO
+      for i, ch in posted.hex40: dst[i] = ch
+      dst[posted.hex40.len] = '\0'
+    else:
+      let posted = ds.postGitObject256(gokBlob, targetBody)
+      if not posted.ok:
+        setLastError(posted.err)
+        return ROCAOS_ERR_IO
+      for i, ch in posted.hex64: dst[i] = ch
+      dst[posted.hex64.len] = '\0'
+    return ROCAOS_OK
+  except RoCaosCorruptionError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_CORRUPTION
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc verifyClosureForPackExport(ds: RoCaosDiskStore, roots: seq[Digest256], sha1: bool): int32 =
+  var seen = initHashSet[Digest256]()
+  var stack = roots
+  while stack.len > 0:
+    let oid = stack.pop()
+    if oid in seen:
+      continue
+    seen.incl(oid)
+    if oid notin ds.store.gitObjects256 or ds.store.gitObjects256[oid].lifecycle != olcLive:
+      setLastError("Missing or non-live object in Pack v2 export closure")
+      return ROCAOS_ERR_NOT_FOUND
+    if sha1:
+      let short = narrowOid160(oid)
+      let got = ds.getGitObject160(short, countTouch = false)
+      if not got.ok:
+        setLastError("Corrupt stored object in SHA-1 Pack v2 export")
+        return ROCAOS_ERR_CORRUPTION
+    else:
+      let got = ds.getGitObject256(oid, countTouch = false)
+      if not got.ok:
+        setLastError("Corrupt stored object in SHA-256 Pack v2 export")
+        return ROCAOS_ERR_CORRUPTION
+    let grec = ds.store.gitObjects256[oid]
+    case grec.kind
+    of gokBlob:
+      discard
+    of gokTree:
+      for te in grec.treeEntries:
+        if te.mode == "160000":
+          if te.childOid in ds.store.gitObjects256 and
+             ds.store.gitObjects256[te.childOid].lifecycle == olcLive:
+            stack.add(te.childOid)
+        else:
+          stack.add(te.childOid)
+    of gokCommit:
+      stack.add(grec.commitTreeOid)
+      for p in grec.commitParents:
+        stack.add(p)
+  ROCAOS_OK
+
+proc rocaos_export_pack_v2*(storePtr: pointer,
+                            sha1: int32,
+                            root_oids_hex: ptr cstring,
+                            root_count: csize_t,
+                            out_pack_buf: ptr ptr uint8,
+                            out_pack_len: ptr csize_t): int32 {.
+                            exportc: "rocaos_export_pack_v2", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if out_pack_buf != nil: out_pack_buf[] = nil
+  if out_pack_len != nil: out_pack_len[] = 0
+  if storePtr == nil or not isLive(storePtr) or
+     (sha1 != 0'i32 and sha1 != 1'i32) or
+     root_oids_hex == nil or root_count == 0 or
+     out_pack_buf == nil or out_pack_len == nil:
+    setLastError("Invalid arguments to rocaos_export_pack_v2")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    let cArr = cast[ptr UncheckedArray[cstring]](root_oids_hex)
+    var packBytes: seq[byte]
+    if sha1 == 1'i32:
+      var roots160 = newSeq[Digest160](int(root_count))
+      var rootsWide = newSeq[Digest256](int(root_count))
+      for i in 0 ..< int(root_count):
+        if cArr[i] == nil or not parseHexDigest160($cArr[i], roots160[i]):
+          setLastError("Invalid 40-hex SHA-1 root OID")
+          return ROCAOS_ERR_INVALID_ARG
+        rootsWide[i] = widenOid160(roots160[i])
+      let vrc = verifyClosureForPackExport(ds, rootsWide, sha1 = true)
+      if vrc != ROCAOS_OK:
+        return vrc
+      packBytes = ds.store.exportGitObjectsClosureAsPackV2Sha1(roots160)
+    else:
+      var roots256 = newSeq[Digest256](int(root_count))
+      for i in 0 ..< int(root_count):
+        if cArr[i] == nil or not parseHexDigest256($cArr[i], roots256[i]) or isSha1Key(roots256[i]):
+          setLastError("Invalid 64-hex SHA-256 root OID")
+          return ROCAOS_ERR_INVALID_ARG
+      let vrc = verifyClosureForPackExport(ds, roots256, sha1 = false)
+      if vrc != ROCAOS_OK:
+        return vrc
+      packBytes = ds.store.exportGitObjectsClosureAsPackV2(roots256)
+
+    let buf = c_malloc(csize_t(max(1, packBytes.len)))
+    if buf == nil:
+      setLastError("malloc failed")
+      return ROCAOS_ERR_IO
+    if packBytes.len > 0:
+      copyMem(buf, addr packBytes[0], packBytes.len)
+    out_pack_buf[] = cast[ptr uint8](buf)
+    out_pack_len[] = csize_t(packBytes.len)
+    return ROCAOS_OK
+  except RoCaosCorruptionError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_CORRUPTION
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_cell_encode_commit*(verb: uint8,
+                                reader_acl: uint32,
+                                payload: ptr uint8,
+                                payload_len: csize_t,
+                                ipv6: ptr uint8,
+                                arg_path: ptr uint8,
+                                route_flags: uint8,
+                                prefer_arg_tree_inline: int32,
+                                out_cells_buf: ptr char,
+                                max_cells: csize_t,
+                                out_cell_count: ptr csize_t): int32 {.
+                                exportc: "rocaos_cell_encode_commit", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if out_cell_count != nil: out_cell_count[] = 0
+  if verb > uint8(ord(high(UclVerb))) or reader_acl >= MaxReaderAcl or
+     (payload == nil and payload_len > 0) or
+     uint64(payload_len) > uint64(MaxSinglePacketPayloadBytes) or
+     ipv6 == nil or arg_path == nil or route_flags >= 32'u8 or
+     out_cells_buf == nil or out_cell_count == nil:
+    setLastError("Invalid arguments to rocaos_cell_encode_commit")
+    return ROCAOS_ERR_INVALID_ARG
+  if UclVerb(verb) == uvDeltaPut and payload_len < 34:
+    setLastError("uvDeltaPut requires 32-byte base OID + >= 2-byte Git delta")
+    return ROCAOS_ERR_INVALID_ARG
+  var path5: ArgTreeCoords5
+  let pArr = cast[ptr UncheckedArray[uint8]](arg_path)
+  for i in 0 ..< 5:
+    if pArr[i] >= uint8(P83):
+      setLastError("arg_path coordinate exceeds P=83")
+      return ROCAOS_ERR_INVALID_ARG
+    path5[i] = pArr[i]
+  var ip16: OverlayIPv6
+  let ipArr = cast[ptr UncheckedArray[uint8]](ipv6)
+  for i in 0 ..< 16:
+    ip16[i] = ipArr[i]
+  try:
+    var paySeq = newSeq[byte](int(payload_len))
+    if payload_len > 0:
+      copyMem(addr paySeq[0], payload, int(payload_len))
+    let cells = encodeSinglePacketCommit(
+      UclVerb(verb), reader_acl, paySeq, ip16, path5,
+      preferArgTreeInline = (prefer_arg_tree_inline != 0'i32),
+      routeFlags = route_flags
+    )
+    if csize_t(cells.len) > max_cells:
+      setLastError("max_cells buffer too small for encoded commit")
+      return ROCAOS_ERR_INVALID_ARG
+    let dst = cast[ptr UncheckedArray[char]](out_cells_buf)
+    for idx, cell in cells:
+      let base = idx * CellBytes
+      for j in 0 ..< CellBytes:
+        dst[base + j] = cell[j]
+    out_cell_count[] = csize_t(cells.len)
+    return ROCAOS_OK
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_INVALID_ARG
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_INVALID_ARG
+
+proc rocaos_cell_rehome_ipv6*(in_cell: ptr char,
+                              new_ipv6: ptr uint8,
+                              new_route_flags: uint8,
+                              out_cell: ptr char): int32 {.
+                              exportc: "rocaos_cell_rehome_ipv6", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if in_cell == nil or new_ipv6 == nil or out_cell == nil or new_route_flags >= 32'u8:
+    setLastError("Invalid arguments to rocaos_cell_rehome_ipv6")
+    return ROCAOS_ERR_INVALID_ARG
+  var srcCell: RoCaosCell
+  let srcArr = cast[ptr UncheckedArray[char]](in_cell)
+  for i in 0 ..< CellBytes:
+    if Decode83[ord(srcArr[i])] < 0:
+      setLastError("Invalid non-F_83 character in rotary cell")
+      return ROCAOS_ERR_CORRUPTION
+    srcCell[i] = srcArr[i]
+  if cellTheta0(srcCell) > ThetaHeadExternalRef:
+    setLastError("rehome_ipv6 requires a Mode-0 Head cell (theta[0] in 0..19)")
+    return ROCAOS_ERR_INVALID_ARG
+  var ip16: OverlayIPv6
+  let ipArr = cast[ptr UncheckedArray[uint8]](new_ipv6)
+  for i in 0 ..< 16:
+    ip16[i] = ipArr[i]
+  let rotated = rehomeCellIpv6(srcCell, ip16, new_route_flags)
+  let dstArr = cast[ptr UncheckedArray[char]](out_cell)
+  for i in 0 ..< CellBytes:
+    dstArr[i] = rotated[i]
+  ROCAOS_OK
+
+proc rocaos_cell_curry_path*(in_cell: ptr char,
+                             mount_level: int32,
+                             shift_offset: int32,
+                             out_cell: ptr char): int32 {.
+                             exportc: "rocaos_cell_curry_path", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if in_cell == nil or out_cell == nil or mount_level < 0'i32 or mount_level >= 5'i32:
+    setLastError("Invalid arguments to rocaos_cell_curry_path")
+    return ROCAOS_ERR_INVALID_ARG
+  var srcCell: RoCaosCell
+  let srcArr = cast[ptr UncheckedArray[char]](in_cell)
+  for i in 0 ..< CellBytes:
+    if Decode83[ord(srcArr[i])] < 0:
+      setLastError("Invalid non-F_83 character in rotary cell")
+      return ROCAOS_ERR_CORRUPTION
+    srcCell[i] = srcArr[i]
+  let t0 = cellTheta0(srcCell)
+  if t0 > ThetaHeadExternalRef and t0 != ThetaArgTreeInline:
+    setLastError("curry_path requires Mode-0 or Mode-50 cell")
+    return ROCAOS_ERR_INVALID_ARG
+  let curried = curryCellArgPath(srcCell, int(mount_level), int(shift_offset))
+  let dstArr = cast[ptr UncheckedArray[char]](out_cell)
+  for i in 0 ..< CellBytes:
+    dstArr[i] = curried[i]
+  ROCAOS_OK
+
+proc rocaos_cell_unpack_single*(cells_buf: ptr char,
+                                cell_count: csize_t,
+                                out_verb: ptr uint8,
+                                out_reader_acl: ptr uint32,
+                                out_ipv6: ptr uint8,
+                                out_arg_path: ptr uint8,
+                                out_route_flags: ptr uint8,
+                                out_payload_buf: ptr ptr uint8,
+                                out_payload_len: ptr csize_t): int32 {.
+                                exportc: "rocaos_cell_unpack_single", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if out_payload_buf != nil: out_payload_buf[] = nil
+  if out_payload_len != nil: out_payload_len[] = 0
+  if cells_buf == nil or cell_count == 0 or cell_count > csize_t(MaxCellsPerPacket) or
+     out_payload_buf == nil or out_payload_len == nil:
+    setLastError("Invalid arguments to rocaos_cell_unpack_single")
+    return ROCAOS_ERR_INVALID_ARG
+  let srcArr = cast[ptr UncheckedArray[char]](cells_buf)
+  var cells = newSeq[RoCaosCell](int(cell_count))
+  for idx in 0 ..< int(cell_count):
+    let base = idx * CellBytes
+    for j in 0 ..< CellBytes:
+      cells[idx][j] = srcArr[base + j]
+  let scan = scanAndUnpackCells(cells)
+  if scan.corruptedCellIndices.len > 0 or scan.orphanDataCellIndices.len > 0 or
+     scan.commits.len != 1 or not scan.commits[0].commitVerified or
+     not scan.commits[0].hasPlainPayload:
+    setLastError("Corrupted, truncated, or unverified rotary cell commit")
+    return ROCAOS_ERR_CORRUPTION
+  let cm = scan.commits[0]
+  if out_verb != nil: out_verb[] = uint8(ord(cm.headInfo.verb))
+  if out_reader_acl != nil: out_reader_acl[] = cm.headInfo.readerAcl
+  if out_ipv6 != nil:
+    let ipDst = cast[ptr UncheckedArray[uint8]](out_ipv6)
+    for i in 0 ..< 16: ipDst[i] = cm.headInfo.ipv6[i]
+  if out_arg_path != nil:
+    let pDst = cast[ptr UncheckedArray[uint8]](out_arg_path)
+    for i in 0 ..< 5: pDst[i] = cm.headInfo.argPath[i]
+  if out_route_flags != nil: out_route_flags[] = cm.headInfo.routeFlags
+  let buf = c_malloc(csize_t(max(1, cm.payload.len)))
+  if buf == nil:
+    setLastError("malloc failed")
+    return ROCAOS_ERR_IO
+  if cm.payload.len > 0:
+    copyMem(buf, unsafeAddr cm.payload[0], cm.payload.len)
+  out_payload_buf[] = cast[ptr uint8](buf)
+  out_payload_len[] = csize_t(cm.payload.len)
+  ROCAOS_OK

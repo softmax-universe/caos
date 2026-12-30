@@ -45,3 +45,6 @@ path = "../git-locator"
 
 [dependencies.session-protocol]
 path = "../session-protocol"
+
+[dependencies.caos-rocaos-packet]
+path = "../caos-rocaos-packet"

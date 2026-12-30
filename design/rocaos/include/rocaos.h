@@ -168,6 +168,26 @@ int32_t rocaos_get_ref_sha1(rocaos_store_t* store,
                             const char* ref_name,
                             char out_hex40[41]);
 
+/* Tree-free checkpoint publication. Each leaf is a relative slash-separated Git path, a
+ * canonical mode (100644/100755/120000/160000), and a namespace-local hex object id.
+ * Blobs must already exist; a 160000 gitlink may name an absent external commit. Directories
+ * are derived, canonically sorted and hash-consed as immutable recipes in handles.wal and
+ * RIS1 v4, never as interior slab records. Invalid input/closure changes nothing.
+ * sha1 must be 0 (SHA-256) or 1 (SHA-1). out_hex needs 65 or 41 bytes, respectively.
+ * The returned root AND every interior hash are addressable through existing HEAD/GET APIs,
+ * including after snapshot or byte-0 WAL reopen. Earlier checkpoints are NOT overwritten.
+ * Checkpoints follow normal two-stage GC: CAS-pin any historical root/commit to keep it;
+ * unpinned history is recoverable only until its Stage-2 grace window expires.
+ * v1/v2/v3 stores remain readable; do not downgrade a recipe-bearing v4 store. */
+typedef struct rocaos_tree_leaf {
+    const char* path;
+    const char* mode;
+    const char* oid_hex;
+} rocaos_tree_leaf_t;
+int32_t rocaos_checkpoint_tree(rocaos_store_t* store, int32_t sha1,
+                               const rocaos_tree_leaf_t* leaves, size_t leaf_count,
+                               char* out_hex);
+
 /* Advances store GC epoch (`cells.slab` page-aligned). */
 int32_t rocaos_advance_epoch(rocaos_store_t* store);
 

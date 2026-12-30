@@ -24,7 +24,20 @@ allocated bytes (`st_blocks * 512`, including WAL/snapshot/dirs) against real co
 loose Git files via Nim and the SHA-1/SHA-256 C ABI, including edited trees, depth-16
 chains, reopen, rollover, GC, sparse evacuation, tears and corruption (including corrupting
 the last pack record in the active segment followed by valid independent WAL operations in
-that same segment, which refuses with `ROCAOS_ERR_CORRUPTION = -6` and zero disk changes).
+that same segment, which refuses with `ROCAOS_ERR_CORRUPTION = -6` and zero disk changes). These are synthetic
+regressions, not the four-way replay benchmark (item #4a). No new ext4 numbers are
+published here: the implementation worker has overlayfs `/tmp`; ext4-only canonical tests
+remain mandatory on the target runner. Existing numeric tables are historical.
+
+---
+
+## Old steps stay addressable without stored trees (`caos#686` item #4b)
+
+A step on the tree-free rotary path that will be asked for by its Git `tree` hash has to be
+published (`rocaos_checkpoint_tree` / `checkpointHandleTree`). RoCAOS then logs the changed
+directory entries only and rebuilds that step's root or subtree on demand, byte for byte.
+Unpublished steps have no hash, and unpinned checkpoints are garbage collected. Details and
+costs: [docs/HISTORICAL_ARGTREE.md](docs/HISTORICAL_ARGTREE.md).
 
 ---
 
@@ -96,18 +109,34 @@ Measured on Linux `ext4` (`statfs` magic `0xef53`, `4,096 B` blocks) across the 
 | **Power-Cut & Mid-Write Tear Campaigns** | **`42 / 42` passed** (`38` core + `4` rollover/evac/unlink) | Reopen + idempotent 2nd open + `git index-pack --strict` | **`0` crashes, `0` dangling delta bases, lossless snap fallback** |
 | **Static C FFI Library (`librocaos.a` + `rocaos.h`)** | **`1,217,936 B` (`1.16 MiB`)** (`0` warnings `-Wall -Wextra -Werror`) | `gcc` link `114.0 ms`, end-to-end `ext4` C test `217.1 ms` | Drop-in `extern "C"` static library for Rust `caosd` |
 
-### Four-Way Replay (Separating Ring-Free Compressed Slabs from Ring & Tree-Free Paths) and `5k -> 50k` `index.snap` Scaling on Linux `ext4`
+### Real Captured `caosd` `server-repo.git` Replay (`5,197` SHA-1 Objects, `16` `refs/caos/{req,res}/*`) on Linux `ext4`
 
-`src/bench_caos_replay.nim` replays one `142`-step multi-edit trace (`383` logical file edits producing `1,350` canonical SHA-1 Git objects: `383` blobs [`76.2% <= 2 KiB`], `825` trees [`61.1%`], `142` commits) through four arms on Linux `ext4` (`0xef53`; `results/rocaos_4way_replay_benchmark.json`):
+`src/bench_caos_replay.nim --full --caosd-only --caosd-archive-repo <caos_repo>` materializes the captured `caosd` runtime store (`d2fab2c1:.caos-data/server-repo.git`: `5,197` real SHA-1 objects = `4,181` blobs + `1,016` `ArgTree` trees, `70.76 MiB` uncompressed, `74.1% <= 2 KiB`, up to `4.52 MiB` binaries; `16` real `refs/caos/{req,res}/*` pins keeping `5,013` objects live + `184` unpinned historical objects) and replays all `5,197` objects in `32`-object durable batches (`results/rocaos_real_caosd_objects_replay.json`):
 
-| Arm (`142` steps, `1,350` SHA-1 objects on `ext4`) | Physical Disk (`st_blocks * 512`) | Inodes | Batched Writes/s (`fsync`s) | Random `GET` `p50 / p99` | Two-Stage GC + Compaction | History Retained |
-| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| **(a) Loose `ext4` Git store (`zlib -1`, fanout + `fsync` + `rename`)** | `6,606,848 B` (`6.30 MiB`) | `1,608` | `58.1 /s` (`2,907`) | `15.8 / 25.0 us` | `417.0 ms` | Full (`142` commits) |
-| **(b) Layer-1 Pure Slabs + zlib/deltas (`rocaos_post_object_sha1`, zero ring math)** | **`987,136 B` (`6.69x` smaller)** | **`17` (`94.6x` fewer)** | **`254.6 /s` (`293`, `4.38x`)** | **`15.7 / 23.0 us`** | **`37.2 ms` (`11.2x`)** | Full (`142` commits) |
-| **(c) Layer-1 Slabs + `LiquidRing16` / `SolidSisRing1024` rings** | `1,052,672 B` (`6.28x` smaller) | `18` | `178.5 /s` (`443`, `3.07x`) | `15.6 / 23.1 us` | `35.1 ms` | Full + ring digests |
-| **(d) Layer-2 Tree-Free `64-Byte` Rotary Stream + `8` boundary Git seals** | **`565,248 B` (`11.69x` smaller)** | **`14`** | **`469.4 /s` (`159`, `8.07x`)** | **`16.5 / 26.8 us`** | **`11.0 ms`** | `8` boundary seals |
+| Metric (`5,197` Real `caosd` Objects on `ext4` `0xef53`) | Loose `ext4` Git (`zlib`, fanout + `fsync` + `rename`) | Arm B: Layer-1 Ring-Free Slabs (`rocaos_post_object_sha1`, `16 MiB` slabs) | Measured Ratio / Outcome |
+| :--- | ---: | ---: | :--- |
+| **Physical `ext4` Disk (`st_blocks * 512`)** | `47,603,712 B` (`45.40 MiB`; `28.74 MiB` apparent) | **`27,377,664 B` (`26.11 MiB`; `26.09 MiB` apparent)** | **`1.74x` smaller physical disk** (`-20.23 MiB`: eliminates `ext4` `4 KiB` block slack + `2.79 MiB` delta savings) |
+| **Filesystem Inodes (`regular_files`)** | `5,456` (`5,197` files) | **`6` (`5` files)** | **`909.3x` fewer inodes** |
+| **Durable `32`-Object Batched Writes** | `141.6 obj/s` (`6,717` `fsync`s) | **`174.5 obj/s` (`328` `fsync`s)** | **`1.23x` faster writes, `20.5x` fewer `fsync`s** |
+| **Pinned Live `GET` `p50 / p95 / p99` (`5,014` reads)** | `26.7 / 433.6 / 2,281.8 us` | **`17.5 / 556.0 / 3,042.4 us`** | **`1.53x` faster `p50`** (`p99` is `2–4.5 MiB` blob inflate on both arms) |
+| **Historical Unpinned `GET` `p50 / p95 / p99` (`5,000` reads)** | `8.9 / 11.8 / 24.3 us` | **`2.8 / 5.1 / 12.4 us`** | **`2.0x–3.2x` faster across `p50`, `p95`, and `p99`** |
+| **All `5,197` Objects Read Once (`p50 / p95 / p99`)** | `24.0 / 440.2 / 2,652.0 us` | **`13.1 / 481.6 / 3,120.7 us`** | **`1.84x` faster `p50`**; Pack v2 `git index-pack --strict` & `fsck` clean |
+| **Two-Stage GC (`184` Unpinned) & Reopen** | `547.5 ms` GC (`0 ms` open, `12.5 ms` dir scan) | **`495.6 ms` GC; `13.57 ms` `index.snap` reopen** | `184/184` reclaimed, `5,013/5,013` pinned intact (`4,665.4 ms` cold WAL replay) |
 
-- **`5k -> 20k -> 50k` `index.snap` (`RIS1` v3) Scaling (`ext4`, warm page cache):** Reopen takes **`13.31 ms`** (`5k`, `835 KiB` snap) -> **`45.23 ms`** (`20k`, `3.19 MiB` snap) -> **`146.03 ms`** (`50k`, `7.96 MiB` snap) — linear slope **`2.95 ms / 1,000 objects`** (`8.0x–9.9x` faster than byte-`0` cold WAL replay at `23.46 ms / 1k`; loose `open` needs `0 ms` index load and `1.78 ms / 1k` if enumerated; post-reopen random `GET` `p50` stays flat at `19.4–21.1 us`).
+### Four-Way Synthetic Multi-Edit Replay (`5,000`-Read `p50 / p95 / p99`, HEAD & Historical) and `5k -> 50k` `index.snap` Scaling on Linux `ext4`
+
+`src/bench_caos_replay.nim --full` replays one `142`-step deterministic synthetic multi-edit trace (`383` logical file edits producing `1,350` canonical SHA-1 Git objects: `383` blobs [`76.2% <= 2 KiB`], `825` trees [`61.1%`], `142` commits; not captured production traffic) through four arms with `5,000` warm-cache random `GET` samples (`results/rocaos_4way_replay_benchmark.json`):
+
+| Arm (`142` synthetic steps, `1,350` SHA-1 objects on `ext4`) | Physical Disk | Inodes | Batched Writes/s (`fsync`s) | HEAD `GET` `p50 / p95 / p99` (`5k`) | Historical `GET` `p50 / p95 / p99` (`5k`) | GC + Compaction | History Contract |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **(a) Loose `ext4` Git (`zlib -1`, fanout + `fsync` + `rename`)** | `6,606,848 B` | `1,608` | `64.9 /s` (`2,907`) | `11.0 / 86.2 / 148.7 us` | `8.8 / 55.1 / 103.6 us` | `419.4 ms` | Full (`142` commits) |
+| **(b) Layer-1 Pure Slabs + zlib/deltas (`rocaos_post_object_sha1`, zero rings)** | **`999,424 B` (`6.61x`)** | **`17` (`94.6x`)** | **`263.2 /s` (`293`, `4.05x`)** | **`2.8 / 85.8 / 165.6 us`** | **`1.7 / 47.3 / 105.8 us`** | **`32.8 ms` (`12.8x`)** | Full (`142` commits) |
+| **(c) Layer-1 Slabs + `LiquidRing16` / `SolidSisRing1024` rings** | `1,048,576 B` | `18` | `201.0 /s` (`443`) | `2.9 / 88.1 / 168.7 us` | `1.9 / 50.5 / 114.7 us` | `28.5 ms` | Full + ring digests |
+| **(d) Layer-2 Ephemeral Rotary Stream (`8` boundary Git seals)** | `565,248 B` (`11.69x`) | `14` | `514.1 /s` (`179`) | `3.0 / 90.7 / 170.4 us` | n/a (not stored) | `10.6 ms` | **Ephemeral workspace only** (`8` seals; no WAL/torn-tail repair on `stream.log`) |
+
+> **Scope note on Arm D vs. `rocaos_checkpoint_tree`:** Arm D's benchmark `stream.log` retains only `8` boundary checkpoints and has no WAL or torn-tail repair, so it is scoped strictly as an ephemeral-workspace representation, not a drop-in Git-store replacement. For durable historical `ArgTree` lookup by Git `tree` hash without interior slab records, `rocaos_checkpoint_tree` (`docs/HISTORICAL_ARGTREE.md`) records step-delta tree recipes in `handles.wal` (op 14) and `RIS1` v4 with full tear/corruption safety.
+
+- **`5k -> 20k -> 50k` `index.snap` (`RIS1` v3) Scaling (`ext4`, warm page cache):** Reopen takes **`12.39 ms`** (`5k`, `816 KiB` snap) -> **`52.85 ms`** (`20k`, `3.19 MiB` snap) -> **`176.76 ms`** (`50k`, `7.96 MiB` snap) — linear slope **`3.65 ms / 1,000 objects`** (`7.5x–9.2x` faster than byte-`0` cold WAL replay at `26.80 ms / 1k`; loose `open` needs `0 ms` index load and `2.07 ms / 1k` if enumerated; post-reopen random `GET` `p50 / p99` stays flat at `18.0–19.9 us` / `40.5–49.1 us`).
 
 ---
 

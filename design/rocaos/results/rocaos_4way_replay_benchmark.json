@@ -28,31 +28,38 @@
         "regular_files": 1350
       },
       "write_batched": {
-        "ms": 6586.884669,
+        "ms": 5900.324862,
         "git_objects": 1350,
         "logical_file_writes": 383,
         "fsyncs": 2907,
-        "logical_writes_per_s": 58.145848795944666
+        "logical_writes_per_s": 64.91168011216531
       },
       "write_unbatched": {
-        "ms": 2366.381499,
+        "ms": 2265.865106,
         "git_objects": 284,
         "logical_file_writes": 115,
         "fsyncs": 741,
-        "logical_writes_per_s": 48.59740496137136
+        "logical_writes_per_s": 50.75324197167808
       },
       "get": {
-        "samples": 118,
-        "p50_us": 15.755,
-        "p99_us": 137.796
+        "samples": 5000,
+        "p50_us": 11.039,
+        "p95_us": 86.19,
+        "p99_us": 148.702
+      },
+      "get_historical": {
+        "samples": 5000,
+        "p50_us": 8.81,
+        "p95_us": 55.121,
+        "p99_us": 103.55
       },
       "reopen": {
-        "full_directory_scan_ms": 4.686732,
+        "full_directory_scan_ms": 3.657898,
         "note": "a loose store needs no index at open; the scan is the cost of enumerating it"
       },
       "gc": {
-        "stage1_ms": 25.485905,
-        "stage2_ms": 391.550851,
+        "stage1_ms": 19.430129,
+        "stage2_ms": 399.972859,
         "stage2_reclaimed": 193,
         "after_gc_disk": {
           "physical_bytes": 5816320,
@@ -66,52 +73,59 @@
     },
     "b_layer1_slabs": {
       "disk": {
-        "physical_bytes": 987136,
+        "physical_bytes": 999424,
         "apparent_bytes": 961636,
         "inodes": 17,
         "regular_files": 15
       },
       "write_batched": {
-        "ms": 1504.568655,
+        "ms": 1455.394924,
         "git_objects": 1350,
         "logical_file_writes": 383,
         "fsyncs": 293,
-        "logical_writes_per_s": 254.55800818873232
+        "logical_writes_per_s": 263.1588125560894
       },
       "write_unbatched": {
-        "ms": 2188.936512,
+        "ms": 2140.605009,
         "git_objects": 284,
         "logical_file_writes": 115,
         "fsyncs": 568,
-        "logical_writes_per_s": 52.53692803311419
+        "logical_writes_per_s": 53.723129450081565
       },
       "get": {
-        "samples": 118,
-        "p50_us": 15.730999999999998,
-        "p99_us": 264.57599999999996
+        "samples": 5000,
+        "p50_us": 2.814,
+        "p95_us": 85.826,
+        "p99_us": 165.608
+      },
+      "get_historical": {
+        "samples": 5000,
+        "p50_us": 1.664,
+        "p95_us": 47.254999999999995,
+        "p99_us": 105.80000000000001
       },
       "reopen": {
-        "index_snap_ms": 3.129627,
-        "cold_wal_replay_ms": 169.711568,
+        "index_snap_ms": 4.709043,
+        "cold_wal_replay_ms": 180.204399,
         "index_snap_bytes": 321389
       },
       "gc": {
-        "stage1_ms": 4.593759,
+        "stage1_ms": 4.333027,
         "stage1_tombstoned": 193,
-        "stage2_ms": 7.767843,
+        "stage2_ms": 6.917285,
         "stage2_reclaimed": 193,
-        "compaction_ms": 24.808225,
+        "compaction_ms": 21.584017,
         "segments_compacted": 2,
         "records_evacuated": 135,
         "bytes_reclaimed": 34256,
         "store_before_gc_disk": {
-          "physical_bytes": 983040,
+          "physical_bytes": 995328,
           "apparent_bytes": 957540,
           "inodes": 16,
           "regular_files": 15
         },
         "store_after_gc_disk": {
-          "physical_bytes": 925696,
+          "physical_bytes": 929792,
           "apparent_bytes": 901646,
           "inodes": 14,
           "regular_files": 13
@@ -120,66 +134,73 @@
     },
     "c_layer1_slabs_plus_rings": {
       "disk": {
-        "physical_bytes": 1052672,
+        "physical_bytes": 1048576,
         "apparent_bytes": 1003524,
         "inodes": 18,
         "regular_files": 16
       },
       "write_batched": {
-        "ms": 2146.054778,
+        "ms": 1905.641905,
         "git_objects": 1350,
         "logical_file_writes": 383,
         "fsyncs": 443,
-        "logical_writes_per_s": 178.4670195403558,
+        "logical_writes_per_s": 200.98214622332205,
         "ring": {
-          "cpu_ms": 35.124826000000006,
-          "log_io_ms": 582.9351369999998,
+          "cpu_ms": 39.50328600000002,
+          "log_io_ms": 484.1606330000001,
           "log_bytes": 41888,
           "log_fsyncs": 150,
           "seals": 8
         }
       },
       "write_unbatched": {
-        "ms": 2287.95951,
+        "ms": 1935.767977,
         "git_objects": 284,
         "logical_file_writes": 115,
         "fsyncs": 590,
-        "logical_writes_per_s": 50.26312725263219,
+        "logical_writes_per_s": 59.40794628611629,
         "ring": {
-          "cpu_ms": 6.614032000000001,
-          "log_io_ms": 78.432366,
+          "cpu_ms": 11.270774999999999,
+          "log_io_ms": 65.710312,
           "log_bytes": 9480,
           "log_fsyncs": 22,
           "seals": 2
         }
       },
       "get": {
-        "samples": 118,
-        "p50_us": 16.985,
-        "p99_us": 251.711
+        "samples": 5000,
+        "p50_us": 2.921,
+        "p95_us": 88.10600000000001,
+        "p99_us": 168.736
+      },
+      "get_historical": {
+        "samples": 5000,
+        "p50_us": 1.8920000000000001,
+        "p95_us": 50.547000000000004,
+        "p99_us": 114.665
       },
       "reopen": {
-        "index_snap_ms": 3.133406,
-        "cold_wal_replay_ms": 173.186704,
+        "index_snap_ms": 3.824532,
+        "cold_wal_replay_ms": 176.607396,
         "index_snap_bytes": 321389
       },
       "gc": {
-        "stage1_ms": 5.18325,
+        "stage1_ms": 4.458317,
         "stage1_tombstoned": 193,
-        "stage2_ms": 5.766379,
+        "stage2_ms": 4.68692,
         "stage2_reclaimed": 193,
-        "compaction_ms": 26.006102,
+        "compaction_ms": 19.325575,
         "segments_compacted": 2,
         "records_evacuated": 135,
         "bytes_reclaimed": 34256,
         "store_before_gc_disk": {
-          "physical_bytes": 999424,
+          "physical_bytes": 995328,
           "apparent_bytes": 957540,
           "inodes": 16,
           "regular_files": 15
         },
         "store_after_gc_disk": {
-          "physical_bytes": 942080,
+          "physical_bytes": 937984,
           "apparent_bytes": 901646,
           "inodes": 14,
           "regular_files": 13
@@ -194,11 +215,11 @@
         "regular_files": 12
       },
       "write_batched": {
-        "ms": 815.915175,
+        "ms": 744.920274,
         "git_objects": 516,
         "logical_file_writes": 383,
         "fsyncs": 179,
-        "logical_writes_per_s": 469.41154146324095,
+        "logical_writes_per_s": 514.1489812640004,
         "stream": {
           "cell_commits": 346,
           "delta_commits": 278,
@@ -206,15 +227,15 @@
           "cells": 1188,
           "log_bytes": 84815,
           "checkpoints": 8,
-          "boundary_export_ms": 192.297137
+          "boundary_export_ms": 188.515488
         }
       },
       "write_unbatched": {
-        "ms": 1658.646842,
+        "ms": 1359.976261,
         "git_objects": 119,
         "logical_file_writes": 115,
         "fsyncs": 399,
-        "logical_writes_per_s": 69.33362611496776,
+        "logical_writes_per_s": 84.5602995418756,
         "stream": {
           "cell_commits": 90,
           "delta_commits": 40,
@@ -222,31 +243,32 @@
           "cells": 429,
           "log_bytes": 30371,
           "checkpoints": 1,
-          "boundary_export_ms": 897.056703
+          "boundary_export_ms": 674.932701
         }
       },
       "get": {
-        "samples": 118,
-        "p50_us": 17.455,
-        "p99_us": 231.95499999999998
+        "samples": 5000,
+        "p50_us": 3.041,
+        "p95_us": 90.69000000000001,
+        "p99_us": 170.44899999999998
       },
       "reopen": {
-        "index_snap_ms": 1.178731,
-        "cold_wal_replay_ms": 35.17486,
+        "index_snap_ms": 2.154478,
+        "cold_wal_replay_ms": 39.188194,
         "index_snap_bytes": 121001,
-        "index_snap_plus_stream_replay_ms": 9.734329
+        "index_snap_plus_stream_replay_ms": 11.138007
       },
       "boundary_pack": {
         "bytes": 443821,
-        "export_ms": 18.340681,
+        "export_ms": 16.049009,
         "git_index_pack_and_fsck": "ok"
       },
       "gc": {
-        "stage1_ms": 4.066241,
+        "stage1_ms": 4.287591,
         "stage1_tombstoned": 0,
-        "stage2_ms": 4.467809,
+        "stage2_ms": 6.35324,
         "stage2_reclaimed": 0,
-        "compaction_ms": 0.004546,
+        "compaction_ms": 0.005448,
         "segments_compacted": 0,
         "records_evacuated": 0,
         "bytes_reclaimed": 0,
@@ -272,87 +294,93 @@
         "indexed_objects": 5000,
         "delta_records": 2152,
         "zlib_records": 2848,
-        "populate_ms": 1168.985542,
+        "populate_ms": 1165.876818,
         "index_snap_bytes": 835282,
-        "index_snap_write_ms": 19.43225,
-        "index_snap_reopen_ms": 13.311761,
-        "index_snap_plus_50_tail_reopen_ms": 13.062347,
-        "cold_wal_replay_reopen_ms": 113.234678,
-        "cold_replay_over_index_snap_x": 8.50636350817897,
+        "index_snap_write_ms": 16.042709,
+        "index_snap_reopen_ms": 12.386324,
+        "index_snap_plus_50_tail_reopen_ms": 15.435657,
+        "cold_wal_replay_reopen_ms": 113.94031,
+        "cold_replay_over_index_snap_x": 9.198880152012816,
         "get_after_snap_reopen": {
           "samples": 200,
-          "p50_us": 19.421,
-          "p99_us": 49.089
+          "p50_us": 17.999000000000002,
+          "p95_us": 27.407,
+          "p99_us": 40.453
         },
-        "loose_open_ms": 0.00094,
-        "loose_full_directory_scan_ms": 9.891936,
+        "loose_open_ms": 0.00085,
+        "loose_full_directory_scan_ms": 10.735803,
         "loose_get": {
           "samples": 200,
-          "p50_us": 14.279,
-          "p99_us": 25.46
+          "p50_us": 15.782,
+          "p95_us": 18.487,
+          "p99_us": 25.247
         }
       },
       {
         "indexed_objects": 20000,
         "delta_records": 8599,
         "zlib_records": 11401,
-        "populate_ms": 3251.685395,
+        "populate_ms": 3353.550374,
         "index_snap_bytes": 3340357,
-        "index_snap_write_ms": 38.211276,
-        "index_snap_reopen_ms": 45.231788,
-        "index_snap_plus_50_tail_reopen_ms": 56.247857,
-        "cold_wal_replay_reopen_ms": 446.72921,
-        "cold_replay_over_index_snap_x": 9.876443752345143,
+        "index_snap_write_ms": 38.397744,
+        "index_snap_reopen_ms": 52.84723,
+        "index_snap_plus_50_tail_reopen_ms": 61.600066,
+        "cold_wal_replay_reopen_ms": 478.16122,
+        "cold_replay_over_index_snap_x": 9.047990216327326,
         "get_after_snap_reopen": {
           "samples": 200,
-          "p50_us": 20.417,
-          "p99_us": 46.072
+          "p50_us": 18.415999999999997,
+          "p95_us": 29.29,
+          "p99_us": 48.055
         },
-        "loose_open_ms": 0.000663,
-        "loose_full_directory_scan_ms": 36.948268,
+        "loose_open_ms": 0.000944,
+        "loose_full_directory_scan_ms": 40.55472,
         "loose_get": {
           "samples": 200,
-          "p50_us": 15.162,
-          "p99_us": 26.721999999999998
+          "p50_us": 16.400000000000002,
+          "p95_us": 19.289,
+          "p99_us": 29.933
         }
       },
       {
         "indexed_objects": 50000,
         "delta_records": 21429,
         "zlib_records": 28571,
-        "populate_ms": 6735.110112,
+        "populate_ms": 7090.787241,
         "index_snap_bytes": 8350507,
-        "index_snap_write_ms": 85.062668,
-        "index_snap_reopen_ms": 146.027416,
-        "index_snap_plus_50_tail_reopen_ms": 167.864776,
-        "cold_wal_replay_reopen_ms": 1168.972672,
-        "cold_replay_over_index_snap_x": 8.00515892166441,
+        "index_snap_write_ms": 90.553912,
+        "index_snap_reopen_ms": 176.757796,
+        "index_snap_plus_50_tail_reopen_ms": 207.967743,
+        "cold_wal_replay_reopen_ms": 1320.130734,
+        "cold_replay_over_index_snap_x": 7.468585623233275,
         "get_after_snap_reopen": {
           "samples": 200,
-          "p50_us": 21.051000000000002,
-          "p99_us": 44.236
+          "p50_us": 19.886999999999997,
+          "p95_us": 33.818,
+          "p99_us": 49.096000000000004
         },
-        "loose_open_ms": 0.000797,
-        "loose_full_directory_scan_ms": 90.049708,
+        "loose_open_ms": 0.00099,
+        "loose_full_directory_scan_ms": 103.749956,
         "loose_get": {
           "samples": 200,
-          "p50_us": 15.15,
-          "p99_us": 26.422
+          "p50_us": 16.058,
+          "p95_us": 20.015,
+          "p99_us": 32.282
         }
       }
     ],
     "slope_ms_per_1000_objects_first_to_last": {
-      "index_snap_reopen": 2.9492367777777777,
-      "cold_wal_replay_reopen": 23.460844311111114,
-      "loose_full_directory_scan": 1.7812838222222223
+      "index_snap_reopen": 3.652699377777778,
+      "cold_wal_replay_reopen": 26.804231644444446,
+      "loose_full_directory_scan": 2.0669811777777776
     },
     "note": "Reopen timings run with a warm page cache. Loose open needs no index; the directory scan is what enumerating it costs."
   },
   "notes": [
     "fsyncs counts file fsyncs, plus directory fsyncs for loose objects only; RoCAOS directory fsyncs at segment creation and unlink are not counted.",
     "write_batched syncs once per trace step; write_unbatched syncs every object (arm d: every file write) over the first steps only.",
-    "All GETs read the same blobs and trees of the final tree, once each, with a warm page cache.",
+    "get samples 5,000 deterministic random warm-cache reads over HEAD-reachable blobs/trees (get_historical on arms a-c samples 5,000 reads over non-HEAD historical commits, trees, and superseded blobs prior to GC).",
     "Arm d keeps no intermediate trees or commits, and its stream log has no WAL or torn-tail repair, so its bytes and fsyncs are not like for like with arms a to c."
   ],
-  "total_runtime_s": 38.577773906000004
+  "total_runtime_s": 39.431210209999996
 }

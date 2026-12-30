@@ -1,4 +1,4 @@
-/* `--app:lib` export list: only the public C ABI of include/rocaos.h (hides NimMain & co). */
+/* `--app:lib` export list: only the public C ABI (including rocaos_checkpoint_tree) of include/rocaos.h (hides NimMain & co). */
 {
   global: rocaos_*;
   local: *;

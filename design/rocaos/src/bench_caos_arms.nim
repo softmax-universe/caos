@@ -13,6 +13,7 @@ type
   ArmConfig* = object
     workDir*: string
     unbatchedSteps*: int
+    readSamples*: int
   RingState = object
     liquid: LiquidRing16
     solid: SolidSisRing1024
@@ -39,9 +40,18 @@ proc postObj(ds: RoCaosDiskStore, o: TraceObj) =
   doAssert res.ok, "post failed: " & res.err
   doAssert res.oid160 == o.oid, "SHA-1 id mismatch"
 
-proc timedStoreReads(ds: RoCaosDiskStore, reads: seq[TraceObj]): JsonNode =
+proc timedStoreReads(ds: RoCaosDiskStore, pool: seq[TraceObj], targetSamples = 0): JsonNode =
+  let schedule =
+    if targetSamples > pool.len:
+      # Warm distinct objects once so multi-read p50/p95/p99 reflects warm page/delta-base state.
+      for o in pool:
+        let warm = ds.getGitObject160(o.oid, countTouch = false)
+        doAssert warm.ok and warm.content == o.body, "GET warmup mismatch"
+      sampleReads(pool, targetSamples)
+    else:
+      pool
   var us: seq[float]
-  for o in reads:
+  for o in schedule:
     let t0 = getMonoTime()
     let got = ds.getGitObject160(o.oid, countTouch = false)
     us.add(msSince(t0) * 1000.0)
@@ -151,6 +161,23 @@ proc looseMark(objects: string, root: Digest160): HashSet[string] =
         if not gitlink:
           stack.add(child)
 
+proc timedLooseReads*(objects: string, pool: seq[TraceObj], targetSamples: int): JsonNode =
+  let schedule =
+    if targetSamples > pool.len:
+      for o in pool:
+        let warm = looseRead(objects, o.oid)
+        doAssert warm == framed(o.kind, o.body), "GET warmup mismatch"
+      sampleReads(pool, targetSamples)
+    else:
+      pool
+  var us: seq[float]
+  for o in schedule:
+    let t0 = getMonoTime()
+    let raw = looseRead(objects, o.oid)
+    us.add(msSince(t0) * 1000.0)
+    doAssert raw == framed(o.kind, o.body), "GET mismatch"
+  latencyJson(us)
+
 proc runLooseArm*(cfg: ArmConfig, trace: Trace, reads: seq[TraceObj]): JsonNode =
   let repo = cfg.workDir / "loose.git"
   let batched = looseReplay(repo, trace, trace.steps.len, true)
@@ -159,12 +186,9 @@ proc runLooseArm*(cfg: ArmConfig, trace: Trace, reads: seq[TraceObj]): JsonNode 
   writeFile(repo / "refs" / "heads" / "main", digest160ToHex(trace.finalCommit) & "\n")
   runGit("--git-dir=" & quoteShell(repo) & " fsck --full --strict")
   let disk = diskJson(objects)
-  var us: seq[float]
-  for o in reads:
-    let t0 = getMonoTime()
-    let raw = looseRead(objects, o.oid)
-    us.add(msSince(t0) * 1000.0)
-    doAssert raw == framed(o.kind, o.body), "GET mismatch"
+  let histPool = historicalObjects(trace)
+  let gets = timedLooseReads(objects, reads, cfg.readSamples)
+  let histGets = timedLooseReads(objects, histPool, cfg.readSamples)
   var t0 = getMonoTime()
   discard measureDirPhysicalDisk(objects)
   let scanMs = msSince(t0)
@@ -186,7 +210,7 @@ proc runLooseArm*(cfg: ArmConfig, trace: Trace, reads: seq[TraceObj]): JsonNode 
   let sweepMs = msSince(t0)
   runGit("--git-dir=" & quoteShell(repo) & " fsck --full --strict")
   %*{"disk": disk, "write_batched": batched, "write_unbatched": unbatched,
-     "get": latencyJson(us),
+     "get": gets, "get_historical": histGets,
      "reopen": {"full_directory_scan_ms": scanMs,
                 "note": "a loose store needs no index at open; the scan is the cost of enumerating it"},
      "gc": {"stage1_ms": markMs, "stage2_ms": sweepMs, "stage2_reclaimed": removed,
@@ -302,10 +326,13 @@ proc runSlabArm*(cfg: ArmConfig, trace: Trace, reads: seq[TraceObj], rings: bool
                              cfg.unbatchedSteps, false, rings)
   let disk = diskJson(armDir)
   let reopen = reopenTimings(storeDir)
+  let histPool = historicalObjects(trace)
   var ds = openStore(storeDir)
-  let gets = timedStoreReads(ds, reads)
+  let gets = timedStoreReads(ds, reads, cfg.readSamples)
+  let histGets = timedStoreReads(ds, histPool, cfg.readSamples)
   ds.close()
-  %*{"disk": disk, "write_batched": batched, "write_unbatched": unbatched, "get": gets,
+  %*{"disk": disk, "write_batched": batched, "write_unbatched": unbatched,
+     "get": gets, "get_historical": histGets,
      "reopen": {"index_snap_ms": reopen.snapMs, "cold_wal_replay_ms": reopen.coldMs,
                 "index_snap_bytes": reopen.snapBytes},
      "gc": storeGc(storeDir, reads)}
@@ -522,7 +549,7 @@ proc runStreamArm*(cfg: ArmConfig, trace: Trace, links: seq[seq[Gitlink]],
   for o in reads:
     if o.kind == gokBlob:
       doAssert o.oid in live, "stream replay lost a head blob"
-  let gets = timedStoreReads(ds, reads)
+  let gets = timedStoreReads(ds, reads, cfg.readSamples)
   ds.close()
   let gc = storeGc(storeDir, reads)
   ds = openStore(storeDir) # the stream must still replay once GC has run

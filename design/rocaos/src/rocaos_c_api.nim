@@ -756,3 +756,60 @@ proc rocaos_get_recovery_info*(storePtr: pointer,
   except Defect as e:
     setLastError(e.msg)
     return ROCAOS_ERR_IO
+
+# Tree-free checkpoint boundary: the input is a flat path/leaf reference vector, not serialized
+# interior Git objects. The same recipe path is used by Nim `checkpointHandleTree`.
+type CRocaosTreeLeaf {.bycopy.} = object
+  path: cstring
+  mode: cstring
+  oid_hex: cstring
+
+proc rocaos_checkpoint_tree*(storePtr: pointer, sha1: int32,
+                             leaves: ptr UncheckedArray[CRocaosTreeLeaf], leaf_count: csize_t,
+                             out_hex: ptr char): int32 {.
+                             exportc: "rocaos_checkpoint_tree", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or storePtr notin gLiveHandles or out_hex == nil or
+     (leaves == nil and leaf_count > 0) or sha1 notin [0'i32, 1'i32] or
+     uint64(leaf_count) > uint64(MaxSlabPayloadBytes div 36):
+    setLastError("Invalid tree checkpoint arguments")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    var input: seq[GitTreeLeaf]
+    for i in 0 ..< int(leaf_count):
+      let leaf = leaves[i]
+      if leaf.path == nil or leaf.mode == nil or leaf.oid_hex == nil:
+        setLastError("NULL checkpoint leaf field")
+        return ROCAOS_ERR_INVALID_ARG
+      var oid: Digest256
+      if sha1 == 1:
+        var short: Digest160
+        if not parseHexDigest160($leaf.oid_hex, short):
+          setLastError("Invalid checkpoint SHA-1 leaf id")
+          return ROCAOS_ERR_INVALID_ARG
+        oid = widenOid160(short)
+      elif not parseHexDigest256($leaf.oid_hex, oid) or isSha1Key(oid):
+        setLastError("Invalid checkpoint SHA-256 leaf id")
+        return ROCAOS_ERR_INVALID_ARG
+      input.add(GitTreeLeaf(path: $leaf.path, mode: $leaf.mode, oid: oid))
+    let ds = cast[RoCaosDiskStore](storePtr)
+    let published = ds.publishTreeCheckpoint(input, sha1 == 1)
+    if not published.ok:
+      setLastError(published.err)
+      if published.err.len >= 2 and published.err[0..1] == "P2": return ROCAOS_ERR_CLOSURE
+      return ROCAOS_ERR_INVALID_ARG
+    let text = oidHex(published.root)
+    let dst = cast[ptr UncheckedArray[char]](out_hex)
+    for i, ch in text: dst[i] = ch
+    dst[text.len] = '\0'
+    ROCAOS_OK
+  except RoCaosCorruptionError as e:
+    setLastError(e.msg)
+    ROCAOS_ERR_CORRUPTION
+  except CatchableError as e:
+    setLastError(e.msg)
+    ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    ROCAOS_ERR_IO

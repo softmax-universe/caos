@@ -83,6 +83,6 @@ record fails its tag check when read, and `rocaos_get_object_*` returns
   byte-identical canonical-object reads and Git SHA-1/SHA-256 agreement.
 
 These are synthetic Layer-1 regression workloads, not production replay results or the
-queued four-way benchmark. Canonical filesystem tests require an actual ext4 `/tmp` and
+four-way replay benchmark (item #4a). Canonical filesystem tests require an actual ext4 `/tmp` and
 `/usr/bin/git`; overlayfs runs can exercise functional behaviour but cannot establish ext4
 performance or publish ext4 measurements. Existing `results/` measurements remain historical.

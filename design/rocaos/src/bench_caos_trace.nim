@@ -57,7 +57,18 @@ proc percentile*(samples: seq[float], p: float): float =
 proc latencyJson*(usSamples: seq[float]): JsonNode =
   %*{"samples": usSamples.len,
      "p50_us": percentile(usSamples, 0.50),
+     "p95_us": percentile(usSamples, 0.95),
      "p99_us": percentile(usSamples, 0.99)}
+
+proc sampleReads*(pool: seq[TraceObj], targetSamples: int, seed: int64 = 0xCA05'i64): seq[TraceObj] =
+  if pool.len == 0 or targetSamples <= 0:
+    return @[]
+  if targetSamples <= pool.len:
+    return pool[0 ..< targetSamples]
+  var rng = initRand(seed)
+  result = newSeqOfCap[TraceObj](targetSamples)
+  for i in 0 ..< targetSamples:
+    result.add(pool[rng.rand(pool.high)])
 
 proc oidOf*(kind: GitObjectKind, body: openArray[byte]): Digest160 =
   narrowOid160(gitObjectKey(gitKindString(kind), body, true).digest)
@@ -337,3 +348,16 @@ proc headObjects*(trace: Trace): seq[TraceObj] =
         for i in 0 ..< 20: child[i] = o.body[pos + 1 + i]
         pos += 21
         stack.add(child)
+
+proc historicalObjects*(trace: Trace): seq[TraceObj] =
+  ## Stored commits, trees, and superseded blobs NOT reachable from the final root tree.
+  let heads = headObjects(trace)
+  var headSet = initHashSet[Digest160]()
+  for h in heads:
+    headSet.incl(h.oid)
+  var seen = initHashSet[Digest160]()
+  for step in trace.steps:
+    for o in step.objs:
+      if o.oid notin headSet and o.oid notin seen:
+        seen.incl(o.oid)
+        result.add(o)

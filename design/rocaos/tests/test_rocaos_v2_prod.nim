@@ -1316,7 +1316,7 @@ proc runSuite5StaticCAbiFfi(rocaosRootDir: string): FfiSuiteMetrics =
   for line in nmOut.splitLines:
     if line.len > 0:
       exported.add(line.splitWhitespace()[^1])
-  doAssert exported.len == 23 and exported.allIt(it.startsWith("rocaos_")), "Unexpected exports: " & $exported
+  doAssert exported.len == 24 and exported.allIt(it.startsWith("rocaos_")), "Unexpected exports: " & $exported
   let soBin = soDir / "test_rocaos_c_ffi_so"
   let (soLinkOut, soLinkRc) = execCmdEx(
     &"gcc -O2 -Wall -Wextra -Werror -I{quoteShell(incDir)} {quoteShell(cTestSrc)} {quoteShell(soPath)} " &

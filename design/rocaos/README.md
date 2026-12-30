@@ -20,6 +20,16 @@ Zero-dependency **Nim 2.2.6** engine, static C ABI / Rust FFI archive (`librocao
    - `postGitObject160` & co. and `rocaos_*_sha1` store `blob`/`tree`/`commit` objects under Git SHA-1 ids in the same store, with the same closure checks, gitlink GC and compaction. Objects and refs are separate per hash. `exportGitObjectsClosureAsPackV2Sha1` writes packs for `--object-format=sha1` repositories.
    - SHA-1 is computed without collision detection. A store holding SHA-1 data must not be reopened by an older build.
 
+## Historical `ArgTree` steps by tree hash (Milestone 4)
+
+Rotary writes create no Git trees. `checkpointHandleTree` (Nim) or `rocaos_checkpoint_tree` (C,
+over leaf references) publishes a step: its root and interior SHA-1 or SHA-256 ids then return
+the exact canonical tree bytes through the ordinary `head`/`get` calls, also after reopen.
+Only step deltas of the changed directories are logged; no interior tree goes to the slabs.
+Pin the steps to keep with a CAS ref: unpinned ones are garbage collected like any tree.
+Stores with a checkpoint are `RIS1` v4 and **must not be downgraded**. Format, limits and
+failure behaviour: [docs/HISTORICAL_ARGTREE.md](docs/HISTORICAL_ARGTREE.md).
+
 ## Transparent compression on ordinary `/object` writes (Milestone 2)
 
 `postGitObject160` / `postGitObject256` and both C `rocaos_post_object_*` functions now
@@ -42,7 +52,10 @@ allocated bytes (`st_blocks * 512`, including WAL/snapshot/dirs) against real co
 loose Git files via Nim and the SHA-1/SHA-256 C ABI, including edited trees, depth-16
 chains, reopen, rollover, GC, sparse evacuation, tears and corruption (including corrupting
 the last pack record in the active segment followed by valid independent WAL operations in
-that same segment, which refuses with `ROCAOS_ERR_CORRUPTION = -6` and zero disk changes).
+that same segment, which refuses with `ROCAOS_ERR_CORRUPTION = -6` and zero disk changes). These are synthetic
+regressions, not the four-way replay benchmark (item #4a). No new ext4 numbers are
+published here: the implementation worker has overlayfs `/tmp`; ext4-only canonical tests
+remain mandatory on the target runner. Existing numeric tables are historical.
 
 ---
 
@@ -80,16 +93,18 @@ that same segment, which refuses with `ROCAOS_ERR_CORRUPTION = -6` and zero disk
 
 ---
 
-## 4-Way Replay & `index.snap` Scaling Harness
+## Real Captured `caosd` Replay & 4-Way Synthetic Benchmark Harness
 
-[`src/bench_caos_replay.nim`](./src/bench_caos_replay.nim) replays one synthetic 142-step trace (`1,350` canonical SHA-1 Git objects: `383` blobs [`76.2% <= 2 KiB`], `825` trees [`61.1%`], `142` commits) through all four arms and measures `index.snap` (`RIS1` v3) scaling across `5,000`, `20,000`, and `50,000` compressed/delta objects on Linux `ext4` (`statfs 0xef53`; full JSON in [`results/rocaos_4way_replay_benchmark.json`](./results/rocaos_4way_replay_benchmark.json)):
-
-- **4-Way Replay (`ext4` `st_blocks * 512`, `383` logical file edits across `142` steps):**
-  - **(a) Loose `ext4` Git objects:** `6,606,848 B` (`1,608` inodes), `58.1` batched writes/s (`2,907` `fsync`s), random `GET` `p50 = 15.8 us`, GC `417.0 ms`.
-  - **(b) Layer-1 Pure Slabs + zlib/deltas (zero ring math, full Git history):** **`987,136 B`** (`17` inodes — **`6.69x` smaller physical disk**, **`94.6x` fewer inodes**), **`254.6` batched writes/s** (**`4.38x` faster**, `293` `fsync`s), `GET` `p50 = 15.7 us`, `index.snap` reopen `3.13 ms` vs `169.7 ms` cold WAL replay, GC + sparse compaction `37.2 ms` (`11.2x` faster).
-  - **(c) Layer-1 Slabs + `LiquidRing16` / `SolidSisRing1024` rings:** `1,052,672 B` (`18` inodes); ring arithmetic takes `35.1 ms` CPU across all `142` steps (`0.25 ms/step`), while syncing a separate ring log adds `150` `fsync`s (`178.5` writes/s).
-  - **(d) Layer-2 Tree-Free `64-Byte` Rotary Stream + Boundary Git Export (`8` seals; intermediate step trees not retained):** **`565,248 B`** (`14` inodes — **`11.69x` smaller than loose**, `1.75x` smaller than Layer-1 slabs), **`469.4` batched writes/s** (`8.07x` faster than loose).
-- **`5k -> 20k -> 50k` `index.snap` (`RIS1` v3) Scaling (`ext4`, warm page cache):** Reopen takes **`13.31 ms`** (`5k`, `835 KiB` snap) -> **`45.23 ms`** (`20k`, `3.19 MiB` snap) -> **`146.03 ms`** (`50k`, `7.96 MiB` snap) — linear slope **`2.95 ms / 1,000 objects`** (`8.0x–9.9x` faster than byte-`0` cold WAL replay at `23.46 ms / 1k`; loose `open` needs `0 ms` index load and `1.78 ms / 1k` if enumerated; post-reopen random `GET` `p50` stays flat at `19.4–21.1 us`).
+[`src/bench_caos_replay.nim`](./src/bench_caos_replay.nim) measures both:
+1. **Real captured `caosd` runtime objects** (`--full --caosd-only --caosd-archive-repo <caos_repo>`, replaying `d2fab2c1:.caos-data/server-repo.git` — `5,197` real SHA-1 objects: `4,181` blobs + `1,016` `ArgTree` trees, `70.76 MiB` raw, `74.1% <= 2 KiB`, `16` `refs/caos/{req,res}/*` pins keeping `5,013` live + `184` unpinned historical -> [`results/rocaos_real_caosd_objects_replay.json`](./results/rocaos_real_caosd_objects_replay.json)):
+   - **(a) Loose `ext4` Git (`zlib`):** `47,603,712 B` (`45.40 MiB` physical, `28.74 MiB` apparent, `5,456` inodes), `141.6` obj/s (`6,717` `fsync`s), pinned live `GET` (`5,014` reads) `p50/p95/p99 = 26.7 / 433.6 / 2,281.8 us`, unpinned historical `GET` (`5,000` reads) `8.9 / 11.8 / 24.3 us`, GC `547.5 ms`.
+   - **(b) Layer-1 Ring-Free Slabs (`rocaos_post_object_sha1`, `16 MiB` slabs, zero ring math):** **`27,377,664 B` (`26.11 MiB` physical — `1.74x` smaller, `-20.23 MiB`, `6` inodes = `909.3x` fewer)**, **`174.5` obj/s (`328` `fsync`s, `1.23x` faster)**, pinned live `GET` **`p50/p95/p99 = 17.5 / 556.0 / 3,042.4 us` (`1.53x` faster `p50`)**, unpinned historical `GET` **`2.8 / 5.1 / 12.4 us` (`2.0x–3.2x` faster)**, `index.snap` reopen **`13.57 ms`** (`343.7x` faster than `4,665.4 ms` cold WAL replay), two-stage GC **`495.6 ms`** (`184/184` reclaimed, Pack v2 `git fsck --full --strict` clean).
+2. **4-Way Synthetic Multi-Edit Trace & `5k -> 50k` `index.snap` Scaling** (`142` steps, `1,350` SHA-1 objects, `5,000` random `GET` samples -> [`results/rocaos_4way_replay_benchmark.json`](./results/rocaos_4way_replay_benchmark.json)):
+   - **(a) Loose `ext4` Git objects:** `6,606,848 B` (`1,608` inodes), `64.9` batched writes/s (`2,907` `fsync`s), HEAD `GET` `p50/p95/p99 = 11.0 / 86.2 / 148.7 us`, historical `GET` `8.8 / 55.1 / 103.6 us`, GC `419.4 ms`.
+   - **(b) Layer-1 Pure Slabs + zlib/deltas (zero ring math, full Git history):** **`999,424 B`** (`17` inodes — **`6.61x` smaller physical disk**, **`94.6x` fewer inodes**), **`263.2` batched writes/s** (**`4.05x` faster**, `293` `fsync`s), HEAD `GET` **`2.8 / 85.8 / 165.6 us`**, historical `GET` **`1.7 / 47.3 / 105.8 us`**, GC + sparse compaction **`32.8 ms`** (`12.8x` faster).
+   - **(c) Layer-1 Slabs + `LiquidRing16` / `SolidSisRing1024` rings:** `1,048,576 B` (`18` inodes), `201.0` writes/s (`443` `fsync`s), HEAD `GET` `2.9 / 88.1 / 168.7 us`, historical `GET` `1.9 / 50.5 / 114.7 us`.
+   - **(d) Layer-2 Ephemeral Rotary Stream (`8` boundary Git seals; ephemeral workspace only, intermediate step trees not retained and `stream.log` has no WAL/torn-tail repair):** **`565,248 B`** (`14` inodes — `11.69x` smaller than loose), `514.1` batched writes/s (`8.95x` faster than loose), HEAD `GET` `3.0 / 90.7 / 170.4 us`.
+   - **`5k -> 20k -> 50k` `index.snap` (`RIS1` v3) Scaling (`ext4`):** Reopen takes **`12.39 ms`** (`5k`) -> **`52.85 ms`** (`20k`) -> **`176.76 ms`** (`50k`, slope `3.65 ms / 1k` vs `26.80 ms / 1k` cold WAL replay; post-reopen `GET` `p50/p99` flat at `18.0–19.9 us` / `40.5–49.1 us`).
 
 `check_rocaos.sh` runs `--smoke` on `ext4` (set `ROCAOS_ALLOW_NON_EXT4=1` for a functional run elsewhere). To reproduce `results/rocaos_4way_replay_benchmark.json` on an `ext4` host:
 

@@ -15,6 +15,7 @@ const
   PageBytes* = 4096
   CellsPerPage* = PageBytes div CellBytes ## Exactly 64 cells = 1 NVMe / Linux 4 KiB page!
   MaxGitDeltaChainDepth* = 16             ## Bounded delta-chain depth so warm reads stay fast
+  MaxCheckpointPathDepth* = 256           ## Path components a tree-free checkpoint accepts
   GitModeRegularFile* = 0o100644'u32
   GitModeTreeDir* = 0o040000'u32
 
@@ -57,6 +58,10 @@ type
     lastTouchedEpoch*: int
     uncompressedLen*: int
     backedByPackBlobs*: bool
+    isTreeRecipe*: bool ## Canonical tree body is derived from immutable `treeEntries`, not a slab.
+    recipeBase*: Digest256
+      ## Recipe of the previous step of the same directory (zero = none). Only a hint for
+      ## delta-encoding the persisted forms; nothing depends on it staying retained.
     hasDiskLoc*: bool
     diskSegId*: uint32
     diskRecOffset*: uint64
@@ -418,6 +423,13 @@ proc ensurePackBlobLoaded*(store: RoCaosStore, blobOid: Digest256): bool =
 proc syncBlobToGitObjects256*(store: RoCaosStore, blobOid: Digest256, uncompressedLen: int) =
   if blobOid in store.gitObjects256:
     var grec = store.gitObjects256[blobOid]
+    if grec.lifecycle == olcReclaimed:
+      # A new life of this id: the record it had before may since have been dropped and its
+      # segment unlinked. The new one (if any) is bound by `setPackBlobDiskLoc`.
+      grec.createdEpoch = store.currentEpoch
+      grec.hasDiskLoc = false
+      grec.diskSegId = 0
+      grec.diskRecOffset = 0
     grec.kind = gokBlob
     grec.lifecycle = olcLive
     grec.tombstonedEpoch = -1
@@ -579,8 +591,14 @@ proc promoteCellBlobToPackSlabIfNeeded(store: RoCaosStore, blobOid: Digest256, r
   ## the record into the pack-delta slab so `Mode 0 ExtRef` pointers never rely on an unpinned cell!
   if rec.storedInCellSlabs:
     if not rec.payloadLoaded:
-      discard store.ensurePackBlobLoaded(blobOid)
-      rec = store.packBlobs[blobOid]
+      doAssert store.ensurePackBlobLoaded(blobOid), "Failed to load promoted cell blob"
+      let loaded = store.packBlobs[blobOid]
+      # Preserve the caller's revival/refcount/touch updates; the table still holds the old
+      # lifecycle while the loader runs. Copy only the payload, not that stale record.
+      case rec.kind
+      of pskFullBaseBlob: rec.rawBlob = loaded.rawBlob
+      of pskGitDelta: rec.deltaBytes = loaded.deltaBytes
+      rec.payloadLoaded = true
     let pBytes =
       case rec.kind
       of pskFullBaseBlob:
@@ -1503,6 +1521,15 @@ func parseGitCommitBody*(body: openArray[byte],
   outErr = ""
   true
 
+func serializeTreeRecipe*(entries: openArray[GitTreeEntry], sha1: bool): seq[byte] =
+  ## Exact canonical Git tree body. Callers validate order, modes, names and closure first.
+  for te in entries:
+    for ch in te.mode & " " & te.name & "\0": result.add(byte(ord(ch)))
+    if sha1:
+      result.add(@(narrowOid160(te.childOid)))
+    else:
+      result.add(@(te.childOid))
+
 proc ensureGitObjectContentLoaded*(store: RoCaosStore, oid256: Digest256): bool =
   if oid256 notin store.gitObjects256:
     return false
@@ -1511,6 +1538,15 @@ proc ensureGitObjectContentLoaded*(store: RoCaosStore, oid256: Digest256): bool 
     return false
   if grec.kind == gokBlob:
     return store.ensurePackBlobLoaded(oid256)
+  if grec.isTreeRecipe:
+    if grec.kind != gokTree or grec.hasDiskLoc:
+      return false
+    let body = serializeTreeRecipe(grec.treeEntries, isSha1Key(oid256))
+    if body.len != grec.uncompressedLen or
+       gitObjectKey("tree", body, isSha1Key(oid256)).digest != oid256:
+      return false
+    # Do not cache duplicate bytes: the recipe is the persistent representation.
+    return true
   if grec.contentLoaded:
     return true
   if grec.hasDiskLoc and store.packPayloadLoader != nil:
@@ -1733,7 +1769,10 @@ proc getGitObject256InMemory*(store: RoCaosStore, oid256: Digest256,
   of gokTree, gokCommit:
     if not store.ensureGitObjectContentLoaded(oid256):
       return
-    body = store.gitObjects256[oid256].rawContent
+    if grec.isTreeRecipe:
+      body = serializeTreeRecipe(grec.treeEntries, isSha1Key(oid256))
+    else:
+      body = store.gitObjects256[oid256].rawContent
 
   let (computedOid, fullRaw) = gitObjectKey(gitKindString(grec.kind), body, isSha1Key(oid256))
   if computedOid != oid256:
@@ -1751,6 +1790,8 @@ proc setPackBlobDiskLoc*(store: RoCaosStore, oid256: Digest256, segId: uint32, o
     store.packBlobs[oid256] = brec
   if oid256 in store.gitObjects256:
     var grec = store.gitObjects256[oid256]
+    # A slab record (a retained delta base of the same id) supersedes a recipe.
+    grec.isTreeRecipe = false
     grec.hasDiskLoc = true
     grec.diskSegId = segId
     grec.diskRecOffset = offset
@@ -1830,6 +1871,25 @@ proc registerDirectGitObject256*(store: RoCaosStore,
   )
   false
 
+proc registerTreeRecipe*(store: RoCaosStore, oid: Digest256,
+                         entries: seq[GitTreeEntry]): bool =
+  ## Same graph/lifecycle as a posted tree, but its sorted entry vector is the sole body.
+  ## First retained representation wins; a prior slab-backed tree need not be replaced.
+  let body = serializeTreeRecipe(entries, isSha1Key(oid))
+  var parsed: seq[GitTreeEntry]
+  var err: string
+  if gitObjectKey("tree", body, isSha1Key(oid)).digest != oid or
+     not parseGitTreeBody(body, parsed, err, isSha1Key(oid)) or
+     not store.validateParsedGitGraphClosureP2(gokTree, parsed, default(Digest256), @[], err):
+    return false
+  let existed = oid in store.gitObjects256 and store.gitObjects256[oid].lifecycle != olcReclaimed
+  discard store.registerDirectGitObject256(gokTree, oid, body, parsed, default(Digest256), @[])
+  if not existed:
+    store.gitObjects256[oid].isTreeRecipe = true
+    store.gitObjects256[oid].contentLoaded = false
+    store.gitObjects256[oid].rawContent = @[]
+  true
+
 proc registerGhostHistoricalGitPostForUnlinkedSeg*(store: RoCaosStore,
                                                    kind: GitObjectKind,
                                                    oid256: Digest256,
@@ -1908,8 +1968,7 @@ proc applyGhostHistoricalBulkPutForUnlinkedSeg*(store: RoCaosStore,
                                                 claimedReducer: MergeReducerKind,
                                                 checkClaimedReducer: bool,
                                                 expectedParentC: CanonicalC32,
-                                                hasExpectedParent: bool,
-                                                expectConflict: bool): ApplyResult =
+                                                hasExpectedParent: bool): ApplyResult =
   ## Replays an early `wpskBulkOrPackDelta` write whose backing slab segment was later
   ## Stage-2 reclaimed and physically unlinked, preserving exact `LiquidRing16`,
   ## `SolidSisRing1024`, and cascading GC invariants across intermediate epochs.
@@ -1935,7 +1994,7 @@ proc applyGhostHistoricalBulkPutForUnlinkedSeg*(store: RoCaosStore,
   of mrArgTreeCurry:
     discard
   of mrStrict3Way:
-    if expectConflict or (h.hasHeadCommit and (not hasExpectedParent or expectedParentC != h.headCommitC)):
+    if h.hasHeadCommit and (not hasExpectedParent or expectedParentC != h.headCommitC):
       return store.emitStrict3WayConflictCell(h, headC, path)
 
   let (headDedup, _) = store.retainCanonicalObject(headC, @[headPtr], @(blobOid))
@@ -2014,6 +2073,19 @@ proc applyGhostHistoricalBulkPutForUnlinkedSeg*(store: RoCaosStore,
     wireCells: @[headPtr],
     appliedCell: headPtr
   )
+
+proc replayRecordedConflict*(store: RoCaosStore, handleId: string, cell: RoCaosCell): bool =
+  ## WAL replay of a write that `mrStrict3Way` refused.
+  if handleId notin store.handles:
+    return false
+  let h = store.handles[handleId]
+  let info = inspectCell(cell)
+  if h.pinnedReducer != mrStrict3Way or not info.integrityOk or info.kind != ckMergeConflict:
+    return false
+  h.conflictCells.add(cell)
+  store.appendCellsToSlab([cell])
+  inc store.stats.conflictsEmitted
+  true
 
 proc applyGhostHistoricalUvDeltaForUnlinkedBase*(store: RoCaosStore,
                                                  handleId, path: string,
@@ -2462,7 +2534,8 @@ proc gitClosurePackInputs(store: RoCaosStore,
       packInputs.add(GitPackInputEntry(
         kind: gpikRawObject,
         objType: GitObjTree,
-        rawBody: store.gitObjects256[oid].rawContent
+        rawBody: (if grec.isTreeRecipe: serializeTreeRecipe(grec.treeEntries, isSha1Key(oid))
+                  else: store.gitObjects256[oid].rawContent)
       ))
       for te in grec.treeEntries:
         if te.childOid in store.gitObjects256 and
@@ -2474,7 +2547,8 @@ proc gitClosurePackInputs(store: RoCaosStore,
       packInputs.add(GitPackInputEntry(
         kind: gpikRawObject,
         objType: GitObjCommit,
-        rawBody: store.gitObjects256[oid].rawContent
+        rawBody: (if grec.isTreeRecipe: serializeTreeRecipe(grec.treeEntries, isSha1Key(oid))
+                  else: store.gitObjects256[oid].rawContent)
       ))
       stack.add(grec.commitTreeOid)
       for p in grec.commitParents:
@@ -2500,3 +2574,69 @@ proc exportGitObjectsClosureAsPackV2Sha1*(store: RoCaosStore,
   for r in rootOids:
     roots.add(widenOid160(r))
   buildGitPackV2Sha1(store.gitClosurePackInputs(roots))
+
+# ---------------------------------------------------------------------------
+# 4. Historical tree-free ArgTree checkpoints: immutable, hash-consed entry recipes
+# ---------------------------------------------------------------------------
+
+type
+  GitTreeLeaf* = object
+    path*: string
+    mode*: string ## 100644, 100755, 120000, 160000 (directories are derived)
+    oid*: Digest256 ## Namespace must match the checkpoint; use widenOid160 for SHA-1.
+  PlannedTreeRecipe* = object
+    oid*: Digest256
+    dir*: string ## Directory the tree was first seen at (`""` = root)
+    entries*: seq[GitTreeEntry]
+  TreeRecipePlan* = object
+    ok*: bool
+    err*: string
+    root*: Digest256
+    recipes*: seq[PlannedTreeRecipe] ## Children before parents, in deterministic order.
+  RecipeDir = ref object
+    leaves: Table[string, GitTreeEntry]
+    dirs: Table[string, RecipeDir]
+
+proc planTreeRecipes*(leaves: openArray[GitTreeLeaf], sha1: bool): TreeRecipePlan =
+  ## Pure preflight: reject aliases/file-directory conflicts before the first persistent write.
+  let root = RecipeDir()
+  for leaf in leaves:
+    let path = leaf.path
+    if path.len == 0 or path.len > 65535 or path[0] == '/' or path[^1] == '/' or
+       '\0' in path or leaf.mode notin ["100644", "100755", "120000", "160000"] or
+       isSha1Key(leaf.oid) != sha1:
+      return TreeRecipePlan(err: "Invalid checkpoint leaf path, mode or hash namespace")
+    let parts = path.split('/')
+    if parts.len > MaxCheckpointPathDepth:
+      return TreeRecipePlan(err: "Checkpoint path is nested too deeply")
+    var dir = root
+    for i, name in parts:
+      if name.len == 0 or name in [".", ".."] or name.toLowerAscii == ".git":
+        return TreeRecipePlan(err: "Invalid checkpoint path component")
+      if i == parts.high:
+        if name in dir.leaves or name in dir.dirs:
+          return TreeRecipePlan(err: "Duplicate checkpoint path or file/directory conflict")
+        dir.leaves[name] = GitTreeEntry(mode: leaf.mode, name: name, childOid: leaf.oid)
+      else:
+        if name in dir.leaves:
+          return TreeRecipePlan(err: "Checkpoint file/directory conflict")
+        if name notin dir.dirs: dir.dirs[name] = RecipeDir()
+        dir = dir.dirs[name]
+  var recipes: seq[PlannedTreeRecipe]
+  var seen = initHashSet[Digest256]()
+  proc visit(dir: RecipeDir, at: string): Digest256 =
+    var names: seq[string]
+    for name in dir.dirs.keys: names.add(name)
+    names.sort()
+    var entries: seq[GitTreeEntry]
+    for name in names:
+      entries.add(GitTreeEntry(mode: "40000", name: name, childOid: visit(dir.dirs[name], at & name & "/")))
+    for _, ent in dir.leaves: entries.add(ent)
+    entries.sort(proc(a, b: GitTreeEntry): int = gitTreeEntryCmp(a.mode, a.name, b.mode, b.name))
+    result = gitObjectKey("tree", serializeTreeRecipe(entries, sha1), sha1).digest
+    if result notin seen:
+      seen.incl(result)
+      recipes.add(PlannedTreeRecipe(oid: result, dir: at, entries: entries))
+  result.root = visit(root, "")
+  result.recipes = recipes
+  result.ok = true

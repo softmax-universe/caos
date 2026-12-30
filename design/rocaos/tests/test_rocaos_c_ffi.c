@@ -11,7 +11,8 @@
  *      survival across two-stage GC, zero-live segment unlinking, and `rocaos_compact_segments`.
  *   6. `rocaos_write_snapshot`, `rocaos_close`, fast `index.snap` cold reopen, and
  *      `rocaos_get_recovery_info` (`used_index_snapshot == 1`).
- *   7. The `*_sha1` entrypoints: closure errors, namespace separation, CAS refs, gitlink GC, reopen.
+ *   7. `rocaos_checkpoint_tree` historical root/interior reads in both namespaces.
+ *   8. The `*_sha1` entrypoints: closure errors, namespace separation, CAS refs, gitlink GC, reopen.
  */
 
 #include <assert.h>
@@ -447,6 +448,123 @@ static void test_snapshot_open_corrupt_read(const char* dir) {
     assert(stat(slab_path, &after) == 0 && after.st_size == before.st_size);
 }
 
+
+static int history_post(rocaos_store_t* st, int sha1, const char* kind,
+                        const void* body, size_t len, char out[65]) {
+    size_t n;
+    uint8_t* raw = frame_git_object(kind, body, len, &n);
+    int rc = sha1 ? rocaos_post_object_sha1(st, raw, n, out)
+                  : rocaos_post_object_sha256(st, raw, n, out);
+    free(raw);
+    return rc;
+}
+static size_t history_entry(int sha1, uint8_t* dst, const char* mode, const char* name, const char* oid) {
+    return sha1 ? append_sha1_entry(dst, mode, name, oid) : append_tree_entry(dst, mode, name, oid);
+}
+static void history_get(rocaos_store_t* st, int sha1, const char* oid, const uint8_t* body, size_t len) {
+    uint8_t* got = NULL;
+    size_t n = 0, want_len = 0;
+    int32_t kind = -1;
+    assert((sha1 ? rocaos_head_object_sha1(st, oid, 0) : rocaos_head_object_sha256(st, oid, 0)) == ROCAOS_HEAD_LIVE);
+    assert((sha1 ? rocaos_get_object_sha1(st, oid, &got, &n, &kind)
+                  : rocaos_get_object_sha256(st, oid, &got, &n, &kind)) == ROCAOS_OK);
+    uint8_t* want = frame_git_object("tree", body, len, &want_len);
+    assert(kind == ROCAOS_OBJ_TREE && n == want_len && memcmp(got, want, n) == 0);
+    free(want);
+    rocaos_free_buffer(got);
+}
+static void test_historical_recipes(const char* base) {
+    for (int sha1 = 0; sha1 <= 1; ++sha1) {
+        char dir[1024], gitdir[1024], cmd[4096], file[1200], snap[1200];
+        snprintf(dir, sizeof(dir), "%s/history%d", base, sha1);
+        snprintf(gitdir, sizeof(gitdir), "%s/history_git%d", base, sha1);
+        snprintf(cmd, sizeof(cmd), "/usr/bin/git init --bare --object-format=%s '%s' >/dev/null 2>&1",
+                 sha1 ? "sha1" : "sha256", gitdir);
+        assert(system(cmd) == 0);
+        rocaos_store_t* st = NULL;
+        assert(rocaos_open(dir, 2, 512, 1, &st) == ROCAOS_OK);
+        char a[65], b[65], empty[65], commit[65], roots[4][65], interiors[4][65];
+        assert(history_post(st, sha1, "blob", "first", 5, a) == ROCAOS_OK);
+        assert(history_post(st, sha1, "blob", "second", 6, b) == ROCAOS_OK);
+        assert(rocaos_checkpoint_tree(st, sha1, NULL, 0, empty) == ROCAOS_OK);
+        char cb[512];
+        int cn = snprintf(cb, sizeof(cb), "tree %s\nauthor T <t@x> 1 +0000\ncommitter T <t@x> 1 +0000\n\ngitlink\n", empty);
+        assert(history_post(st, sha1, "commit", cb, (size_t)cn, commit) == ROCAOS_OK);
+        uint8_t sub[4][256], root[4][256];
+        size_t sn[4], rn[4];
+        for (int step = 0; step < 4; ++step) {
+            /* Create, overwrite, nested move/curry-equivalent path, then delete file. The C
+             * boundary accepts leaf references; rotary handle mutation itself is Nim-tested. */
+            const char* oid = step ? b : a;
+            const char* name = step >= 2 ? "moved" : "src";
+            sn[step] = step == 3 ? 0 : history_entry(sha1, sub[step], "100644", "file", oid);
+            rocaos_tree_leaf_t inner = {"file", "100644", oid};
+            assert(rocaos_checkpoint_tree(st, sha1, &inner, step == 3 ? 0 : 1, interiors[step]) == ROCAOS_OK);
+            rocaos_tree_leaf_t leaves[2] = {{step >= 2 ? "moved/file" : "src/file", "100644", oid},
+                                           {"vendor", "160000", commit}};
+            if (step == 3) leaves[0] = leaves[1];
+            assert(rocaos_checkpoint_tree(st, sha1, leaves, step == 3 ? 1 : 2, roots[step]) == ROCAOS_OK);
+            rn[step] = step == 3 ? 0 : history_entry(sha1, root[step], "40000", name, interiors[step]);
+            rn[step] += history_entry(sha1, root[step] + rn[step], "160000", "vendor", commit);
+            for (int j = 0; j <= step; ++j) {
+                history_get(st, sha1, roots[j], root[j], rn[j]);
+                history_get(st, sha1, interiors[j], sub[j], sn[j]);
+            }
+        }
+        const char* zero = "0000000000000000000000000000000000000000";
+        rocaos_tree_leaf_t bad[] = {{"a/../b", "100644", a}, {"no", "100644", zero}};
+        uint64_t before = store_fingerprint(dir);
+        assert(rocaos_checkpoint_tree(st, sha1, bad, 1, empty) == ROCAOS_ERR_INVALID_ARG);
+        assert(rocaos_checkpoint_tree(st, 7, NULL, 0, empty) == ROCAOS_ERR_INVALID_ARG);
+        assert(rocaos_checkpoint_tree(st, sha1, NULL, 1, empty) == ROCAOS_ERR_INVALID_ARG);
+        rocaos_tree_leaf_t absent = {"gone", "100644", sha1
+            ? "1111111111111111111111111111111111111111"
+            : "1111111111111111111111111111111111111111111111111111111111111111"};
+        assert(rocaos_checkpoint_tree(st, sha1, &absent, 1, empty) == ROCAOS_ERR_CLOSURE);
+        assert(store_fingerprint(dir) == before);
+        assert(rocaos_close(st, 1) == ROCAOS_OK);
+        for (int cold = 0; cold < 2; ++cold) {
+            snprintf(snap, sizeof(snap), "%s/index.snap", dir);
+            if (cold) assert(unlink(snap) == 0);
+            assert(rocaos_open(dir, 2, 512, 1, &st) == ROCAOS_OK);
+            rocaos_recovery_info_t info;
+            assert(rocaos_get_recovery_info(st, &info) == ROCAOS_OK && !info.had_truncation);
+            assert(info.used_index_snapshot == !cold);
+            for (int step = 0; step < 4; ++step) {
+                history_get(st, sha1, roots[step], root[step], rn[step]);
+                history_get(st, sha1, interiors[step], sub[step], sn[step]);
+            }
+            assert(rocaos_close(st, 0) == ROCAOS_OK);
+        }
+        /* Git itself hashes the exact canonical bytes, then fsck checks both namespaces. */
+        assert(rocaos_open(dir, 2, 512, 1, &st) == ROCAOS_OK);
+        const char* ids[11] = {a, b, empty, commit, roots[0], roots[1], roots[2], roots[3],
+                               interiors[0], interiors[1], interiors[2]};
+        snprintf(file, sizeof(file), "%s/body", gitdir);
+        for (int i = 0; i < 11; ++i) {
+            uint8_t* got = NULL;
+            size_t n = 0;
+            int32_t kind;
+            assert((sha1 ? rocaos_get_object_sha1(st, ids[i], &got, &n, &kind)
+                         : rocaos_get_object_sha256(st, ids[i], &got, &n, &kind)) == ROCAOS_OK);
+            size_t off = strlen((char*)got) + 1;
+            FILE* f = fopen(file, "wb");
+            assert(f != NULL && fwrite(got + off, 1, n - off, f) == n - off && fclose(f) == 0);
+            rocaos_free_buffer(got);
+            snprintf(cmd, sizeof(cmd), "/usr/bin/git --git-dir='%s' hash-object -w -t %s '%s'", gitdir,
+                     kind == ROCAOS_OBJ_BLOB ? "blob" : kind == ROCAOS_OBJ_TREE ? "tree" : "commit", file);
+            FILE* pipe = popen(cmd, "r");
+            char out[80];
+            assert(pipe != NULL && fgets(out, sizeof(out), pipe) != NULL && pclose(pipe) == 0);
+            out[strcspn(out, "\r\n")] = 0;
+            assert(strcmp(out, ids[i]) == 0);
+        }
+        snprintf(cmd, sizeof(cmd), "/usr/bin/git --git-dir='%s' fsck --full >/dev/null 2>&1", gitdir);
+        assert(system(cmd) == 0);
+        assert(rocaos_close(st, 0) == ROCAOS_OK);
+    }
+}
+
 static void hash_regular_files_in_dir(const char* dir, int* out_count, uint64_t* out_xor, uint64_t* out_sum) {
     uint64_t x = 0, s = 0;
     int count = 0;
@@ -867,6 +985,7 @@ int main(int argc, char** argv) {
     snprintf(sha1_dir, sizeof(sha1_dir), "%s/sha1", dir_buf);
     test_sha1_abi(sha1_dir);
     test_object_compression(sha1_dir);
+    test_historical_recipes(sha1_dir);
 
     char damaged_dir[320];
     snprintf(damaged_dir, sizeof(damaged_dir), "%s/damaged", dir_buf);

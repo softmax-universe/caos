@@ -1,0 +1,371 @@
+use std::{
+    ffi::{c_char, CStr, CString},
+    os::unix::ffi::OsStrExt,
+    path::Path,
+    ptr::{self, NonNull},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
+use rocaos_sys as sys;
+
+use crate::*;
+
+/// Read side of an object store, served by both [`Store`] and [`Reader`].
+pub trait ObjectRead<I: ObjectId> {
+    fn head(&self, id: &I) -> Result<HeadStatus>;
+    /// [`RocaosError::NotFound`] unless live.
+    fn get(&self, id: &I) -> Result<Object>;
+}
+
+/// `POST` / `HEAD` / `GET` of a writable store.
+pub trait ObjectStore<I: ObjectId>: ObjectRead<I> {
+    fn post(&self, kind: ObjectKind, body: &[u8]) -> Result<I>;
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct OpenOptions {
+    /// GC grace window in epochs.
+    pub grace_epochs: u32,
+    /// Slab segment cap; `0` is the 256 MiB default.
+    pub max_segment_bytes: u64,
+    /// `fsync` on every write. Without it, call [`Store::sync`].
+    pub sync_every_commit: bool,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self { grace_epochs: 2, max_segment_bytes: 0, sync_every_commit: true }
+    }
+}
+
+impl OpenOptions {
+    pub fn open(self, dir: impl AsRef<Path>) -> Result<Store> {
+        let dir = cstring(dir.as_ref().as_os_str().as_bytes())?;
+        let mut raw = ptr::null_mut();
+        let rc = unsafe {
+            sys::rocaos_open(
+                dir.as_ptr(),
+                i32::try_from(self.grace_epochs).unwrap_or(i32::MAX),
+                i64::try_from(self.max_segment_bytes).unwrap_or(i64::MAX),
+                self.sync_every_commit.into(),
+                &mut raw,
+            )
+        };
+        check(rc, last_error)?;
+        let raw = NonNull::new(raw).ok_or_else(|| RocaosError::Io("no store handle".into()))?;
+        Ok(Store { raw: Mutex::new(Raw(raw)) })
+    }
+}
+
+struct Raw(NonNull<sys::rocaos_store_t>);
+
+// SAFETY: the engine has no thread affinity (atomic ARC, `malloc`, per-thread error buffer); the
+// mutex around `Raw` provides the single-writer serialization the header requires.
+unsafe impl Send for Raw {}
+
+/// The single writer of a store directory. Dropping it closes without writing `index.snap`.
+pub struct Store {
+    raw: Mutex<Raw>,
+}
+
+impl Store {
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        OpenOptions::default().open(dir)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Raw> {
+        // A panic cannot happen inside a C call, so a poisoned lock guards a consistent store.
+        self.raw.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs one C call under the lock and reads its error before releasing it.
+    fn call(&self, f: impl FnOnce(*mut sys::rocaos_store_t) -> i32) -> Result<i32> {
+        let raw = self.lock();
+        check(f(raw.0.as_ptr()), last_error)
+    }
+
+    /// Closes, optionally writing `index.snap` for a fast reopen.
+    pub fn close(self, write_snapshot: bool) -> Result<()> {
+        let raw = self.raw.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let raw = std::mem::ManuallyDrop::new(raw); // closed here, not by `Drop`
+        let rc = unsafe { sys::rocaos_close(raw.0.as_ptr(), write_snapshot.into()) };
+        check(rc, last_error).map(drop)
+    }
+
+    /// `POST /object` from already framed `<type> <size>\0<content>` bytes.
+    pub fn post_raw<I: ObjectId>(&self, raw_object: &[u8]) -> Result<I> {
+        let mut hex = [0 as c_char; 65];
+        self.call(|s| unsafe {
+            (I::ABI.post)(s, raw_object.as_ptr(), raw_object.len(), hex.as_mut_ptr())
+        })?;
+        parse_hex(&hex)
+    }
+
+    /// `HEAD` that does not refresh `P3` retention, unlike [`ObjectRead::head`].
+    pub fn peek<I: ObjectId>(&self, id: &I) -> Result<HeadStatus> {
+        let hex = hex_cstring(id)?;
+        self.call(|s| unsafe { (I::ABI.head)(s, hex.as_ptr(), 0) }).map(head_status)
+    }
+
+    pub fn cas_ref<I: ObjectId>(&self, name: &str, target: &I, expect: Expect<I>) -> Result<()> {
+        let name = cstring(name.as_bytes())?;
+        let target = hex_cstring(target)?;
+        let old = match expect {
+            Expect::Any => None,
+            Expect::Absent => Some(CString::default()),
+            Expect::Current(id) => Some(hex_cstring(&id)?),
+        };
+        let old = old.as_ref().map_or(ptr::null(), |o| o.as_ptr());
+        self.call(|s| unsafe { (I::ABI.cas_ref)(s, name.as_ptr(), target.as_ptr(), old) })
+            .map(drop)
+    }
+
+    pub fn delete_ref<I: ObjectId>(&self, name: &str, expected: Option<&I>) -> Result<()> {
+        let name = cstring(name.as_bytes())?;
+        let old = expected.map(hex_cstring).transpose()?;
+        let old = old.as_ref().map_or(ptr::null(), |o| o.as_ptr());
+        self.call(|s| unsafe { (I::ABI.delete_ref)(s, name.as_ptr(), old) }).map(drop)
+    }
+
+    pub fn get_ref<I: ObjectId>(&self, name: &str) -> Result<Option<I>> {
+        let name = cstring(name.as_bytes())?;
+        let mut hex = [0 as c_char; 65];
+        match self.call(|s| unsafe { (I::ABI.get_ref)(s, name.as_ptr(), hex.as_mut_ptr()) }) {
+            Ok(_) => parse_hex(&hex).map(Some),
+            Err(RocaosError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Publishes a tree-free checkpoint and returns the root tree id.
+    pub fn checkpoint_tree<I: ObjectId>(&self, leaves: &[TreeLeaf<'_, I>]) -> Result<I> {
+        let strings = leaves
+            .iter()
+            .map(|l| {
+                Ok([cstring(l.path.as_bytes())?, cstring(l.mode.as_bytes())?, hex_cstring(&l.oid)?])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let raw: Vec<_> = strings
+            .iter()
+            .map(|[path, mode, oid]| sys::rocaos_tree_leaf_t {
+                path: path.as_ptr(),
+                mode: mode.as_ptr(),
+                oid_hex: oid.as_ptr(),
+            })
+            .collect();
+        let mut hex = [0 as c_char; 65];
+        self.call(|s| unsafe {
+            sys::rocaos_checkpoint_tree(s, I::ABI.sha1, raw.as_ptr(), raw.len(), hex.as_mut_ptr())
+        })?;
+        parse_hex(&hex)
+    }
+
+    /// Pins a snapshot for lock-free reads. It syncs pending writes and copies the object index
+    /// (linear in the object count): share one reader rather than opening one per request.
+    pub fn reader(&self) -> Result<Arc<Reader>> {
+        let mut out = ptr::null_mut();
+        self.call(|s| unsafe { sys::rocaos_reader_open(s, &mut out) })?;
+        let raw = NonNull::new(out).ok_or_else(|| RocaosError::Io("no reader handle".into()))?;
+        Ok(Arc::new(Reader { raw }))
+    }
+
+    /// Records the reader's `HEAD`/`GET` traffic as `P3` touches.
+    pub fn apply_touches(&self, reader: &Reader) -> Result<()> {
+        self.call(|s| unsafe { sys::rocaos_reader_apply_touches(s, reader.raw.as_ptr()) })
+            .map(drop)
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        self.call(|s| unsafe { sys::rocaos_sync(s) }).map(drop)
+    }
+
+    pub fn write_snapshot(&self) -> Result<()> {
+        self.call(|s| unsafe { sys::rocaos_write_snapshot(s) }).map(drop)
+    }
+
+    pub fn advance_epoch(&self) -> Result<()> {
+        self.call(|s| unsafe { sys::rocaos_advance_epoch(s) }).map(drop)
+    }
+
+    /// Stage 1: tombstones unreachable objects and returns their count.
+    pub fn gc_stage1(&self) -> Result<u32> {
+        let mut n = 0;
+        self.call(|s| unsafe { sys::rocaos_gc_stage1(s, &mut n) })?;
+        Ok(n as u32)
+    }
+
+    /// Stage 2: reclaims tombstones past the grace window and returns their count.
+    pub fn gc_stage2(&self) -> Result<u32> {
+        let mut n = 0;
+        self.call(|s| unsafe { sys::rocaos_gc_stage2(s, &mut n) })?;
+        Ok(n as u32)
+    }
+
+    pub fn compact_segments(&self, max_live_ratio: f64) -> Result<CompactionStats> {
+        let mut st = sys::rocaos_compaction_stats_t {
+            segments_evaluated: 0,
+            segments_compacted: 0,
+            records_evacuated: 0,
+            bytes_copied_forward: 0,
+            bytes_reclaimed_on_disk: 0,
+        };
+        self.call(|s| unsafe { sys::rocaos_compact_segments(s, max_live_ratio, &mut st) })?;
+        Ok(CompactionStats {
+            segments_evaluated: st.segments_evaluated as u32,
+            segments_compacted: st.segments_compacted as u32,
+            records_evacuated: st.records_evacuated as u32,
+            bytes_copied_forward: st.bytes_copied_forward,
+            bytes_reclaimed_on_disk: st.bytes_reclaimed_on_disk,
+        })
+    }
+
+    pub fn recovery_info(&self) -> Result<RecoveryInfo> {
+        let mut i = sys::rocaos_recovery_info_t {
+            had_truncation: 0,
+            used_index_snapshot: 0,
+            snapshot_fallback_used: 0,
+            active_seg_id: 0,
+            active_segment_count: 0,
+            wal_records_replayed: 0,
+        };
+        self.call(|s| unsafe { sys::rocaos_get_recovery_info(s, &mut i) })?;
+        Ok(RecoveryInfo {
+            had_truncation: i.had_truncation != 0,
+            used_index_snapshot: i.used_index_snapshot != 0,
+            snapshot_fallback_used: i.snapshot_fallback_used != 0,
+            active_segment_id: i.active_seg_id,
+            active_segment_count: i.active_segment_count as u32,
+            wal_records_replayed: i.wal_records_replayed as u32,
+        })
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        unsafe { sys::rocaos_close(self.0.as_ptr(), 0) };
+    }
+}
+
+impl<I: ObjectId> ObjectRead<I> for Store {
+    fn head(&self, id: &I) -> Result<HeadStatus> {
+        let hex = hex_cstring(id)?;
+        self.call(|s| unsafe { (I::ABI.head)(s, hex.as_ptr(), 1) }).map(head_status)
+    }
+
+    fn get(&self, id: &I) -> Result<Object> {
+        let hex = hex_cstring(id)?;
+        let raw = self.lock();
+        read_object(|out, len, kind| {
+            let rc = unsafe { (I::ABI.get)(raw.0.as_ptr(), hex.as_ptr(), out, len, kind) };
+            check(rc, last_error)
+        })
+    }
+}
+
+impl<I: ObjectId> ObjectStore<I> for Store {
+    fn post(&self, kind: ObjectKind, body: &[u8]) -> Result<I> {
+        let mut raw = format!("{} {}\0", kind.as_str(), body.len()).into_bytes();
+        raw.extend_from_slice(body);
+        self.post_raw(&raw)
+    }
+}
+
+/// A point-in-time view: it sees what existed when [`Store::reader`] ran, and stays usable after
+/// later GC, compaction and even after the store is closed.
+pub struct Reader {
+    raw: NonNull<sys::rocaos_reader_t>,
+}
+
+// SAFETY: a C reader is immutable apart from atomic touch flags, `head`/`get` may run on any
+// thread, and its errors are thread-local. `Drop` has exclusive access.
+unsafe impl Send for Reader {}
+unsafe impl Sync for Reader {}
+
+impl Reader {
+    fn error(&self) -> String {
+        unsafe { c_string(sys::rocaos_reader_last_error(self.raw.as_ptr())) }
+    }
+}
+
+impl<I: ObjectId> ObjectRead<I> for Reader {
+    fn head(&self, id: &I) -> Result<HeadStatus> {
+        let hex = hex_cstring(id)?;
+        let rc = unsafe { (I::ABI.reader_head)(self.raw.as_ptr(), hex.as_ptr()) };
+        check(rc, || self.error()).map(head_status)
+    }
+
+    fn get(&self, id: &I) -> Result<Object> {
+        let hex = hex_cstring(id)?;
+        read_object(|out, len, kind| {
+            let rc =
+                unsafe { (I::ABI.reader_get)(self.raw.as_ptr(), hex.as_ptr(), out, len, kind) };
+            check(rc, || self.error())
+        })
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        unsafe { sys::rocaos_reader_close(self.raw.as_ptr()) };
+    }
+}
+
+fn read_object(f: impl FnOnce(*mut *mut u8, *mut usize, *mut i32) -> Result<i32>) -> Result<Object> {
+    let (mut out, mut len, mut kind) = (ptr::null_mut(), 0, 0);
+    f(&mut out, &mut len, &mut kind)?;
+    // SAFETY: on success `out` holds `len` bytes until `rocaos_free_buffer`.
+    let raw = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+    unsafe { sys::rocaos_free_buffer(out.cast()) };
+    let kind = match kind {
+        sys::ROCAOS_OBJ_BLOB => ObjectKind::Blob,
+        sys::ROCAOS_OBJ_TREE => ObjectKind::Tree,
+        sys::ROCAOS_OBJ_COMMIT => ObjectKind::Commit,
+        other => return Err(RocaosError::Corruption(format!("unknown object kind {other}"))),
+    };
+    Ok(Object { kind, raw })
+}
+
+unsafe fn c_string(p: *const c_char) -> String {
+    if p.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(p).to_string_lossy().into_owned()
+    }
+}
+
+fn last_error() -> String {
+    unsafe { c_string(sys::rocaos_last_error()) }
+}
+
+fn check(rc: i32, message: impl FnOnce() -> String) -> Result<i32> {
+    Err(match rc {
+        0.. => return Ok(rc),
+        sys::ROCAOS_ERR_INVALID_ARG => RocaosError::InvalidArgument(message()),
+        sys::ROCAOS_ERR_NOT_FOUND => RocaosError::NotFound,
+        sys::ROCAOS_ERR_CLOSURE => RocaosError::Closure(message()),
+        sys::ROCAOS_ERR_CAS_CONFLICT => RocaosError::CasConflict,
+        sys::ROCAOS_ERR_CORRUPTION => RocaosError::Corruption(message()),
+        _ => RocaosError::Io(message()),
+    })
+}
+
+fn head_status(rc: i32) -> HeadStatus {
+    match rc {
+        sys::ROCAOS_HEAD_LIVE => HeadStatus::Live,
+        sys::ROCAOS_HEAD_TOMBSTONED => HeadStatus::Tombstoned,
+        _ => HeadStatus::Missing,
+    }
+}
+
+fn cstring(bytes: &[u8]) -> Result<CString> {
+    CString::new(bytes).map_err(|_| RocaosError::InvalidArgument("embedded NUL byte".into()))
+}
+
+fn hex_cstring<I: ObjectId>(id: &I) -> Result<CString> {
+    cstring(id.to_string().as_bytes())
+}
+
+fn parse_hex<I: ObjectId>(buf: &[c_char; 65]) -> Result<I> {
+    let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+    String::from_utf8_lossy(&bytes).parse()
+}

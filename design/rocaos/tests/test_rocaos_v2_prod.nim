@@ -1258,7 +1258,7 @@ type FfiSuiteMetrics = object
   cTestExecMs: float
 
 proc runSuite5StaticCAbiFfi(rocaosRootDir: string): FfiSuiteMetrics =
-  echo "[Suite 5] Building static C library `/tmp/librocaos.a` (`--app:staticLib --noMain --mm:orc`) and linking `tests/test_rocaos_c_ffi.c` with `gcc`..."
+  echo "[Suite 5] Building static C library `/tmp/librocaos.a` (`--app:staticLib --noMain --mm:atomicArc`) and linking `tests/test_rocaos_c_ffi.c` with `gcc`..."
   let pid = getCurrentProcessId()
   let nimCache = &"/tmp/nimcache_rocaos_ffi_{pid}"
   let libPath  = &"/tmp/librocaos_{pid}.a"
@@ -1277,7 +1277,7 @@ proc runSuite5StaticCAbiFfi(rocaosRootDir: string): FfiSuiteMetrics =
   let incDir   = rocaosRootDir / "include"
 
   let tNim0 = getMonoTime()
-  let nimCmd = &"OMP_NUM_THREADS=2 nim c --parallelBuild:2 --app:staticLib --noMain --mm:orc --threads:off -d:release " &
+  let nimCmd = &"OMP_NUM_THREADS=2 nim c --parallelBuild:2 --app:staticLib --noMain --mm:atomicArc --threads:on -d:useMalloc -d:release " &
                &"--nimcache:{quoteShell(nimCache)} -o:{quoteShell(libPath)} {quoteShell(cApiNim)}"
   let (nimOut, nimRc) = execCmdEx(nimCmd)
   doAssert nimRc == 0, "Failed to build librocaos.a:\n" & nimOut
@@ -1307,7 +1307,7 @@ proc runSuite5StaticCAbiFfi(rocaosRootDir: string): FfiSuiteMetrics =
   defer: removeDir(soDir)
   let soPath = soDir / "librocaos.so"
   let (soOut, soRc) = execCmdEx(
-    &"OMP_NUM_THREADS=2 nim c --parallelBuild:2 --app:lib --noMain --mm:orc --threads:off -d:release " &
+    &"OMP_NUM_THREADS=2 nim c --parallelBuild:2 --app:lib --noMain --mm:atomicArc --threads:on -d:useMalloc -d:release " &
     &"--passC:-fvisibility=hidden --nimcache:{quoteShell(soDir / \"nc\")} -o:{quoteShell(soPath)} {quoteShell(cApiNim)}")
   doAssert soRc == 0, "Failed to build librocaos.so:\n" & soOut
   let (nmOut, nmRc) = execCmdEx(&"nm -D --defined-only {quoteShell(soPath)}")
@@ -1316,7 +1316,7 @@ proc runSuite5StaticCAbiFfi(rocaosRootDir: string): FfiSuiteMetrics =
   for line in nmOut.splitLines:
     if line.len > 0:
       exported.add(line.splitWhitespace()[^1])
-  doAssert exported.len == 24 and exported.allIt(it.startsWith("rocaos_")), "Unexpected exports: " & $exported
+  doAssert exported.len == 32 and exported.allIt(it.startsWith("rocaos_")), "Unexpected exports: " & $exported
   let soBin = soDir / "test_rocaos_c_ffi_so"
   let (soLinkOut, soLinkRc) = execCmdEx(
     &"gcc -O2 -Wall -Wextra -Werror -I{quoteShell(incDir)} {quoteShell(cTestSrc)} {quoteShell(soPath)} " &

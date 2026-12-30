@@ -16,7 +16,9 @@ extern "C" {
  * Thread-safety contract:
  *   `rocaos_store_t*` is a single-writer engine without internal OS-thread mutexes.
  *   Multi-threaded hosts (such as Rust `caosd` async worker pools) MUST serialize calls on
- *   a given `rocaos_store_t*` behind an external `Mutex` (or dedicated storage actor thread). */
+ *   a given `rocaos_store_t*` behind an external `Mutex` (or dedicated storage actor thread).
+ *   Different stores are independent. Reads that must not wait for that lock go through a
+ *   `rocaos_reader_t*` (below). Link with `-lpthread` where libc does not include it. */
 typedef struct rocaos_store rocaos_store_t;
 
 /* Status & error return codes */
@@ -209,9 +211,53 @@ int32_t rocaos_get_recovery_info(rocaos_store_t* store,
                                  rocaos_recovery_info_t* out_info);
 
 /* Returns the most recent NUL-terminated diagnostic error string (empty if none).
- * Reads a process-wide diagnostic buffer; callers using an external `Mutex` around
- * `rocaos_*` calls must read `rocaos_last_error()` before releasing that lock. */
+ * The buffer is per calling thread and overwritten by that thread's next `rocaos_*` store call.
+ * Errors of `rocaos_reader_*` reads are reported by `rocaos_reader_last_error` instead. */
 const char* rocaos_last_error(void);
+
+/* ------------------------------------------------------------------------------------------
+ * Concurrent snapshot readers.
+ *
+ * `rocaos_reader_open` is a STORE call (hold the store lock). It first syncs pending writes, then
+ * pins a point-in-time copy of the object index and `dup`s the slab descriptors; its cost is
+ * linear in the number of objects, so reuse a reader instead of opening one per request.
+ *
+ * `rocaos_reader_head_*` / `get_*` take NO lock and may run on any number of threads, on the same
+ * or different readers, while the writer appends, rolls segments, runs GC and compacts, and even
+ * after `rocaos_close`. A reader sees exactly the objects and lifecycles that existed at open:
+ * open a new one to see later writes. It costs one file descriptor per slab segment, and keeps
+ * the disk blocks of segments unlinked since open allocated until it is closed.
+ *
+ * Reads do not by themselves refresh `P3` retention. A host that wants them to must call
+ * `rocaos_reader_apply_touches` (a STORE call) before closing the reader, or periodically.
+ *
+ * `rocaos_reader_close` must not run concurrently with another call on the same reader.
+ * ------------------------------------------------------------------------------------------ */
+typedef struct rocaos_reader rocaos_reader_t;
+
+int32_t rocaos_reader_open(rocaos_store_t* store, rocaos_reader_t** out_reader);
+
+/* Safe on NULL. */
+void rocaos_reader_close(rocaos_reader_t* reader);
+
+/* `ROCAOS_HEAD_*` or `< 0`. Does not read or verify the stored bytes. */
+int32_t rocaos_reader_head_object_sha1(const rocaos_reader_t* reader, const char* hex40);
+int32_t rocaos_reader_head_object_sha256(const rocaos_reader_t* reader, const char* hex64);
+
+/* As `rocaos_get_object_*`: verified bytes to free with `rocaos_free_buffer`,
+ * `ROCAOS_ERR_NOT_FOUND` if not live at open, `ROCAOS_ERR_CORRUPTION` if damaged. */
+int32_t rocaos_reader_get_object_sha1(const rocaos_reader_t* reader, const char* hex40,
+                                      uint8_t** out_raw_git_obj, size_t* out_raw_len,
+                                      int32_t* out_obj_kind);
+int32_t rocaos_reader_get_object_sha256(const rocaos_reader_t* reader, const char* hex64,
+                                        uint8_t** out_raw_git_obj, size_t* out_raw_len,
+                                        int32_t* out_obj_kind);
+
+/* Diagnostic of the CALLING THREAD's latest head/get on `reader`; empty if that call succeeded
+ * or the thread's latest reader call was on another reader. Valid until its next reader call. */
+const char* rocaos_reader_last_error(const rocaos_reader_t* reader);
+
+int32_t rocaos_reader_apply_touches(rocaos_store_t* store, rocaos_reader_t* reader);
 
 #ifdef __cplusplus
 }

@@ -14,11 +14,34 @@ Zero-dependency **Nim 2.2.6** engine, static C ABI / Rust FFI archive (`librocao
    - **`16.17 ms` `O(tail)` startup via `index.snap` (`RIS1`):** Atomic startup snapshots restore a `5,000`-object multi-segment store in **`16.17 ms`** (`240.3x` faster than `3,887.13 ms` byte-`0` replay of the same store; not a comparison with loose-store startup, and not measured beyond `5,000` objects), lazily `pread`ing historical slab payloads on demand and automatically falling back to byte-`0` replay if `index.snap` is corrupted.
 3. **Full `256-Bit` (`64-Hex`) Git `blob`/`tree`/`commit` + `160000` Gitlink GC + Static C FFI (`librocaos.a`):**
    - Every blob stored across inline cells, multi-cell packets, `REF_DELTA` chains, and slab segments—alongside direct `postGitObject256` `blob`, `tree`, and `commit` objects—is indexed under its full `256-bit` Git SHA-256 (`P2` write-barrier closure, `P3` touch-epoch retention, `P5` transitive tombstone revival, `P1` `160000` gitlink GC traversal, and `P8` compare-and-swap `pinGitRef256`).
-   - Compiles cleanly via `nim c --app:staticLib --noMain --mm:orc --threads:off -d:release` into a zero-dependency `1.16 MiB` C static archive (`librocaos.a` + `include/rocaos.h`) for direct linking into C or Rust (`caosd`).
+   - Compiles cleanly via `nim c --app:staticLib --noMain --mm:atomicArc --threads:on -d:useMalloc -d:release` into a zero-dependency C static archive (`librocaos.a` + `include/rocaos.h`) for direct linking into C or Rust (`caosd`).
 
 4. **`40-Hex` Git SHA-1 Alongside SHA-256 (`caosd` Compatibility):**
    - `postGitObject160` & co. and `rocaos_*_sha1` store `blob`/`tree`/`commit` objects under Git SHA-1 ids in the same store, with the same closure checks, gitlink GC and compaction. Objects and refs are separate per hash. `exportGitObjectsClosureAsPackV2Sha1` writes packs for `--object-format=sha1` repositories.
    - SHA-1 is computed without collision detection. A store holding SHA-1 data must not be reopened by an older build.
+
+## Concurrent readers and the Rust wrapper (Milestone 5)
+
+A `rocaos_store_t*` is still a single writer. `rocaos_reader_open` (called under the writer lock)
+returns an immutable `rocaos_reader_t*`: `rocaos_reader_head_object_sha1`/`sha256` and
+`rocaos_reader_get_object_sha1`/`sha256` then take no lock, on any number of threads, while the
+writer appends, rolls segments, runs both GC stages and compacts. Reads are verified like writer
+reads; damage is `ROCAOS_ERR_CORRUPTION`, described by `rocaos_reader_last_error`.
+
+- A reader sees the objects that existed at open. Opening one syncs pending writes and costs time
+  and memory linear in the object count, so share it rather than opening one per request.
+- It holds one descriptor per segment and keeps unlinked segments' blocks until
+  `rocaos_reader_close`.
+- Its reads refresh `P3` retention only after `rocaos_reader_apply_touches` (a writer call).
+- Build the library with `--threads:on --mm:atomicArc -d:useMalloc` (older `--threads:off --mm:orc`
+  command lines now fail to compile).
+
+[`rust/`](./rust/) holds `rocaos-sys` (raw bindings; `build.rs` builds `librocaos.a` with `nim`, or
+links `$ROCAOS_LIB_DIR`) and `rocaos` (safe `Store` and `Reader`, `Send + Sync`):
+
+```sh
+cargo test --manifest-path rust/Cargo.toml --jobs 2
+```
 
 ## Historical `ArgTree` steps by tree hash (Milestone 4)
 
@@ -67,6 +90,7 @@ remain mandatory on the target runner. Existing numeric tables are historical.
 - [`site/`](./site/) — Softmax internal project web page & [`site/data/rocaos_project.json`](./site/data/rocaos_project.json) live architecture/benchmark/roadmap data (verified by [`scripts/check_site.py`](./scripts/check_site.py), deployed via [`scripts/deploy_site.sh`](./scripts/deploy_site.sh)).
 - [`scripts/check_rocaos.sh`](./scripts/check_rocaos.sh) — Single self-contained verification gate (`--checks` for Vulcan & local manager verification).
 - [`include/rocaos.h`](./include/rocaos.h) & [`src/rocaos_c_api.nim`](./src/rocaos_c_api.nim) — Zero-dependency C ABI header and library entrypoint (`librocaos.a`, or `librocaos.so` with `--app:lib`).
+- [`src/rocaos_reader.nim`](./src/rocaos_reader.nim) & [`rust/`](./rust/) — Concurrent snapshot readers and the safe Rust wrapper.
 - [`src/rocaos_crypto.nim`](./src/rocaos_crypto.nim) — SHA-1 (`Digest160` + `40-hex`), SHA-256 (`Digest256` + `64-hex`), `LiquidRing16` / `SolidSisRing1024` prime accumulators, `64-bit` determinant-1 matrix accumulator, `fd00::/8` Overlay IPv6 derivation, and `(2x + b) mod 83` deep path folding.
 - [`src/rocaos_git_delta.nim`](./src/rocaos_git_delta.nim) — Authentic `gitformat-pack(5)` 16-byte rolling-window delta encoder (`createGitDelta`), `patch-delta.c` decoder (`applyGitDelta`), and Pack v2 (`OBJ_COMMIT`, `OBJ_TREE`, `OBJ_BLOB`, `OBJ_OFS_DELTA`, `OBJ_REF_DELTA`) builder.
 - [`src/rocaos_cell.nim`](./src/rocaos_cell.nim) — `P = 83` cell codecs, 7 disjoint `c`-prefix mode families, single-packet `uvDeltaPut` Git `REF_DELTA` framing, and zero-padding `K * 64 B` packet engine.

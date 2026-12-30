@@ -768,83 +768,64 @@ proc putDeltaBaseCache(ds: RoCaosDiskStore, oid: Digest256, body: seq[byte]) =
   ds.deltaBaseOrder.add(oid)
   ds.deltaBaseBytes += body.len
 
+func readPackLen*(rec: openArray[byte], at: int): int =
+  ## Big-endian length field of an `RPK1` header (`5` = uncompressed, `9` = payload).
+  var pos = at
+  var v: uint32
+  if not readU32BE(rec, pos, v):
+    return int.high
+  int(v)
+
+func verifyPackRecordBytes*(rec: openArray[byte], expectedOid: Digest256,
+                            outKind: var uint8, outPayload: var seq[byte]): bool =
+  ## Checks magic, kind, lengths, oid and tag of exactly one whole `RPK1` record.
+  if rec.len < PackMinRecordBytes or rec[0] != byte(ord('R')) or rec[1] != byte(ord('P')) or
+     rec[2] != byte(ord('K')) or rec[3] != byte(ord('1')):
+    return false
+  let kind = rec[4]
+  if kind notin PackKinds:
+    return false
+  let uncompLen = readPackLen(rec, 5)
+  let payLen = readPackLen(rec, 9)
+  if uncompLen > MaxSlabPayloadBytes or payLen > MaxSlabPayloadBytes or
+     PackHeaderBytes + payLen + RecordTagBytes != rec.len:
+    return false
+  var pos = 13
+  var recOid: Digest256
+  if not readBytesFixed[32](rec, pos, recOid):
+    return false
+  if not isZeroDigest(expectedOid) and recOid != expectedOid:
+    return false
+  let expectedTag = computeTag16(rec.toOpenArray(0, PackHeaderBytes + payLen - 1))
+  var gotTag: array[16, byte]
+  var tagPos = PackHeaderBytes + payLen
+  if not readBytesFixed[16](rec, tagPos, gotTag) or gotTag != expectedTag:
+    return false
+  outKind = kind
+  outPayload = newSeq[byte](payLen)
+  if payLen > 0:
+    copyMem(addr outPayload[0], unsafeAddr rec[PackHeaderBytes], payLen)
+  true
+
 proc preadVerifiedPackRecord*(ds: RoCaosDiskStore, segId: uint32, offset: uint64,
                               expectedOid: Digest256,
                               outKind: var uint8,
                               outPayload: var seq[byte],
                               outFullRecBytes: var seq[byte],
                               hintRecBytes: int = 0): bool =
-  if hintRecBytes >= PackHeaderBytes + RecordTagBytes:
-    if not ds.preadSegmentBytes(segId, offset, hintRecBytes, outFullRecBytes):
+  var totalLen = hintRecBytes
+  if totalLen < PackMinRecordBytes:
+    var hdr: seq[byte]
+    if not ds.preadSegmentBytes(segId, offset, PackHeaderBytes, hdr) or hdr.len != PackHeaderBytes:
       return false
-    if outFullRecBytes[0] != byte(ord('R')) or outFullRecBytes[1] != byte(ord('P')) or
-       outFullRecBytes[2] != byte(ord('K')) or outFullRecBytes[3] != byte(ord('1')):
+    let payLen = readPackLen(hdr, 9)
+    if payLen > MaxSlabPayloadBytes:
       return false
-    let kind = outFullRecBytes[4]
-    if kind notin PackKinds:
-      return false
-    var pos = 5
-    var uncompU32, payLenU32: uint32
-    if not readU32BE(outFullRecBytes, pos, uncompU32): return false
-    if not readU32BE(outFullRecBytes, pos, payLenU32): return false
-    if int64(uncompU32) > MaxSlabPayloadBytes or int64(payLenU32) > MaxSlabPayloadBytes:
-      return false
-    var recOid, baseOid: Digest256
-    if not readBytesFixed[32](outFullRecBytes, pos, recOid): return false
-    if not readBytesFixed[32](outFullRecBytes, pos, baseOid): return false
-    if not isZeroDigest(expectedOid) and recOid != expectedOid:
-      return false
-    let payLen = int(payLenU32)
-    if PackHeaderBytes + payLen + RecordTagBytes != hintRecBytes:
-      return false
-    let expectedTag = computeTag16(outFullRecBytes.toOpenArray(0, PackHeaderBytes + payLen - 1))
-    var gotTag: array[16, byte]
-    var tagPos = PackHeaderBytes + payLen
-    if not readBytesFixed[16](outFullRecBytes, tagPos, gotTag) or gotTag != expectedTag:
-      return false
-    outKind = kind
-    outPayload = newSeq[byte](payLen)
-    if payLen > 0:
-      copyMem(addr outPayload[0], unsafeAddr outFullRecBytes[PackHeaderBytes], payLen)
-    return true
+    totalLen = PackHeaderBytes + payLen + RecordTagBytes
+  ds.preadSegmentBytes(segId, offset, totalLen, outFullRecBytes) and
+    verifyPackRecordBytes(outFullRecBytes, expectedOid, outKind, outPayload)
 
-  var hdr: seq[byte]
-  if not ds.preadSegmentBytes(segId, offset, PackHeaderBytes, hdr):
-    return false
-  if hdr[0] != byte(ord('R')) or hdr[1] != byte(ord('P')) or
-     hdr[2] != byte(ord('K')) or hdr[3] != byte(ord('1')):
-    return false
-  let kind = hdr[4]
-  if kind notin PackKinds:
-    return false
-  var pos = 5
-  var uncompU32, payLenU32: uint32
-  if not readU32BE(hdr, pos, uncompU32): return false
-  if not readU32BE(hdr, pos, payLenU32): return false
-  if int64(uncompU32) > MaxSlabPayloadBytes or int64(payLenU32) > MaxSlabPayloadBytes:
-    return false
-  var recOid, baseOid: Digest256
-  if not readBytesFixed[32](hdr, pos, recOid): return false
-  if not readBytesFixed[32](hdr, pos, baseOid): return false
-  if not isZeroDigest(expectedOid) and recOid != expectedOid:
-    return false
-  let payLen = int(payLenU32)
-  let totalLen = PackHeaderBytes + payLen + RecordTagBytes
-  if not ds.preadSegmentBytes(segId, offset, totalLen, outFullRecBytes):
-    return false
-  let expectedTag = computeTag16(outFullRecBytes.toOpenArray(0, PackHeaderBytes + payLen - 1))
-  var gotTag: array[16, byte]
-  var tagPos = PackHeaderBytes + payLen
-  if not readBytesFixed[16](outFullRecBytes, tagPos, gotTag): return false
-  if gotTag != expectedTag:
-    return false
-  outKind = kind
-  outPayload = newSeq[byte](payLen)
-  if payLen > 0:
-    copyMem(addr outPayload[0], unsafeAddr outFullRecBytes[PackHeaderBytes], payLen)
-  true
-
-func decodePackPayload(kind: uint8, uncompressedLen: int, payload: seq[byte],
+func decodePackPayload*(kind: uint8, uncompressedLen: int, payload: seq[byte],
                        outBytes: var seq[byte]): bool =
   ## Removes the zlib layer. The result is the object body, or delta bytecode for delta kinds.
   if (kind and PackFlagZlib) == 0'u8:
@@ -4117,6 +4098,9 @@ proc close*(ds: RoCaosDiskStore, writeSnapshot: bool = false) =
         discard posix.close(ds.cellsFd)
         ds.cellsFd = -1
       ds.clearDeltaBaseCache()
+      # The loaders capture `ds`: drop the cycle so ARC builds free the store.
+      ds.store.packPayloadLoader = nil
+      ds.store.cellSpanLoader = nil
       ds.packFd = -1
       ds.isOpen = false
 

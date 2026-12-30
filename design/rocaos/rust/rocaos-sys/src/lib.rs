@@ -1,0 +1,92 @@
+//! Raw bindings to `include/rocaos.h`; see that header for the contracts. The safe API is `rocaos`.
+#![allow(non_camel_case_types)]
+
+use std::ffi::{c_char, c_void};
+
+pub const ROCAOS_OK: i32 = 0;
+pub const ROCAOS_ERR_INVALID_ARG: i32 = -1;
+pub const ROCAOS_ERR_NOT_FOUND: i32 = -2;
+pub const ROCAOS_ERR_CLOSURE: i32 = -3;
+pub const ROCAOS_ERR_CAS_CONFLICT: i32 = -4;
+pub const ROCAOS_ERR_IO: i32 = -5;
+pub const ROCAOS_ERR_CORRUPTION: i32 = -6;
+pub const ROCAOS_HEAD_MISSING: i32 = 0;
+pub const ROCAOS_HEAD_LIVE: i32 = 1;
+pub const ROCAOS_HEAD_TOMBSTONED: i32 = 2;
+pub const ROCAOS_OBJ_BLOB: i32 = 0;
+pub const ROCAOS_OBJ_TREE: i32 = 1;
+pub const ROCAOS_OBJ_COMMIT: i32 = 2;
+
+#[repr(C)]
+pub struct rocaos_store_t {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct rocaos_reader_t {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct rocaos_compaction_stats_t {
+    pub segments_evaluated: i32,
+    pub segments_compacted: i32,
+    pub records_evacuated: i32,
+    pub bytes_copied_forward: i64,
+    pub bytes_reclaimed_on_disk: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct rocaos_recovery_info_t {
+    pub had_truncation: i32,
+    pub used_index_snapshot: i32,
+    pub snapshot_fallback_used: i32,
+    pub active_seg_id: u32,
+    pub active_segment_count: i32,
+    pub wal_records_replayed: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct rocaos_tree_leaf_t {
+    pub path: *const c_char,
+    pub mode: *const c_char,
+    pub oid_hex: *const c_char,
+}
+
+extern "C" {
+    pub fn rocaos_open(dir_path: *const c_char, grace_epochs: i32, max_segment_bytes: i64, sync_every_commit: i32, out_store: *mut *mut rocaos_store_t) -> i32;
+    pub fn rocaos_close(store: *mut rocaos_store_t, write_snapshot: i32) -> i32;
+    pub fn rocaos_sync(store: *mut rocaos_store_t) -> i32;
+    pub fn rocaos_write_snapshot(store: *mut rocaos_store_t) -> i32;
+    pub fn rocaos_post_object_sha256(store: *mut rocaos_store_t, raw_git_obj: *const u8, raw_len: usize, out_hex64: *mut c_char) -> i32;
+    pub fn rocaos_head_object_sha256(store: *mut rocaos_store_t, hex64: *const c_char, count_touch: i32) -> i32;
+    pub fn rocaos_get_object_sha256(store: *mut rocaos_store_t, hex64: *const c_char, out_raw_git_obj: *mut *mut u8, out_raw_len: *mut usize, out_obj_kind: *mut i32) -> i32;
+    pub fn rocaos_free_buffer(buf: *mut c_void);
+    pub fn rocaos_cas_ref_sha256(store: *mut rocaos_store_t, ref_name: *const c_char, target_hex64: *const c_char, expected_old_hex64: *const c_char) -> i32;
+    pub fn rocaos_delete_ref_sha256(store: *mut rocaos_store_t, ref_name: *const c_char, expected_old_hex64: *const c_char) -> i32;
+    pub fn rocaos_get_ref_sha256(store: *mut rocaos_store_t, ref_name: *const c_char, out_hex64: *mut c_char) -> i32;
+    pub fn rocaos_post_object_sha1(store: *mut rocaos_store_t, raw_git_obj: *const u8, raw_len: usize, out_hex40: *mut c_char) -> i32;
+    pub fn rocaos_head_object_sha1(store: *mut rocaos_store_t, hex40: *const c_char, count_touch: i32) -> i32;
+    pub fn rocaos_get_object_sha1(store: *mut rocaos_store_t, hex40: *const c_char, out_raw_git_obj: *mut *mut u8, out_raw_len: *mut usize, out_obj_kind: *mut i32) -> i32;
+    pub fn rocaos_cas_ref_sha1(store: *mut rocaos_store_t, ref_name: *const c_char, target_hex40: *const c_char, expected_old_hex40: *const c_char) -> i32;
+    pub fn rocaos_delete_ref_sha1(store: *mut rocaos_store_t, ref_name: *const c_char, expected_old_hex40: *const c_char) -> i32;
+    pub fn rocaos_get_ref_sha1(store: *mut rocaos_store_t, ref_name: *const c_char, out_hex40: *mut c_char) -> i32;
+    pub fn rocaos_checkpoint_tree(store: *mut rocaos_store_t, sha1: i32, leaves: *const rocaos_tree_leaf_t, leaf_count: usize, out_hex: *mut c_char) -> i32;
+    pub fn rocaos_advance_epoch(store: *mut rocaos_store_t) -> i32;
+    pub fn rocaos_gc_stage1(store: *mut rocaos_store_t, out_tombstoned: *mut i32) -> i32;
+    pub fn rocaos_gc_stage2(store: *mut rocaos_store_t, out_reclaimed: *mut i32) -> i32;
+    pub fn rocaos_compact_segments(store: *mut rocaos_store_t, max_live_ratio: f64, out_stats: *mut rocaos_compaction_stats_t) -> i32;
+    pub fn rocaos_get_recovery_info(store: *mut rocaos_store_t, out_info: *mut rocaos_recovery_info_t) -> i32;
+    pub fn rocaos_last_error() -> *const c_char;
+    pub fn rocaos_reader_open(store: *mut rocaos_store_t, out_reader: *mut *mut rocaos_reader_t) -> i32;
+    pub fn rocaos_reader_close(reader: *mut rocaos_reader_t);
+    pub fn rocaos_reader_head_object_sha1(reader: *const rocaos_reader_t, hex40: *const c_char) -> i32;
+    pub fn rocaos_reader_head_object_sha256(reader: *const rocaos_reader_t, hex64: *const c_char) -> i32;
+    pub fn rocaos_reader_get_object_sha1(reader: *const rocaos_reader_t, hex40: *const c_char, out_raw_git_obj: *mut *mut u8, out_raw_len: *mut usize, out_obj_kind: *mut i32) -> i32;
+    pub fn rocaos_reader_get_object_sha256(reader: *const rocaos_reader_t, hex64: *const c_char, out_raw_git_obj: *mut *mut u8, out_raw_len: *mut usize, out_obj_kind: *mut i32) -> i32;
+    pub fn rocaos_reader_last_error(reader: *const rocaos_reader_t) -> *const c_char;
+    pub fn rocaos_reader_apply_touches(store: *mut rocaos_store_t, reader: *mut rocaos_reader_t) -> i32;
+}

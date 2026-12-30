@@ -1,0 +1,3 @@
+[workspace]
+members = ["rocaos-sys", "rocaos"]
+resolver = "2"

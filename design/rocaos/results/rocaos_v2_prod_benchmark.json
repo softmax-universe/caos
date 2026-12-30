@@ -17,14 +17,14 @@
   },
   "index_snapshot_startup_benchmark": {
     "git_objects_indexed": 5000,
-    "rolling_segments_spanned": 6,
-    "index_snap_bytes": 1377491,
-    "write_index_snapshot_ms": 28.281,
-    "cold_reopen_without_snapshot_ms": 3887.125,
-    "fast_reopen_with_index_snap_zero_tail_ms": 16.173,
-    "fast_reopen_with_50_post_snap_wal_frames_ms": 95.671,
-    "startup_speedup_x": 240.34656526309283,
-    "corrupted_snapshot_fallback_reopen_ms": 3941.62,
+    "rolling_segments_spanned": 5,
+    "index_snap_bytes": 1496470,
+    "write_index_snapshot_ms": 29.063,
+    "cold_reopen_without_snapshot_ms": 3685.809,
+    "fast_reopen_with_index_snap_zero_tail_ms": 17.705,
+    "fast_reopen_with_50_post_snap_wal_frames_ms": 94.846,
+    "startup_speedup_x": 208.17898898616212,
+    "corrupted_snapshot_fallback_reopen_ms": 3836.448,
     "under_50ms_target": true
   },
   "full_256bit_git_objects_and_gc": {
@@ -39,10 +39,10 @@
   },
   "c_abi_static_library_ffi": {
     "header": "include/rocaos.h",
-    "static_archive_bytes": 1217936,
-    "nim_static_build_ms": 9493.875,
-    "gcc_compile_and_link_ms": 113.984,
-    "c_ffi_end_to_end_exec_ms": 217.097,
+    "static_archive_bytes": 1402078,
+    "nim_static_build_ms": 11114.491,
+    "gcc_compile_and_link_ms": 305.983,
+    "c_ffi_end_to_end_exec_ms": 2390.619,
     "warnings_under_Wall_Wextra_Werror": 0
   }
 }

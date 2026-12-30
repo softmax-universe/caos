@@ -29,8 +29,8 @@
       "cells_slab": 131072,
       "handles_wal": 65869
     },
-    "batch16_elapsed_ms": 343.669,
-    "batch16_writes_per_sec": 1454.8882791290457,
+    "batch16_elapsed_ms": 335.914,
+    "batch16_writes_per_sec": 1488.4762171270029,
     "batch16_fsync_calls": 69,
     "interior_git_trees_created": 0
   },
@@ -45,21 +45,21 @@
     "interior_git_trees_written": 2000,
     "root_git_trees_written": 500,
     "tree_wrapper_object_share_pct": 83.33333333333333,
-    "batch16_elapsed_ms": 10210.195,
-    "batch16_writes_per_sec": 48.970661187176155,
+    "batch16_elapsed_ms": 11149.938,
+    "batch16_writes_per_sec": 44.84329868022584,
     "batch16_fsync_calls": 5494
   },
   "unbatched_single_op_fsync_sample_32_writes": {
-    "rocaos_elapsed_ms": 216.66,
-    "rocaos_writes_per_sec": 147.69685221083725,
-    "loose_write_durable_elapsed_ms": 1234.875,
-    "loose_write_durable_writes_per_sec": 25.913554003441643,
-    "single_op_speedup_x": 5.699598449183052
+    "rocaos_elapsed_ms": 243.486,
+    "rocaos_writes_per_sec": 131.42439401033326,
+    "loose_write_durable_elapsed_ms": 1304.924,
+    "loose_write_durable_writes_per_sec": 24.522500927257067,
+    "single_op_speedup_x": 5.359338935298128
   },
   "comparisons": {
     "physical_ext4_disk_reduction_x": 44.81578947368421,
     "inode_reduction_x": 814.75,
-    "batch16_durable_throughput_speedup_x": 29.709386066243972,
+    "batch16_durable_throughput_speedup_x": 33.19283507088124,
     "exact_git_root_sha256_match": true,
     "git_root_tree_sha256": "84a894a25e3f9fa760e5d150ce95bda5474a9bed50b740ac8ea66cfb4b365912",
     "power_cut_campaigns_passed": "38/38"

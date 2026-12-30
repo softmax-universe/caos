@@ -4,11 +4,17 @@
 ##   nim c --app:staticLib --noMain --mm:orc --threads:off -d:release \
 ##     --nimcache:/tmp/nimcache_rocaos_ffi -o:/tmp/librocaos.a src/rocaos_c_api.nim
 ##
+## The same source builds `librocaos.so` with `--app:lib`; only the `rocaos_*` symbols are public.
+##
 ## Thread-safety note: `rocaos_store_t*` is single-writer (`--threads:off`) and must be
 ## synchronized externally (e.g. `Mutex<RoCaosHandle>` in Rust `caosd`).
 
 import std/[sets, tables]
 import ./[rocaos_crypto, rocaos_store, rocaos_disk]
+
+when appType == "lib":
+  import std/os
+  {.passL: "-Wl,--version-script=" & quoteShell(currentSourcePath().parentDir / "rocaos_c_api.map").}
 
 const
   ROCAOS_OK*                = 0'i32
@@ -71,7 +77,7 @@ proc setLastError(msg: string) =
 proc clearLastError() {.inline.} =
   gLastErrorBuf[0] = '\0'
 
-proc rocaos_last_error*(): cstring {.exportc: "rocaos_last_error", cdecl.} =
+proc rocaos_last_error*(): cstring {.exportc: "rocaos_last_error", cdecl, dynlib.} =
   rocaosEnsureNimInit()
   cast[cstring](addr gLastErrorBuf[0])
 
@@ -79,7 +85,7 @@ proc rocaos_open*(dir_path: cstring,
                   grace_epochs: int32,
                   max_segment_bytes: int64,
                   sync_every_commit: int32,
-                  out_store: ptr pointer): int32 {.exportc: "rocaos_open", cdecl.} =
+                  out_store: ptr pointer): int32 {.exportc: "rocaos_open", cdecl, dynlib.} =
   rocaosEnsureNimInit()
   clearLastError()
   if dir_path == nil or out_store == nil:
@@ -119,7 +125,7 @@ proc rocaos_open*(dir_path: cstring,
     out_store[] = nil
     return ROCAOS_ERR_IO
 
-proc rocaos_close*(storePtr: pointer, write_snapshot: int32): int32 {.exportc: "rocaos_close", cdecl.} =
+proc rocaos_close*(storePtr: pointer, write_snapshot: int32): int32 {.exportc: "rocaos_close", cdecl, dynlib.} =
   rocaosEnsureNimInit()
   clearLastError()
   if storePtr == nil or storePtr notin gLiveHandles:
@@ -139,7 +145,7 @@ proc rocaos_close*(storePtr: pointer, write_snapshot: int32): int32 {.exportc: "
   finally:
     GC_unref(ds)
 
-proc rocaos_sync*(storePtr: pointer): int32 {.exportc: "rocaos_sync", cdecl.} =
+proc rocaos_sync*(storePtr: pointer): int32 {.exportc: "rocaos_sync", cdecl, dynlib.} =
   rocaosEnsureNimInit()
   clearLastError()
   if storePtr == nil or storePtr notin gLiveHandles:
@@ -159,7 +165,7 @@ proc rocaos_sync*(storePtr: pointer): int32 {.exportc: "rocaos_sync", cdecl.} =
     setLastError(e.msg)
     return ROCAOS_ERR_IO
 
-proc rocaos_write_snapshot*(storePtr: pointer): int32 {.exportc: "rocaos_write_snapshot", cdecl.} =
+proc rocaos_write_snapshot*(storePtr: pointer): int32 {.exportc: "rocaos_write_snapshot", cdecl, dynlib.} =
   rocaosEnsureNimInit()
   clearLastError()
   if storePtr == nil or storePtr notin gLiveHandles:
@@ -182,7 +188,7 @@ proc rocaos_write_snapshot*(storePtr: pointer): int32 {.exportc: "rocaos_write_s
 proc rocaos_post_object_sha256*(storePtr: pointer,
                                 raw_git_obj: ptr uint8,
                                 raw_len: csize_t,
-                                out_hex64: ptr char): int32 {.exportc: "rocaos_post_object_sha256", cdecl.} =
+                                out_hex64: ptr char): int32 {.exportc: "rocaos_post_object_sha256", cdecl, dynlib.} =
   rocaosEnsureNimInit()
   clearLastError()
   if storePtr == nil or storePtr notin gLiveHandles or
@@ -220,7 +226,7 @@ proc rocaos_post_object_sha256*(storePtr: pointer,
 
 proc rocaos_head_object_sha256*(storePtr: pointer,
                                 hex64: cstring,
-                                count_touch: int32): int32 {.exportc: "rocaos_head_object_sha256", cdecl.} =
+                                count_touch: int32): int32 {.exportc: "rocaos_head_object_sha256", cdecl, dynlib.} =
   rocaosEnsureNimInit()
   clearLastError()
   if storePtr == nil or storePtr notin gLiveHandles or hex64 == nil:
@@ -254,7 +260,7 @@ proc rocaos_get_object_sha256*(storePtr: pointer,
                                hex64: cstring,
                                out_raw_git_obj: ptr ptr uint8,
                                out_raw_len: ptr csize_t,
-                               out_obj_kind: ptr int32): int32 {.exportc: "rocaos_get_object_sha256", cdecl.} =
+                               out_obj_kind: ptr int32): int32 {.exportc: "rocaos_get_object_sha256", cdecl, dynlib.} =
   rocaosEnsureNimInit()
   clearLastError()
   if storePtr == nil or storePtr notin gLiveHandles or hex64 == nil or
@@ -274,6 +280,10 @@ proc rocaos_get_object_sha256*(storePtr: pointer,
       return ROCAOS_ERR_INVALID_ARG
     let res = ds.getGitObject256(oid)
     if not res.ok:
+      # A live id whose bytes cannot be read back is damage, not absence.
+      if not isSha1Key(oid) and ds.probeGitObject256(oid, countTouch = false) == gosLive:
+        setLastError("corrupt or unreadable bytes for live object " & $hex64)
+        return ROCAOS_ERR_CORRUPTION
       setLastError("object not found or not live")
       return ROCAOS_ERR_NOT_FOUND
     let n = res.serializedGitObject.len
@@ -296,14 +306,14 @@ proc rocaos_get_object_sha256*(storePtr: pointer,
     setLastError(e.msg)
     return ROCAOS_ERR_IO
 
-proc rocaos_free_buffer*(buf: pointer) {.exportc: "rocaos_free_buffer", cdecl.} =
+proc rocaos_free_buffer*(buf: pointer) {.exportc: "rocaos_free_buffer", cdecl, dynlib.} =
   if buf != nil:
     c_free(buf)
 
 proc rocaos_cas_ref_sha256*(storePtr: pointer,
                             ref_name: cstring,
                             target_hex64: cstring,
-                            expected_old_hex64: cstring): int32 {.exportc: "rocaos_cas_ref_sha256", cdecl.} =
+                            expected_old_hex64: cstring): int32 {.exportc: "rocaos_cas_ref_sha256", cdecl, dynlib.} =
   rocaosEnsureNimInit()
   clearLastError()
   if storePtr == nil or storePtr notin gLiveHandles or ref_name == nil or target_hex64 == nil:
@@ -328,7 +338,7 @@ proc rocaos_cas_ref_sha256*(storePtr: pointer,
           setLastError("invalid 64-character expected_old_hex64")
           return ROCAOS_ERR_INVALID_ARG
     let refStr = $ref_name
-    if targetOid notin ds.store.gitObjects256 or
+    if isSha1Key(targetOid) or targetOid notin ds.store.gitObjects256 or
        ds.store.gitObjects256[targetOid].lifecycle == olcReclaimed:
       setLastError("P2 closure violation: ref target missing or reclaimed")
       return ROCAOS_ERR_CLOSURE
@@ -345,7 +355,7 @@ proc rocaos_cas_ref_sha256*(storePtr: pointer,
 
 proc rocaos_delete_ref_sha256*(storePtr: pointer,
                                ref_name: cstring,
-                               expected_old_hex64: cstring): int32 {.exportc: "rocaos_delete_ref_sha256", cdecl.} =
+                               expected_old_hex64: cstring): int32 {.exportc: "rocaos_delete_ref_sha256", cdecl, dynlib.} =
   rocaosEnsureNimInit()
   clearLastError()
   if storePtr == nil or storePtr notin gLiveHandles or ref_name == nil:
@@ -380,7 +390,7 @@ proc rocaos_delete_ref_sha256*(storePtr: pointer,
 
 proc rocaos_get_ref_sha256*(storePtr: pointer,
                             ref_name: cstring,
-                            out_hex64: ptr char): int32 {.exportc: "rocaos_get_ref_sha256", cdecl.} =
+                            out_hex64: ptr char): int32 {.exportc: "rocaos_get_ref_sha256", cdecl, dynlib.} =
   rocaosEnsureNimInit()
   clearLastError()
   if storePtr == nil or storePtr notin gLiveHandles or ref_name == nil or out_hex64 == nil:
@@ -407,7 +417,235 @@ proc rocaos_get_ref_sha256*(storePtr: pointer,
     setLastError(e.msg)
     return ROCAOS_ERR_IO
 
-proc rocaos_advance_epoch*(storePtr: pointer): int32 {.exportc: "rocaos_advance_epoch", cdecl.} =
+proc rocaos_post_object_sha1*(storePtr: pointer,
+                                raw_git_obj: ptr uint8,
+                                raw_len: csize_t,
+                                out_hex40: ptr char): int32 {.exportc: "rocaos_post_object_sha1", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or storePtr notin gLiveHandles or
+     (raw_git_obj == nil and raw_len > 0) or out_hex40 == nil:
+    setLastError("NULL or invalid argument to rocaos_post_object_sha1")
+    return ROCAOS_ERR_INVALID_ARG
+  if uint64(raw_len) > uint64(MaxSlabPayloadBytes):
+    setLastError("Git object exceeds MaxSlabPayloadBytes (128 MiB)")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    var slice = newSeq[byte](int(raw_len))
+    if raw_len > 0:
+      copyMem(addr slice[0], raw_git_obj, int(raw_len))
+    let res = ds.postGitObject160(slice)
+    if not res.ok:
+      setLastError(res.err)
+      if res.err.len >= 2 and res.err[0] == 'P' and res.err[1] == '2':
+        return ROCAOS_ERR_CLOSURE
+      return ROCAOS_ERR_INVALID_ARG
+    let dst = cast[ptr UncheckedArray[char]](out_hex40)
+    for i in 0 ..< 40:
+      dst[i] = res.hex40[i]
+    dst[40] = '\0'
+    return ROCAOS_OK
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_head_object_sha1*(storePtr: pointer,
+                                hex40: cstring,
+                                count_touch: int32): int32 {.exportc: "rocaos_head_object_sha1", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or storePtr notin gLiveHandles or hex40 == nil:
+    setLastError("NULL or closed argument to rocaos_head_object_sha1")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    var oid: Digest160
+    if not parseHexDigest160($hex40, oid):
+      setLastError("invalid 40-character SHA-1 hex string")
+      return ROCAOS_ERR_INVALID_ARG
+    let st = ds.probeGitObject160(oid, countTouch = (count_touch != 0'i32))
+    case st
+    of gosLive:
+      return ROCAOS_HEAD_LIVE
+    of gosTombstonedRecoverable:
+      return ROCAOS_HEAD_TOMBSTONED
+    of gosMissing, gosReclaimed:
+      return ROCAOS_HEAD_MISSING
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_get_object_sha1*(storePtr: pointer,
+                               hex40: cstring,
+                               out_raw_git_obj: ptr ptr uint8,
+                               out_raw_len: ptr csize_t,
+                               out_obj_kind: ptr int32): int32 {.exportc: "rocaos_get_object_sha1", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or storePtr notin gLiveHandles or hex40 == nil or
+     out_raw_git_obj == nil or out_raw_len == nil:
+    setLastError("NULL or closed argument to rocaos_get_object_sha1")
+    return ROCAOS_ERR_INVALID_ARG
+  out_raw_git_obj[] = nil
+  out_raw_len[] = 0
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    var oid: Digest160
+    if not parseHexDigest160($hex40, oid):
+      setLastError("invalid 40-character SHA-1 hex string")
+      return ROCAOS_ERR_INVALID_ARG
+    let res = ds.getGitObject160(oid)
+    if not res.ok:
+      if ds.probeGitObject160(oid, countTouch = false) == gosLive:
+        setLastError("corrupt or unreadable bytes for live object " & $hex40)
+        return ROCAOS_ERR_CORRUPTION
+      setLastError("object not found or not live")
+      return ROCAOS_ERR_NOT_FOUND
+    let n = res.serializedGitObject.len
+    let allocLen = max(1, n)
+    let buf = c_malloc(csize_t(allocLen))
+    if buf == nil:
+      setLastError("malloc failed")
+      return ROCAOS_ERR_IO
+    if n > 0:
+      copyMem(buf, unsafeAddr res.serializedGitObject[0], n)
+    out_raw_git_obj[] = cast[ptr uint8](buf)
+    out_raw_len[] = csize_t(n)
+    if out_obj_kind != nil:
+      out_obj_kind[] = int32(ord(res.kind))
+    return ROCAOS_OK
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_cas_ref_sha1*(storePtr: pointer,
+                            ref_name: cstring,
+                            target_hex40: cstring,
+                            expected_old_hex40: cstring): int32 {.exportc: "rocaos_cas_ref_sha1", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or storePtr notin gLiveHandles or ref_name == nil or target_hex40 == nil:
+    setLastError("NULL or closed argument to rocaos_cas_ref_sha1")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    var targetOid: Digest160
+    if not parseHexDigest160($target_hex40, targetOid):
+      setLastError("invalid 40-character target_hex40")
+      return ROCAOS_ERR_INVALID_ARG
+    var checkOld = false
+    var oldOid = default(Digest160)
+    if expected_old_hex40 != nil:
+      checkOld = true
+      let oldStr = $expected_old_hex40
+      if oldStr.len > 0:
+        if not parseHexDigest160(oldStr, oldOid):
+          setLastError("invalid 40-character expected_old_hex40")
+          return ROCAOS_ERR_INVALID_ARG
+    let refStr = $ref_name
+    let widened = widenOid160(targetOid)
+    if widened notin ds.store.gitObjects256 or
+       ds.store.gitObjects256[widened].lifecycle == olcReclaimed:
+      setLastError("P2 closure violation: ref target missing or reclaimed")
+      return ROCAOS_ERR_CLOSURE
+    if not ds.pinGitRef160(refStr, targetOid, expectedOld = oldOid, checkExpectedOld = checkOld):
+      setLastError("CAS conflict updating ref " & refStr)
+      return ROCAOS_ERR_CAS_CONFLICT
+    return ROCAOS_OK
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_delete_ref_sha1*(storePtr: pointer,
+                               ref_name: cstring,
+                               expected_old_hex40: cstring): int32 {.exportc: "rocaos_delete_ref_sha1", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or storePtr notin gLiveHandles or ref_name == nil:
+    setLastError("NULL or closed argument to rocaos_delete_ref_sha1")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    var checkOld = false
+    var oldOid = default(Digest160)
+    if expected_old_hex40 != nil:
+      checkOld = true
+      if not parseHexDigest160($expected_old_hex40, oldOid):
+        setLastError("invalid 40-character expected_old_hex40")
+        return ROCAOS_ERR_INVALID_ARG
+    let refStr = $ref_name
+    if not ds.getGitRef160(refStr).ok:
+      setLastError("ref not found: " & refStr)
+      return ROCAOS_ERR_NOT_FOUND
+    if not ds.deleteGitRef160(refStr, expectedOld = oldOid, checkExpectedOld = checkOld):
+      setLastError("CAS conflict deleting ref " & refStr)
+      return ROCAOS_ERR_CAS_CONFLICT
+    return ROCAOS_OK
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_get_ref_sha1*(storePtr: pointer,
+                            ref_name: cstring,
+                            out_hex40: ptr char): int32 {.exportc: "rocaos_get_ref_sha1", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or storePtr notin gLiveHandles or ref_name == nil or out_hex40 == nil:
+    setLastError("NULL or closed argument to rocaos_get_ref_sha1")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    let got = ds.getGitRef160($ref_name)
+    if not got.ok:
+      setLastError("ref not found")
+      return ROCAOS_ERR_NOT_FOUND
+    let dst = cast[ptr UncheckedArray[char]](out_hex40)
+    for i in 0 ..< 40:
+      dst[i] = got.hex40[i]
+    dst[40] = '\0'
+    return ROCAOS_OK
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_advance_epoch*(storePtr: pointer): int32 {.exportc: "rocaos_advance_epoch", cdecl, dynlib.} =
   rocaosEnsureNimInit()
   clearLastError()
   if storePtr == nil or storePtr notin gLiveHandles:
@@ -426,7 +664,7 @@ proc rocaos_advance_epoch*(storePtr: pointer): int32 {.exportc: "rocaos_advance_
     setLastError(e.msg)
     return ROCAOS_ERR_IO
 
-proc rocaos_gc_stage1*(storePtr: pointer, out_tombstoned: ptr int32): int32 {.exportc: "rocaos_gc_stage1", cdecl.} =
+proc rocaos_gc_stage1*(storePtr: pointer, out_tombstoned: ptr int32): int32 {.exportc: "rocaos_gc_stage1", cdecl, dynlib.} =
   rocaosEnsureNimInit()
   clearLastError()
   if storePtr == nil or storePtr notin gLiveHandles:
@@ -447,7 +685,7 @@ proc rocaos_gc_stage1*(storePtr: pointer, out_tombstoned: ptr int32): int32 {.ex
     setLastError(e.msg)
     return ROCAOS_ERR_IO
 
-proc rocaos_gc_stage2*(storePtr: pointer, out_reclaimed: ptr int32): int32 {.exportc: "rocaos_gc_stage2", cdecl.} =
+proc rocaos_gc_stage2*(storePtr: pointer, out_reclaimed: ptr int32): int32 {.exportc: "rocaos_gc_stage2", cdecl, dynlib.} =
   rocaosEnsureNimInit()
   clearLastError()
   if storePtr == nil or storePtr notin gLiveHandles:
@@ -470,7 +708,7 @@ proc rocaos_gc_stage2*(storePtr: pointer, out_reclaimed: ptr int32): int32 {.exp
 
 proc rocaos_compact_segments*(storePtr: pointer,
                               max_live_ratio: cdouble,
-                              out_stats: ptr CRocaosCompactionStats): int32 {.exportc: "rocaos_compact_segments", cdecl.} =
+                              out_stats: ptr CRocaosCompactionStats): int32 {.exportc: "rocaos_compact_segments", cdecl, dynlib.} =
   rocaosEnsureNimInit()
   clearLastError()
   if storePtr == nil or storePtr notin gLiveHandles:
@@ -496,7 +734,7 @@ proc rocaos_compact_segments*(storePtr: pointer,
     return ROCAOS_ERR_IO
 
 proc rocaos_get_recovery_info*(storePtr: pointer,
-                               out_info: ptr CRocaosRecoveryInfo): int32 {.exportc: "rocaos_get_recovery_info", cdecl.} =
+                               out_info: ptr CRocaosRecoveryInfo): int32 {.exportc: "rocaos_get_recovery_info", cdecl, dynlib.} =
   rocaosEnsureNimInit()
   clearLastError()
   if storePtr == nil or storePtr notin gLiveHandles or out_info == nil:

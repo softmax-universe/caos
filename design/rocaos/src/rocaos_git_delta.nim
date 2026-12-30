@@ -273,6 +273,35 @@ func createGitDelta*(base, target: openArray[byte]): seq[byte] =
   if litStart < target.len:
     result.emitGitInsert(target.toOpenArray(litStart, target.high))
 
+const
+  SketchSlots* = 8
+
+type
+  DeltaSketch* = array[SketchSlots, uint32]
+
+func deltaSketch*(data: openArray[byte]): DeltaSketch =
+  ## Bottom-k sketch of the rolling 16-byte window hashes: similar contents share values.
+  for slot in result.mitems: slot = high(uint32)
+  if data.len < GitDeltaWindow:
+    return
+  var h = hashWindow16(data, 0)
+  var i = 0
+  while true:
+    let v = uint32((h * 0x9E3779B97F4A7C15'u64) shr 32)
+    if v < result[^1] and v notin result:
+      var k = SketchSlots - 1
+      while k > 0 and result[k - 1] > v:
+        result[k] = result[k - 1]
+        dec k
+      result[k] = v
+    if i + GitDeltaWindow >= data.len: break
+    h = rollWindow16(h, data[i], data[i + GitDeltaWindow])
+    inc i
+
+func sketchOverlap*(a, b: DeltaSketch): int =
+  for v in a:
+    if v != high(uint32) and v in b: inc result
+
 # ---------------------------------------------------------------------------
 # 3. Exact Git Pack-Delta Decoder & Verifier (`patch-delta.c`)
 # ---------------------------------------------------------------------------
@@ -456,8 +485,8 @@ func readGitOfsDeltaOffset*(src: openArray[byte], pos: var int, relOffsetOut: va
   relOffsetOut = int(ofs)
   true
 
-func buildGitPackV2Sha256*(entries: openArray[GitPackInputEntry]): seq[byte] =
-  ## Builds a complete, `git --object-format=sha256 index-pack --strict`-verifiable Pack v2 stream!
+func buildGitPackV2Body(entries: openArray[GitPackInputEntry]): seq[byte] =
+  ## Pack v2 header + entries, without the hash-algorithm-specific trailer.
   result = newSeqOfCap[byte](12 + entries.len * 64 + 32)
   # 12-byte PACK v2 header
   result.add(byte(ord('P'))); result.add(byte(ord('A')))
@@ -490,7 +519,20 @@ func buildGitPackV2Sha256*(entries: openArray[GitPackInputEntry]): seq[byte] =
       let z = zlibWrapStored(ent.refDeltaBytes)
       for b in z: result.add(b)
 
+func buildGitPackV2Sha256*(entries: openArray[GitPackInputEntry]): seq[byte] =
+  ## Builds a complete, `git --object-format=sha256 index-pack --strict`-verifiable Pack v2 stream!
+  result = buildGitPackV2Body(entries)
   # 32-byte SHA-256 pack trailer
   let trailer = sha256Digest(result)
+  for b in trailer:
+    result.add(b)
+
+func buildGitPackV2Sha1*(entries: openArray[GitPackInputEntry]): seq[byte] =
+  ## Same Pack v2 stream with a 20-byte SHA-1 trailer for `--object-format=sha1` repositories.
+  ## `gpikRefDelta` carries 32-byte base ids and is therefore not valid here.
+  for ent in entries:
+    doAssert ent.kind != gpikRefDelta, "REF_DELTA is not supported in SHA-1 pack export"
+  result = buildGitPackV2Body(entries)
+  let trailer = sha1Digest(result)
   for b in trailer:
     result.add(b)

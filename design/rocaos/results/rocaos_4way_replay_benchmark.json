@@ -1,0 +1,358 @@
+{
+  "mode": "full",
+  "filesystem": {
+    "name": "ext4",
+    "statfs_f_type": "0xef53"
+  },
+  "trace": {
+    "source": "deterministic synthetic agent trace with canonical SHA-1 Git objects (not captured production traffic)",
+    "steps": 142,
+    "abandoned_attempt_steps": 22,
+    "files_in_working_tree": 72,
+    "path_depth": 5,
+    "logical_file_writes": 383,
+    "git_objects": 1350,
+    "blobs": 383,
+    "trees": 825,
+    "commits": 142,
+    "tree_fraction_of_objects": 0.6111111111111112,
+    "blob_fraction_le_2kib": 0.762402088772846,
+    "object_body_bytes": 777526
+  },
+  "arms": {
+    "a_loose_objects": {
+      "disk": {
+        "physical_bytes": 6606848,
+        "apparent_bytes": 1414268,
+        "inodes": 1608,
+        "regular_files": 1350
+      },
+      "write_batched": {
+        "ms": 6586.884669,
+        "git_objects": 1350,
+        "logical_file_writes": 383,
+        "fsyncs": 2907,
+        "logical_writes_per_s": 58.145848795944666
+      },
+      "write_unbatched": {
+        "ms": 2366.381499,
+        "git_objects": 284,
+        "logical_file_writes": 115,
+        "fsyncs": 741,
+        "logical_writes_per_s": 48.59740496137136
+      },
+      "get": {
+        "samples": 118,
+        "p50_us": 15.755,
+        "p99_us": 137.796
+      },
+      "reopen": {
+        "full_directory_scan_ms": 4.686732,
+        "note": "a loose store needs no index at open; the scan is the cost of enumerating it"
+      },
+      "gc": {
+        "stage1_ms": 25.485905,
+        "stage2_ms": 391.550851,
+        "stage2_reclaimed": 193,
+        "after_gc_disk": {
+          "physical_bytes": 5816320,
+          "apparent_bytes": 1352743,
+          "inodes": 1415,
+          "regular_files": 1157
+        },
+        "note": "plain mark and sweep; no compaction"
+      },
+      "git_fsck": "ok"
+    },
+    "b_layer1_slabs": {
+      "disk": {
+        "physical_bytes": 987136,
+        "apparent_bytes": 961636,
+        "inodes": 17,
+        "regular_files": 15
+      },
+      "write_batched": {
+        "ms": 1504.568655,
+        "git_objects": 1350,
+        "logical_file_writes": 383,
+        "fsyncs": 293,
+        "logical_writes_per_s": 254.55800818873232
+      },
+      "write_unbatched": {
+        "ms": 2188.936512,
+        "git_objects": 284,
+        "logical_file_writes": 115,
+        "fsyncs": 568,
+        "logical_writes_per_s": 52.53692803311419
+      },
+      "get": {
+        "samples": 118,
+        "p50_us": 15.730999999999998,
+        "p99_us": 264.57599999999996
+      },
+      "reopen": {
+        "index_snap_ms": 3.129627,
+        "cold_wal_replay_ms": 169.711568,
+        "index_snap_bytes": 321389
+      },
+      "gc": {
+        "stage1_ms": 4.593759,
+        "stage1_tombstoned": 193,
+        "stage2_ms": 7.767843,
+        "stage2_reclaimed": 193,
+        "compaction_ms": 24.808225,
+        "segments_compacted": 2,
+        "records_evacuated": 135,
+        "bytes_reclaimed": 34256,
+        "store_before_gc_disk": {
+          "physical_bytes": 983040,
+          "apparent_bytes": 957540,
+          "inodes": 16,
+          "regular_files": 15
+        },
+        "store_after_gc_disk": {
+          "physical_bytes": 925696,
+          "apparent_bytes": 901646,
+          "inodes": 14,
+          "regular_files": 13
+        }
+      }
+    },
+    "c_layer1_slabs_plus_rings": {
+      "disk": {
+        "physical_bytes": 1052672,
+        "apparent_bytes": 1003524,
+        "inodes": 18,
+        "regular_files": 16
+      },
+      "write_batched": {
+        "ms": 2146.054778,
+        "git_objects": 1350,
+        "logical_file_writes": 383,
+        "fsyncs": 443,
+        "logical_writes_per_s": 178.4670195403558,
+        "ring": {
+          "cpu_ms": 35.124826000000006,
+          "log_io_ms": 582.9351369999998,
+          "log_bytes": 41888,
+          "log_fsyncs": 150,
+          "seals": 8
+        }
+      },
+      "write_unbatched": {
+        "ms": 2287.95951,
+        "git_objects": 284,
+        "logical_file_writes": 115,
+        "fsyncs": 590,
+        "logical_writes_per_s": 50.26312725263219,
+        "ring": {
+          "cpu_ms": 6.614032000000001,
+          "log_io_ms": 78.432366,
+          "log_bytes": 9480,
+          "log_fsyncs": 22,
+          "seals": 2
+        }
+      },
+      "get": {
+        "samples": 118,
+        "p50_us": 16.985,
+        "p99_us": 251.711
+      },
+      "reopen": {
+        "index_snap_ms": 3.133406,
+        "cold_wal_replay_ms": 173.186704,
+        "index_snap_bytes": 321389
+      },
+      "gc": {
+        "stage1_ms": 5.18325,
+        "stage1_tombstoned": 193,
+        "stage2_ms": 5.766379,
+        "stage2_reclaimed": 193,
+        "compaction_ms": 26.006102,
+        "segments_compacted": 2,
+        "records_evacuated": 135,
+        "bytes_reclaimed": 34256,
+        "store_before_gc_disk": {
+          "physical_bytes": 999424,
+          "apparent_bytes": 957540,
+          "inodes": 16,
+          "regular_files": 15
+        },
+        "store_after_gc_disk": {
+          "physical_bytes": 942080,
+          "apparent_bytes": 901646,
+          "inodes": 14,
+          "regular_files": 13
+        }
+      }
+    },
+    "d_rotary_stream_boundary_git": {
+      "disk": {
+        "physical_bytes": 565248,
+        "apparent_bytes": 542224,
+        "inodes": 14,
+        "regular_files": 12
+      },
+      "write_batched": {
+        "ms": 815.915175,
+        "git_objects": 516,
+        "logical_file_writes": 383,
+        "fsyncs": 179,
+        "logical_writes_per_s": 469.41154146324095,
+        "stream": {
+          "cell_commits": 346,
+          "delta_commits": 278,
+          "spilled_blobs": 37,
+          "cells": 1188,
+          "log_bytes": 84815,
+          "checkpoints": 8,
+          "boundary_export_ms": 192.297137
+        }
+      },
+      "write_unbatched": {
+        "ms": 1658.646842,
+        "git_objects": 119,
+        "logical_file_writes": 115,
+        "fsyncs": 399,
+        "logical_writes_per_s": 69.33362611496776,
+        "stream": {
+          "cell_commits": 90,
+          "delta_commits": 40,
+          "spilled_blobs": 25,
+          "cells": 429,
+          "log_bytes": 30371,
+          "checkpoints": 1,
+          "boundary_export_ms": 897.056703
+        }
+      },
+      "get": {
+        "samples": 118,
+        "p50_us": 17.455,
+        "p99_us": 231.95499999999998
+      },
+      "reopen": {
+        "index_snap_ms": 1.178731,
+        "cold_wal_replay_ms": 35.17486,
+        "index_snap_bytes": 121001,
+        "index_snap_plus_stream_replay_ms": 9.734329
+      },
+      "boundary_pack": {
+        "bytes": 443821,
+        "export_ms": 18.340681,
+        "git_index_pack_and_fsck": "ok"
+      },
+      "gc": {
+        "stage1_ms": 4.066241,
+        "stage1_tombstoned": 0,
+        "stage2_ms": 4.467809,
+        "stage2_reclaimed": 0,
+        "compaction_ms": 0.004546,
+        "segments_compacted": 0,
+        "records_evacuated": 0,
+        "bytes_reclaimed": 0,
+        "store_before_gc_disk": {
+          "physical_bytes": 471040,
+          "apparent_bytes": 453313,
+          "inodes": 12,
+          "regular_files": 11
+        },
+        "store_after_gc_disk": {
+          "physical_bytes": 471040,
+          "apparent_bytes": 453505,
+          "inodes": 12,
+          "regular_files": 11
+        }
+      },
+      "history_retained": "sealed checkpoints only; intermediate step trees are not Git-addressable"
+    }
+  },
+  "index_snap_scaling": {
+    "rows": [
+      {
+        "indexed_objects": 5000,
+        "delta_records": 2152,
+        "zlib_records": 2848,
+        "populate_ms": 1168.985542,
+        "index_snap_bytes": 835282,
+        "index_snap_write_ms": 19.43225,
+        "index_snap_reopen_ms": 13.311761,
+        "index_snap_plus_50_tail_reopen_ms": 13.062347,
+        "cold_wal_replay_reopen_ms": 113.234678,
+        "cold_replay_over_index_snap_x": 8.50636350817897,
+        "get_after_snap_reopen": {
+          "samples": 200,
+          "p50_us": 19.421,
+          "p99_us": 49.089
+        },
+        "loose_open_ms": 0.00094,
+        "loose_full_directory_scan_ms": 9.891936,
+        "loose_get": {
+          "samples": 200,
+          "p50_us": 14.279,
+          "p99_us": 25.46
+        }
+      },
+      {
+        "indexed_objects": 20000,
+        "delta_records": 8599,
+        "zlib_records": 11401,
+        "populate_ms": 3251.685395,
+        "index_snap_bytes": 3340357,
+        "index_snap_write_ms": 38.211276,
+        "index_snap_reopen_ms": 45.231788,
+        "index_snap_plus_50_tail_reopen_ms": 56.247857,
+        "cold_wal_replay_reopen_ms": 446.72921,
+        "cold_replay_over_index_snap_x": 9.876443752345143,
+        "get_after_snap_reopen": {
+          "samples": 200,
+          "p50_us": 20.417,
+          "p99_us": 46.072
+        },
+        "loose_open_ms": 0.000663,
+        "loose_full_directory_scan_ms": 36.948268,
+        "loose_get": {
+          "samples": 200,
+          "p50_us": 15.162,
+          "p99_us": 26.721999999999998
+        }
+      },
+      {
+        "indexed_objects": 50000,
+        "delta_records": 21429,
+        "zlib_records": 28571,
+        "populate_ms": 6735.110112,
+        "index_snap_bytes": 8350507,
+        "index_snap_write_ms": 85.062668,
+        "index_snap_reopen_ms": 146.027416,
+        "index_snap_plus_50_tail_reopen_ms": 167.864776,
+        "cold_wal_replay_reopen_ms": 1168.972672,
+        "cold_replay_over_index_snap_x": 8.00515892166441,
+        "get_after_snap_reopen": {
+          "samples": 200,
+          "p50_us": 21.051000000000002,
+          "p99_us": 44.236
+        },
+        "loose_open_ms": 0.000797,
+        "loose_full_directory_scan_ms": 90.049708,
+        "loose_get": {
+          "samples": 200,
+          "p50_us": 15.15,
+          "p99_us": 26.422
+        }
+      }
+    ],
+    "slope_ms_per_1000_objects_first_to_last": {
+      "index_snap_reopen": 2.9492367777777777,
+      "cold_wal_replay_reopen": 23.460844311111114,
+      "loose_full_directory_scan": 1.7812838222222223
+    },
+    "note": "Reopen timings run with a warm page cache. Loose open needs no index; the directory scan is what enumerating it costs."
+  },
+  "notes": [
+    "fsyncs counts file fsyncs, plus directory fsyncs for loose objects only; RoCAOS directory fsyncs at segment creation and unlink are not counted.",
+    "write_batched syncs once per trace step; write_unbatched syncs every object (arm d: every file write) over the first steps only.",
+    "All GETs read the same blobs and trees of the final tree, once each, with a warm page cache.",
+    "Arm d keeps no intermediate trees or commits, and its stream log has no WAL or torn-tail repair, so its bytes and fsyncs are not like for like with arms a to c."
+  ],
+  "total_runtime_s": 38.577773906000004
+}

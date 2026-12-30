@@ -23,6 +23,7 @@ const
 
 type
   Digest256* = array[32, byte]
+  Digest160* = array[20, byte] ## Git SHA-1 object id (40 hex)
   OverlayIPv6* = array[16, byte]
 
   RingModulusKind* = enum
@@ -177,6 +178,92 @@ func hash*(d: Digest256): Hash {.inline.} =
   var w0, w1: uint64
   copyMem(addr w0, unsafeAddr d[0], 8)
   copyMem(addr w1, unsafeAddr d[16], 8)
+  cast[Hash](w0 xor (w1 * 0x9E3779B97F4A7C15'u64))
+
+# ---------------------------------------------------------------------------
+# RFC 3174 SHA-1 (Git object ids only; no collision detection)
+# ---------------------------------------------------------------------------
+
+func rotl32(x: uint32, n: uint32): uint32 {.inline.} =
+  (x shl n) or (x shr (32'u32 - n))
+
+func sha1CompressBlock(h: var array[5, uint32], blk: openArray[byte], off: int) {.inline.} =
+  var w: array[80, uint32]
+  for i in 0 ..< 16:
+    let j = off + i * 4
+    w[i] = (uint32(blk[j]) shl 24) or (uint32(blk[j + 1]) shl 16) or
+           (uint32(blk[j + 2]) shl 8) or uint32(blk[j + 3])
+  for i in 16 ..< 80:
+    w[i] = rotl32(w[i - 3] xor w[i - 8] xor w[i - 14] xor w[i - 16], 1)
+  var a = h[0]; var b = h[1]; var c = h[2]; var d = h[3]; var e = h[4]
+  for i in 0 ..< 80:
+    var f, k: uint32
+    if i < 20:
+      f = (b and c) or ((not b) and d)
+      k = 0x5a827999'u32
+    elif i < 40:
+      f = b xor c xor d
+      k = 0x6ed9eba1'u32
+    elif i < 60:
+      f = (b and c) or (b and d) or (c and d)
+      k = 0x8f1bbcdc'u32
+    else:
+      f = b xor c xor d
+      k = 0xca62c1d6'u32
+    let tmp = rotl32(a, 5) + f + e + k + w[i]
+    e = d; d = c; c = rotl32(b, 30); b = a; a = tmp
+  h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e
+
+func sha1Digest*(data: openArray[byte]): Digest160 =
+  var h: array[5, uint32] = [
+    0x67452301'u32, 0xefcdab89'u32, 0x98badcfe'u32, 0x10325476'u32, 0xc3d2e1f0'u32
+  ]
+  let msgLen = data.len
+  let bitLen = uint64(msgLen) * 8'u64
+  var off = 0
+  while off + 64 <= msgLen:
+    sha1CompressBlock(h, data, off)
+    off += 64
+  let rem = msgLen - off
+  let tailLen = if rem < 56: 64 else: 128
+  var tailBuf: array[128, byte]
+  for i in 0 ..< rem:
+    tailBuf[i] = data[off + i]
+  tailBuf[rem] = 0x80'u8
+  for i in 0 ..< 8:
+    tailBuf[tailLen - 8 + i] = byte((bitLen shr uint64((7 - i) * 8)) and 0xFF'u64)
+  sha1CompressBlock(h, tailBuf, 0)
+  if tailLen == 128:
+    sha1CompressBlock(h, tailBuf, 64)
+  for i in 0 ..< 5:
+    result[i * 4 + 0] = byte((h[i] shr 24) and 0xFF'u32)
+    result[i * 4 + 1] = byte((h[i] shr 16) and 0xFF'u32)
+    result[i * 4 + 2] = byte((h[i] shr 8) and 0xFF'u32)
+    result[i * 4 + 3] = byte(h[i] and 0xFF'u32)
+
+func digest160ToHex*(d: Digest160): string =
+  const Hex = "0123456789abcdef"
+  result = newString(40)
+  for i in 0 ..< 20:
+    let b = int(d[i])
+    result[2 * i] = Hex[b shr 4]
+    result[2 * i + 1] = Hex[b and 0xF]
+
+func parseHexDigest160*(hexStr: string, outDigest: var Digest160): bool =
+  if hexStr.len != 40:
+    return false
+  for i in 0 ..< 20:
+    let hi = hexNibbleVal(hexStr[2 * i])
+    let lo = hexNibbleVal(hexStr[2 * i + 1])
+    if hi < 0 or lo < 0:
+      return false
+    outDigest[i] = byte((hi shl 4) or lo)
+  true
+
+func hash*(d: Digest160): Hash {.inline.} =
+  var w0, w1: uint64
+  copyMem(addr w0, unsafeAddr d[0], 8)
+  copyMem(addr w1, unsafeAddr d[12], 8)
   cast[Hash](w0 xor (w1 * 0x9E3779B97F4A7C15'u64))
 
 # ---------------------------------------------------------------------------

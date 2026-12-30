@@ -20,7 +20,7 @@
 ##      byte-`0` full cold replay on any corruption or active-tail mismatch.
 
 import std/[algorithm, memfiles, nativesockets, net, os, posix, sets, strutils, tables]
-import ./[rocaos_crypto, rocaos_git_delta, rocaos_cell, rocaos_store]
+import ./[rocaos_crypto, rocaos_deflate, rocaos_git_delta, rocaos_cell, rocaos_store]
 
 func packSegmentFileName*(segId: uint32): string =
   doAssert segId >= 1'u32, "Segment IDs must be >= 1"
@@ -42,12 +42,32 @@ const
   PackRecordMagic    = ['R', 'P', 'K', '1']
   WalRecordMagic     = ['R', 'W', 'L', '1']
   IndexSnapshotMagic = ['R', 'I', 'S', '1']
-  IndexSnapshotVersion = 1'u32
+  IndexSnapshotVersion = 1'u32     ## SHA-256-only store (readable by earlier builds)
+  IndexSnapshotVersionSha1 = 2'u32 ## Same layout; marks presence of SHA-1 keys or refs
+  IndexSnapshotVersionFramed = 3'u32 ## Adds the physical record table (compressed/delta records)
 
   PackKindFullBase*      = 0'u8 ## Full Git blob (`gokBlob`)
   PackKindRefDelta*      = 1'u8 ## Standard Git `REF_DELTA` blob (`gokBlob`)
   PackKindFullGitTree*   = 2'u8 ## Full Git tree (`gokTree`, incl. `160000` gitlinks)
   PackKindFullGitCommit* = 3'u8 ## Full Git commit (`gokCommit`)
+  PackKindSha1Blob*      = 4'u8 ## Full Git blob in the SHA-1 namespace
+  PackKindSha1Tree*      = 5'u8 ## Full Git tree in the SHA-1 namespace
+  PackKindSha1Commit*    = 6'u8 ## Full Git commit in the SHA-1 namespace
+  PackFlagDelta* = 0x20'u8
+    ## Payload is `gitformat-pack(5)` delta bytecode against the header's base oid; the loader
+    ## applies it and returns the full object. (Kind `1` is the handle path's `REF_DELTA`.)
+  PackFlagZlib* = 0x40'u8 ## Payload is one RFC 1950 zlib stream
+  PackKinds = block:
+    var kinds = {PackKindFullBase .. PackKindSha1Commit}
+    for k in [0'u8, 2, 3, 4, 5, 6]:
+      for flags in [PackFlagDelta, PackFlagZlib, PackFlagDelta or PackFlagZlib]:
+        kinds.incl(k or flags)
+    kinds
+
+  MinDeltaObjectBytes = 64
+  MaxDeltaObjectBytes = 32 * 1024 * 1024
+  DeltaCandidatesPerBucket = 8
+  DeltaSizeBuckets = 32
 
   PackHeaderBytes* = 77 ## 4B magic + 1B kind + 4B uncompLen + 4B payloadLen + 32B oid + 32B baseOid
   RecordTagBytes*  = 16
@@ -59,6 +79,16 @@ const
 
   MaxSlabPayloadBytes* = 128 * 1024 * 1024 ## 128 MiB sanity cap per single record
   Ext4SuperMagic* = 0xEF53'i64
+
+func isFramedKind(kind: uint8): bool {.inline.} =
+  kind >= PackFlagDelta
+
+func isDeltaKind*(kind: uint8): bool {.inline.} =
+  kind == PackKindRefDelta or (kind and PackFlagDelta) != 0'u8
+
+func fullKindOf*(kind: uint8): uint8 {.inline.} =
+  ## The plain object kind (`0`, `2`..`6`) behind a record tag.
+  if kind == PackKindRefDelta: PackKindFullBase else: kind and 0x1F'u8
 
 type
   RoCaosCorruptionError* = object of IOError
@@ -146,7 +176,11 @@ type
     regularFileCount*: int
     directoryCount*: int
 
+  DeltaCandidate = tuple[oid: Digest256, len: int, sketch: DeltaSketch]
+
   RoCaosDiskStore* = ref object
+    deltaCandidates: array[6, array[DeltaSizeBuckets, seq[DeltaCandidate]]]
+      ## Recent `/object` writes per (kind, hash namespace, log2(size)); in memory only.
     dir*: string
     packPath*: string
     cellsPath*: string
@@ -473,10 +507,17 @@ proc measureDirPhysicalDisk*(rootDir: string): PhysicalDiskUsage =
 # 3. Record Framing Encoders (`pack_delta.<seg>.slab` `RPK1` & `handles.wal` `RWL1`)
 # ---------------------------------------------------------------------------
 
+func rpkKindFor(kind: GitObjectKind, sha1: bool): uint8 =
+  case kind
+  of gokBlob:   (if sha1: PackKindSha1Blob else: PackKindFullBase)
+  of gokTree:   (if sha1: PackKindSha1Tree else: PackKindFullGitTree)
+  of gokCommit: (if sha1: PackKindSha1Commit else: PackKindFullGitCommit)
+
 func encodePackDeltaRecord*(kind: uint8, uncompressedLen: int,
                             gitBlobOid, baseBlobOid: Digest256,
                             rawOrDeltaBytes: openArray[byte]): seq[byte] =
-  doAssert kind in {PackKindFullBase, PackKindRefDelta, PackKindFullGitTree, PackKindFullGitCommit}
+  doAssert kind in PackKinds
+  doAssert (fullKindOf(kind) >= PackKindSha1Blob) == isSha1Key(gitBlobOid)
   doAssert uncompressedLen >= 0 and rawOrDeltaBytes.len <= MaxSlabPayloadBytes
   result = newSeqOfCap[byte](PackMinRecordBytes + rawOrDeltaBytes.len)
   for ch in PackRecordMagic: result.add(byte(ord(ch)))
@@ -484,7 +525,7 @@ func encodePackDeltaRecord*(kind: uint8, uncompressedLen: int,
   result.putU32BE(uint32(uncompressedLen))
   result.putU32BE(uint32(rawOrDeltaBytes.len))
   for b in gitBlobOid: result.add(b)
-  if kind == PackKindRefDelta:
+  if isDeltaKind(kind):
     for b in baseBlobOid: result.add(b)
   else:
     for _ in 0 ..< 32: result.add(0'u8)
@@ -631,7 +672,7 @@ proc preadVerifiedPackRecord*(ds: RoCaosDiskStore, segId: uint32, offset: uint64
      hdr[2] != byte(ord('K')) or hdr[3] != byte(ord('1')):
     return false
   let kind = hdr[4]
-  if kind notin {PackKindFullBase, PackKindRefDelta, PackKindFullGitTree, PackKindFullGitCommit}:
+  if kind notin PackKinds:
     return false
   var pos = 5
   var uncompU32, payLenU32: uint32
@@ -660,12 +701,60 @@ proc preadVerifiedPackRecord*(ds: RoCaosDiskStore, segId: uint32, offset: uint64
     outPayload[i] = outFullRecBytes[PackHeaderBytes + i]
   true
 
+func decodePackPayload(kind: uint8, uncompressedLen: int, payload: seq[byte],
+                       outBytes: var seq[byte]): bool =
+  ## Removes the zlib layer. The result is the object body, or delta bytecode for delta kinds.
+  if (kind and PackFlagZlib) == 0'u8:
+    outBytes = payload
+    return true
+  let delta = isDeltaKind(kind)
+  let maxLen = if delta: uncompressedLen + 64 else: uncompressedLen
+  zlibDecompress(payload, maxLen, outBytes) and (delta or outBytes.len == uncompressedLen)
+
+proc readPackContent(ds: RoCaosDiskStore, segId: uint32, offset: uint64, oid: Digest256,
+                     outBytes: var seq[byte], depth: int = 0): bool =
+  ## Full object body of the record at `(segId, offset)`, following its physical delta bases.
+  var kind: uint8
+  var payload, fullRec: seq[byte]
+  if depth > MaxGitDeltaChainDepth or
+     not ds.preadVerifiedPackRecord(segId, offset, oid, kind, payload, fullRec):
+    return false
+  var pos = 5
+  var uncompU32: uint32
+  if not readU32BE(fullRec, pos, uncompU32):
+    return false
+  var decoded: seq[byte]
+  if not decodePackPayload(kind, int(uncompU32), payload, decoded):
+    return false
+  if not isDeltaKind(kind):
+    outBytes = decoded
+    return true
+  var baseOid: Digest256
+  for i in 0 ..< 32: baseOid[i] = fullRec[PackHeaderBytes - 32 + i]
+  var baseBytes: seq[byte]
+  if baseOid in ds.packObjectLocs:
+    let meta = ds.packObjectLocs[baseOid]
+    if fullKindOf(meta.rpkKind) != fullKindOf(kind) or isSha1Key(baseOid) != isSha1Key(oid):
+      return false
+    if not ds.readPackContent(meta.segId, meta.offset, baseOid, baseBytes, depth + 1):
+      return false
+  elif not ds.store.resolveGitBlobBytes(baseOid, baseBytes): ## cell-backed base
+    return false
+  applyGitDelta(baseBytes, decoded, outBytes, MaxSlabPayloadBytes) and
+    outBytes.len == int(uncompU32)
+
 proc attachLazyLoaders(ds: RoCaosDiskStore) =
   let weakDs = ds
   ds.store.packPayloadLoader = proc(segId: uint32, offset: uint64, expectedOid: Digest256,
-                                    outKind: var uint8, outBytes: var seq[byte]): bool =
-    var fullRec: seq[byte]
-    weakDs.preadVerifiedPackRecord(segId, offset, expectedOid, outKind, outBytes, fullRec)
+                                    wantDelta: bool, outKind: var uint8,
+                                    outBytes: var seq[byte]): bool =
+    var fullRec, payload: seq[byte]
+    if not weakDs.preadVerifiedPackRecord(segId, offset, expectedOid, outKind, payload, fullRec):
+      return false
+    if wantDelta and outKind == PackKindRefDelta:
+      outBytes = payload
+      return true
+    weakDs.readPackContent(segId, offset, expectedOid, outBytes)
 
   ds.store.cellSpanLoader = proc(startIdx: uint64, count: uint16,
                                  outCells: var seq[RoCaosCell]): bool =
@@ -782,16 +871,24 @@ proc verifyDiskStoreClosure*(ds: RoCaosDiskStore) =
           var resolved: seq[byte]
           checkDiskInvariant(
             st.resolveGitBlobBytes(oid, resolved),
-            "Dangling or unresolvable Git delta base for blob " & digestToHex(oid)
+            "Dangling or unresolvable Git delta base for blob " & oidHex(oid)
           )
           checkDiskInvariant(
             resolved.len == uncompExpected,
-            "Resolved blob length mismatch for " & digestToHex(oid)
+            "Resolved blob length mismatch for " & oidHex(oid)
           )
           checkDiskInvariant(
-            gitBlobDigestOnly(resolved) == oid,
-            "Resolved blob SHA-256 mismatch for " & digestToHex(oid)
+            gitObjectKey("blob", resolved, isSha1Key(oid)).digest == oid,
+            "Resolved blob hash mismatch for " & oidHex(oid)
           )
+
+  for oid, meta in ds.packObjectLocs:
+    if isDeltaKind(meta.rpkKind):
+      checkDiskInvariant(
+        meta.baseOid in ds.packObjectLocs or
+        (meta.rpkKind == PackKindRefDelta and meta.baseOid in st.packBlobs),
+        "Delta record lost its base record: " & oidHex(oid)
+      )
 
   for oid, grec in st.gitObjects256.mpairs:
     if grec.lifecycle != olcReclaimed:
@@ -850,7 +947,7 @@ proc verifyDiskStoreClosure*(ds: RoCaosDiskStore) =
   for refName, refOid in st.gitRefs256.mpairs:
     checkDiskInvariant(
       refOid in st.gitObjects256 and st.gitObjects256[refOid].lifecycle == olcLive,
-      "Pinned Git ref '" & refName & "' points to non-live object " & digestToHex(refOid)
+      "Pinned Git ref '" & refName & "' points to non-live object " & oidHex(refOid)
     )
 
   for c, orec in st.objects.mpairs:
@@ -957,7 +1054,7 @@ proc verifyFullDiskContents*(ds: RoCaosDiskStore) =
     var payload, fullRec: seq[byte]
     checkDiskInvariant(
       ds.preadVerifiedPackRecord(meta.segId, meta.offset, oid, rpkKind, payload, fullRec),
-      "Corrupted on-disk RPK1 record for " & digestToHex(oid)
+      "Corrupted on-disk RPK1 record for " & oidHex(oid)
     )
     checkDiskInvariant(fullRec.len == meta.recBytes, "RPK1 record byte length mismatch")
 
@@ -974,7 +1071,7 @@ proc verifyFullDiskContents*(ds: RoCaosDiskStore) =
       gitKeys.add(oid)
   for oid in gitKeys:
     let got = st.getGitObject256InMemory(oid, allowTombstoned = true, countTouch = false)
-    checkDiskInvariant(got.ok, "Full 256-bit Git SHA-256 verification failed for " & digestToHex(oid))
+    checkDiskInvariant(got.ok, "Full 256-bit Git SHA-256 verification failed for " & oidHex(oid))
 
   for _, h in st.handles:
     for _, ent in h.entries:
@@ -995,7 +1092,23 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
   result = newSeqOfCap[byte](4096 + st.gitObjects256.len * 128)
   for ch in IndexSnapshotMagic:
     result.add(byte(ord(ch)))
-  result.putU32BE(IndexSnapshotVersion)
+  var hasSha1 = false
+  for oid in st.gitObjects256.keys:
+    if isSha1Key(oid):
+      hasSha1 = true
+      break
+  for name in st.gitRefs256.keys:
+    if name.startsWith(Sha1RefPrefix):
+      hasSha1 = true
+      break
+  var hasFramed = false
+  for meta in ds.packObjectLocs.values:
+    if isFramedKind(meta.rpkKind):
+      hasFramed = true
+      break
+  result.putU32BE(if hasFramed: IndexSnapshotVersionFramed
+                  elif hasSha1: IndexSnapshotVersionSha1
+                  else: IndexSnapshotVersion)
   result.putU64BE(ds.walEndOffset)
   result.putU64BE(ds.cellsEndCount)
   result.putI64BE(ds.maxSegmentBytes)
@@ -1113,7 +1226,7 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
       result.add(if brec.hasPinnedBaseCell: 1'u8 else: 0'u8)
       if brec.hasPinnedBaseCell:
         result.putU32BE(objIdxMap[brec.pinnedBaseCellC])
-    if oid in ds.packObjectLocs:
+    if oid in ds.packObjectLocs and not brec.storedInCellSlabs:
       let meta = ds.packObjectLocs[oid]
       result.add(1'u8)
       result.putU32BE(meta.segId)
@@ -1246,6 +1359,18 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
     for item in list:
       for b in item.coords: result.add(b)
       result.putString16(item.path)
+
+  # Section 9 (version 3 only): physical record table, including retained delta bases
+  if hasFramed:
+    result.putU32BE(uint32(ds.packObjectLocs.len))
+    for oid, meta in ds.packObjectLocs:
+      result.putBytes32(oid)
+      result.putU32BE(meta.segId)
+      result.putU64BE(meta.offset)
+      result.putU32BE(uint32(meta.recBytes))
+      result.add(meta.rpkKind)
+      result.putU32BE(uint32(meta.uncompressedLen))
+      result.putBytes32(meta.baseOid)
 
   # Trailing 16-byte SHA-256 snapshot checksum
   let snapTag = computeTag16(result)
@@ -1481,7 +1606,8 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, walFd: cint,
 
   var pos = 4
   var ver: uint32
-  if not readU32BE(buf, pos, ver) or ver != IndexSnapshotVersion:
+  if not readU32BE(buf, pos, ver) or
+     ver notin [IndexSnapshotVersion, IndexSnapshotVersionSha1, IndexSnapshotVersionFramed]:
     return false
   if not readU64BE(buf, pos, outSnap.snapWalOffset): return false
   if not readU64BE(buf, pos, outSnap.snapCellsCount): return false
@@ -1736,7 +1862,9 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, walFd: cint,
       if locOff + uint64(locRecBytesI32) > outSnap.segments[locSeg].committedBytes:
         return false
       if ObjectLifecycle(lcByte) != olcReclaimed:
-        let rkind = if pk == pskGitDelta: PackKindRefDelta else: PackKindFullBase
+        let rkind =
+          if pk == pskGitDelta: PackKindRefDelta
+          else: rpkKindFor(gokBlob, isSha1Key(oid))
         outSnap.packObjectLocs[oid] = PackRecordMeta(
           segId: locSeg,
           offset: locOff,
@@ -1841,7 +1969,7 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, walFd: cint,
       if locOff + uint64(locRecBytesI32) > outSnap.segments[locSeg].committedBytes:
         return false
       if lc != olcReclaimed:
-        let rkind = if gk == gokTree: PackKindFullGitTree else: PackKindFullGitCommit
+        let rkind = rpkKindFor(gk, isSha1Key(oid))
         outSnap.packObjectLocs[oid] = PackRecordMeta(
           segId: locSeg,
           offset: locOff,
@@ -2039,6 +2167,38 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, walFd: cint,
       if not readString16(buf, pos, cpath): return false
       outSnap.coordPathMap[(chid, ccoords)] = ensureMove(cpath)
 
+  if ver == IndexSnapshotVersionFramed:
+    var locCnt: uint32
+    if not readU32BE(buf, pos, locCnt): return false
+    if not hasRemainingRecords(uint64(locCnt), 85, pos, payloadEnd): return false
+    outSnap.packObjectLocs.clear()
+    outSnap.packBlobLocs.clear()
+    for _ in 0'u32 ..< locCnt:
+      var oid: Digest256
+      var meta: PackRecordMeta
+      var recBytesU32, uncompU32: uint32
+      if not readBytesFixed[32](buf, pos, oid): return false
+      if not readU32BE(buf, pos, meta.segId): return false
+      if not readU64BE(buf, pos, meta.offset): return false
+      if not readU32BE(buf, pos, recBytesU32): return false
+      if pos >= payloadEnd: return false
+      meta.rpkKind = buf[pos]; inc pos
+      if not readU32BE(buf, pos, uncompU32): return false
+      if not readBytesFixed[32](buf, pos, meta.baseOid): return false
+      meta.recBytes = int(recBytesU32)
+      meta.uncompressedLen = int(uncompU32)
+      if meta.rpkKind notin PackKinds or meta.recBytes < PackMinRecordBytes or
+         meta.segId notin outSnap.segments or outSnap.segments[meta.segId].unlinked or
+         meta.offset + uint64(meta.recBytes) > outSnap.segments[meta.segId].committedBytes:
+        return false
+      outSnap.packObjectLocs[oid] = meta
+      outSnap.packBlobLocs[oid] = (meta.segId, meta.offset)
+
+  for oid in outSnap.packObjectLocs.keys:
+    if (oid in st.gitObjects256 and st.gitObjects256[oid].lifecycle == olcReclaimed) or
+       (oid in st.packBlobs and st.packBlobs[oid].lifecycle == olcReclaimed):
+      st.ghostBases.incl(oid)
+
   if pos != payloadEnd:
     return false
   outSnap.store = st
@@ -2054,7 +2214,7 @@ proc defaultPathForCoords*(coords: ArgTreeCoords5): string =
 
 proc scanPackSegmentRange(segId: uint32, fd: cint, startOff: uint64,
                           packByLoc: var Table[PackSlabLoc, DiskPackRecord],
-                          rawRecordsByOid: var Table[Digest256, DiskPackRecord],
+                          rawRecordsByOid: var Table[Digest256, seq[DiskPackRecord]],
                           recordsAdded: var int): uint64 =
   let totalBytes = fdSizeChecked(fd)
   if int64(startOff) >= totalBytes:
@@ -2069,7 +2229,7 @@ proc scanPackSegmentRange(segId: uint32, fd: cint, startOff: uint64,
        buf[pOff + 2] != byte(ord('K')) or buf[pOff + 3] != byte(ord('1')):
       break
     let kind = buf[pOff + 4]
-    if kind notin {PackKindFullBase, PackKindRefDelta, PackKindFullGitTree, PackKindFullGitCommit}:
+    if kind notin PackKinds:
       break
     var pos = pOff + 5
     var uncompU32, payLenU32: uint32
@@ -2088,6 +2248,9 @@ proc scanPackSegmentRange(segId: uint32, fd: cint, startOff: uint64,
     var gotTag: array[16, byte]
     var tagPos = pOff + PackHeaderBytes + payLen
     if not readBytesFixed[16](buf, tagPos, gotTag) or gotTag != expectedTag:
+      if isFramedKind(kind):
+        raiseDiskCorruption("Checksum mismatch in complete framed slab record at " &
+                            $segId & ":" & $(startOff + uint64(pOff)))
       break
 
     var body = newSeq[byte](payLen)
@@ -2107,77 +2270,93 @@ proc scanPackSegmentRange(segId: uint32, fd: cint, startOff: uint64,
       rawOrDeltaBytes: body
     )
     packByLoc[(segId, absOff)] = rec
-    rawRecordsByOid[recOid] = rec
+    rawRecordsByOid.mgetOrPut(recOid, @[]).add(rec)
     inc recordsAdded
     pOff += recTotal
   startOff + uint64(pOff)
 
+type ScanResolve = enum
+  srOk
+  srMissingBase ## intact delta record whose base is gone (stale garbage, or a GC-dropped record)
+  srInvalid
+
 proc resolveScannedPackObject(rec: DiskPackRecord,
-                              rawRecordsByOid: Table[Digest256, DiskPackRecord],
-                              memStore: RoCaosStore,
+                              recordsByOid: Table[Digest256, seq[DiskPackRecord]],
+                              loadBase: proc(oid: Digest256, outBytes: var seq[byte]): bool,
                               resolvedCache: var Table[Digest256, seq[byte]],
-                              depth: int = 0): bool =
-  if depth > MaxGitDeltaChainDepth:
-    return false
-  if rec.gitBlobOid in resolvedCache:
-    return true
-  case rec.kind
-  of PackKindFullBase:
-    if (not isZeroDigest(rec.baseBlobOid)) or rec.payloadLen != rec.uncompressedLen:
-      return false
-    if gitBlobDigestOnly(rec.rawOrDeltaBytes) != rec.gitBlobOid:
-      return false
-    resolvedCache[rec.gitBlobOid] = rec.rawOrDeltaBytes
-    return true
-  of PackKindFullGitTree:
-    if (not isZeroDigest(rec.baseBlobOid)) or rec.payloadLen != rec.uncompressedLen:
-      return false
-    if gitObjectDigest("tree", rec.rawOrDeltaBytes).digest != rec.gitBlobOid:
-      return false
-    resolvedCache[rec.gitBlobOid] = rec.rawOrDeltaBytes
-    return true
-  of PackKindFullGitCommit:
-    if (not isZeroDigest(rec.baseBlobOid)) or rec.payloadLen != rec.uncompressedLen:
-      return false
-    if gitObjectDigest("commit", rec.rawOrDeltaBytes).digest != rec.gitBlobOid:
-      return false
-    resolvedCache[rec.gitBlobOid] = rec.rawOrDeltaBytes
-    return true
-  of PackKindRefDelta:
+                              visiting: var HashSet[Digest256]): ScanResolve =
+  # Verify every copy, not just the first record for an oid.
+  # The record kind fixes the hash namespace of its id.
+  let fullKind = fullKindOf(rec.kind)
+  if (fullKind >= PackKindSha1Blob) != isSha1Key(rec.gitBlobOid):
+    return srInvalid
+  var decoded: seq[byte]
+  if not decodePackPayload(rec.kind, rec.uncompressedLen, rec.rawOrDeltaBytes, decoded):
+    return srInvalid
+  var body: seq[byte]
+  if isDeltaKind(rec.kind):
     var baseBytes: seq[byte]
+    var haveBase = false
     if rec.baseBlobOid in resolvedCache:
       baseBytes = resolvedCache[rec.baseBlobOid]
-    elif rec.baseBlobOid in rawRecordsByOid:
-      if not resolveScannedPackObject(rawRecordsByOid[rec.baseBlobOid], rawRecordsByOid,
-                                      memStore, resolvedCache, depth + 1):
-        return false
-      baseBytes = resolvedCache[rec.baseBlobOid]
-    elif memStore != nil and memStore.resolveGitBlobBytes(rec.baseBlobOid, baseBytes):
-      resolvedCache[rec.baseBlobOid] = baseBytes
-    else:
-      return false
-    var reconstructed: seq[byte]
-    if not applyGitDelta(baseBytes, rec.rawOrDeltaBytes, reconstructed):
-      return false
-    if reconstructed.len != rec.uncompressedLen or gitBlobDigestOnly(reconstructed) != rec.gitBlobOid:
-      return false
-    resolvedCache[rec.gitBlobOid] = reconstructed
-    return true
+      haveBase = true
+    elif rec.baseBlobOid notin visiting and visiting.len < MaxGitDeltaChainDepth:
+      visiting.incl(rec.gitBlobOid)
+      # Newest record first; any copy that reconstructs the content will do (it is hash-checked).
+      let candidates = recordsByOid.getOrDefault(rec.baseBlobOid)
+      for i in countdown(candidates.high, 0):
+        if resolveScannedPackObject(candidates[i], recordsByOid, loadBase,
+                                    resolvedCache, visiting) == srOk:
+          baseBytes = resolvedCache[rec.baseBlobOid]
+          haveBase = true
+          break
+      visiting.excl(rec.gitBlobOid)
+    if not haveBase and loadBase != nil:
+      haveBase = loadBase(rec.baseBlobOid, baseBytes)
+    if not haveBase:
+      return srMissingBase
+    if not applyGitDelta(baseBytes, decoded, body, MaxSlabPayloadBytes):
+      return srInvalid
   else:
-    return false
+    if not isZeroDigest(rec.baseBlobOid):
+      return srInvalid
+    body = decoded
+  if body.len != rec.uncompressedLen:
+    return srInvalid
+  let tag =
+    case fullKind
+    of PackKindFullBase, PackKindSha1Blob: "blob"
+    of PackKindFullGitTree, PackKindSha1Tree: "tree"
+    else: "commit"
+  if gitObjectKey(tag, body, isSha1Key(rec.gitBlobOid)).digest != rec.gitBlobOid:
+    return srInvalid
+  resolvedCache[rec.gitBlobOid] = body
+  srOk
 
 proc adjustSegCountersOnReclaim(segments: var Table[uint32, PackSegmentInfo],
                                 packObjectLocs: var Table[Digest256, PackRecordMeta],
                                 packBlobLocs: var Table[Digest256, PackSlabLoc],
                                 memStore: RoCaosStore) =
+  ## Drops the records of reclaimed objects, except those a surviving record still deltas against
+  ## (transitively): these stay on disk, counted and evacuated like any other record.
+  var dead = initHashSet[Digest256]()
+  for oid in packObjectLocs.keys:
+    if (oid in memStore.gitObjects256 and memStore.gitObjects256[oid].lifecycle == olcReclaimed) or
+       (oid in memStore.packBlobs and memStore.packBlobs[oid].lifecycle == olcReclaimed):
+      dead.incl(oid)
+  var needed = initHashSet[Digest256]()
+  for oid, meta in packObjectLocs:
+    if oid in dead:
+      continue
+    var cur = meta
+    while isDeltaKind(cur.rpkKind) and cur.baseOid in packObjectLocs and
+          cur.baseOid notin needed:
+      needed.incl(cur.baseOid)
+      cur = packObjectLocs[cur.baseOid]
+  memStore.ghostBases = dead * needed
   var deadOids: seq[Digest256]
   for oid, meta in packObjectLocs:
-    var isDead = false
-    if oid in memStore.gitObjects256 and memStore.gitObjects256[oid].lifecycle == olcReclaimed:
-      isDead = true
-    elif oid in memStore.packBlobs and memStore.packBlobs[oid].lifecycle == olcReclaimed:
-      isDead = true
-    if isDead:
+    if oid in dead and oid notin needed:
       deadOids.add(oid)
       if meta.segId in segments:
         var seg = segments[meta.segId]
@@ -2187,6 +2366,45 @@ proc adjustSegCountersOnReclaim(segments: var Table[uint32, PackSegmentInfo],
   for oid in deadOids:
     packObjectLocs.del(oid)
     packBlobLocs.del(oid)
+
+proc attachPackRecord(segments: var Table[uint32, PackSegmentInfo],
+                      packObjectLocs: var Table[Digest256, PackRecordMeta],
+                      packBlobLocs: var Table[Digest256, PackSlabLoc],
+                      oid: Digest256, meta: PackRecordMeta) =
+  ## Makes `meta` the record of `oid`, moving the segment accounting off any older record.
+  if oid in packObjectLocs:
+    let prev = packObjectLocs[oid]
+    if prev.segId == meta.segId and prev.offset == meta.offset:
+      return
+    if prev.segId in segments:
+      var seg = segments[prev.segId]
+      seg.nonReclaimedRecordCount = max(0, seg.nonReclaimedRecordCount - 1)
+      seg.nonReclaimedRecordBytes = max(0'i64, seg.nonReclaimedRecordBytes - int64(prev.recBytes))
+      segments[prev.segId] = seg
+  packObjectLocs[oid] = meta
+  packBlobLocs[oid] = (meta.segId, meta.offset)
+  if meta.segId in segments:
+    var seg = segments[meta.segId]
+    inc seg.nonReclaimedRecordCount
+    seg.nonReclaimedRecordBytes += int64(meta.recBytes)
+    segments[meta.segId] = seg
+
+func deltaSizeBucket(size: int): int =
+  var n = size
+  while n > 1 and result < DeltaSizeBuckets - 1:
+    n = n shr 1
+    inc result
+
+func physicalDeltaDepth(locs: Table[Digest256, PackRecordMeta], oid: Digest256): int =
+  ## Delta hops down to a full record, or `-1` if a record on the way is missing.
+  var cur = oid
+  while cur in locs and result <= MaxGitDeltaChainDepth:
+    let meta = locs[cur]
+    if not isDeltaKind(meta.rpkKind):
+      return
+    inc result
+    cur = meta.baseOid
+  -1
 
 proc openExistingRdWrOrMinusOne(path: string): cint =
   let fd = posix.open(path.cstring, O_RDWR)
@@ -2219,7 +2437,7 @@ proc fdHasValidPackRecordAfter(fd: cint, searchFrom: int64, totalBytes: int64): 
         inc off
         continue
       let kind = buf[off + 4]
-      if kind notin {PackKindFullBase, PackKindRefDelta, PackKindFullGitTree, PackKindFullGitCommit}:
+      if kind notin PackKinds:
         inc off
         continue
       var pos = off + 5
@@ -2409,7 +2627,7 @@ proc openRoCaosDiskStore*(dir: string,
 
   var memStore: RoCaosStore
   var segments: Table[uint32, PackSegmentInfo]
-  var packObjectLocs: Table[Digest256, PackRecordMeta]
+  template packObjectLocs: untyped = result.packObjectLocs
   var packBlobLocs: Table[Digest256, PackSlabLoc]
   var canonicalCellSpans: Table[CanonicalC32, tuple[startIdx: uint64, count: uint16]]
   var coordPathMap: Table[tuple[handleId: string, coords: ArgTreeCoords5], string]
@@ -2441,6 +2659,7 @@ proc openRoCaosDiskStore*(dir: string,
     configuredFromWal = true
 
     result.store = memStore
+    result.segments = segments
     result.cellsEndCount = uint64(origCellsBytes div int64(CellBytes))
     result.attachLazyLoaders()
   else:
@@ -2466,7 +2685,7 @@ proc openRoCaosDiskStore*(dir: string,
 
   # --- Phase 1: Scan `pack_delta.<seg>.slab` records strictly AFTER snapshot watermarks ---
   var packByLoc = initTable[PackSlabLoc, DiskPackRecord]()
-  var rawRecordsByOid = initTable[Digest256, DiskPackRecord]()
+  var rawRecordsByOid = initTable[Digest256, seq[DiskPackRecord]]()
   var validSegLen = initTable[uint32, uint64]()
 
   for sid in existingSegIds:
@@ -2491,9 +2710,21 @@ proc openRoCaosDiskStore*(dir: string,
   # Cross-segment content & delta verification pass over newly scanned records
   var resolvedPackBytes = initTable[Digest256, seq[byte]]()
   var invalidLocs: seq[PackSlabLoc]
+  let openDs = result
+  var loadBase: proc(oid: Digest256, outBytes: var seq[byte]): bool
+  if usedSnapshot:
+    loadBase = proc(oid: Digest256, outBytes: var seq[byte]): bool =
+      if oid in openDs.packObjectLocs:
+        let meta = openDs.packObjectLocs[oid]
+        if openDs.readPackContent(meta.segId, meta.offset, oid, outBytes):
+          return true
+      openDs.store.resolveGitBlobBytes(oid, outBytes)
   for loc, rec in packByLoc:
-    if not resolveScannedPackObject(rec, rawRecordsByOid, (if usedSnapshot: memStore else: nil),
-                                    resolvedPackBytes):
+    var visiting = initHashSet[Digest256]()
+    if resolveScannedPackObject(rec, rawRecordsByOid, loadBase, resolvedPackBytes,
+                                visiting) == srInvalid:
+      if isFramedKind(rec.kind):
+        raiseDiskCorruption("Invalid framed slab content at " & $rec.segId & ":" & $rec.offset)
       invalidLocs.add(loc)
       if rec.segId in validSegLen and rec.offset < validSegLen[rec.segId]:
         validSegLen[rec.segId] = rec.offset
@@ -2619,6 +2850,7 @@ proc openRoCaosDiskStore*(dir: string,
 
   var wOff = 0
   var stoppedOnSlabShortage = false
+  var stoppedOnCorruptOnDiskSlab = false
   var stoppedFrameWasTagValid = false
   var stoppedFrameRecTotal = 0
   while wOff < walBuf.len:
@@ -2671,6 +2903,8 @@ proc openRoCaosDiskStore*(dir: string,
       break
     if reqCellsEnd > validCellsCount:
       stoppedOnSlabShortage = true
+      if origCellsBytes >= int64(reqCellsEnd) * int64(CellBytes):
+        stoppedOnCorruptOnDiskSlab = true
       break
 
     if op != walRollPackSegment:
@@ -2680,6 +2914,9 @@ proc openRoCaosDiskStore*(dir: string,
       if not segIsUnlinkedLater:
         if reqActiveSegId notin validSegLen or reqPackEnd > validSegLen[reqActiveSegId]:
           stoppedOnSlabShortage = true
+          if (reqPackEnd > 0'u64 and reqActiveSegId notin openSegFds) or
+             diskSegSizes.getOrDefault(reqActiveSegId, -1'i64) >= int64(reqPackEnd):
+            stoppedOnCorruptOnDiskSlab = true
           break
 
     if not configuredFromWal:
@@ -2710,6 +2947,9 @@ proc openRoCaosDiskStore*(dir: string,
           let newExistsOk = newUnlinkedLater or (newSegId in openSegFds)
           if not (oldLenOk and newExistsOk):
             stoppedOnSlabShortage = true
+            if (not newExistsOk) or
+               diskSegSizes.getOrDefault(sealedSegId, -1'i64) >= int64(sealedBytes):
+              stoppedOnCorruptOnDiskSlab = true
             break
           if oldLenOk and newExistsOk:
             var oldSeg = segments.getOrDefault(sealedSegId, PackSegmentInfo(segId: sealedSegId, fd: -1))
@@ -2777,7 +3017,7 @@ proc openRoCaosDiskStore*(dir: string,
               let isLive =
                 (it.oid in memStore.gitObjects256 and memStore.gitObjects256[it.oid].lifecycle != olcReclaimed) or
                 (it.oid in memStore.packBlobs and memStore.packBlobs[it.oid].lifecycle != olcReclaimed)
-              if isLive:
+              if isLive or it.oid in packObjectLocs:
                 if it.oid in packObjectLocs:
                   let prev = packObjectLocs[it.oid]
                   if prev.segId in segments:
@@ -2990,6 +3230,10 @@ proc openRoCaosDiskStore*(dir: string,
                    cellStartIdx < reqCellsEnd and segBoundOk:
                   var haveFullBytes = false
                   var fullBytes: seq[byte]
+                  # An intact record whose delta base has been dropped since is replayed like a
+                  # record in an unlinked segment.
+                  let recordStale = loc in packByLoc and packByLoc[loc].gitBlobOid == blobOid and
+                                    blobOid notin resolvedPackBytes
                   if loc in packByLoc and packByLoc[loc].gitBlobOid == blobOid and blobOid in resolvedPackBytes:
                     fullBytes = resolvedPackBytes[blobOid]
                     haveFullBytes = true
@@ -3027,7 +3271,7 @@ proc openRoCaosDiskStore*(dir: string,
                           )
                           packBlobLocs[blobOid] = loc
                         replayOk = true
-                    elif segUnlinkedLater:
+                    elif segUnlinkedLater or recordStale:
                       let dummyCell = makeHeadCell(uvPut, memStore.handles[handleId].ownerAcl, 0, 32'u16,
                                                    blobOid, dstIpv6, argCoords, externalRef = true)
                       let ar = memStore.applyGhostHistoricalBulkPutForUnlinkedSeg(
@@ -3065,26 +3309,23 @@ proc openRoCaosDiskStore*(dir: string,
                           )
                           if ar.ok:
                             let c = canonicalC(ar.appliedCell)
-                            if blobOid notin packObjectLocs:
-                              let payLen = if rpkKindByte == PackKindRefDelta: int(deltaLenU32) else: int(uncompU32)
-                              let rBytes = PackMinRecordBytes + payLen
-                              packObjectLocs[blobOid] = PackRecordMeta(
-                                segId: packSegId, offset: packRecOff, recBytes: rBytes,
-                                rpkKind: rpkKindByte, uncompressedLen: int(uncompU32), baseOid: recBaseOid
-                              )
-                              packBlobLocs[blobOid] = loc
-                              memStore.setPackBlobDiskLoc(blobOid, packSegId, packRecOff)
-                              if packSegId in segments:
-                                var s = segments[packSegId]
-                                inc s.nonReclaimedRecordCount
-                                s.nonReclaimedRecordBytes += int64(rBytes)
-                                segments[packSegId] = s
+                            if loc in packByLoc and packByLoc[loc].gitBlobOid == blobOid:
+                              let drec = packByLoc[loc]
+                              attachPackRecord(segments, packObjectLocs, packBlobLocs, blobOid,
+                                PackRecordMeta(
+                                  segId: packSegId, offset: packRecOff,
+                                  recBytes: int(drec.endOffset - drec.offset), rpkKind: drec.kind,
+                                  uncompressedLen: drec.uncompressedLen, baseOid: drec.baseBlobOid))
+                              result.segments = segments
+                            if blobOid in packObjectLocs:
+                              let meta = packObjectLocs[blobOid]
+                              memStore.setPackBlobDiskLoc(blobOid, meta.segId, meta.offset)
                             if c notin canonicalCellSpans:
                               canonicalCellSpans[c] = (cellStartIdx, 1'u16)
                               memStore.setCanonicalCellDiskSpan(c, cellStartIdx, 1'u16)
                             coordPathMap[(handleId, argCoords)] = path
                             replayOk = true
-                      elif segUnlinkedLater:
+                      elif segUnlinkedLater or recordStale:
                         let ar = memStore.applyGhostHistoricalBulkPutForUnlinkedSeg(
                           handleId, path, headCellOnDisk, blobOid, payloadDigest, int(uncompU32),
                           rpkKindByte == PackKindRefDelta, recBaseOid, int(deltaLenU32),
@@ -3095,17 +3336,12 @@ proc openRoCaosDiskStore*(dir: string,
                           let c = canonicalC(ar.appliedCell)
                           let payLen = if rpkKindByte == PackKindRefDelta: int(deltaLenU32) else: int(uncompU32)
                           let rBytes = PackMinRecordBytes + payLen
-                          if blobOid notin packObjectLocs:
-                            packObjectLocs[blobOid] = PackRecordMeta(
-                              segId: packSegId, offset: packRecOff, recBytes: rBytes,
-                              rpkKind: rpkKindByte, uncompressedLen: int(uncompU32), baseOid: recBaseOid
-                            )
-                            packBlobLocs[blobOid] = loc
-                            if packSegId in segments:
-                              var s = segments[packSegId]
-                              inc s.nonReclaimedRecordCount
-                              s.nonReclaimedRecordBytes += int64(rBytes)
-                              segments[packSegId] = s
+                          if blobOid notin packObjectLocs or blobOid in memStore.ghostBases:
+                            attachPackRecord(segments, packObjectLocs, packBlobLocs, blobOid,
+                              PackRecordMeta(
+                                segId: packSegId, offset: packRecOff, recBytes: rBytes,
+                                rpkKind: rpkKindByte, uncompressedLen: int(uncompU32),
+                                baseOid: recBaseOid))
                           if c notin canonicalCellSpans:
                             canonicalCellSpans[c] = (cellStartIdx, 1'u16)
                             memStore.setCanonicalCellDiskSpan(c, cellStartIdx, 1'u16)
@@ -3216,7 +3452,25 @@ proc openRoCaosDiskStore*(dir: string,
             var walCommitTree: Digest256
             var walCommitParents: seq[Digest256]
             var edgesParsedOk = true
-            if pos < bodyEnd:
+            # Flag `0x02`: the record is compressed and/or delta framed.
+            var recMeta = PackRecordMeta(
+              segId: pSegId, offset: pOff, recBytes: PackMinRecordBytes + int(uncompU32),
+              rpkKind: rpkKindFor(gk, isSha1Key(oid)), uncompressedLen: int(uncompU32))
+            var recDepth = 0
+            if (pflags and 0x02'u8) != 0'u8:
+              var recBytesU32: uint32
+              if pos + 6 + 32 > bodyEnd:
+                edgesParsedOk = false
+              else:
+                recMeta.rpkKind = walBuf[pos]; inc pos
+                discard readU32BE(walBuf, pos, recBytesU32)
+                recMeta.recBytes = int(recBytesU32)
+                recDepth = int(walBuf[pos]); inc pos
+                discard readBytesFixed[32](walBuf, pos, recMeta.baseOid)
+                if recMeta.rpkKind notin PackKinds or
+                   fullKindOf(recMeta.rpkKind) != rpkKindFor(gk, isSha1Key(oid)):
+                  edgesParsedOk = false
+            if edgesParsedOk and pos < bodyEnd:
               case gk
               of gokBlob:
                 edgesParsedOk = false
@@ -3254,10 +3508,8 @@ proc openRoCaosDiskStore*(dir: string,
               if segBoundOk:
                 var bodyBytes: seq[byte]
                 var haveBody = false
-                if loc in packByLoc and packByLoc[loc].gitBlobOid == oid and oid in resolvedPackBytes:
-                  bodyBytes = resolvedPackBytes[oid]
-                  haveBody = true
-                elif oid in resolvedPackBytes and segUnlinkedLater:
+                let haveRecord = loc in packByLoc and packByLoc[loc].gitBlobOid == oid
+                if oid in resolvedPackBytes and (haveRecord or segUnlinkedLater):
                   bodyBytes = resolvedPackBytes[oid]
                   haveBody = true
 
@@ -3266,53 +3518,28 @@ proc openRoCaosDiskStore*(dir: string,
                   var cTree: Digest256
                   var cParents: seq[Digest256]
                   var verr: string
-                  if memStore.validateGitObjectClosureP2(gk, bodyBytes, tEnts, cTree, cParents, verr):
+                  if memStore.validateGitObjectClosureP2(gk, bodyBytes, tEnts, cTree, cParents, verr,
+                                                         sha1 = isSha1Key(oid)):
                     discard memStore.registerDirectGitObject256(
                       gk, oid, bodyBytes, tEnts, cTree, cParents,
                       hasDiskLoc = true, diskSegId = pSegId, diskRecOffset = pOff
                     )
-                    if oid notin packObjectLocs:
-                      let rpkKind =
-                        case gk
-                        of gokBlob: PackKindFullBase
-                        of gokTree: PackKindFullGitTree
-                        of gokCommit: PackKindFullGitCommit
-                      let rBytes = PackMinRecordBytes + int(uncompU32)
-                      packObjectLocs[oid] = PackRecordMeta(
-                        segId: pSegId, offset: pOff, recBytes: rBytes,
-                        rpkKind: rpkKind, uncompressedLen: int(uncompU32)
-                      )
-                      packBlobLocs[oid] = loc
-                      if pSegId in segments:
-                        var s = segments[pSegId]
-                        inc s.nonReclaimedRecordCount
-                        s.nonReclaimedRecordBytes += int64(rBytes)
-                        segments[pSegId] = s
+                    attachPackRecord(segments, packObjectLocs, packBlobLocs, oid, recMeta)
+                    result.segments = segments
+                    if gk == gokBlob:
+                      memStore.packBlobs[oid].chainDepth = recDepth
                     replayOk = true
-                elif segUnlinkedLater:
+                elif segUnlinkedLater or haveRecord:
                   var verr: string
                   if memStore.validateParsedGitGraphClosureP2(
                        gk, walTreeEnts, walCommitTree, walCommitParents, verr):
                     memStore.registerGhostHistoricalGitPostForUnlinkedSeg(
                       gk, oid, int(uncompU32), walTreeEnts, walCommitTree, walCommitParents
                     )
-                    let rpkKind =
-                      case gk
-                      of gokBlob: PackKindFullBase
-                      of gokTree: PackKindFullGitTree
-                      of gokCommit: PackKindFullGitCommit
-                    let rBytes = PackMinRecordBytes + int(uncompU32)
-                    if oid notin packObjectLocs:
-                      packObjectLocs[oid] = PackRecordMeta(
-                        segId: pSegId, offset: pOff, recBytes: rBytes,
-                        rpkKind: rpkKind, uncompressedLen: int(uncompU32)
-                      )
-                      packBlobLocs[oid] = loc
-                      if pSegId in segments:
-                        var s = segments[pSegId]
-                        inc s.nonReclaimedRecordCount
-                        s.nonReclaimedRecordBytes += int64(rBytes)
-                        segments[pSegId] = s
+                    attachPackRecord(segments, packObjectLocs, packBlobLocs, oid, recMeta)
+                    result.segments = segments
+                    if gk == gokBlob:
+                      memStore.packBlobs[oid].chainDepth = recDepth
                     replayOk = true
 
     of walPinGitRef256:
@@ -3366,7 +3593,7 @@ proc openRoCaosDiskStore*(dir: string,
     inc report.walRecordsReplayed
     wOff += recTotal
 
-  if wOff < walBuf.len and (not stoppedOnSlabShortage):
+  if wOff < walBuf.len and ((not stoppedOnSlabShortage) or stoppedOnCorruptOnDiskSlab):
     let lookFrom =
       if stoppedFrameWasTagValid: wOff + stoppedFrameRecTotal
       else: wOff + 1
@@ -3404,6 +3631,17 @@ proc openRoCaosDiskStore*(dir: string,
     scanOff += sTotal
 
   let targetCellsBytes = int64(committedCellsCount) * int64(CellBytes)
+
+  # Audit before Phase 4, so a failed open never repairs or unlinks anything first.
+  for oid, meta in packObjectLocs:
+    if (meta.rpkKind and PackFlagDelta) != 0'u8 and
+       (oid in memStore.gitObjects256 and memStore.gitObjects256[oid].lifecycle != olcReclaimed):
+      let depth = physicalDeltaDepth(packObjectLocs, oid)
+      checkNoDiskCorruption(depth >= 1 and depth <= MaxGitDeltaChainDepth,
+                            "Unbounded or missing physical delta chain")
+      checkNoDiskCorruption(meta.baseOid in packObjectLocs and
+        fullKindOf(packObjectLocs[meta.baseOid].rpkKind) == fullKindOf(meta.rpkKind) and
+        isSha1Key(meta.baseOid) == isSha1Key(oid), "Incompatible physical delta base")
 
   # --- Phase 4: Deferred Empty-Store Creations, Truncate Torn Tails & Complete Unlinks (`wal` -> `cells` -> `segments`) ---
   var dirMutated = false
@@ -3513,7 +3751,6 @@ proc openRoCaosDiskStore*(dir: string,
   result.packEndOffset = committedActivePackOffset
   result.cellsEndCount = committedCellsCount
   result.walEndOffset = uint64(validWalBytes)
-  result.packObjectLocs = move(packObjectLocs)
   result.packBlobLocs = move(packBlobLocs)
   result.canonicalCellSpans = move(canonicalCellSpans)
   result.coordPathMap = move(coordPathMap)
@@ -3645,21 +3882,16 @@ proc queuePackRecord(ds: RoCaosDiskStore, kind: uint8, uncompressedLen: int,
   curSeg.queuedEndOffset += uint64(rec.len)
   ds.packEndOffset = curSeg.queuedEndOffset
 
-  if oid256 notin ds.packObjectLocs:
-    inc curSeg.nonReclaimedRecordCount
-    curSeg.nonReclaimedRecordBytes += int64(rec.len)
-    ds.packObjectLocs[oid256] = PackRecordMeta(
-      segId: segId,
-      offset: off,
-      recBytes: rec.len,
-      rpkKind: kind,
-      uncompressedLen: uncompressedLen,
-      baseOid: baseBlobOid
-    )
-    ds.packBlobLocs[oid256] = (segId, off)
-    ds.store.setPackBlobDiskLoc(oid256, segId, off)
-
   ds.segments[segId] = curSeg
+  attachPackRecord(ds.segments, ds.packObjectLocs, ds.packBlobLocs, oid256, PackRecordMeta(
+    segId: segId,
+    offset: off,
+    recBytes: rec.len,
+    rpkKind: kind,
+    uncompressedLen: uncompressedLen,
+    baseOid: (if isDeltaKind(kind): baseBlobOid else: default(Digest256))
+  ))
+  ds.store.setPackBlobDiskLoc(oid256, segId, off)
   (segId, off)
 
 proc queueCells(ds: RoCaosDiskStore, cells: openArray[RoCaosCell]): uint64 =
@@ -3949,7 +4181,9 @@ proc putBulkOrGitDelta*(ds: RoCaosDiskStore, handleId: string,
   var deltaLen = 0'u32
   var recBaseOid = default(Digest256)
 
-  if ds.store.stats.packSlabEntriesAppended > packEntriesBefore or targetBlobOid notin ds.packObjectLocs:
+  # A delta never replaces an existing record: others may delta against it (no physical cycles).
+  if targetBlobOid notin ds.packObjectLocs or
+     (ds.store.stats.packSlabEntriesAppended > packEntriesBefore and brec.kind != pskGitDelta):
     case brec.kind
     of pskFullBaseBlob:
       rpkKind = PackKindFullBase
@@ -3968,9 +4202,11 @@ proc putBulkOrGitDelta*(ds: RoCaosDiskStore, handleId: string,
   else:
     let meta = ds.packObjectLocs[targetBlobOid]
     loc = (meta.segId, meta.offset)
-    rpkKind = meta.rpkKind
-    recBaseOid = meta.baseOid
-    if rpkKind == PackKindRefDelta:
+    # An existing (possibly compressed `/object`) record is referenced, not rewritten.
+    ds.store.setPackBlobDiskLoc(targetBlobOid, meta.segId, meta.offset)
+    if meta.rpkKind == PackKindRefDelta:
+      rpkKind = PackKindRefDelta
+      recBaseOid = meta.baseOid
       deltaLen = uint32(meta.recBytes - PackMinRecordBytes)
 
   let c = canonicalC(result.appliedCell)
@@ -4320,10 +4556,11 @@ proc compactSparseSegments*(ds: RoCaosDiskStore,
 # 9. Direct `caosd` `/object` `256-Bit` Git Object & CAS Ref Operations
 # ---------------------------------------------------------------------------
 
-proc postGitObject256*(ds: RoCaosDiskStore,
-                       kind: GitObjectKind,
-                       content: openArray[byte]): tuple[
-                         ok: bool, oid256: Digest256, hex64: string, err: string] =
+proc postGitObjectKeyed(ds: RoCaosDiskStore,
+                        kind: GitObjectKind,
+                        content: openArray[byte],
+                        sha1: bool): tuple[
+                          ok: bool, oid256: Digest256, hex64: string, err: string] =
   ## Validates CAOS `P2` referential closure (`tree` entries incl. `160000` gitlinks & `commit`
   ## `tree` + `parent` headers), revives any `olcTombstoned` children/parents (`P5`), and persists
   ## `blob`, `tree`, or `commit` durably in rolling `pack_delta.<seg>.slab` + `handles.wal`.
@@ -4334,11 +4571,12 @@ proc postGitObject256*(ds: RoCaosDiskStore,
   var commitTree: Digest256
   var commitParents: seq[Digest256]
   var verr: string
-  if not ds.store.validateGitObjectClosureP2(kind, content, treeEntries, commitTree, commitParents, verr):
+  if not ds.store.validateGitObjectClosureP2(kind, content, treeEntries, commitTree, commitParents, verr,
+                                             sha1 = sha1):
     return (false, default(Digest256), "", verr)
 
-  let (oid256, _) = gitObjectDigest(gitKindString(kind), content)
-  let hex64 = digestToHex(oid256)
+  let (oid256, _) = gitObjectKey(gitKindString(kind), content, sha1)
+  let hex64 = oidHex(oid256)
 
   # Check if already present and non-reclaimed (e.g., inline `<= 28 B` cell blob or tombstoned object!)
   if oid256 in ds.store.gitObjects256 and ds.store.gitObjects256[oid256].lifecycle != olcReclaimed:
@@ -4365,13 +4603,84 @@ proc postGitObject256*(ds: RoCaosDiskStore,
   for i in 0 ..< content.len:
     bodyCopy[i] = content[i]
 
-  let rpkKind =
-    case kind
-    of gokBlob:   PackKindFullBase
-    of gokTree:   PackKindFullGitTree
-    of gokCommit: PackKindFullGitCommit
+  var rpkKind = rpkKindFor(kind, sha1)
+  var payload = bodyCopy
+  var baseOid: Digest256
+  var depth = 0
+  let packed = zlibCompress(bodyCopy)
+  if packed.len < payload.len:
+    payload = packed
+    rpkKind = rpkKind or PackFlagZlib
 
-  let loc = ds.queuePackRecord(rpkKind, bodyCopy.len, oid256, default(Digest256), bodyCopy)
+  # Delta against a recent similar object. An id that still has a record (a retained delta base)
+  # is rewritten in full, so physical chains can never form a cycle.
+  let cls = ord(kind) + (if sha1: 3 else: 0)
+  var sketch: DeltaSketch
+  if bodyCopy.len >= MinDeltaObjectBytes and bodyCopy.len <= MaxDeltaObjectBytes:
+    sketch = deltaSketch(bodyCopy)
+    let bucket = deltaSizeBucket(bodyCopy.len)
+    if oid256 notin ds.packObjectLocs:
+      var candidates: seq[DeltaCandidate]
+      for b in max(0, bucket - 2) .. min(DeltaSizeBuckets - 1, bucket + 2):
+        for cand in ds.deltaCandidates[cls][b]:
+          if cand.len <= bodyCopy.len * 4 and bodyCopy.len <= cand.len * 4:
+            candidates.add(cand)
+      var best: array[2, tuple[score, idx: int]]
+      for i, cand in candidates:
+        # Skip expired candidates before ranking; otherwise a dead recent match can displace
+        # live matches from both bounded encoder probes.
+        if cand.oid notin ds.packObjectLocs or cand.oid notin ds.store.gitObjects256 or
+           ds.store.gitObjects256[cand.oid].lifecycle != olcLive:
+          continue
+        let d = physicalDeltaDepth(ds.packObjectLocs, cand.oid)
+        if d < 0 or d >= MaxGitDeltaChainDepth:
+          continue
+        let score = sketchOverlap(sketch, cand.sketch)
+        if score > 0 and score >= best[0].score:
+          best[1] = best[0]
+          best[0] = (score, i)
+        elif score > 0 and score >= best[1].score:
+          best[1] = (score, i)
+      for choice in best:
+        if choice.score == 0:
+          continue
+        let candOid = candidates[choice.idx].oid
+        if candOid notin ds.packObjectLocs or candOid notin ds.store.gitObjects256 or
+           ds.store.gitObjects256[candOid].lifecycle != olcLive:
+          continue
+        var candDepth = physicalDeltaDepth(ds.packObjectLocs, candOid)
+        if kind == gokBlob and candOid in ds.store.packBlobs:
+          candDepth = if candDepth < 0: -1
+                      else: max(candDepth, ds.store.packBlobs[candOid].chainDepth)
+        if candDepth < 0 or candDepth >= MaxGitDeltaChainDepth:
+          continue
+        var baseBytes: seq[byte]
+        let meta = ds.packObjectLocs[candOid]
+        if kind == gokBlob:
+          if not ds.store.resolveGitBlobBytes(candOid, baseBytes): continue
+        elif ds.store.gitObjects256[candOid].contentLoaded:
+          baseBytes = ds.store.gitObjects256[candOid].rawContent
+        elif not ds.readPackContent(meta.segId, meta.offset, candOid, baseBytes):
+          continue
+        let delta = createGitDelta(baseBytes, bodyCopy)
+        if delta.len >= bodyCopy.len:
+          continue
+        var framed = delta
+        var framedKind = rpkKindFor(kind, sha1) or PackFlagDelta
+        let packedDelta = zlibCompress(delta)
+        if packedDelta.len < framed.len:
+          framed = packedDelta
+          framedKind = framedKind or PackFlagZlib
+        if framed.len < payload.len:
+          payload = framed
+          rpkKind = framedKind
+          baseOid = candOid
+          depth = candDepth + 1
+    ds.deltaCandidates[cls][bucket].add((oid256, bodyCopy.len, sketch))
+    if ds.deltaCandidates[cls][bucket].len > DeltaCandidatesPerBucket:
+      ds.deltaCandidates[cls][bucket].delete(0)
+
+  let loc = ds.queuePackRecord(rpkKind, bodyCopy.len, oid256, baseOid, payload)
   discard ds.store.registerDirectGitObject256(
     kind = kind,
     oid256 = oid256,
@@ -4384,13 +4693,21 @@ proc postGitObject256*(ds: RoCaosDiskStore,
     diskRecOffset = loc.offset
   )
 
+  if kind == gokBlob:
+    ds.store.packBlobs[oid256].chainDepth = depth
+
   var walBody: seq[byte]
   walBody.add(uint8(ord(kind)))
-  walBody.add(0x00'u8)
+  walBody.add(if isFramedKind(rpkKind): 0x02'u8 else: 0x00'u8)
   walBody.putBytes32(oid256)
   walBody.putU32BE(loc.segId)
   walBody.putU64BE(loc.offset)
   walBody.putU32BE(uint32(bodyCopy.len))
+  if isFramedKind(rpkKind):
+    walBody.add(rpkKind)
+    walBody.putU32BE(uint32(PackMinRecordBytes + payload.len))
+    walBody.add(uint8(depth))
+    walBody.putBytes32(baseOid)
   case kind
   of gokBlob:
     discard
@@ -4409,10 +4726,10 @@ proc postGitObject256*(ds: RoCaosDiskStore,
   ds.maybeAutoSync()
   (true, oid256, hex64, "")
 
-proc postGitObject256*(ds: RoCaosDiskStore,
-                       rawGitObject: openArray[byte]): tuple[
-                         ok: bool, oid256: Digest256, hex64: string, err: string] =
-  ## Parses canonical `<type> <size>\0<content>` and persists under full `256-bit` Git SHA-256.
+proc postRawGitObjectKeyed(ds: RoCaosDiskStore,
+                           rawGitObject: openArray[byte],
+                           sha1: bool): tuple[
+                             ok: bool, oid256: Digest256, hex64: string, err: string] =
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   if int64(rawGitObject.len) > MaxSlabPayloadBytes + 64'i64:
     return (false, default(Digest256), "", "Raw Git object exceeds MaxSlabPayloadBytes")
@@ -4423,10 +4740,23 @@ proc postGitObject256*(ds: RoCaosDiskStore,
     return (false, default(Digest256), "", "Git object payload exceeds MaxSlabPayloadBytes")
   if parsed.bodyLen == 0:
     let empty: array[0, byte] = []
-    return ds.postGitObject256(parsed.kind, empty)
-  ds.postGitObject256(parsed.kind, rawGitObject.toOpenArray(parsed.bodyOffset, rawGitObject.high))
+    return ds.postGitObjectKeyed(parsed.kind, empty, sha1)
+  ds.postGitObjectKeyed(parsed.kind, rawGitObject.toOpenArray(parsed.bodyOffset, rawGitObject.high), sha1)
 
-proc probeGitObject256*(ds: RoCaosDiskStore, oid256: Digest256,
+proc postGitObject256*(ds: RoCaosDiskStore,
+                       kind: GitObjectKind,
+                       content: openArray[byte]): tuple[
+                         ok: bool, oid256: Digest256, hex64: string, err: string] =
+  ## Persists a `blob`, `tree`, or `commit` body under its SHA-256 id.
+  ds.postGitObjectKeyed(kind, content, sha1 = false)
+
+proc postGitObject256*(ds: RoCaosDiskStore,
+                       rawGitObject: openArray[byte]): tuple[
+                         ok: bool, oid256: Digest256, hex64: string, err: string] =
+  ## Parses canonical `<type> <size>\0<content>` and persists under full `256-bit` Git SHA-256.
+  ds.postRawGitObjectKeyed(rawGitObject, sha1 = false)
+
+proc probeGitObjectKeyed(ds: RoCaosDiskStore, oid256: Digest256,
                         countTouch: bool = false): GitObjectStatus =
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   let (status, advanced) = ds.store.probeGitObject256(oid256, countTouch = countTouch)
@@ -4434,6 +4764,12 @@ proc probeGitObject256*(ds: RoCaosDiskStore, oid256: Digest256,
     ds.dirtyTouchedInEpoch.incl(oid256)
     ds.maybeAutoSync()
   status
+
+proc probeGitObject256*(ds: RoCaosDiskStore, oid256: Digest256,
+                        countTouch: bool = false): GitObjectStatus =
+  if isSha1Key(oid256):
+    return gosMissing
+  ds.probeGitObjectKeyed(oid256, countTouch = countTouch)
 
 proc headGitObject256*(ds: RoCaosDiskStore, oid256: Digest256,
                        countTouch: bool = true,
@@ -4452,7 +4788,7 @@ proc headGitObject256*(ds: RoCaosDiskStore, hex64: string,
     return false
   ds.headGitObject256(oid, countTouch = countTouch, includeTombstoned = includeTombstoned)
 
-proc getGitObject256*(ds: RoCaosDiskStore, oid256: Digest256,
+proc getGitObjectKeyed(ds: RoCaosDiskStore, oid256: Digest256,
                       allowTombstoned: bool = false,
                       countTouch: bool = true): tuple[
                         ok: bool, kind: GitObjectKind, content: seq[byte], serializedGitObject: seq[byte]] =
@@ -4463,6 +4799,14 @@ proc getGitObject256*(ds: RoCaosDiskStore, oid256: Digest256,
     ds.maybeAutoSync()
   (res.ok, res.kind, res.content, res.serializedGitObject)
 
+proc getGitObject256*(ds: RoCaosDiskStore, oid256: Digest256,
+                      allowTombstoned: bool = false,
+                      countTouch: bool = true): tuple[
+                        ok: bool, kind: GitObjectKind, content: seq[byte], serializedGitObject: seq[byte]] =
+  if isSha1Key(oid256):
+    return
+  ds.getGitObjectKeyed(oid256, allowTombstoned = allowTombstoned, countTouch = countTouch)
+
 proc getGitObject256*(ds: RoCaosDiskStore, hex64: string,
                       allowTombstoned: bool = false,
                       countTouch: bool = true): tuple[
@@ -4472,14 +4816,12 @@ proc getGitObject256*(ds: RoCaosDiskStore, hex64: string,
     return
   ds.getGitObject256(oid, allowTombstoned = allowTombstoned, countTouch = countTouch)
 
-proc pinGitRef256*(ds: RoCaosDiskStore, refName: string, targetOid256: Digest256,
+proc pinGitRefKeyed(ds: RoCaosDiskStore, refName: string, targetOid256: Digest256,
                    expectedOldOid256: Digest256 = default(Digest256),
                    checkExpectedOld: bool = false): bool =
   ## Atomic compare-and-swap (`P8`) ref update persisted in `handles.wal` + `index.snap`.
   ## When `checkExpectedOld == true` and `expectedOldOid256` is all-zero, enforces create-if-absent.
   doAssert ds.isOpen, "RoCaosDiskStore is closed"
-  if refName.len == 0 or refName.len > 1024:
-    return false
   if targetOid256 notin ds.store.gitObjects256 or
      ds.store.gitObjects256[targetOid256].lifecycle == olcReclaimed:
     return false
@@ -4502,7 +4844,7 @@ proc pinGitRef256*(ds: RoCaosDiskStore, refName: string, targetOid256: Digest256
   ds.maybeAutoSync()
   true
 
-proc unpinGitRef256*(ds: RoCaosDiskStore, refName: string,
+proc unpinGitRefKeyed(ds: RoCaosDiskStore, refName: string,
                      expectedOldOid256: Digest256 = default(Digest256),
                      checkExpectedOld: bool = false): bool =
   doAssert ds.isOpen, "RoCaosDiskStore is closed"
@@ -4517,12 +4859,105 @@ proc unpinGitRef256*(ds: RoCaosDiskStore, refName: string,
   ds.maybeAutoSync()
   true
 
+func validRefName(refName: string): bool =
+  refName.len > 0 and refName.len <= 1024 and '\0' notin refName
+
+proc pinGitRef256*(ds: RoCaosDiskStore, refName: string, targetOid256: Digest256,
+                   expectedOldOid256: Digest256 = default(Digest256),
+                   checkExpectedOld: bool = false): bool =
+  ## Atomic compare-and-swap (`P8`) ref update persisted in `handles.wal` + `index.snap`.
+  ## When `checkExpectedOld == true` and `expectedOldOid256` is all-zero, enforces create-if-absent.
+  if not validRefName(refName) or isSha1Key(targetOid256):
+    return false
+  ds.pinGitRefKeyed(refName, targetOid256, expectedOldOid256, checkExpectedOld)
+
+proc unpinGitRef256*(ds: RoCaosDiskStore, refName: string,
+                     expectedOldOid256: Digest256 = default(Digest256),
+                     checkExpectedOld: bool = false): bool =
+  if not validRefName(refName):
+    return false
+  ds.unpinGitRefKeyed(refName, expectedOldOid256, checkExpectedOld)
+
 proc getGitRef256*(ds: RoCaosDiskStore, refName: string): tuple[ok: bool, oid256: Digest256, hex64: string] =
   doAssert ds.isOpen, "RoCaosDiskStore is closed"
-  if refName notin ds.store.gitRefs256:
+  if not validRefName(refName) or refName notin ds.store.gitRefs256:
     return (false, default(Digest256), "")
   let oid = ds.store.gitRefs256[refName]
   (true, oid, digestToHex(oid))
+
+# ---------------------------------------------------------------------------
+# 9B. `40-Hex` Git SHA-1 `/object` & CAS Ref Operations (independent ref namespace)
+# ---------------------------------------------------------------------------
+
+proc postGitObject160*(ds: RoCaosDiskStore, kind: GitObjectKind,
+                       content: openArray[byte]): tuple[
+                         ok: bool, oid160: Digest160, hex40: string, err: string] =
+  let res = ds.postGitObjectKeyed(kind, content, sha1 = true)
+  (res.ok, narrowOid160(res.oid256), res.hex64, res.err)
+
+proc postGitObject160*(ds: RoCaosDiskStore, rawGitObject: openArray[byte]): tuple[
+                         ok: bool, oid160: Digest160, hex40: string, err: string] =
+  let res = ds.postRawGitObjectKeyed(rawGitObject, sha1 = true)
+  (res.ok, narrowOid160(res.oid256), res.hex64, res.err)
+
+proc probeGitObject160*(ds: RoCaosDiskStore, oid: Digest160,
+                        countTouch: bool = false): GitObjectStatus =
+  ds.probeGitObjectKeyed(widenOid160(oid), countTouch = countTouch)
+
+proc headGitObject160*(ds: RoCaosDiskStore, oid: Digest160,
+                       countTouch: bool = true,
+                       includeTombstoned: bool = false): bool =
+  let st = ds.probeGitObject160(oid, countTouch = countTouch)
+  st == gosLive or (includeTombstoned and st == gosTombstonedRecoverable)
+
+proc headGitObject160*(ds: RoCaosDiskStore, hex40: string,
+                       countTouch: bool = true,
+                       includeTombstoned: bool = false): bool =
+  var oid: Digest160
+  parseHexDigest160(hex40, oid) and
+    ds.headGitObject160(oid, countTouch = countTouch, includeTombstoned = includeTombstoned)
+
+proc getGitObject160*(ds: RoCaosDiskStore, oid: Digest160,
+                      allowTombstoned: bool = false,
+                      countTouch: bool = true): tuple[
+                        ok: bool, kind: GitObjectKind, content: seq[byte], serializedGitObject: seq[byte]] =
+  ds.getGitObjectKeyed(widenOid160(oid), allowTombstoned = allowTombstoned, countTouch = countTouch)
+
+proc getGitObject160*(ds: RoCaosDiskStore, hex40: string,
+                      allowTombstoned: bool = false,
+                      countTouch: bool = true): tuple[
+                        ok: bool, kind: GitObjectKind, content: seq[byte], serializedGitObject: seq[byte]] =
+  var oid: Digest160
+  if not parseHexDigest160(hex40, oid):
+    return
+  ds.getGitObject160(oid, allowTombstoned = allowTombstoned, countTouch = countTouch)
+
+func refExpect160(oid: Digest160): Digest256 =
+  ## All-zero stays all-zero so that it keeps meaning "create only".
+  if oid == default(Digest160): default(Digest256) else: widenOid160(oid)
+
+proc pinGitRef160*(ds: RoCaosDiskStore, refName: string, target: Digest160,
+                   expectedOld: Digest160 = default(Digest160),
+                   checkExpectedOld: bool = false): bool =
+  if not validRefName(refName):
+    return false
+  ds.pinGitRefKeyed(Sha1RefPrefix & refName, widenOid160(target),
+                    refExpect160(expectedOld), checkExpectedOld)
+
+proc deleteGitRef160*(ds: RoCaosDiskStore, refName: string,
+                      expectedOld: Digest160 = default(Digest160),
+                      checkExpectedOld: bool = false): bool =
+  if not validRefName(refName):
+    return false
+  ds.unpinGitRefKeyed(Sha1RefPrefix & refName, refExpect160(expectedOld), checkExpectedOld)
+
+proc getGitRef160*(ds: RoCaosDiskStore, refName: string): tuple[ok: bool, oid160: Digest160, hex40: string] =
+  doAssert ds.isOpen, "RoCaosDiskStore is closed"
+  let key = Sha1RefPrefix & refName
+  if not validRefName(refName) or key notin ds.store.gitRefs256:
+    return (false, default(Digest160), "")
+  let oid = narrowOid160(ds.store.gitRefs256[key])
+  (true, oid, digest160ToHex(oid))
 
 # ---------------------------------------------------------------------------
 # 10. Real Loopback UDP Datagram Transport (`RoCaosUdpEndpoint`)

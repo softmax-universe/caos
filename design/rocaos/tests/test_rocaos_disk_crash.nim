@@ -525,7 +525,7 @@ proc runSuiteB38PowerCutCampaigns() =
     CutSpec(name: "21_pack_mid_RefDelta_payload_while_WAL_intact",
             targetPackLen: steps[7].packBytes + 300, targetCellsLen: -1, targetWalLen: -1),
     CutSpec(name: "22_pack_RefDelta_payload_bitflip",
-            targetPackLen: -1, targetCellsLen: -1, targetWalLen: -1,
+            targetPackLen: -1, targetCellsLen: -1, targetWalLen: steps[8].walBytes,
             flipFile: "pack", flipOffset: steps[7].packBytes + 120),
 
     # 23..30: Torn `uvDeltaPut` & delta-chain power-cut scenarios
@@ -1323,6 +1323,44 @@ proc runSuiteDMidFileCorruptionRefusal() =
     assertRefusesWithZeroDiskChanges(dTruncSeg, "Valid index.snap + truncated sealed Seg 1")
     doAssert fileExists(dTruncSeg / IndexSnapshotFileName)
 
+  # 6c. Corrupt last pack record (or last cell commit) in the ACTIVE segment followed by subsequent
+  #     valid, independently meaningful WAL operations in that same segment (e.g. CAS ref update to
+  #     an older intact object) — must refuse with RoCaosCorruptionError and zero disk changes on
+  #     both missing and invalid snapshots rather than silently rolling back the later WAL ops.
+  block:
+    let activeMaster = baseDir / "c6c_active_master"
+    var dsAct = openRoCaosDiskStore(activeMaster, maxSegmentBytes = 65536'i64, syncEveryCommit = true)
+    let rawO1 = toBytes("blob 20\x00older-intact-object\n")
+    let rO1 = dsAct.postGitObject160(rawO1)
+    doAssert rO1.ok
+    let segAfterO1 = getFileSize(packSegmentPath(activeMaster, 1'u32))
+    doAssert segAfterO1 > 0'i64
+
+    let rawO2 = toBytes("blob 29\x00last-pack-record-in-active\n!!")
+    let rO2 = dsAct.postGitObject160(rawO2)
+    doAssert rO2.ok
+    let segAfterO2 = getFileSize(packSegmentPath(activeMaster, 1'u32))
+    doAssert segAfterO2 > segAfterO1
+
+    # Subsequent valid, independently meaningful WAL op in the SAME active segment:
+    doAssert dsAct.pinGitRef160("refs/heads/keep", rO1.oid160)
+    dsAct.writeIndexSnapshot()
+    dsAct.close()
+
+    for snapMode in ["missing", "invalid"]:
+      let dAct = baseDir / (&"c6c_active_last_pack_corrupt_{snapMode}")
+      copyDir(activeMaster, dAct)
+      if snapMode == "missing":
+        removeFile(dAct / IndexSnapshotFileName)
+      else:
+        flipByteAt(dAct / IndexSnapshotFileName, 12'i64)
+      # Corrupt a byte inside O2 (the last pack record in the active segment)
+      flipByteAt(packSegmentPath(dAct, 1'u32), segAfterO1 + 24'i64)
+      assertRefusesWithZeroDiskChanges(
+        dAct,
+        &"Corrupt last pack record in active segment followed by valid CAS ref WAL op ({snapMode} index.snap)"
+      )
+
   # 7. Positive control: genuine torn tail on active head segment + WAL recovers cleanly
   block:
     let dTail = baseDir / "c7_genuine_tail_tear_control"
@@ -1335,7 +1373,7 @@ proc runSuiteDMidFileCorruptionRefusal() =
     rec.verifyDiskStoreClosure()
     rec.close()
 
-  echo "  -> Suite D PASS: 16/16 mid-file WAL, cells.slab, and pack_delta.*.slab corruption cases refused with RoCaosCorruptionError and 0 disk mutations (+ 1/1 torn-tail control recovered)."
+  echo "  -> Suite D PASS: 18/18 mid-file WAL, cells.slab, and pack_delta.*.slab corruption cases refused with RoCaosCorruptionError and 0 disk mutations (+ 1/1 torn-tail control recovered)."
 
 when isMainModule:
   let repoResultsJson = currentSourcePath().parentDir().parentDir() / "results" / "rocaos_ext4_benchmark.json"

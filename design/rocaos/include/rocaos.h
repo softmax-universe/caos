@@ -8,6 +8,9 @@
 extern "C" {
 #endif
 
+/* Link against `librocaos.a` (`--app:staticLib`) or `librocaos.so` (`--app:lib`); the shared
+ * library exports only the functions declared here. */
+
 /* Opaque handle to a `RoCaosDiskStore` instance (`ext4` rolling slab engine).
  *
  * Thread-safety contract:
@@ -55,7 +58,9 @@ typedef struct rocaos_recovery_info {
 /* Opens or creates a `RoCaosDiskStore` at `dir_path`.
  * Pass `max_segment_bytes <= 0` for the default 256 MiB rolling segment cap.
  * Refuses mid-file corruption across WAL, cells, or rolled pack segments with
- * `ROCAOS_ERR_CORRUPTION` (-6) while leaving all on-disk files unchanged. */
+ * `ROCAOS_ERR_CORRUPTION` (-6) while leaving all on-disk files unchanged.
+ * With a valid `index.snap`, slab bytes older than the snapshot are not read at open; damage
+ * there is reported by `rocaos_get_object_*` as `ROCAOS_ERR_CORRUPTION`. */
 int32_t rocaos_open(const char* dir_path,
                     int32_t grace_epochs,
                     int64_t max_segment_bytes,
@@ -75,6 +80,9 @@ int32_t rocaos_write_snapshot(rocaos_store_t* store);
 /* Validates `<type> <size>\0<content>` (`blob`, `tree` incl. `160000` gitlinks, `commit`),
  * enforces CAOS `P2` closure + `P5` tombstone revival, persists durably, and writes the
  * NUL-terminated 64-character lowercase hex SHA-256 OID into `out_hex64` (65 bytes). */
+/* Transparent RFC 1950/1951 compression and same-kind Git deltas (depth <=16).
+ * Stored representations never change the returned Git id or canonical GET bytes.
+ * New framed stores must not be reopened by older binaries (no downgrade). */
 int32_t rocaos_post_object_sha256(rocaos_store_t* store,
                                   const uint8_t* raw_git_obj,
                                   size_t raw_len,
@@ -90,7 +98,9 @@ int32_t rocaos_head_object_sha256(rocaos_store_t* store,
                                   int32_t count_touch);
 
 /* Reads & SHA-256-verifies `<type> <size>\0<content>` for `hex64`, allocating `*out_raw_git_obj`
- * with `malloc` (free with `rocaos_free_buffer`). `out_obj_kind` may be NULL. */
+ * with `malloc` (free with `rocaos_free_buffer`). `out_obj_kind` may be NULL.
+ * Returns `ROCAOS_ERR_NOT_FOUND` when the object is absent or not live, and
+ * `ROCAOS_ERR_CORRUPTION` when it is live but its stored bytes cannot be read back intact. */
 int32_t rocaos_get_object_sha256(rocaos_store_t* store,
                                  const char* hex64,
                                  uint8_t** out_raw_git_obj,
@@ -118,6 +128,45 @@ int32_t rocaos_delete_ref_sha256(rocaos_store_t* store,
 int32_t rocaos_get_ref_sha256(rocaos_store_t* store,
                               const char* ref_name,
                               char out_hex64[65]);
+
+/* ------------------------------------------------------------------------------------------
+ * 40-hex Git SHA-1 namespace. Semantics, return codes and buffer ownership match the
+ * `*_sha256` functions above. SHA-1 and SHA-256 objects and refs coexist in one store but are
+ * independent: a ref name set here is not visible to `rocaos_get_ref_sha256` and vice versa.
+ * Tree entries carry 20-byte ids; commit `tree`/`parent` headers carry 40 hex characters.
+ * SHA-1 ids are computed without collision detection: the first object stored under an id wins.
+ * ------------------------------------------------------------------------------------------ */
+
+/* Writes the NUL-terminated 40-character lowercase hex SHA-1 id into `out_hex40` (41 bytes). */
+int32_t rocaos_post_object_sha1(rocaos_store_t* store,
+                                const uint8_t* raw_git_obj,
+                                size_t raw_len,
+                                char out_hex40[41]);
+
+int32_t rocaos_head_object_sha1(rocaos_store_t* store,
+                                const char* hex40,
+                                int32_t count_touch);
+
+/* Free `*out_raw_git_obj` with `rocaos_free_buffer`. */
+int32_t rocaos_get_object_sha1(rocaos_store_t* store,
+                               const char* hex40,
+                               uint8_t** out_raw_git_obj,
+                               size_t* out_raw_len,
+                               int32_t* out_obj_kind);
+
+/* `expected_old_hex40`: NULL (unconditional), "" or 40 '0's (create-only), or the current id. */
+int32_t rocaos_cas_ref_sha1(rocaos_store_t* store,
+                            const char* ref_name,
+                            const char* target_hex40,
+                            const char* expected_old_hex40);
+
+int32_t rocaos_delete_ref_sha1(rocaos_store_t* store,
+                               const char* ref_name,
+                               const char* expected_old_hex40);
+
+int32_t rocaos_get_ref_sha1(rocaos_store_t* store,
+                            const char* ref_name,
+                            char out_hex40[41]);
 
 /* Advances store GC epoch (`cells.slab` page-aligned). */
 int32_t rocaos_advance_epoch(rocaos_store_t* store);

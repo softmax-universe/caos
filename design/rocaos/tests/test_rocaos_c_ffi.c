@@ -11,6 +11,7 @@
  *      survival across two-stage GC, zero-live segment unlinking, and `rocaos_compact_segments`.
  *   6. `rocaos_write_snapshot`, `rocaos_close`, fast `index.snap` cold reopen, and
  *      `rocaos_get_recovery_info` (`used_index_snapshot == 1`).
+ *   7. The `*_sha1` entrypoints: closure errors, namespace separation, CAS refs, gitlink GC, reopen.
  */
 
 #include <assert.h>
@@ -67,6 +68,484 @@ static size_t append_tree_entry(uint8_t* dst, const char* mode, const char* name
     dst[mlen + 1 + nlen] = '\0';
     hex64_to_bytes32(hex64, dst + mlen + 1 + nlen + 1);
     return mlen + 1 + nlen + 1 + 32;
+}
+
+static size_t append_sha1_entry(uint8_t* dst, const char* mode, const char* name, const char* hex40) {
+    size_t off = (size_t)sprintf((char*)dst, "%s %s", mode, name) + 1;
+    for (int i = 0; i < 20; ++i) {
+        dst[off + i] = (uint8_t)((hex_val(hex40[2 * i]) << 4) | hex_val(hex40[2 * i + 1]));
+    }
+    return off + 20;
+}
+
+static void post_sha1(rocaos_store_t* store, const char* kind, const void* body, size_t len, char out[41]) {
+    size_t raw_len = 0;
+    uint8_t* raw = frame_git_object(kind, (const uint8_t*)body, len, &raw_len);
+    int32_t rc = rocaos_post_object_sha1(store, raw, raw_len, out);
+    assert(rc == ROCAOS_OK && strlen(out) == 40);
+    free(raw);
+}
+
+static void test_sha1_abi(const char* dir) {
+    rocaos_store_t* store = NULL;
+    assert(rocaos_open(dir, 2, 4096, 1, &store) == ROCAOS_OK);
+
+    char blob[41], tree[41], commit[41], super_tree[41], super_commit[41], got_ref[41];
+    post_sha1(store, "blob", "hello\n", 6, blob);
+    assert(strcmp(blob, "ce013625030ba8dba906f756967f9e9ca394464a") == 0);
+
+    uint8_t body[256];
+    size_t n = append_sha1_entry(body, "100644", "hello.txt", blob);
+    post_sha1(store, "tree", body, n, tree);
+    char text[512];
+    int len = snprintf(text, sizeof(text),
+        "tree %s\nauthor A <a@b> 1735000000 +0000\ncommitter A <a@b> 1735000000 +0000\n\nsub\n", tree);
+    post_sha1(store, "commit", text, (size_t)len, commit);
+    n = append_sha1_entry(body, "160000", "module", commit);
+    post_sha1(store, "tree", body, n, super_tree);
+    len = snprintf(text, sizeof(text),
+        "tree %s\nauthor A <a@b> 1735000000 +0000\ncommitter A <a@b> 1735000000 +0000\n\nsuper\n", super_tree);
+    post_sha1(store, "commit", text, (size_t)len, super_commit);
+
+    /* Errors: closure, NULL, malformed hex, SHA-256 API not seeing SHA-1 objects. */
+    const char* missing = "1111111111111111111111111111111111111111";
+    n = append_sha1_entry(body, "100644", "m", missing);
+    size_t raw_len = 0;
+    uint8_t* raw = frame_git_object("tree", body, n, &raw_len);
+    char tmp[41];
+    assert(rocaos_post_object_sha1(store, raw, raw_len, tmp) == ROCAOS_ERR_CLOSURE);
+    free(raw);
+    assert(rocaos_post_object_sha1(store, NULL, 4, tmp) == ROCAOS_ERR_INVALID_ARG);
+    assert(rocaos_head_object_sha1(store, "abc", 0) == ROCAOS_ERR_INVALID_ARG);
+    assert(rocaos_head_object_sha1(store, missing, 0) == ROCAOS_HEAD_MISSING);
+    char widened[65];
+    snprintf(widened, sizeof(widened), "%s%s", blob, "00526f43414f532d53484131");
+    assert(rocaos_head_object_sha256(store, widened, 0) == ROCAOS_HEAD_MISSING);
+    assert(rocaos_cas_ref_sha256(store, "refs/x", widened, NULL) == ROCAOS_ERR_CLOSURE);
+
+    const char* zeros = "0000000000000000000000000000000000000000";
+    assert(rocaos_cas_ref_sha1(store, "refs/heads/main", missing, NULL) == ROCAOS_ERR_CLOSURE);
+    assert(rocaos_cas_ref_sha1(store, "refs/heads/main", super_commit, zeros) == ROCAOS_OK);
+    assert(rocaos_cas_ref_sha1(store, "refs/heads/main", super_commit, "") == ROCAOS_ERR_CAS_CONFLICT);
+    assert(rocaos_get_ref_sha1(store, "refs/heads/main", got_ref) == ROCAOS_OK);
+    assert(strcmp(got_ref, super_commit) == 0);
+    char ref256[65];
+    assert(rocaos_get_ref_sha256(store, "refs/heads/main", ref256) == ROCAOS_ERR_NOT_FOUND);
+
+    /* The gitlinked commit closure survives two-stage GC. */
+    int32_t count = 0;
+    assert(rocaos_gc_stage1(store, &count) == ROCAOS_OK);
+    assert(rocaos_advance_epoch(store) == ROCAOS_OK);
+    assert(rocaos_advance_epoch(store) == ROCAOS_OK);
+    assert(rocaos_gc_stage2(store, &count) == ROCAOS_OK);
+    assert(rocaos_head_object_sha1(store, blob, 0) == ROCAOS_HEAD_LIVE);
+    assert(rocaos_head_object_sha1(store, commit, 0) == ROCAOS_HEAD_LIVE);
+    assert(rocaos_close(store, 1) == ROCAOS_OK);
+
+    assert(rocaos_open(dir, 2, 4096, 1, &store) == ROCAOS_OK);
+    rocaos_recovery_info_t info;
+    assert(rocaos_get_recovery_info(store, &info) == ROCAOS_OK && info.used_index_snapshot == 1);
+    uint8_t* got = NULL;
+    size_t got_len = 0;
+    int32_t kind = -1;
+    assert(rocaos_get_object_sha1(store, blob, &got, &got_len, &kind) == ROCAOS_OK);
+    assert(kind == ROCAOS_OBJ_BLOB && got_len == 13 && memcmp(got, "blob 6\0hello\n", 13) == 0);
+    rocaos_free_buffer(got);
+    assert(rocaos_get_object_sha1(store, missing, &got, &got_len, &kind) == ROCAOS_ERR_NOT_FOUND);
+    assert(got == NULL && got_len == 0);
+    assert(rocaos_delete_ref_sha1(store, "refs/heads/main", missing) == ROCAOS_ERR_CAS_CONFLICT);
+    assert(rocaos_delete_ref_sha1(store, "refs/heads/main", super_commit) == ROCAOS_OK);
+    assert(rocaos_delete_ref_sha1(store, "refs/heads/main", NULL) == ROCAOS_ERR_NOT_FOUND);
+    assert(rocaos_get_ref_sha1(store, "refs/heads/main", got_ref) == ROCAOS_ERR_NOT_FOUND);
+    assert(rocaos_close(store, 0) == ROCAOS_OK);
+}
+
+/* Multi-step ordinary /object replay: no handles and no explicit delta bases. The loose baseline
+ * is made by Git itself (its normal zlib compressor), and disk accounting uses st_blocks * 512. */
+static uint64_t physical_tree(const char* path) {
+    struct stat st;
+    assert(lstat(path, &st) == 0);
+    uint64_t total = (uint64_t)st.st_blocks * 512;
+    if (S_ISDIR(st.st_mode)) {
+        DIR* dp = opendir(path);
+        assert(dp != NULL);
+        struct dirent* e;
+        while ((e = readdir(dp)) != NULL) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            size_t n = strlen(path) + strlen(e->d_name) + 2;
+            char* child = malloc(n);
+            assert(child != NULL);
+            snprintf(child, n, "%s/%s", path, e->d_name);
+            total += physical_tree(child);
+            free(child);
+        }
+        closedir(dp);
+    }
+    return total;
+}
+
+
+/* Hash every byte/name in the flat store directory before/after a refused open. */
+static uint64_t store_fingerprint(const char* dir) {
+    DIR* dp = opendir(dir);
+    assert(dp != NULL);
+    uint64_t sum = 0;
+    struct dirent* ent;
+    while ((ent = readdir(dp)) != NULL) {
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
+        struct stat st;
+        assert(stat(path, &st) == 0 && S_ISREG(st.st_mode));
+        uint64_t h = 1469598103934665603ULL;
+        for (const char* p = ent->d_name; *p; ++p) h = (h ^ (uint8_t)*p) * 1099511628211ULL;
+        FILE* fp = fopen(path, "rb");
+        assert(fp != NULL);
+        int c;
+        while ((c = fgetc(fp)) != EOF) h = (h ^ (uint8_t)c) * 1099511628211ULL;
+        fclose(fp);
+        sum += h;
+    }
+    closedir(dp);
+    return sum;
+}
+
+static void test_framed_corruption(const char* dir, char ids[][2][65], int steps, int sha1) {
+    for (int flag = 0x20; flag <= 0x40; flag <<= 1) {
+        for (int snapshot = 0; snapshot <= 1; ++snapshot) {
+            rocaos_store_t* st = NULL;
+            assert(rocaos_open(dir, 2, 8192, 1, &st) == ROCAOS_OK);
+            assert(rocaos_close(st, 1) == ROCAOS_OK);
+            if (!snapshot) {
+                char snap[1024];
+                snprintf(snap, sizeof(snap), "%s/index.snap", dir);
+                assert(unlink(snap) == 0);
+            }
+            DIR* dp = opendir(dir);
+            assert(dp != NULL);
+            struct dirent* ent;
+            char victim[1024] = {0};
+            long offset = 0;
+            while (!victim[0] && (ent = readdir(dp)) != NULL) {
+                if (strncmp(ent->d_name, "pack_delta.", 11)) continue;
+                char path[1024];
+                snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
+                FILE* fp = fopen(path, "rb");
+                assert(fp != NULL);
+                uint8_t hdr[77];
+                long off = 0;
+                while (fread(hdr, 1, sizeof(hdr), fp) == sizeof(hdr)) {
+                    assert(!memcmp(hdr, "RPK1", 4));
+                    uint32_t n = ((uint32_t)hdr[9] << 24) | ((uint32_t)hdr[10] << 16) |
+                                 ((uint32_t)hdr[11] << 8) | hdr[12];
+                    if ((hdr[4] & flag) && n > 0) {
+                        snprintf(victim, sizeof(victim), "%s", path);
+                        offset = off + 77;
+                        break;
+                    }
+                    off += 77 + (long)n + 16;
+                    assert(fseek(fp, off, SEEK_SET) == 0);
+                }
+                fclose(fp);
+            }
+            closedir(dp);
+            assert(victim[0]);
+            FILE* fp = fopen(victim, "r+b");
+            assert(fp != NULL && fseek(fp, offset, SEEK_SET) == 0);
+            int original = fgetc(fp);
+            assert(original >= 0 && fseek(fp, offset, SEEK_SET) == 0);
+            assert(fputc(original ^ 0x5a, fp) >= 0 && fclose(fp) == 0);
+            uint64_t before = store_fingerprint(dir);
+            uint64_t bytes_before = physical_tree(dir);
+            st = NULL;
+            if (snapshot) {
+                /* A snapshot open does not read old payloads: the read reports the damage. */
+                assert(rocaos_open(dir, 2, 8192, 1, &st) == ROCAOS_OK);
+                int damaged = 0;
+                for (int i = 0; i < 2 * steps; ++i) {
+                    uint8_t* got = NULL;
+                    size_t n = 0;
+                    int32_t kind = -1;
+                    const char* id = ids[i / 2][i % 2];
+                    int32_t rc = sha1 ? rocaos_get_object_sha1(st, id, &got, &n, &kind)
+                                      : rocaos_get_object_sha256(st, id, &got, &n, &kind);
+                    assert(rc == ROCAOS_OK || (rc == ROCAOS_ERR_CORRUPTION && got == NULL));
+                    damaged += rc == ROCAOS_ERR_CORRUPTION;
+                    rocaos_free_buffer(got);
+                }
+                assert(damaged > 0);
+                assert(rocaos_close(st, 0) == ROCAOS_OK);
+            } else {
+                assert(rocaos_open(dir, 2, 8192, 1, &st) == ROCAOS_ERR_CORRUPTION && st == NULL);
+            }
+            assert(store_fingerprint(dir) == before && physical_tree(dir) == bytes_before);
+            fp = fopen(victim, "r+b");
+            assert(fp != NULL && fseek(fp, offset, SEEK_SET) == 0);
+            assert(fputc(original, fp) >= 0 && fclose(fp) == 0);
+        }
+    }
+}
+
+static void test_object_compression(const char* root) {
+    enum { STEPS = 40, BLOB_BYTES = 12000, TREE_BYTES = 4096 };
+    uint8_t* blobs = malloc(STEPS * BLOB_BYTES);
+    uint8_t* trees = malloc(STEPS * TREE_BYTES);
+    assert(blobs != NULL && trees != NULL);
+    uint32_t rng = 0x6863u;
+    for (int i = 0; i < BLOB_BYTES; ++i) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        blobs[i] = (uint8_t)rng;
+    }
+    for (int step = 1; step < STEPS; ++step) {
+        memcpy(blobs + step * BLOB_BYTES, blobs + (step - 1) * BLOB_BYTES, BLOB_BYTES);
+        blobs[step * BLOB_BYTES + 200 + step * 17] ^= (uint8_t)step;
+    }
+    for (int sha1 = 0; sha1 <= 1; ++sha1) {
+        char dir[512], loose[512], file[512], cmd[2048];
+        assert(strchr(root, '\'') == NULL);
+        assert(snprintf(dir, sizeof(dir), "%s/compressed_%d", root, sha1) > 0);
+        assert(snprintf(loose, sizeof(loose), "%s/loose_%d", root, sha1) > 0);
+        assert(snprintf(file, sizeof(file), "%s/input_%d", root, sha1) > 0);
+        snprintf(cmd, sizeof(cmd), "/usr/bin/git init -q --bare --object-format=%s '%s'", sha1 ? "sha1" : "sha256", loose);
+        assert(system(cmd) == 0);
+        rocaos_store_t* st = NULL;
+        assert(rocaos_open(dir, 2, 8192, 1, &st) == ROCAOS_OK);
+        char ids[STEPS][2][65];
+        size_t tree_lens[STEPS];
+        for (int step = 0; step < STEPS; ++step) {
+            if (step == STEPS / 2) {
+                assert(rocaos_close(st, 1) == ROCAOS_OK);
+                assert(rocaos_open(dir, 2, 8192, 1, &st) == ROCAOS_OK);
+                rocaos_recovery_info_t info;
+                assert(rocaos_get_recovery_info(st, &info) == ROCAOS_OK && info.used_index_snapshot);
+            }
+            for (int kind = 0; kind < 2; ++kind) {
+                uint8_t* body;
+                size_t len;
+                const char* tag = kind ? "tree" : "blob";
+                if (!kind) {
+                    body = blobs + step * BLOB_BYTES;
+                    len = BLOB_BYTES;
+                } else {
+                    body = trees + step * TREE_BYTES;
+                    len = 0;
+                    for (int k = 0; k < 24; ++k) {
+                        char name[32];
+                        snprintf(name, sizeof(name), "file_%03d.bin", k);
+                        const char* child = ids[k == 12 ? step : 0][0];
+                        len += sha1 ? append_sha1_entry(body + len, "100644", name, child)
+                                    : append_tree_entry(body + len, "100644", name, child);
+                    }
+                    tree_lens[step] = len;
+                }
+                size_t raw_len;
+                uint8_t* raw = frame_git_object(tag, body, len, &raw_len);
+                int32_t rc = sha1 ? rocaos_post_object_sha1(st, raw, raw_len, ids[step][kind])
+                                  : rocaos_post_object_sha256(st, raw, raw_len, ids[step][kind]);
+                assert(rc == ROCAOS_OK);
+                free(raw);
+                FILE* fp = fopen(file, "wb");
+                assert(fp != NULL && fwrite(body, 1, len, fp) == len);
+                assert(fclose(fp) == 0);
+                snprintf(cmd, sizeof(cmd), "/usr/bin/git --git-dir='%s' hash-object -w -t %s '%s'", loose, tag, file);
+                FILE* pipe = popen(cmd, "r");
+                assert(pipe != NULL);
+                char git_id[80];
+                assert(fgets(git_id, sizeof(git_id), pipe) != NULL);
+                assert(pclose(pipe) == 0);
+                git_id[strcspn(git_id, "\r\n")] = 0;
+                assert(strcmp(git_id, ids[step][kind]) == 0);
+            }
+        }
+        assert(rocaos_sync(st) == ROCAOS_OK);
+        uint64_t slab_bytes = physical_tree(dir), loose_bytes = physical_tree(loose);
+        assert(slab_bytes < loose_bytes);
+        printf("  -> C /object SHA-%s physical bytes: slabs=%llu, compressed loose Git=%llu\n",
+               sha1 ? "1" : "256", (unsigned long long)slab_bytes, (unsigned long long)loose_bytes);
+        assert(rocaos_close(st, 1) == ROCAOS_OK);
+        for (int cold = 0; cold < 2; ++cold) {
+            if (cold) {
+                char snap[1024];
+                snprintf(snap, sizeof(snap), "%s/index.snap", dir);
+                assert(unlink(snap) == 0);
+            }
+            assert(rocaos_open(dir, 2, 8192, 1, &st) == ROCAOS_OK);
+            for (int step = 0; step < STEPS; ++step) {
+                for (int kind = 0; kind < 2; ++kind) {
+                    uint8_t* got = NULL;
+                    size_t n = 0;
+                    int32_t got_kind = -1;
+                    int32_t rc = sha1 ? rocaos_get_object_sha1(st, ids[step][kind], &got, &n, &got_kind)
+                                      : rocaos_get_object_sha256(st, ids[step][kind], &got, &n, &got_kind);
+                    assert(rc == ROCAOS_OK && got_kind == (kind ? ROCAOS_OBJ_TREE : ROCAOS_OBJ_BLOB));
+                    size_t want_len;
+                    uint8_t* want = frame_git_object(kind ? "tree" : "blob",
+                        kind ? trees + step * TREE_BYTES : blobs + step * BLOB_BYTES,
+                        kind ? tree_lens[step] : BLOB_BYTES, &want_len);
+                    assert(n == want_len && memcmp(got, want, n) == 0);
+                    free(want);
+                    rocaos_free_buffer(got);
+                }
+            }
+            assert(rocaos_close(st, 0) == ROCAOS_OK);
+        }
+        test_framed_corruption(dir, ids, STEPS, sha1);
+        assert(unlink(file) == 0);
+    }
+    free(blobs);
+    free(trees);
+}
+
+/* Damage behind a valid `index.snap` is not scanned at open: the read must report it, not
+ * `ROCAOS_ERR_NOT_FOUND`. */
+static void test_snapshot_open_corrupt_read(const char* dir) {
+    rocaos_store_t* store = NULL;
+    assert(rocaos_open(dir, 2, 4096, 1, &store) == ROCAOS_OK);
+
+    char sha1[41], sha256[65];
+    post_sha1(store, "blob", "hello\n", 6, sha1);
+    size_t raw_len = 0;
+    uint8_t* raw = frame_git_object("blob", (const uint8_t*)"world\n", 6, &raw_len);
+    assert(rocaos_post_object_sha256(store, raw, raw_len, sha256) == ROCAOS_OK);
+    free(raw);
+    assert(rocaos_close(store, 1) == ROCAOS_OK);
+
+    /* First payload byte of each record: 77-byte header, 6-byte payload, 16-byte tag. */
+    char slab_path[384];
+    snprintf(slab_path, sizeof(slab_path), "%s/pack_delta.000001.slab", dir);
+    FILE* f = fopen(slab_path, "r+b");
+    assert(f != NULL);
+    const long flips[2] = {77L, 99L + 77L};
+    for (int i = 0; i < 2; ++i) {
+        uint8_t b = 0;
+        assert(fseek(f, flips[i], SEEK_SET) == 0 && fread(&b, 1, 1, f) == 1);
+        b ^= 0xFFu;
+        assert(fseek(f, flips[i], SEEK_SET) == 0 && fwrite(&b, 1, 1, f) == 1);
+    }
+    assert(fclose(f) == 0);
+    struct stat before, after;
+    assert(stat(slab_path, &before) == 0);
+
+    assert(rocaos_open(dir, 2, 4096, 1, &store) == ROCAOS_OK);
+    rocaos_recovery_info_t info;
+    assert(rocaos_get_recovery_info(store, &info) == ROCAOS_OK);
+    assert(info.used_index_snapshot == 1 && info.had_truncation == 0);
+
+    uint8_t* got = NULL;
+    size_t got_len = 0;
+    int32_t kind = -1;
+    assert(rocaos_get_object_sha1(store, sha1, &got, &got_len, &kind) == ROCAOS_ERR_CORRUPTION);
+    assert(got == NULL && got_len == 0);
+    assert(strstr(rocaos_last_error(), sha1) != NULL);
+    assert(rocaos_get_object_sha256(store, sha256, &got, &got_len, &kind) == ROCAOS_ERR_CORRUPTION);
+    assert(got == NULL && got_len == 0);
+    assert(strstr(rocaos_last_error(), sha256) != NULL);
+    assert(rocaos_head_object_sha1(store, sha1, 0) == ROCAOS_HEAD_LIVE);
+    assert(rocaos_get_object_sha1(store, "1111111111111111111111111111111111111111",
+                                  &got, &got_len, &kind) == ROCAOS_ERR_NOT_FOUND);
+    assert(rocaos_close(store, 0) == ROCAOS_OK);
+    assert(stat(slab_path, &after) == 0 && after.st_size == before.st_size);
+}
+
+static void hash_regular_files_in_dir(const char* dir, int* out_count, uint64_t* out_xor, uint64_t* out_sum) {
+    uint64_t x = 0, s = 0;
+    int count = 0;
+    DIR* dp = opendir(dir);
+    assert(dp != NULL);
+    struct dirent* ent;
+    while ((ent = readdir(dp)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        char p[512];
+        snprintf(p, sizeof(p), "%s/%s", dir, ent->d_name);
+        struct stat st;
+        assert(stat(p, &st) == 0);
+        if (!S_ISREG(st.st_mode)) continue;
+        count++;
+        uint64_t fh = 1469598103934665603ULL;
+        for (const char* c = ent->d_name; *c; ++c) {
+            fh = (fh ^ (uint8_t)(*c)) * 1099511628211ULL;
+        }
+        fh = (fh ^ (uint64_t)st.st_size) * 1099511628211ULL;
+        FILE* fp = fopen(p, "rb");
+        assert(fp != NULL);
+        int ch;
+        while ((ch = fgetc(fp)) != EOF) {
+            fh = (fh ^ (uint8_t)ch) * 1099511628211ULL;
+        }
+        fclose(fp);
+        x ^= fh;
+        s += fh;
+    }
+    closedir(dp);
+    *out_count = count;
+    *out_xor = x;
+    *out_sum = s;
+}
+
+/* Corrupt last pack record in active segment followed by valid independent WAL op in same segment
+ * (e.g., CAS ref update to older intact object) must refuse with ROCAOS_ERR_CORRUPTION (-6) and
+ * leave all files byte-for-byte unchanged on both missing and invalid snapshots. */
+static void test_active_seg_last_pack_corrupt_with_later_wal(const char* base_dir) {
+    for (int mode = 0; mode < 2; ++mode) {
+        char dir[384];
+        snprintf(dir, sizeof(dir), "%s_%s", base_dir, mode == 0 ? "missing_snap" : "invalid_snap");
+        rocaos_store_t* store = NULL;
+        assert(rocaos_open(dir, 2, 65536, 1, &store) == ROCAOS_OK);
+
+        char o1_hex[41], o2_hex[41];
+        post_sha1(store, "blob", "older-intact-blob-v1\n", 21, o1_hex);
+
+        char slab_path[448];
+        snprintf(slab_path, sizeof(slab_path), "%s/pack_delta.000001.slab", dir);
+        struct stat st_o1;
+        assert(stat(slab_path, &st_o1) == 0 && st_o1.st_size > 0);
+
+        post_sha1(store, "blob", "last-pack-record-in-active-seg\n", 31, o2_hex);
+        struct stat st_o2;
+        assert(stat(slab_path, &st_o2) == 0 && st_o2.st_size > st_o1.st_size);
+
+        assert(rocaos_cas_ref_sha1(store, "refs/heads/keep", o1_hex, "") == ROCAOS_OK);
+        assert(rocaos_close(store, 1) == ROCAOS_OK);
+
+        char snap_path[448];
+        snprintf(snap_path, sizeof(snap_path), "%s/index.snap", dir);
+        if (mode == 0) {
+            assert(unlink(snap_path) == 0);
+        } else {
+            FILE* fs = fopen(snap_path, "r+b");
+            assert(fs != NULL);
+            uint8_t sb = 0;
+            assert(fseek(fs, 12L, SEEK_SET) == 0 && fread(&sb, 1, 1, fs) == 1);
+            sb ^= 0xFFu;
+            assert(fseek(fs, 12L, SEEK_SET) == 0 && fwrite(&sb, 1, 1, fs) == 1);
+            assert(fclose(fs) == 0);
+        }
+
+        /* Corrupt a byte inside O2 (the last pack record in the active segment) */
+        FILE* fp = fopen(slab_path, "r+b");
+        assert(fp != NULL);
+        long corrupt_off = (long)st_o1.st_size + 24L;
+        uint8_t pb = 0;
+        assert(fseek(fp, corrupt_off, SEEK_SET) == 0 && fread(&pb, 1, 1, fp) == 1);
+        pb ^= 0xAAu;
+        assert(fseek(fp, corrupt_off, SEEK_SET) == 0 && fwrite(&pb, 1, 1, fp) == 1);
+        assert(fclose(fp) == 0);
+
+        int files_before = 0, files_after = 0;
+        uint64_t xor_before = 0, sum_before = 0, xor_after = 0, sum_after = 0;
+        hash_regular_files_in_dir(dir, &files_before, &xor_before, &sum_before);
+        assert(files_before >= 3);
+
+        rocaos_store_t* bad = NULL;
+        int32_t rc = rocaos_open(dir, 2, 65536, 1, &bad);
+        assert(rc == ROCAOS_ERR_CORRUPTION);
+        assert(bad == NULL);
+        assert(strlen(rocaos_last_error()) > 0);
+
+        hash_regular_files_in_dir(dir, &files_after, &xor_after, &sum_after);
+        assert(files_after == files_before);
+        assert(xor_after == xor_before && sum_after == sum_before);
+    }
 }
 
 int main(int argc, char** argv) {
@@ -134,10 +613,15 @@ int main(int argc, char** argv) {
 
     /* 4. Post 8 x 1,800 B blobs across multiple 4 KiB rolling slab segments; keep only blob #7 live! */
     char rolling_hex[8][65];
+    uint32_t roll_rng = 0x5eed1234u;
     for (int i = 0; i < 8; ++i) {
         uint8_t payload[1800];
         for (size_t j = 0; j < sizeof(payload); ++j) {
-            payload[j] = (uint8_t)((i * 37 + j * 13) & 0xFF);
+            /* Incompressible filler: preserve rollover/GC coverage independently of the codec. */
+            roll_rng ^= roll_rng << 13;
+            roll_rng ^= roll_rng >> 17;
+            roll_rng ^= roll_rng << 5;
+            payload[j] = (uint8_t)roll_rng;
         }
         size_t rlen = 0;
         uint8_t* robj = frame_git_object("blob", payload, sizeof(payload), &rlen);
@@ -379,6 +863,19 @@ int main(int argc, char** argv) {
         assert(xor_after == xor_before && sum_after == sum_before);
     }
 
-    printf("  -> C FFI test_rocaos_c_ffi PASS (rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 index.snap reopen, ROCAOS_ERR_CORRUPTION zero-mutation refusal, ABI hardening).\n");
+    char sha1_dir[320];
+    snprintf(sha1_dir, sizeof(sha1_dir), "%s/sha1", dir_buf);
+    test_sha1_abi(sha1_dir);
+    test_object_compression(sha1_dir);
+
+    char damaged_dir[320];
+    snprintf(damaged_dir, sizeof(damaged_dir), "%s/damaged", dir_buf);
+    test_snapshot_open_corrupt_read(damaged_dir);
+
+    char active_corrupt_dir[320];
+    snprintf(active_corrupt_dir, sizeof(active_corrupt_dir), "%s/active_corrupt", dir_buf);
+    test_active_seg_last_pack_corrupt_with_later_wal(active_corrupt_dir);
+
+    printf("  -> C FFI test_rocaos_c_ffi PASS (SHA-1 ABI, rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 index.snap reopen, ROCAOS_ERR_CORRUPTION zero-mutation refusal, ABI hardening).\n");
     return 0;
 }

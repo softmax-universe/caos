@@ -67,7 +67,7 @@ type
     commitParents*: seq[Digest256]
 
   PackPayloadLoader* = proc(segId: uint32, offset: uint64, expectedOid: Digest256,
-                            outKind: var uint8, outBytes: var seq[byte]): bool {.closure.}
+                            wantDelta: bool, outKind: var uint8, outBytes: var seq[byte]): bool {.closure.}
   CellSpanLoader* = proc(startIdx: uint64, count: uint16,
                          outCells: var seq[RoCaosCell]): bool {.closure.}
 
@@ -186,6 +186,8 @@ type
     gitObjects256*: Table[Digest256, GitObject256Record]
     gitRefs256*: Table[string, Digest256]
     handles*: Table[string, RoCaosHandle]
+    ghostBases*: HashSet[Digest256]
+      ## Reclaimed ids whose slab record is kept because other records delta against it.
     slabs*: seq[EpochPageSlab]
     stats*: RoCaosStoreStats
     packPayloadLoader*: PackPayloadLoader
@@ -209,6 +211,34 @@ type
 static:
   doAssert sizeof(RoCaosPage) == 4096
 
+# ---------------------------------------------------------------------------
+# SHA-1 object ids share the 32-byte key space with SHA-256: 20 id bytes followed by a fixed
+# 12-byte marker. A SHA-256 digest ending in the marker needs ~2^96 work, and the SHA-256 APIs
+# and parsers refuse such ids, so the two namespaces cannot reference each other.
+# ---------------------------------------------------------------------------
+
+const
+  Sha1KeyMarker: array[12, byte] = [
+    0'u8, byte('R'), byte('o'), byte('C'), byte('A'), byte('O'), byte('S'),
+    byte('-'), byte('S'), byte('H'), byte('A'), byte('1')]
+  Sha1RefPrefix* = "\0sha1:" ## SHA-1 refs live in `gitRefs256` under this prefix (C strings hold no NUL)
+
+func widenOid160*(oid: Digest160): Digest256 =
+  for i in 0 ..< 20: result[i] = oid[i]
+  for i in 0 ..< 12: result[20 + i] = Sha1KeyMarker[i]
+
+func isSha1Key*(key: Digest256): bool {.inline.} =
+  for i in 0 ..< 12:
+    if key[20 + i] != Sha1KeyMarker[i]:
+      return false
+  true
+
+func narrowOid160*(key: Digest256): Digest160 =
+  for i in 0 ..< 20: result[i] = key[i]
+
+func oidHex*(key: Digest256): string =
+  if isSha1Key(key): digest160ToHex(narrowOid160(key)) else: digestToHex(key)
+
 func gitKindString*(kind: GitObjectKind): string {.inline.} =
   case kind
   of gokBlob: "blob"
@@ -222,6 +252,17 @@ func gitObjectDigest*(kindTag: string, body: openArray[byte]): tuple[digest: Dig
   for i in 0 ..< hdr.len: raw[i] = byte(ord(hdr[i]))
   for i in 0 ..< body.len: raw[hdr.len + i] = body[i]
   (sha256Digest(raw), raw)
+
+func gitObjectKey*(kindTag: string, body: openArray[byte],
+                   sha1: bool): tuple[digest: Digest256, rawObj: seq[byte]] =
+  ## Store key of a Git object in the chosen namespace, plus its framed bytes.
+  if not sha1:
+    return gitObjectDigest(kindTag, body)
+  let hdr = kindTag & " " & $body.len & "\x00"
+  var raw = newSeq[byte](hdr.len + body.len)
+  for i in 0 ..< hdr.len: raw[i] = byte(ord(hdr[i]))
+  for i in 0 ..< body.len: raw[hdr.len + i] = body[i]
+  (widenOid160(sha1Digest(raw)), raw)
 
 func gitBlobDigestOnly*(body: openArray[byte]): Digest256 =
   let hdr = "blob " & $body.len & "\x00"
@@ -321,6 +362,8 @@ proc ensureCanonicalCellsLoaded*(store: RoCaosStore, c: CanonicalC32): bool =
     return true
   false
 
+proc resolveGitBlobBytes*(store: RoCaosStore, blobOid: Digest256, outBytes: var seq[byte]): bool
+
 proc ensurePackBlobLoaded*(store: RoCaosStore, blobOid: Digest256): bool =
   if blobOid notin store.packBlobs:
     return false
@@ -332,13 +375,20 @@ proc ensurePackBlobLoaded*(store: RoCaosStore, blobOid: Digest256): bool =
   if rec.hasDiskLoc and store.packPayloadLoader != nil:
     var rpkKind: uint8
     var loadedBytes: seq[byte]
-    if not store.packPayloadLoader(rec.diskSegId, rec.diskRecOffset, blobOid, rpkKind, loadedBytes):
+    if not store.packPayloadLoader(rec.diskSegId, rec.diskRecOffset, blobOid,
+                                   rec.kind == pskGitDelta, rpkKind, loadedBytes):
       return false
     case rec.kind
     of pskFullBaseBlob:
       rec.rawBlob = loadedBytes
     of pskGitDelta:
-      rec.deltaBytes = loadedBytes
+      if rpkKind == 1'u8: ## stored `REF_DELTA` bytecode
+        rec.deltaBytes = loadedBytes
+      else:
+        # The slab holds the full content (written by `/object`); rebuild the logical delta.
+        var baseBytes: seq[byte]
+        if not store.resolveGitBlobBytes(rec.baseBlobOid, baseBytes): return false
+        rec.deltaBytes = createGitDelta(baseBytes, loadedBytes)
     rec.payloadLoaded = true
     store.packBlobs[blobOid] = rec
     return true
@@ -475,7 +525,8 @@ proc resolveGitBlobBytes*(store: RoCaosStore, blobOid: Digest256, outBytes: var 
     outBytes = nextBuf
   if outBytes.len != store.packBlobs[blobOid].uncompressedLen:
     return false
-  if gitBlobDigestOnly(outBytes) != blobOid:
+  if (if isSha1Key(blobOid): gitObjectKey("blob", outBytes, true).digest
+      else: gitBlobDigestOnly(outBytes)) != blobOid:
     return false
   true
 
@@ -945,6 +996,11 @@ proc putBulkOrGitDeltaToHandle*(store: RoCaosStore, handleId: string,
       candBaseOid = prevOid
 
   let targetBlobOid = gitBlobDigestOnly(fullPayload)
+  # A retained record other records delta against must be replaced by a full one (no cycles).
+  if targetBlobOid in store.ghostBases and
+     (targetBlobOid notin store.packBlobs or
+      store.packBlobs[targetBlobOid].lifecycle == olcReclaimed):
+    haveCandidateBase = false
   if haveCandidateBase and targetBlobOid != candBaseOid and fullPayload.len > MaxWideInlineBytes:
     let delta = createGitDelta(candBaseBytes, fullPayload)
     # Fast single-packet `uvDeltaPut` rotary commit whenever `32B base + delta <= 864 B`!
@@ -1283,7 +1339,9 @@ func validateGitIdentTimestampTz(identVal: string): bool =
 
 func parseGitTreeBody*(body: openArray[byte],
                        outEntries: var seq[GitTreeEntry],
-                       outErr: var string): bool =
+                       outErr: var string,
+                       sha1: bool = false): bool =
+  let oidLen = if sha1: 20 else: 32
   outEntries = @[]
   var seenNames = initHashSet[string]()
   var hasPrev = false
@@ -1332,21 +1390,41 @@ func parseGitTreeBody*(body: openArray[byte],
     prevName = name
 
     let oidStart = nul + 1
-    if oidStart + 32 > body.len:
-      outErr = "Truncated 32-byte SHA-256 OID in Git tree entry"
+    if oidStart + oidLen > body.len:
+      outErr = "Truncated " & (if sha1: "20-byte SHA-1" else: "32-byte SHA-256") &
+               " OID in Git tree entry"
       return false
     var childOid: Digest256
-    for i in 0 ..< 32:
-      childOid[i] = body[oidStart + i]
+    if sha1:
+      var short: Digest160
+      for i in 0 ..< 20:
+        short[i] = body[oidStart + i]
+      childOid = widenOid160(short)
+    else:
+      for i in 0 ..< 32:
+        childOid[i] = body[oidStart + i]
+      if isSha1Key(childOid):
+        outErr = "Reserved SHA-1 key form in SHA-256 Git tree entry"
+        return false
     outEntries.add(GitTreeEntry(mode: mode, name: name, childOid: childOid))
-    pos = oidStart + 32
+    pos = oidStart + oidLen
   outErr = ""
   true
+
+func parseCommitOid(val: string, sha1: bool, outOid: var Digest256): bool =
+  if sha1:
+    var short: Digest160
+    if not parseHexDigest160(val, short):
+      return false
+    outOid = widenOid160(short)
+    return true
+  parseHexDigest256(val, outOid) and not isSha1Key(outOid)
 
 func parseGitCommitBody*(body: openArray[byte],
                          outTreeOid: var Digest256,
                          outParents: var seq[Digest256],
-                         outErr: var string): bool =
+                         outErr: var string,
+                         sha1: bool = false): bool =
   outParents = @[]
   if body.len == 0:
     outErr = "Empty Git commit body"
@@ -1384,8 +1462,8 @@ func parseGitCommitBody*(body: openArray[byte],
       if hasTree or idx != 0:
         outErr = "Git commit must begin with exactly one 'tree <64-hex>' header"
         return false
-      if not parseHexDigest256(val, outTreeOid):
-        outErr = "Invalid 64-hex tree OID in Git commit header"
+      if not parseCommitOid(val, sha1, outTreeOid):
+        outErr = "Invalid " & (if sha1: "40" else: "64") & "-hex tree OID in Git commit header"
         return false
       hasTree = true
     of "parent":
@@ -1393,8 +1471,8 @@ func parseGitCommitBody*(body: openArray[byte],
         outErr = "Git commit 'parent' header must precede 'author'/'committer'"
         return false
       var pOid: Digest256
-      if not parseHexDigest256(val, pOid):
-        outErr = "Invalid 64-hex parent OID in Git commit header"
+      if not parseCommitOid(val, sha1, pOid):
+        outErr = "Invalid " & (if sha1: "40" else: "64") & "-hex parent OID in Git commit header"
         return false
       outParents.add(pOid)
     of "author":
@@ -1438,11 +1516,12 @@ proc ensureGitObjectContentLoaded*(store: RoCaosStore, oid256: Digest256): bool 
   if grec.hasDiskLoc and store.packPayloadLoader != nil:
     var rpkKind: uint8
     var loadedBytes: seq[byte]
-    if not store.packPayloadLoader(grec.diskSegId, grec.diskRecOffset, oid256, rpkKind, loadedBytes):
+    if not store.packPayloadLoader(grec.diskSegId, grec.diskRecOffset, oid256, false,
+                                   rpkKind, loadedBytes):
       return false
     if loadedBytes.len != grec.uncompressedLen:
       return false
-    if gitObjectDigest(gitKindString(grec.kind), loadedBytes).digest != oid256:
+    if gitObjectKey(gitKindString(grec.kind), loadedBytes, isSha1Key(oid256)).digest != oid256:
       return false
     grec.rawContent = loadedBytes
     grec.contentLoaded = true
@@ -1545,7 +1624,7 @@ proc validateParsedGitGraphClosureP2*(store: RoCaosStore, kind: GitObjectKind,
       elif te.mode == "40000":
         if te.childOid notin store.gitObjects256 or
            store.gitObjects256[te.childOid].lifecycle == olcReclaimed:
-          outErr = "P2 closure violation: missing subtree " & digestToHex(te.childOid) &
+          outErr = "P2 closure violation: missing subtree " & oidHex(te.childOid) &
                    " for '" & te.name & "'"
           return false
         if store.gitObjects256[te.childOid].kind != gokTree:
@@ -1554,7 +1633,7 @@ proc validateParsedGitGraphClosureP2*(store: RoCaosStore, kind: GitObjectKind,
       else:
         if te.childOid notin store.gitObjects256 or
            store.gitObjects256[te.childOid].lifecycle == olcReclaimed:
-          outErr = "P2 closure violation: missing blob " & digestToHex(te.childOid) &
+          outErr = "P2 closure violation: missing blob " & oidHex(te.childOid) &
                    " for '" & te.name & "'"
           return false
         if store.gitObjects256[te.childOid].kind != gokBlob:
@@ -1564,7 +1643,7 @@ proc validateParsedGitGraphClosureP2*(store: RoCaosStore, kind: GitObjectKind,
   of gokCommit:
     if commitTreeOid notin store.gitObjects256 or
        store.gitObjects256[commitTreeOid].lifecycle == olcReclaimed:
-      outErr = "P2 closure violation: commit references missing root tree " & digestToHex(commitTreeOid)
+      outErr = "P2 closure violation: commit references missing root tree " & oidHex(commitTreeOid)
       return false
     if store.gitObjects256[commitTreeOid].kind != gokTree:
       outErr = "P2 closure violation: commit 'tree' header targets non-tree object"
@@ -1572,7 +1651,7 @@ proc validateParsedGitGraphClosureP2*(store: RoCaosStore, kind: GitObjectKind,
     for pOid in commitParents:
       if pOid notin store.gitObjects256 or
          store.gitObjects256[pOid].lifecycle == olcReclaimed:
-        outErr = "P2 closure violation: commit references missing parent commit " & digestToHex(pOid)
+        outErr = "P2 closure violation: commit references missing parent commit " & oidHex(pOid)
         return false
       if store.gitObjects256[pOid].kind != gokCommit:
         outErr = "P2 closure violation: commit 'parent' header targets non-commit object"
@@ -1584,7 +1663,8 @@ proc validateGitObjectClosureP2*(store: RoCaosStore, kind: GitObjectKind,
                                  outTreeEntries: var seq[GitTreeEntry],
                                  outCommitTree: var Digest256,
                                  outCommitParents: var seq[Digest256],
-                                 outErr: var string): bool =
+                                 outErr: var string,
+                                 sha1: bool = false): bool =
   ## Enforces CAOS `P2` write-barrier referential closure before persisting `tree` or `commit`.
   outTreeEntries = @[]
   outCommitTree = default(Digest256)
@@ -1594,10 +1674,10 @@ proc validateGitObjectClosureP2*(store: RoCaosStore, kind: GitObjectKind,
   of gokBlob:
     return true
   of gokTree:
-    if not parseGitTreeBody(body, outTreeEntries, outErr):
+    if not parseGitTreeBody(body, outTreeEntries, outErr, sha1):
       return false
   of gokCommit:
-    if not parseGitCommitBody(body, outCommitTree, outCommitParents, outErr):
+    if not parseGitCommitBody(body, outCommitTree, outCommitParents, outErr, sha1):
       return false
   store.validateParsedGitGraphClosureP2(kind, outTreeEntries, outCommitTree, outCommitParents, outErr)
 
@@ -1655,7 +1735,7 @@ proc getGitObject256InMemory*(store: RoCaosStore, oid256: Digest256,
       return
     body = store.gitObjects256[oid256].rawContent
 
-  let (computedOid, fullRaw) = gitObjectDigest(gitKindString(grec.kind), body)
+  let (computedOid, fullRaw) = gitObjectKey(gitKindString(grec.kind), body, isSha1Key(oid256))
   if computedOid != oid256:
     return
 
@@ -1663,7 +1743,7 @@ proc getGitObject256InMemory*(store: RoCaosStore, oid256: Digest256,
   (true, grec.kind, body, fullRaw, advanced)
 
 proc setPackBlobDiskLoc*(store: RoCaosStore, oid256: Digest256, segId: uint32, offset: uint64) =
-  if oid256 in store.packBlobs:
+  if oid256 in store.packBlobs and not store.packBlobs[oid256].storedInCellSlabs:
     var brec = store.packBlobs[oid256]
     brec.hasDiskLoc = true
     brec.diskSegId = segId
@@ -2361,16 +2441,11 @@ proc exportHandleAsGitPackV2*(store: RoCaosStore, handleId: string): tuple[rootT
 
   (rootOid, buildGitPackV2Sha256(packInputs))
 
-proc exportGitObjectsClosureAsPackV2*(store: RoCaosStore,
-                                      rootOids: openArray[Digest256]): seq[byte] =
-  ## Exports the reachable `commit -> tree + parents -> subtrees + blobs + stored 160000 gitlinks`
-  ## closure from `rootOids` (reusing precomputed `OBJ_OFS_DELTA` chains for blobs) into a standard
-  ## SHA-256 Git `.pack` v2 binary verifiable by `/usr/bin/git index-pack --strict` & `git fsck --full`.
+proc gitClosurePackInputs(store: RoCaosStore,
+                          roots: seq[Digest256]): seq[GitPackInputEntry] =
   var packInputs: seq[GitPackInputEntry]
   var emittedIdx = initTable[Digest256, int]()
-  var stack: seq[Digest256]
-  for r in rootOids:
-    stack.add(r)
+  var stack = roots
   while stack.len > 0:
     let oid = stack.pop()
     if oid in emittedIdx or oid notin store.gitObjects256:
@@ -2404,4 +2479,24 @@ proc exportGitObjectsClosureAsPackV2*(store: RoCaosStore,
       stack.add(grec.commitTreeOid)
       for p in grec.commitParents:
         stack.add(p)
-  buildGitPackV2Sha256(packInputs)
+  packInputs
+
+proc exportGitObjectsClosureAsPackV2*(store: RoCaosStore,
+                                      rootOids: openArray[Digest256]): seq[byte] =
+  ## Exports the reachable `commit -> tree + parents -> subtrees + blobs + stored 160000 gitlinks`
+  ## closure from `rootOids` (reusing precomputed `OBJ_OFS_DELTA` chains for blobs) into a standard
+  ## SHA-256 Git `.pack` v2 binary verifiable by `/usr/bin/git index-pack --strict` & `git fsck --full`.
+  ## SHA-1 namespace roots are skipped.
+  var roots: seq[Digest256]
+  for r in rootOids:
+    if not isSha1Key(r):
+      roots.add(r)
+  buildGitPackV2Sha256(store.gitClosurePackInputs(roots))
+
+proc exportGitObjectsClosureAsPackV2Sha1*(store: RoCaosStore,
+                                          rootOids: openArray[Digest160]): seq[byte] =
+  ## SHA-1 counterpart, for `git --object-format=sha1 index-pack --strict`.
+  var roots: seq[Digest256]
+  for r in rootOids:
+    roots.add(widenOid160(r))
+  buildGitPackV2Sha1(store.gitClosurePackInputs(roots))

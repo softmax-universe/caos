@@ -3077,6 +3077,8 @@ proc sealHandle*(ds: RoCaosDiskStore, handleId: string,
 
 include ./rocaos_disk_gc
 
+include ./rocaos_disk_backup
+
 # ---------------------------------------------------------------------------
 # 9. Direct `caosd` `/object` `256-Bit` Git Object & CAS Ref Operations
 # ---------------------------------------------------------------------------

@@ -1,9 +1,13 @@
 //! Argument handling and dispatch.
 
 mod admin;
+mod backup;
+mod migrate;
 mod objects;
 mod push_udp;
+mod scrub;
 mod serve;
+mod sync;
 mod workspace;
 
 use std::{
@@ -28,8 +32,14 @@ const USAGE: &str = "usage: rocaos <command> [options] <store_dir> ...
   compact <store> [<max_live_ratio>]
   stats <store> [--json]
   fsck <store> [--json]
+  scrub <store> [--json]                            online, read-only integrity check
+  backup <src_store> <dst_dir> [--json]             point-in-time clone, then verified
   export-pack <store> <out.pack|-> <root_oid>...
   import-pack <store> <in.pack|->
+  import-git <git_repo_dir> <store> [--verify] [--json]
+  export-git <store> <dest_git_bare_dir> [--verify] [--json]
+  sync <push|pull|status> <work_dir> <rocaos:///path|http://h:p|udp://h:p> [--handle <ws>]
+       [--checkpoint-ref <ref>] [--lease-file <json>] [--bearer-token-file <path>] [--delete]
   workspace create <store> <ws>
   workspace put <store> <ws> <path> <mode> <oid>
   workspace rm <store> <ws> <path>
@@ -49,7 +59,7 @@ Every command accepts --sha1 / --sha256; ids tell their namespace by length (40 
 Exit codes: 0 ok, 1 not found, 2 usage, 3 corruption, 4 CAS conflict, 5 I/O, 6 missing closure.";
 
 /// Flags that take a value.
-const VALUED: [&str; 14] = [
+const VALUED: [&str; 16] = [
     "-t",
     "--grace-epochs",
     "--segment-mb",
@@ -64,6 +74,8 @@ const VALUED: [&str; 14] = [
     "--grant",
     "--epoch",
     "--secret-hex",
+    "--handle",
+    "--checkpoint-ref",
 ];
 
 pub struct Args {
@@ -191,12 +203,17 @@ fn run(args: &Args) -> Result<()> {
         Some("compact") => admin::compact(args),
         Some("stats") => admin::stats(args),
         Some("fsck") => admin::fsck(args),
+        Some("scrub") => scrub::run(args),
+        Some("backup") => backup::run(args),
         Some("hash-object") => objects::hash_object(args),
         Some("cat-file") => objects::cat_file(args),
         Some("refs") => objects::refs(args),
         Some("export-pack") => objects::export_pack(args),
         Some("import-pack") => objects::import_pack(args),
+        Some("import-git") => migrate::import_git(args),
+        Some("export-git") => migrate::export_git(args),
         Some("serve") => serve::run(args),
+        Some("sync") => sync::run(args),
         Some("workspace") if args.positional.get(1).is_some_and(|c| c == "push-udp") => {
             push_udp::run(args)
         }

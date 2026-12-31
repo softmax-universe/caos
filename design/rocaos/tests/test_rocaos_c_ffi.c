@@ -833,6 +833,60 @@ static void test_commit_horizon(const char* base) {
     assert(rocaos_close(store, 0) == ROCAOS_OK);
 }
 
+/* Online scrub through both entry points, and a hot backup that reopens. */
+static void test_scrub_and_backup(const char* base) {
+    char dir[320], dst[320], slab[400], ids[64][65];
+    snprintf(dir, sizeof(dir), "%s_scrub", base);
+    snprintf(dst, sizeof(dst), "%s_scrub_backup", base);
+    rocaos_store_t* store = NULL;
+    assert(rocaos_open(dir, 2, 4096, 1, &store) == ROCAOS_OK);
+    for (int i = 0; i < 64; ++i) {
+        uint8_t body[200];
+        memset(body, 'a' + i % 26, sizeof(body));
+        body[0] = (uint8_t)i;
+        size_t raw_len = 0;
+        uint8_t* raw = frame_git_object("blob", body, sizeof(body), &raw_len);
+        assert(rocaos_post_object_sha256(store, raw, raw_len, ids[i]) == ROCAOS_OK);
+        free(raw);
+    }
+    rocaos_reader_t* reader = NULL;
+    assert(rocaos_reader_open(store, &reader) == ROCAOS_OK);
+    rocaos_scrub_report_t rep;
+    assert(rocaos_reader_scrub(reader, &rep) == ROCAOS_OK);
+    assert(rep.finding_count == 0 && rep.findings == NULL && rep.records_verified == 64);
+    assert(rep.segments_checked > 1 && rep.ridx_checked == rep.segments_checked - 1);
+
+    /* One bit in the payload of the first record. */
+    snprintf(slab, sizeof(slab), "%s/pack_delta.000001.slab", dir);
+    FILE* f = fopen(slab, "r+b");
+    assert(f != NULL && fseek(f, 80, SEEK_SET) == 0);
+    int c = fgetc(f);
+    assert(fseek(f, 80, SEEK_SET) == 0 && fputc(c ^ 1, f) != EOF && fflush(f) == 0);
+    for (int pass = 0; pass < 2; ++pass) {
+        int32_t rc = pass == 0 ? rocaos_reader_scrub(reader, &rep) : rocaos_scrub_dir(dir, &rep);
+        assert(rc == ROCAOS_ERR_CORRUPTION && rep.finding_count == 1);
+        assert(rep.findings[0].seg_id == 1 && rep.findings[0].offset == 0);
+        assert(strcmp(rep.findings[0].failure_kind, "record_checksum") == 0);
+        assert(strcmp(rep.findings[0].oid_hex, ids[0]) == 0);
+        rocaos_scrub_report_free(&rep);
+        rocaos_scrub_report_free(&rep);
+    }
+    assert(fseek(f, 80, SEEK_SET) == 0 && fputc(c, f) != EOF && fclose(f) == 0);
+    rocaos_reader_close(reader);
+
+    rocaos_backup_stats_t stats;
+    assert(rocaos_hot_backup(store, dst, &stats) == ROCAOS_OK);
+    assert(stats.files_linked > 0 && stats.files_copied > 0 && stats.active_seg_id > 1);
+    assert(rocaos_hot_backup(store, dst, NULL) == ROCAOS_ERR_INVALID_ARG);
+    assert(rocaos_close(store, 0) == ROCAOS_OK);
+    assert(rocaos_scrub_dir(dst, &rep) == ROCAOS_OK && rep.records_verified == 64);
+    assert(rocaos_open(dst, 2, 4096, 1, &store) == ROCAOS_OK);
+    for (int i = 0; i < 64; ++i) {
+        assert(rocaos_head_object_sha256(store, ids[i], 0) == ROCAOS_HEAD_LIVE);
+    }
+    assert(rocaos_close(store, 0) == ROCAOS_OK);
+}
+
 int main(int argc, char** argv) {
     char dir_buf[256];
     if (argc >= 2) {
@@ -1343,7 +1397,8 @@ int main(int argc, char** argv) {
 
     test_writer_lock_and_rolling_wal(dir_buf);
     test_commit_horizon(dir_buf);
+    test_scrub_and_backup(dir_buf);
 
-    printf("  -> C FFI test_rocaos_c_ffi PASS (53-fn ABI: writer flock, rolling WAL, SHA-1/SHA-256, LtHash1024 workspaces/mounts/IBLT, Phase 5 rotary cells/deltas/Pack v2, rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 v6 index.snap reopen, commit horizon GC under reader threads, ROCAOS_ERR_CORRUPTION zero-mutation refusal).\n");
+    printf("  -> C FFI test_rocaos_c_ffi PASS (57-fn ABI: online scrub, hot backup, writer flock, rolling WAL, SHA-1/SHA-256, LtHash1024 workspaces/mounts/IBLT, Phase 5 rotary cells/deltas/Pack v2, rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 v6 index.snap reopen, commit horizon GC under reader threads, ROCAOS_ERR_CORRUPTION zero-mutation refusal).\n");
     return 0;
 }

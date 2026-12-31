@@ -2,7 +2,7 @@
 mod git_http;
 mod http;
 mod udp;
-pub use udp::secret_from_hex;
+pub use udp::{parse_leases, secret_from_hex, Lease};
 
 use super::{path, Args};
 use http::{Request, Response};
@@ -10,6 +10,7 @@ use rocaos::HeadStatus;
 use rocaos_cli::{
     object::{self, Algo, Kind, Oid},
     repo::{Objects, Repo, Snapshot},
+    sync::rpc,
     Error, Result,
 };
 use rocaos_packet::ReliableServerEndpoint;
@@ -154,6 +155,11 @@ fn handle(d: &Daemon, r: Request) -> Result<Response> {
     match (r.method.as_str(), route) {
         ("GET", "/healthz") => Ok(Response::json("{\"ok\":true}".into())),
         ("GET", "/stats") => stats(d),
+        ("POST", "/sync") => Ok(Response::new(
+            200,
+            "application/octet-stream",
+            rpc::encode_reply(sync(d, &r.body)),
+        )),
         ("GET", "/info/refs") => {
             let f = form(&r.query)?;
             git_http::info_refs(&*d.view()?, field(&f, "service").unwrap_or(""))
@@ -235,6 +241,26 @@ fn handle(d: &Daemon, r: Request) -> Result<Response> {
             Ok(Response::text(200, "ok"))
         }
         _ => Ok(Response::text(404, "not found")),
+    }
+}
+
+/// `POST /sync`: one request of `rocaos sync`.
+fn sync(d: &Daemon, body: &[u8]) -> Result<Vec<u8>> {
+    let request = rpc::Request::decode(body)?;
+    match &request {
+        // As for `POST /ref`: branches and tags only.
+        rpc::Request::Checkpoint { name, .. }
+            if !(name.starts_with("refs/heads/") || name.starts_with("refs/tags/")) =>
+        {
+            Err(Error::usage("only heads and tags may be written over HTTP"))
+        }
+        rpc::Request::Apply { .. } | rpc::Request::Checkpoint { .. } => {
+            d.write(|repo| rpc::handle(repo, &request))
+        }
+        _ => {
+            let mut repo = d.repo.lock().map_err(|_| Error::io("writer lock"))?;
+            rpc::handle(&mut repo, &request)
+        }
     }
 }
 

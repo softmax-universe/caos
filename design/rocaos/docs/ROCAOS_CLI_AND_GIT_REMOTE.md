@@ -107,3 +107,9 @@ Also `rm <ws> <path>` and `unmount <parent> <prefix>`. Workspaces are SHA-1 unle
   to 128 MiB.
 - **Cost.** Opening a snapshot is linear in the object count, a fetch builds its pack (without
   deltas) in memory, and each ref update rewrites the catalog.
+
+## `scrub` and `backup`
+
+`rocaos scrub <store> [--json]` checks a store read-only, also while it is being written;
+`rocaos backup <src_store> <dst_dir> [--json]` makes a verified point-in-time clone. See
+[ONLINE_SCRUB_AND_HOT_BACKUP.md](ONLINE_SCRUB_AND_HOT_BACKUP.md).

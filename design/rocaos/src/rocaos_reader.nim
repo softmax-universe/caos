@@ -10,8 +10,9 @@
 ## Everything reachable from a `RoCaosSnapshotReader` is immutable after open, except the atomic
 ## touch flags. Build with `--threads:on --mm:atomicArc -d:useMalloc` to share it across threads.
 
-import std/[posix, tables]
-import ./[rocaos_crypto, rocaos_git_delta, rocaos_cell, rocaos_store, rocaos_disk]
+import std/[algorithm, posix, tables]
+import ./[rocaos_crypto, rocaos_git_delta, rocaos_cell, rocaos_store, rocaos_disk, rocaos_scrub]
+export rocaos_scrub
 
 type
   ReaderSource = enum
@@ -51,6 +52,10 @@ type
     cellBlobs: Table[Digest256, CellBlob]
     segFds: Table[uint32, cint]
     cellsFd: cint
+    dir: string
+    extents: seq[tuple[segId: uint32, bytes: uint64, sealed: bool]] ## Ascending, for `scrub`
+    cellsEnd: uint64
+    cellExpect: Table[uint64, CanonicalC32]
 
   RecordLoc = tuple[found: bool, segId: uint32, offset: uint64, recBytes: int, kind: uint8]
 
@@ -89,6 +94,12 @@ proc openSnapshotReader*(ds: RoCaosDiskStore): RoCaosSnapshotReader =
     for segId, seg in ds.segments:
       if not seg.unlinked and seg.fd >= 0:
         result.segFds[segId] = dupFd(seg.fd)
+        result.extents.add((segId, seg.committedBytes, segId != ds.activeSegId))
+    result.extents.sort(proc(a, b: auto): int = cmp(a.segId, b.segId))
+    result.dir = ds.dir
+    result.cellsEnd = ds.cellsEndCount
+    for c, span in ds.canonicalCellSpans:
+      result.cellExpect[span.startIdx] = c
 
     for oid in view.overlay:
       ds.packObjectLocs.withValue(oid, meta):
@@ -134,6 +145,18 @@ proc openSnapshotReader*(ds: RoCaosDiskStore): RoCaosSnapshotReader =
   except CatchableError:
     result.close()
     raise
+
+proc storeDir*(r: RoCaosSnapshotReader): string = r.dir
+
+proc scrub*(r: RoCaosSnapshotReader): ScrubReport =
+  ## Verifies every byte that was committed when `r` was opened (`rocaos_scrub.nim`). Like the
+  ## reads, it takes no lock and runs while the writer goes on.
+  var src = ScrubSource(dir: r.dir, cellsFd: r.cellsFd, cellsEnd: r.cellsEnd,
+                        cellExpect: r.cellExpect)
+  for e in r.extents:
+    src.segments.add(ScrubSegment(segId: e.segId, fd: r.segFds[e.segId], extent: e.bytes,
+                                  sealed: e.sealed))
+  runScrub(src, result)
 
 proc findSealed(r: RoCaosSnapshotReader, oid: Digest256,
                 states: set[uint8]): tuple[view, entry: int] =

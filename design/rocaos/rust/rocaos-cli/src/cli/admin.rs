@@ -1,11 +1,10 @@
 //! `init`, `gc`, `stats` and `fsck`.
 
-use std::{fs, os::unix::fs::MetadataExt, path::Path};
 
 use rocaos_cli::{
-    object::{Algo, Oid},
-    repo::{self, Config, Repo},
-    Error, Result, EXIT_CORRUPTION,
+    object::Algo,
+    repo::{self, Config, Repo, Usage},
+    Error, Result,
 };
 
 use super::{line, path, Args};
@@ -95,32 +94,6 @@ pub fn compact(args: &Args) -> Result<()> {
     repo.close(true)
 }
 
-#[derive(Default)]
-struct Usage {
-    segments: u64,
-    physical: u64,
-    apparent: u64,
-    inodes: u64,
-}
-
-fn measure(dir: &Path, usage: &mut Usage) -> Result<()> {
-    let meta = fs::symlink_metadata(dir)?;
-    usage.inodes += 1;
-    usage.physical += meta.blocks() * 512;
-    if meta.is_dir() {
-        for entry in fs::read_dir(dir)? {
-            measure(&entry?.path(), usage)?;
-        }
-        return Ok(());
-    }
-    usage.apparent += meta.len();
-    let name = dir.file_name().unwrap_or_default().to_string_lossy();
-    if name.starts_with("pack_delta.") && name.ends_with(".slab") {
-        usage.segments += 1;
-    }
-    Ok(())
-}
-
 pub fn stats(args: &Args) -> Result<()> {
     args.allow(&["--json"])?;
     let [dir] = args.exactly(1)?;
@@ -128,8 +101,7 @@ pub fn stats(args: &Args) -> Result<()> {
     let info = repo.store().recovery_info()?;
     let refs = |algo| repo.refs(algo).map(|r| r.len());
     let (sha1_refs, sha256_refs) = (refs(Algo::Sha1)?, refs(Algo::Sha256)?);
-    let mut usage = Usage::default();
-    measure(repo.dir(), &mut usage)?;
+    let usage = Usage::of(repo.dir())?;
     let fields = [
         ("segments", usage.segments.to_string()),
         ("physical_bytes", usage.physical.to_string()),
@@ -159,22 +131,7 @@ pub fn fsck(args: &Args) -> Result<()> {
     args.allow(&["--json"])?;
     let [dir] = args.exactly(1)?;
     let repo = Repo::open(path(dir))?;
-    let (mut refs, mut objects, mut shallow) = (0, 0u64, 0);
-    for algo in Algo::ALL {
-        if args.algo_flag().is_some_and(|a| a != algo) {
-            continue;
-        }
-        let named = repo.refs(algo)?;
-        refs += named.len();
-        let roots: Vec<Oid> = named.into_iter().map(|(_, oid)| oid).collect();
-        shallow += repo::walk(&repo, &roots, |_| Ok(false), |_, _, _| {
-            objects += 1;
-            Ok(())
-        })
-        // A ref whose closure cannot be read is damage, whatever the cause.
-        .map_err(|e| Error::new(EXIT_CORRUPTION, format!("fsck failed: {e}")))?
-        .len();
-    }
+    let Checked { refs, objects, shallow } = check_closure(&repo, args.algo_flag())?;
     if args.has("--json") {
         line(format!(
             "{{\"ok\":true,\"refs\":{refs},\"objects\":{objects},\"shallow\":{shallow}}}"
@@ -184,4 +141,16 @@ pub fn fsck(args: &Args) -> Result<()> {
     } else {
         line(format!("ok: {refs} refs, {objects} objects"))
     }
+}
+
+pub struct Checked {
+    pub refs: usize,
+    pub objects: u64,
+    pub shallow: usize,
+}
+
+/// The closure walk behind `fsck`.
+pub fn check_closure(repo: &Repo, only: Option<Algo>) -> Result<Checked> {
+    let (refs, objects, shallow) = repo::fsck(repo, only)?;
+    Ok(Checked { refs, objects, shallow })
 }

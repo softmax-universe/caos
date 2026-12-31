@@ -165,3 +165,41 @@ pub struct ReconcileOutcome {
     pub added_count: u32,
     pub removed_count: u32,
 }
+
+/// One damaged location found by a scrub.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScrubFinding {
+    /// Pack segment; `0` for `cells.slab` and `index.snap`; the WAL number for `wal_frame`.
+    pub segment_id: u32,
+    pub offset: u64,
+    /// The object concerned, when there is one.
+    pub oid_hex: Option<String>,
+    pub failure_kind: String,
+}
+
+/// Result of a scrub; damage is reported here, not as an error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScrubReport {
+    pub segments_checked: u64,
+    pub ridx_checked: u64,
+    pub records_verified: u64,
+    pub cells_verified: u64,
+    pub findings: Vec<ScrubFinding>,
+}
+
+impl ScrubReport {
+    pub fn is_clean(&self) -> bool {
+        self.findings.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackupStats {
+    pub files_linked: u32,
+    pub files_copied: u32,
+    pub bytes_linked: u64,
+    pub bytes_copied: u64,
+    pub active_segment_id: u32,
+    pub active_segment_bytes: u64,
+    pub cells_count: u64,
+}

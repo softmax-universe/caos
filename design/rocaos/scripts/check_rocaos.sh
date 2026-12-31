@@ -16,7 +16,7 @@ if [ "${ALLOW_GITHUB_WORKFLOW_EDIT:-0}" != "1" ]; then
 fi
 
 echo "[check_rocaos] 2/6 Auditing repository for hardcoded personal paths & credentials..."
-BAD_PATHS="$(grep -rnE '/home/ubuntu|(^|[^~$A-Za-z0-9_`])/workspace/' \
+BAD_PATHS="$(grep -rnE '/home/[a-z0-9_-]+|(^|[^~$A-Za-z0-9_`])/workspace/' \
   include src rust tests formal neural_rope site \
   --exclude='*.md' --exclude-dir=target 2>/dev/null || true)"
 if [ -n "$BAD_PATHS" ]; then
@@ -116,6 +116,10 @@ fi
 # Sealed-segment `.ridx` indexes: 100k objects, reader threads across GC, damaged files.
 nim c -r --parallelBuild:2 --threads:on --mm:atomicArc -d:useMalloc -d:release --assertions:on \
   --nimcache:"$WORK_TMP/nc_ridx" -o:"$WORK_TMP/test_rocaos_ridx_scale" tests/test_rocaos_ridx_scale.nim >/dev/null
+
+# Online scrub (bit flips next to a writer) and hot backup across rollover + horizon GC.
+nim c -r --parallelBuild:2 --threads:on --mm:atomicArc -d:useMalloc -d:release --assertions:on \
+  --nimcache:"$WORK_TMP/nc_scrub" -o:"$WORK_TMP/test_rocaos_scrub_backup" tests/test_rocaos_scrub_backup.nim >/dev/null
 
 # 4-way replay + index.snap scaling smoke. Needs ext4; a sandbox on another filesystem sets
 # ROCAOS_ALLOW_NON_EXT4=1, and the report records the filesystem it really ran on.

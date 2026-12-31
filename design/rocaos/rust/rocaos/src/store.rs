@@ -179,6 +179,30 @@ impl Store {
         Ok(Arc::new(Reader { raw }))
     }
 
+    /// Verifies everything committed so far without blocking the writer: only pinning the
+    /// snapshot takes the store lock, the reading does not.
+    pub fn scrub_online(&self) -> Result<ScrubReport> {
+        self.reader()?.scrub()
+    }
+
+    /// Writes `index.snap` and clones the store as of it into `dst`, which must be absent or
+    /// empty. Readers go on; writes wait for the clone.
+    pub fn hot_backup(&self, dst: impl AsRef<Path>) -> Result<BackupStats> {
+        let dst = cstring(dst.as_ref().as_os_str().as_bytes())?;
+        // SAFETY: plain integers, for which zero is a value.
+        let mut st: sys::rocaos_backup_stats_t = unsafe { std::mem::zeroed() };
+        self.call(|s| unsafe { sys::rocaos_hot_backup(s, dst.as_ptr(), &mut st) })?;
+        Ok(BackupStats {
+            files_linked: st.files_linked,
+            files_copied: st.files_copied,
+            bytes_linked: st.bytes_linked,
+            bytes_copied: st.bytes_copied,
+            active_segment_id: st.active_seg_id,
+            active_segment_bytes: st.active_seg_bytes,
+            cells_count: st.cells_count,
+        })
+    }
+
     /// Records the reader's `HEAD`/`GET` traffic as `P3` touches.
     pub fn apply_touches(&self, reader: &Reader) -> Result<()> {
         self.call(|s| unsafe { sys::rocaos_reader_apply_touches(s, reader.raw.as_ptr()) })
@@ -545,6 +569,11 @@ unsafe impl Send for Reader {}
 unsafe impl Sync for Reader {}
 
 impl Reader {
+    /// Verifies every byte committed when this reader was opened.
+    pub fn scrub(&self) -> Result<ScrubReport> {
+        scrub_with(|out| unsafe { sys::rocaos_reader_scrub(self.raw.as_ptr(), out) })
+    }
+
     fn error(&self) -> String {
         unsafe { c_string(sys::rocaos_reader_last_error(self.raw.as_ptr())) }
     }
@@ -571,6 +600,49 @@ impl Drop for Reader {
     fn drop(&mut self) {
         unsafe { sys::rocaos_reader_close(self.raw.as_ptr()) };
     }
+}
+
+/// Scrubs a store directory without opening it: no lock, no writes.
+pub fn scrub_dir(dir: impl AsRef<Path>) -> Result<ScrubReport> {
+    let dir = cstring(dir.as_ref().as_os_str().as_bytes())?;
+    scrub_with(|out| unsafe { sys::rocaos_scrub_dir(dir.as_ptr(), out) })
+}
+
+fn scrub_with(f: impl FnOnce(*mut sys::rocaos_scrub_report_t) -> i32) -> Result<ScrubReport> {
+    // SAFETY: integers and a null pointer.
+    let mut raw: sys::rocaos_scrub_report_t = unsafe { std::mem::zeroed() };
+    let rc = f(&mut raw);
+    let found: &[sys::rocaos_scrub_finding_t] = if raw.findings.is_null() {
+        &[]
+    } else {
+        // SAFETY: `findings` holds `finding_count` entries until it is freed below.
+        unsafe { std::slice::from_raw_parts(raw.findings, raw.finding_count as usize) }
+    };
+    let findings: Vec<ScrubFinding> = found
+        .iter()
+        .map(|x| {
+            // SAFETY: both arrays are NUL-terminated by the library.
+            let oid = unsafe { c_string(x.oid_hex.as_ptr()) };
+            ScrubFinding {
+                segment_id: x.seg_id,
+                offset: x.offset,
+                oid_hex: (!oid.is_empty()).then_some(oid),
+                failure_kind: unsafe { c_string(x.failure_kind.as_ptr()) },
+            }
+        })
+        .collect();
+    unsafe { sys::rocaos_scrub_report_free(&mut raw) };
+    // Corruption with findings is the report; without any it is an error.
+    if findings.is_empty() || rc != sys::ROCAOS_ERR_CORRUPTION {
+        check(rc, last_error)?;
+    }
+    Ok(ScrubReport {
+        segments_checked: raw.segments_checked,
+        ridx_checked: raw.ridx_checked,
+        records_verified: raw.records_verified,
+        cells_verified: raw.cells_verified,
+        findings,
+    })
 }
 
 fn read_object(f: impl FnOnce(*mut *mut u8, *mut usize, *mut i32) -> Result<i32>) -> Result<Object> {

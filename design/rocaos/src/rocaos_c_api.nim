@@ -1043,6 +1043,135 @@ proc rocaos_reader_get_object_sha1*(reader: pointer, hex: cstring, outObj: ptr p
   readerGet(reader, hex, true, outObj, outLen, outKind)
 
 # ---------------------------------------------------------------------------
+# Online scrub and hot backup
+# ---------------------------------------------------------------------------
+
+type
+  CRocaosScrubFinding {.bycopy.} = object
+    seg_id: uint32
+    reserved: uint32
+    offset: uint64
+    oid_hex: array[72, char]
+    failure_kind: array[32, char]
+
+  CRocaosScrubReport {.bycopy.} = object
+    segments_checked, ridx_checked, records_verified, cells_verified, finding_count: uint64
+    findings: ptr UncheckedArray[CRocaosScrubFinding]
+
+  CRocaosBackupStats {.bycopy.} = object
+    files_linked, files_copied: uint32
+    bytes_linked, bytes_copied: uint64
+    active_seg_id, reserved: uint32
+    active_seg_bytes, cells_count: uint64
+
+static:
+  doAssert sizeof(CRocaosScrubFinding) == 120
+  doAssert sizeof(CRocaosScrubReport) == 48
+  doAssert sizeof(CRocaosBackupStats) == 48
+
+proc copyCString(dst: var openArray[char], s: string) =
+  for i in 0 ..< min(s.len, dst.len - 1): dst[i] = s[i]
+
+proc exportScrub(report: ScrubReport, outReport: ptr CRocaosScrubReport): int32 =
+  outReport.segments_checked = uint64(report.segmentsChecked)
+  outReport.ridx_checked = uint64(report.ridxChecked)
+  outReport.records_verified = uint64(report.recordsVerified)
+  outReport.cells_verified = uint64(report.cellsVerified)
+  if report.ok: return ROCAOS_OK
+  let size = report.findings.len * sizeof(CRocaosScrubFinding)
+  let buf = cast[ptr UncheckedArray[CRocaosScrubFinding]](c_malloc(csize_t(size)))
+  if buf == nil:
+    setLastError("malloc failed")
+    return ROCAOS_ERR_IO
+  zeroMem(buf, size)
+  for i, f in report.findings:
+    buf[i].seg_id = f.segId
+    buf[i].offset = f.offset
+    if f.oid != default(Digest256): copyCString(buf[i].oid_hex, oidHex(f.oid))
+    copyCString(buf[i].failure_kind, $f.kind)
+  outReport.findings = buf
+  outReport.finding_count = uint64(report.findings.len)
+  let first = report.findings[0]
+  setLastError("scrub found " & $report.findings.len & " damaged location(s), first " &
+               $first.kind & " at " & $first.segId & ":" & $first.offset)
+  ROCAOS_ERR_CORRUPTION
+
+proc rocaos_reader_scrub*(readerPtr: pointer, outReport: ptr CRocaosScrubReport): int32 {.
+    exportc, cdecl, dynlib.} =
+  ## Takes no lock. Its diagnostic is in `rocaos_last_error`.
+  rocaosEnsureNimInit()
+  clearLastError()
+  if outReport != nil: zeroMem(outReport, sizeof(CRocaosScrubReport))
+  if readerPtr == nil or outReport == nil:
+    setLastError("NULL argument to rocaos_reader_scrub")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    exportScrub(cast[RoCaosSnapshotReader](readerPtr).scrub(), outReport)
+  except CatchableError as e:
+    setLastError(e.msg)
+    ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    ROCAOS_ERR_IO
+
+proc rocaos_scrub_dir*(dirPath: cstring, outReport: ptr CRocaosScrubReport): int32 {.
+    exportc, cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if outReport != nil: zeroMem(outReport, sizeof(CRocaosScrubReport))
+  if dirPath == nil or outReport == nil:
+    setLastError("NULL argument to rocaos_scrub_dir")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    exportScrub(scrubDir($dirPath), outReport)
+  except CatchableError as e:
+    setLastError(e.msg)
+    ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    ROCAOS_ERR_IO
+
+proc rocaos_scrub_report_free*(report: ptr CRocaosScrubReport) {.exportc, cdecl, dynlib.} =
+  if report != nil and report.findings != nil:
+    c_free(report.findings)
+    report.findings = nil
+    report.finding_count = 0
+
+proc rocaos_hot_backup*(storePtr: pointer, dstDir: cstring,
+                        outStats: ptr CRocaosBackupStats): int32 {.exportc, cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if outStats != nil: zeroMem(outStats, sizeof(CRocaosBackupStats))
+  if storePtr == nil or not isLive(storePtr) or dstDir == nil or dstDir[0] == '\0':
+    setLastError("NULL or closed argument to rocaos_hot_backup")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      setLastError("store is closed")
+      return ROCAOS_ERR_INVALID_ARG
+    let st = ds.hotBackup($dstDir)
+    if outStats != nil:
+      outStats[] = CRocaosBackupStats(
+        files_linked: uint32(st.filesLinked), files_copied: uint32(st.filesCopied),
+        bytes_linked: uint64(st.bytesLinked), bytes_copied: uint64(st.bytesCopied),
+        active_seg_id: st.activeSegId, active_seg_bytes: st.activeSegBytes,
+        cells_count: st.cellsCount)
+    ROCAOS_OK
+  except ValueError as e:
+    setLastError(e.msg)
+    ROCAOS_ERR_INVALID_ARG
+  except RoCaosCorruptionError as e:
+    setLastError(e.msg)
+    ROCAOS_ERR_CORRUPTION
+  except CatchableError as e:
+    setLastError(e.msg)
+    ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    ROCAOS_ERR_IO
+
+# ---------------------------------------------------------------------------
 # First-Class `LtHash1024` Workspaces, Sub-Handle Mounts, 3-Way Merge & Rateless IBLT
 # ---------------------------------------------------------------------------
 

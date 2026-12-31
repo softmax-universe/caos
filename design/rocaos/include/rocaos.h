@@ -286,6 +286,57 @@ const char* rocaos_reader_last_error(const rocaos_reader_t* reader);
 int32_t rocaos_reader_apply_touches(rocaos_store_t* store, rocaos_reader_t* reader);
 
 /* ------------------------------------------------------------------------------------------
+ * Online scrub and point-in-time hot backup (docs/ONLINE_SCRUB_AND_HOT_BACKUP.md).
+ * ------------------------------------------------------------------------------------------ */
+typedef struct {
+    uint32_t seg_id;       /* pack segment; 0 for cells.slab and index.snap; WAL number for wal_frame */
+    uint32_t reserved;
+    uint64_t offset;       /* byte offset of the damaged record, cell or field */
+    char oid_hex[72];      /* 40 or 64 hex, empty when no object is involved */
+    char failure_kind[32]; /* "record_checksum", "ridx_entry_mismatch", "cell_group", ... */
+} rocaos_scrub_finding_t;
+
+typedef struct {
+    uint64_t segments_checked;
+    uint64_t ridx_checked;
+    uint64_t records_verified;
+    uint64_t cells_verified;
+    uint64_t finding_count;           /* at most 4096 are collected */
+    rocaos_scrub_finding_t* findings; /* free with rocaos_scrub_report_free */
+} rocaos_scrub_report_t;
+
+typedef struct {
+    uint32_t files_linked;
+    uint32_t files_copied;
+    uint64_t bytes_linked;
+    uint64_t bytes_copied;     /* holes and zero blocks are not written */
+    uint32_t active_seg_id;
+    uint32_t reserved;
+    uint64_t active_seg_bytes; /* watermark of the copied active segment */
+    uint64_t cells_count;      /* watermark of the copied cells.slab */
+} rocaos_backup_stats_t;
+
+/* Verifies, by `pread`, every record, sealed `.ridx` and cell that was committed when `reader`
+ * was opened. Takes no lock, writes nothing and may run while the writer goes on. Returns
+ * `ROCAOS_OK` when intact, `ROCAOS_ERR_CORRUPTION` with `out_report->findings` when not, or
+ * another `ROCAOS_ERR_*`. The diagnostic is in `rocaos_last_error`. */
+int32_t rocaos_reader_scrub(const rocaos_reader_t* reader, rocaos_scrub_report_t* out_report);
+
+/* The same from the files of a store directory, without opening the store: no lock, no recovery,
+ * no writes, so it works next to a writer in any process and on a store that refuses to open. */
+int32_t rocaos_scrub_dir(const char* dir_path, rocaos_scrub_report_t* out_report);
+
+/* Safe on NULL and on a report without findings. */
+void rocaos_scrub_report_free(rocaos_scrub_report_t* report);
+
+/* STORE call (hold the store lock). Writes `index.snap`, then clones the store as of it into
+ * `dst_dir`, which must be absent or empty and outside the store. Sealed `.slab` and `.ridx`
+ * files are hard-linked where the filesystem allows, else copied; `dst_dir` appears only when
+ * complete. Readers go on undisturbed. `out_stats` may be NULL. */
+int32_t rocaos_hot_backup(rocaos_store_t* store, const char* dst_dir,
+                          rocaos_backup_stats_t* out_stats);
+
+/* ------------------------------------------------------------------------------------------
  * First-Class `LtHash1024` Workspaces, `O(1)` Sub-Handle Mounts, 3-Way Merge & Rateless IBLT.
  *
  * Each workspace maintains a homomorphic `16,384`-bit (`1,024`-lane `F_65537`) `LtHash1024`

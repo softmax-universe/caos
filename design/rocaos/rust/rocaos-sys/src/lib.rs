@@ -68,7 +68,45 @@ pub struct rocaos_tree_leaf_t {
     pub oid_hex: *const c_char,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct rocaos_scrub_finding_t {
+    pub seg_id: u32,
+    pub reserved: u32,
+    pub offset: u64,
+    pub oid_hex: [c_char; 72],
+    pub failure_kind: [c_char; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct rocaos_scrub_report_t {
+    pub segments_checked: u64,
+    pub ridx_checked: u64,
+    pub records_verified: u64,
+    pub cells_verified: u64,
+    pub finding_count: u64,
+    pub findings: *mut rocaos_scrub_finding_t,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct rocaos_backup_stats_t {
+    pub files_linked: u32,
+    pub files_copied: u32,
+    pub bytes_linked: u64,
+    pub bytes_copied: u64,
+    pub active_seg_id: u32,
+    pub reserved: u32,
+    pub active_seg_bytes: u64,
+    pub cells_count: u64,
+}
+
 extern "C" {
+    pub fn rocaos_reader_scrub(reader: *const rocaos_reader_t, out_report: *mut rocaos_scrub_report_t) -> i32;
+    pub fn rocaos_scrub_dir(dir_path: *const c_char, out_report: *mut rocaos_scrub_report_t) -> i32;
+    pub fn rocaos_scrub_report_free(report: *mut rocaos_scrub_report_t);
+    pub fn rocaos_hot_backup(store: *mut rocaos_store_t, dst_dir: *const c_char, out_stats: *mut rocaos_backup_stats_t) -> i32;
     pub fn rocaos_open(dir_path: *const c_char, grace_epochs: i32, max_segment_bytes: i64, sync_every_commit: i32, out_store: *mut *mut rocaos_store_t) -> i32;
     pub fn rocaos_set_max_wal_segment_bytes(store: *mut rocaos_store_t, max_bytes: i64) -> i32;
     pub fn rocaos_close(store: *mut rocaos_store_t, write_snapshot: i32) -> i32;

@@ -295,6 +295,8 @@ pub struct Repo<H: Host = Store> {
     host: H,
     catalogs: [Catalog; 2],
     unsynced: usize,
+    /// Set during a bulk import: tags are recorded by the following [`Repo::reserve_names`].
+    bulk: bool,
     // Declared after `host`, so that the lock outlives the store.
     _lock: Option<File>,
 }
@@ -365,6 +367,7 @@ impl<H: Host> Repo<H> {
             host,
             catalogs: Default::default(),
             unsynced: 0,
+            bulk: false,
             _lock: lock,
         };
         for algo in Algo::ALL {
@@ -442,7 +445,9 @@ impl<H: Host> Repo<H> {
         self.pin(&format!("{TAG_PIN}{tag}"), &blob)?;
         self.pin(&format!("{PEEL_PIN}{tag}"), &target)?;
         self.catalogs[algo as usize].tags.insert(tag.to_string(), blob);
-        self.save_catalog(algo)?;
+        if !self.bulk {
+            self.save_catalog(algo)?;
+        }
         Ok(tag)
     }
 
@@ -492,6 +497,32 @@ impl<H: Host> Repo<H> {
         }
         self.flush()?;
         Ok(stored)
+    }
+
+    /// [`Repo::import`] for many refs at once: the ref catalog is not rewritten per tag. Call
+    /// [`Repo::reserve_names`] for both namespaces before creating refs.
+    pub fn import_bulk(
+        &mut self,
+        roots: &[Oid],
+        source: impl FnMut(&Oid) -> Result<(Kind, Vec<u8>)>,
+    ) -> Result<usize> {
+        self.bulk = true;
+        let stored = self.import(roots, source);
+        self.bulk = false;
+        stored
+    }
+
+    /// Records ref names (and the tags of a bulk import) with one catalog write.
+    pub fn reserve_names<'a>(
+        &mut self,
+        algo: Algo,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        for name in names {
+            check_ref_name(name)?;
+            self.catalogs[algo as usize].names.insert(name.into());
+        }
+        self.save_catalog(algo)
     }
 
     fn raw_ref(&self, algo: Algo, name: &str) -> Result<Option<Oid>> {
@@ -642,5 +673,64 @@ impl<H: Host> Objects for Repo<H> {
     fn shallow(&self) -> bool {
         // An unreadable flag must not turn a missing parent into a boundary.
         self.store().commit_horizon().is_ok_and(|(_, shallow)| shallow)
+    }
+}
+
+/// Reads and re-hashes the closure of every ref (of one namespace with `only`). Returns the
+/// numbers of refs, objects and shallow boundary commits.
+pub fn fsck<H: Host>(repo: &Repo<H>, only: Option<Algo>) -> Result<(usize, u64, usize)> {
+    let (mut refs, mut objects, mut shallow) = (0, 0u64, 0);
+    for algo in Algo::ALL {
+        if only.is_some_and(|a| a != algo) {
+            continue;
+        }
+        let named = repo.refs(algo)?;
+        refs += named.len();
+        let roots: Vec<Oid> = named.into_iter().map(|(_, oid)| oid).collect();
+        shallow += walk(repo, &roots, |_| Ok(false), |_, _, _| {
+            objects += 1;
+            Ok(())
+        })
+        // A ref whose closure cannot be read is damage, whatever the cause.
+        .map_err(|e| Error::new(crate::EXIT_CORRUPTION, format!("fsck failed: {e}")))?
+        .len();
+    }
+    Ok((refs, objects, shallow))
+}
+
+/// Disk usage of a directory tree (or file), symlinks not followed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usage {
+    pub segments: u64,
+    /// `st_blocks * 512`.
+    pub physical: u64,
+    pub apparent: u64,
+    pub inodes: u64,
+}
+
+impl Usage {
+    pub fn of(path: &Path) -> Result<Usage> {
+        let mut usage = Usage::default();
+        usage.add(path)?;
+        Ok(usage)
+    }
+
+    fn add(&mut self, path: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path)?;
+        self.inodes += 1;
+        self.physical += meta.blocks() * 512;
+        if meta.is_dir() {
+            for entry in fs::read_dir(path)? {
+                self.add(&entry?.path())?;
+            }
+            return Ok(());
+        }
+        self.apparent += meta.len();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with("pack_delta.") && name.ends_with(".slab") {
+            self.segments += 1;
+        }
+        Ok(())
     }
 }

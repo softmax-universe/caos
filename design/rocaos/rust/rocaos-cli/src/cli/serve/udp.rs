@@ -15,6 +15,7 @@ use rocaos_cli::{
     json::Json,
     object::{Algo, Kind, Oid},
     repo::{self, Objects, Repo},
+    sync::rpc::{self, Frame, Request},
     Error, Result,
 };
 use rocaos_packet::{
@@ -37,6 +38,9 @@ pub struct Lease {
     pub epoch: u16,
     pub secret: [u8; 32],
     pub workspace_id: String,
+    /// Refs that `rocaos sync` may read and checkpoint to with this lease, besides the
+    /// workspace's own branch.
+    pub refs: Vec<String>,
 }
 
 pub fn secret_from_hex(hex: &str) -> Result<[u8; 32]> {
@@ -45,8 +49,9 @@ pub fn secret_from_hex(hex: &str) -> Result<[u8; 32]> {
         .map_err(|_| Error::usage("a lease secret is 64 hex digits"))
 }
 
-/// `{"leases":[{"grant_id":7,"epoch":1,"workspace_id":"w","secret_hex":"<64 hex>"}]}`
-fn parse_leases(text: &str) -> Result<Vec<Lease>> {
+/// `{"leases":[{"grant_id":7,"epoch":1,"workspace_id":"w","secret_hex":"<64 hex>"}]}`, each
+/// optionally with `"refs":["refs/heads/x"]`.
+pub fn parse_leases(text: &str) -> Result<Vec<Lease>> {
     let bad = || Error::usage("bad lease file (see docs/ROCAOS_SERVE_AND_NETWORK_GIT.md)");
     let json = Json::parse(text).ok_or_else(bad)?;
     let entries = json.get("leases").and_then(Json::array).ok_or_else(bad)?;
@@ -60,7 +65,17 @@ fn parse_leases(text: &str) -> Result<Vec<Lease>> {
                 epoch: u16::try_from(number("epoch")?).ok().filter(|&e| e > 0).ok_or_else(bad)?,
                 secret: secret_from_hex(string("secret_hex")?)?,
                 workspace_id: string("workspace_id")?.into(),
+                refs: match e.get("refs") {
+                    None => Vec::new(),
+                    Some(refs) => refs
+                        .array()
+                        .ok_or_else(bad)?
+                        .iter()
+                        .map(|r| r.str().map(str::to_string).ok_or_else(bad))
+                        .collect::<Result<_>>()?,
+                },
             };
+            lease.refs.iter().try_for_each(|r| repo::check_ref_name(r))?;
             repo::check_ref_name(&format!("{BRANCH_PREFIX}{}", lease.workspace_id))?;
             Ok(lease)
         })
@@ -80,6 +95,18 @@ pub struct Udp {
     lease_file: PathBuf,
     /// The lease file as last applied.
     loaded: String,
+    /// The `rocaos sync` side of the port.
+    sync: SyncState,
+}
+
+#[derive(Default)]
+struct SyncState {
+    /// The leases in force, by grant.
+    leases: HashMap<u64, Lease>,
+    /// The last answered request of each grant, for its further chunks and repeats.
+    replies: HashMap<u64, (u64, Vec<u8>)>,
+    /// Checkpoints done: a repeated datagram must not commit again.
+    done: HashSet<(u64, u64)>,
 }
 
 /// Opens the store under its final owner and, with `--udp`, binds the socket and leases.
@@ -89,7 +116,7 @@ pub fn open(dir: &Path, args: &Args) -> Result<(Hosted, Option<Udp>)> {
         (Some(addr), Some(file)) => {
             let socket = UdpSocket::bind(addr.as_str())?;
             socket.set_read_timeout(Some(RELOAD))?;
-            Some(Udp { socket, lease_file: file.into(), loaded: String::new() })
+            Some(Udp { socket, lease_file: file.into(), loaded: String::new(), sync: SyncState::default() })
         }
         _ => return Err(Error::usage("--udp and --lease-file go together")),
     };
@@ -127,6 +154,7 @@ impl Udp {
         // Recorded only on success: a half-written file is read again.
         let leases = parse_leases(&text)?;
         self.loaded = text;
+        let sync_leases = &mut self.sync.leases;
         daemon.write(|repo| {
             let spent = spent_epochs(repo.dir())?;
             let server = &mut repo.host().server;
@@ -152,6 +180,7 @@ impl Udp {
                     .map_err(fail)?;
                 leased.insert(l.grant_id, l.epoch);
                 blocked.remove(&l.grant_id);
+                sync_leases.insert(l.grant_id, l);
             }
             Ok(())
         })
@@ -225,6 +254,12 @@ pub fn serve(daemon: Arc<Daemon>, mut udp: Udp) {
         // Bytes 24..32 of a datagram are its grant id.
         let grant = buf[..len].get(24..32).and_then(|b| b.try_into().ok()).map(u64::from_be_bytes);
         let Some(grant) = grant.filter(|g| !blocked.contains(g)) else { continue };
+        if let Some(grant) = Frame::grant_of(rpc::REQUEST_MAGIC, &buf[..len]) {
+            if let Some(reply) = udp.sync.answer(&daemon, grant, &buf[..len]) {
+                let _ = udp.socket.send_to(&reply, peer);
+            }
+            continue;
+        }
         // Rejected datagrams get no answer and change nothing.
         let Ok(handled) = daemon.receive(&buf[..len], grant, &leased) else { continue };
         match handled {
@@ -236,6 +271,59 @@ pub fn serve(daemon: Arc<Daemon>, mut udp: Udp) {
                 eprintln!("rocaos serve: udp: {e}");
             }
         }
+    }
+}
+
+/// Whether a lease may make a request: its own workspace and refs, and blobs by id.
+fn permitted(lease: &Lease, request: &Request) -> bool {
+    let own = format!("{BRANCH_PREFIX}{}", lease.workspace_id);
+    let listed = |name: &String| *name == own || lease.refs.contains(name);
+    match request {
+        Request::Sketch { handle } => *handle == lease.workspace_id,
+        Request::Manifest { source } if source.is_ref => listed(&source.name),
+        Request::Manifest { source } => source.name == lease.workspace_id,
+        Request::Blob { .. } => true,
+        // Writes go through the reliable session.
+        Request::Apply { .. } => false,
+        Request::Checkpoint { handle, name } => *handle == lease.workspace_id && listed(name),
+    }
+}
+
+impl SyncState {
+    /// The reply datagram to an `RSQ1` request; unauthenticated ones get none.
+    fn answer(&mut self, daemon: &Daemon, grant: u64, wire: &[u8]) -> Option<Vec<u8>> {
+        let lease = self.leases.get(&grant)?;
+        let frame = Frame::open(rpc::REQUEST_MAGIC, &lease.secret, wire).ok()?;
+        if frame.epoch != lease.epoch {
+            return None;
+        }
+        if self.replies.get(&grant).is_none_or(|(nonce, _)| *nonce != frame.nonce) {
+            let result = Request::decode(&frame.body).and_then(|request| {
+                if !permitted(lease, &request) {
+                    return Err(Error::usage("the lease does not permit this (see its \"refs\")"));
+                }
+                if matches!(request, Request::Checkpoint { .. }) {
+                    if !self.done.insert((grant, frame.nonce)) {
+                        return Err(Error::usage("repeated checkpoint request"));
+                    }
+                    daemon.write(|repo| rpc::handle(repo, &request))
+                } else {
+                    let mut repo = daemon.repo.lock().map_err(|_| Error::io("writer lock"))?;
+                    rpc::handle(&mut repo, &request)
+                }
+            });
+            self.replies.insert(grant, (frame.nonce, rpc::encode_reply(result)));
+        }
+        let data = &self.replies[&grant].1;
+        let start = (frame.chunk as usize).checked_mul(rpc::REPLY_CHUNK)?;
+        let end = data.len().min(start.checked_add(rpc::REPLY_CHUNK)?);
+        Frame {
+            total: u32::try_from(data.len()).ok()?,
+            body: data.get(start..end)?.to_vec(),
+            ..frame
+        }
+        .seal(rpc::REPLY_MAGIC, &lease.secret)
+        .ok()
     }
 }
 

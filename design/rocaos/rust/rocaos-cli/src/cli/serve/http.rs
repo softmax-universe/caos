@@ -35,6 +35,8 @@ pub struct Response {
     pub body: Vec<u8>,
     /// A body produced while it is sent, instead of `body`.
     pub stream: Option<Stream>,
+    /// Further header lines. Values must not hold line breaks.
+    pub headers: Vec<(&'static str, String)>,
 }
 
 /// Writes a whole response body. An error cuts the response short.
@@ -42,11 +44,11 @@ pub type Stream = Box<dyn FnOnce(&mut dyn Write) -> rocaos_cli::Result<()>>;
 
 impl Response {
     pub fn new(status: u16, content_type: &'static str, body: impl Into<Vec<u8>>) -> Self {
-        Self { status, content_type, body: body.into(), stream: None }
+        Self { status, content_type, body: body.into(), stream: None, headers: Vec::new() }
     }
 
     pub fn streamed(content_type: &'static str, stream: Stream) -> Self {
-        Self { status: 200, content_type, body: Vec::new(), stream: Some(stream) }
+        Self { stream: Some(stream), ..Self::new(200, content_type, Vec::new()) }
     }
 
     pub fn text(status: u16, message: impl std::fmt::Display) -> Self {
@@ -62,6 +64,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        303 => "See Other",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
@@ -195,7 +198,11 @@ fn write_response(
         reason(response.status),
         response.content_type,
     );
-    if response.status == 401 {
+    for (name, value) in &response.headers {
+        head += &format!("{name}: {value}\r\n");
+    }
+    // A response that names its own challenge (the web UI's login page) keeps it.
+    if response.status == 401 && response.headers.iter().all(|(n, _)| *n != "WWW-Authenticate") {
         head += "WWW-Authenticate: Basic realm=\"rocaos\"\r\n";
     }
     if close {

@@ -33,7 +33,7 @@ fn flag(fields: &[(String, String)], key: &str) -> Result<bool> {
 }
 
 /// As `archive::resolve`, from the published refs.
-fn resolve(view: &View, name: &str) -> Result<Oid> {
+pub(super) fn resolve(view: &View, name: &str) -> Result<Oid> {
     let refs = |algo| match algo {
         Algo::Sha1 => (&view.refs, &view.head),
         Algo::Sha256 => (&view.refs256, &view.head256),
@@ -59,7 +59,7 @@ pub fn log(d: &Daemon, query: &str) -> Result<Response> {
 
 /// Reads workspaces under the writer lock and returns a view that has their objects. A new
 /// view is published only if the current one lacks some (unsealed UDP writes, for one).
-fn workspaces(d: &Daemon, ids: &[Option<&str>]) -> Result<(Vec<Option<Workspace>>, Arc<View>)> {
+pub(super) fn workspaces(d: &Daemon, ids: &[Option<&str>]) -> Result<(Vec<Option<Workspace>>, Arc<View>)> {
     if ids.iter().all(Option::is_none) {
         return Ok((ids.iter().map(|_| None).collect(), d.view()?));
     }

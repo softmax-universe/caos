@@ -162,11 +162,11 @@ Measured on Linux `ext4` (`statfs` magic `0xef53`, `4,096 B` blocks) across the 
 ```sh
 OMP_NUM_THREADS=2 nim c --parallelBuild:2 --threads:off -d:release --assertions:on \
   --nimcache:/tmp/nimcache_rocaos_ext4 -o:/tmp/test_rocaos_disk_crash \
-  users/eshear/rocaos/tests/test_rocaos_disk_crash.nim && /tmp/test_rocaos_disk_crash
+  design/rocaos/tests/test_rocaos_disk_crash.nim && /tmp/test_rocaos_disk_crash
 
 OMP_NUM_THREADS=2 nim c --parallelBuild:2 --threads:off -d:release --assertions:on \
   --nimcache:/tmp/nimcache_rocaos_v2 -o:/tmp/test_rocaos_v2_prod \
-  users/eshear/rocaos/tests/test_rocaos_v2_prod.nim && /tmp/test_rocaos_v2_prod
+  design/rocaos/tests/test_rocaos_v2_prod.nim && /tmp/test_rocaos_v2_prod
 
 rm -rf /tmp/nimcache_rocaos_ext4 /tmp/nimcache_rocaos_v2 /tmp/test_rocaos_disk_crash /tmp/test_rocaos_v2_prod
 ```

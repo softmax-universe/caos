@@ -5,6 +5,7 @@ mod git_http;
 mod http;
 mod inspect;
 mod udp;
+mod ui;
 pub use udp::{parse_leases, secret_from_hex, Lease};
 
 use super::{path, read_token, Args};
@@ -121,6 +122,10 @@ fn failure(e: Error) -> Response {
     )
 }
 fn decode(s: &str) -> Result<String> {
+    String::from_utf8(decode_bytes(s)?).map_err(|_| Error::usage("invalid UTF-8"))
+}
+/// Percent and `+` decoding; Git paths need not be UTF-8.
+fn decode_bytes(s: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut b = s.as_bytes().iter().copied();
     while let Some(c) = b.next() {
@@ -134,7 +139,7 @@ fn decode(s: &str) -> Result<String> {
             _ => c,
         });
     }
-    String::from_utf8(out).map_err(|_| Error::usage("invalid UTF-8"))
+    Ok(out)
 }
 fn form(s: &str) -> Result<Vec<(String, String)>> {
     s.split('&')
@@ -161,6 +166,9 @@ fn handle(d: &Daemon, r: Request) -> Result<Response> {
         .into_iter()
         .find(|end| r.path.ends_with(end))
         .unwrap_or(&r.path);
+    if ui::serves(route) {
+        return Ok(ui::handle(d, &r));
+    }
     match (r.method.as_str(), route) {
         ("GET", "/healthz") => Ok(Response::json("{\"ok\":true}".into())),
         ("GET", "/stats") => stats(d),
@@ -389,7 +397,7 @@ pub fn run(args: &Args) -> Result<()> {
         let d = d.clone();
         thread::spawn(move || udp::serve(d, socket));
     }
-    let token = Arc::new(token);
+    let sessions = Arc::new(ui::Sessions::new(token)?);
     let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else {
@@ -402,16 +410,16 @@ pub fn run(args: &Args) -> Result<()> {
             let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             continue;
         }
-        let (d, token, slot) = (d.clone(), token.clone(), Slot(open.clone()));
+        let (d, sessions, slot) = (d.clone(), sessions.clone(), Slot(open.clone()));
         thread::spawn(move || {
             let _slot = slot;
-            let gate = |r: &Request| {
-                (r.path != "/healthz" && !authorized(r, &token))
-                    .then(|| Response::text(401, "authentication required"))
-            };
+            let gate = |r: &Request| sessions.gate(r);
             let _ = http::connection(stream, gate, |r| {
                 let count = d.admin.count(&r);
-                let response = handle(&d, r).unwrap_or_else(failure);
+                let response = match ui::login(&sessions, &r) {
+                    Some(response) => response,
+                    None => handle(&d, r).unwrap_or_else(failure),
+                };
                 count.response(&response);
                 response
             });

@@ -6,7 +6,7 @@
 ## format (`OBJ_BLOB` + `OBJ_OFS_DELTA` / `OBJ_REF_DELTA`) under CAOS's own immutable append-only
 ## slab and two-stage grace-window GC rules (never running `git gc` or rewriting live packs).
 
-import std/[algorithm, sets, strutils, tables]
+import std/[algorithm, deques, sets, strutils, tables]
 import ./rocaos_crypto
 import ./rocaos_cell
 import ./rocaos_git_delta
@@ -198,6 +198,11 @@ type
     ltHash*: LtHash1024
     cachedStepId*: Digest256
     stepIdValid*: bool
+    cachedPrefix128*: RatelessPrefix128
+      ## Rateless IBLT buckets `0 ..< 128` over `leaves` and `mounts`; meaningful only while
+      ## `prefixCacheValid`. Built by the first `encodeWorkspaceRatelessIblt`, never persisted.
+    prefixCacheValid*: bool
+      ## Every mutation of `leaves` / `mounts` must update the cache or clear this flag.
 
   LtWorkspace* = ref object
     workspaceId*: string
@@ -223,6 +228,11 @@ type
     currentEpoch*: int
     graceEpochs*: int
     ringKind*: RingModulusKind
+    commitHorizonDepth*: int
+      ## `0` = unlimited history. `>= 1`: GC keeps at most this many parent edges behind each
+      ## `refs/heads/*` / `refs/cogora/*` tip (`docs/HORIZON_COMMIT_GC.md`).
+    historyShallow*: bool
+      ## A horizon was set at some time: a commit's parent may be gone (a shallow boundary).
     objects*: Table[CanonicalC32, CanonicalObjectRecord]
     packBlobs*: Table[Digest256, PackBlobRecord]
     gitObjects256*: Table[Digest256, GitObject256Record]
@@ -1636,21 +1646,56 @@ proc reviveSingleBlobAndBaseChain(store: RoCaosStore, blobOid: Digest256) =
     else:
       break
 
-proc reviveGitObjectClosure*(store: RoCaosStore, rootOid: Digest256): bool =
+type CommitRefClass* = enum
+  crcBounded ## `refs/heads/*`, `refs/cogora/*`: history up to the horizon
+  crcExact   ## `refs/tags/*`, `refs/rocaos/*`: the target commit and its tree only
+  crcFull    ## Any other ref keeps its whole history
+
+func commitRefClass*(refName: string): CommitRefClass =
+  var name = refName
+  if name.startsWith(Sha1RefPrefix):
+    name = name[Sha1RefPrefix.len .. ^1]
+  if name.startsWith("refs/heads/") or name.startsWith("refs/cogora/"): crcBounded
+  elif name.startsWith("refs/tags/") or name.startsWith("refs/rocaos/"): crcExact
+  else: crcFull
+
+func refParentBudget*(store: RoCaosStore, refName: string): int =
+  ## Parent edges a pin of `refName` may revive (`high(int)` = all).
+  if store.commitHorizonDepth <= 0: return high(int)
+  case commitRefClass(refName)
+  of crcBounded: store.commitHorizonDepth
+  of crcExact: 0
+  of crcFull: high(int)
+
+func followsParent*(store: RoCaosStore, parent: Digest256): bool =
+  ## Whether an export of a commit includes `parent`. In a shallow store a parent that was
+  ## reclaimed, or tombstoned beyond the horizon, is a boundary.
+  not store.historyShallow or
+    (parent in store.gitObjects256 and store.gitObjects256[parent].lifecycle == olcLive)
+
+proc reviveGitObjectClosure*(store: RoCaosStore, rootOid: Digest256,
+                             parentBudget: int = -1): bool =
   ## Transitively revives `rootOid` and any `olcTombstoned` descendants/parents/gitlinks/delta-bases
   ## back to `olcLive` (`P5` tombstone revival preserving `P2` write-barrier closure).
   if rootOid notin store.gitObjects256:
     return false
   if store.gitObjects256[rootOid].lifecycle == olcReclaimed:
     return false
-  var stack = @[rootOid]
-  var visited = initHashSet[Digest256]()
+  # Breadth first, remembering how many parent edges are left: with a horizon, a revival must
+  # not bring back history beyond it (every ref update would otherwise restart its grace window).
+  let budget =
+    if parentBudget >= 0: parentBudget
+    elif store.commitHorizonDepth > 0: store.commitHorizonDepth
+    else: high(int)
+  let gitlinkBudget = if store.commitHorizonDepth > 0: 0 else: high(int)
+  var queue = [(oid: rootOid, budget: budget)].toDeque
+  var visited = initTable[Digest256, int]()
   var revivedAny = false
-  while stack.len > 0:
-    let oid = stack.pop()
-    if oid in visited or oid notin store.gitObjects256:
+  while queue.len > 0:
+    let (oid, left) = queue.popFirst()
+    if visited.getOrDefault(oid, -1) >= left or oid notin store.gitObjects256:
       continue
-    visited.incl(oid)
+    visited[oid] = left
     var grec = store.gitObjects256[oid]
     if grec.lifecycle == olcReclaimed:
       continue
@@ -1672,14 +1717,24 @@ proc reviveGitObjectClosure*(store: RoCaosStore, rootOid: Digest256): bool =
         for te in grec.treeEntries:
           if te.childOid in store.gitObjects256 and
              store.gitObjects256[te.childOid].lifecycle != olcReclaimed:
-            stack.add(te.childOid)
+            queue.addLast((te.childOid, (if te.mode == "160000": gitlinkBudget else: 0)))
       of gokCommit:
-        stack.add(grec.commitTreeOid)
-        for p in grec.commitParents:
-          stack.add(p)
+        queue.addLast((grec.commitTreeOid, 0))
+        if left > 0:
+          for p in grec.commitParents:
+            queue.addLast((p, (if left == high(int): left else: left - 1)))
       of gokBlob:
         discard
   revivedAny
+
+proc setCommitHorizon*(store: RoCaosStore, maxParentDepth: int) =
+  ## Sets the horizon and revives history that the new one reaches again: a commit within it
+  ## must be readable, not only protected.
+  store.commitHorizonDepth = max(0, maxParentDepth)
+  if store.commitHorizonDepth > 0:
+    store.historyShallow = true
+  for refName, target in store.gitRefs256:
+    discard store.reviveGitObjectClosure(target, store.refParentBudget(refName))
 
 proc validateParsedGitGraphClosureP2*(store: RoCaosStore, kind: GitObjectKind,
                                       treeEntries: openArray[GitTreeEntry],
@@ -1867,8 +1922,10 @@ proc registerDirectGitObject256*(store: RoCaosStore,
         discard store.reviveGitObjectClosure(te.childOid)
   of gokCommit:
     discard store.reviveGitObjectClosure(commitTreeOid)
+    let parentBudget =
+      if store.commitHorizonDepth > 0: store.commitHorizonDepth - 1 else: -1
     for p in commitParents:
-      discard store.reviveGitObjectClosure(p)
+      discard store.reviveGitObjectClosure(p, parentBudget)
   of gokBlob:
     discard
 
@@ -1949,8 +2006,10 @@ proc registerGhostHistoricalGitPostForUnlinkedSeg*(store: RoCaosStore,
         discard store.reviveGitObjectClosure(te.childOid)
   of gokCommit:
     discard store.reviveGitObjectClosure(commitTreeOid)
+    let parentBudget =
+      if store.commitHorizonDepth > 0: store.commitHorizonDepth - 1 else: -1
     for p in commitParents:
-      discard store.reviveGitObjectClosure(p)
+      discard store.reviveGitObjectClosure(p, parentBudget)
   of gokBlob:
     discard
 
@@ -2234,8 +2293,43 @@ proc pruneUnreachablePinnedMountSnapshots*(store: RoCaosStore) =
 proc collectReachableGitClosure(store: RoCaosStore): tuple[
     gitOids: HashSet[Digest256], carrierCells: HashSet[CanonicalC32]] =
   var stack: seq[Digest256]
-  for _, targetOid in store.gitRefs256:
-    stack.add(targetOid)
+  let horizon = store.commitHorizonDepth
+  if horizon <= 0:
+    for _, targetOid in store.gitRefs256:
+      stack.add(targetOid)
+  else:
+    # History is decided here, once: the closure loop below then follows no parent edge.
+    proc liveParents(oid: Digest256): seq[Digest256] =
+      if oid in store.gitObjects256:
+        let grec = store.gitObjects256[oid]
+        if grec.kind == gokCommit and grec.lifecycle != olcReclaimed:
+          return grec.commitParents
+    var bounded, full: seq[Digest256]
+    for refName, targetOid in store.gitRefs256:
+      case commitRefClass(refName)
+      of crcBounded: bounded.add(targetOid)
+      of crcExact: stack.add(targetOid)
+      of crcFull: full.add(targetOid)
+    var seen = initHashSet[Digest256]()
+    while full.len > 0:
+      let oid = full.pop()
+      if oid notin seen:
+        seen.incl(oid)
+        stack.add(oid)
+        full.add(liveParents(oid))
+    var level = bounded
+    var near = initHashSet[Digest256]()
+    for depth in 0 .. horizon:
+      var next: seq[Digest256]
+      for oid in level:
+        if oid notin near:
+          near.incl(oid)
+          stack.add(oid)
+          if depth < horizon:
+            next.add(liveParents(oid))
+      if next.len == 0:
+        break
+      level = next
   for _, h in store.handles:
     for _, ent in h.entries:
       if ent.hasGitBlob:
@@ -2278,8 +2372,9 @@ proc collectReachableGitClosure(store: RoCaosStore): tuple[
             stack.add(te.childOid)
       of gokCommit:
         stack.add(grec.commitTreeOid)
-        for p in grec.commitParents:
-          stack.add(p)
+        if horizon <= 0:
+          for p in grec.commitParents:
+            stack.add(p)
 
 proc sweepGcStage1Tombstone*(store: RoCaosStore): int =
   ## Stage 1 of two-stage EpochBand GC: walks `handles` AND `gitRefs256` (`commit -> tree + parents
@@ -2376,9 +2471,12 @@ proc sweepGcStage2Reclaim*(store: RoCaosStore): int =
       of gokCommit:
         if grec.commitTreeOid notin protectedGit:
           protectStack.add(grec.commitTreeOid)
-        for p in grec.commitParents:
-          if p notin protectedGit:
-            protectStack.add(p)
+        # With a horizon, history within it is already in `reachableGit`. Protecting parents
+        # from here would let each newly dropped commit keep the whole chain behind it.
+        if store.commitHorizonDepth <= 0:
+          for p in grec.commitParents:
+            if p notin protectedGit:
+              protectStack.add(p)
 
   # Reclaim expired non-blob Git objects (`tree`, `commit`) first
   var gitKeys: seq[Digest256]
@@ -2444,6 +2542,17 @@ proc sweepGcStage2Reclaim*(store: RoCaosStore): int =
       dec store.stats.tombstonedObjects
       inc store.stats.reclaimedObjects
       inc result
+
+  if store.commitHorizonDepth > 0:
+    # Bounded disk: forget reclaimed ids, or the index grows with every step ever taken.
+    var gone: seq[Digest256]
+    for k, grec in store.gitObjects256:
+      if grec.lifecycle == olcReclaimed: gone.add(k)
+    for k in gone: store.gitObjects256.del(k)
+    gone.setLen(0)
+    for k, brec in store.packBlobs:
+      if brec.lifecycle == olcReclaimed: gone.add(k)
+    for k in gone: store.packBlobs.del(k)
 
   store.pruneUnreachablePinnedMountSnapshots()
 
@@ -2638,7 +2747,8 @@ proc gitClosurePackInputs(store: RoCaosStore,
       ))
       stack.add(grec.commitTreeOid)
       for p in grec.commitParents:
-        stack.add(p)
+        if store.followsParent(p):
+          stack.add(p)
   packInputs
 
 proc exportGitObjectsClosureAsPackV2*(store: RoCaosStore,
@@ -2763,6 +2873,19 @@ func cloneWorkspaceState*(src: LtWorkspaceState): LtWorkspaceState =
   result.ltHash = src.ltHash
   result.cachedStepId = src.cachedStepId
   result.stepIdValid = src.stepIdValid
+  if src.prefixCacheValid:
+    result.cachedPrefix128 = src.cachedPrefix128
+    result.prefixCacheValid = true
+
+func leafSyncEntry(sha1: bool, path, mode: string, oid: Digest256): WorkspaceSyncEntry {.inline.} =
+  WorkspaceSyncEntry(kind: wsekLeaf, sha1Namespace: sha1, mode: mode, path: path, targetId: oid)
+
+func mountSyncEntry(sha1: bool, prefix: string, childStepId: Digest256): WorkspaceSyncEntry {.inline.} =
+  WorkspaceSyncEntry(kind: wsekMount, sha1Namespace: sha1, mode: "", path: prefix, targetId: childStepId)
+
+proc notePrefixEntry(state: LtWorkspaceState, entry: WorkspaceSyncEntry, sign: int32) {.inline.} =
+  if state.prefixCacheValid:
+    updateRatelessPrefix(state.cachedPrefix128, entry, sign)
 
 proc ensureWritable*(ws: LtWorkspace) {.inline.} =
   if ws.state.frozen:
@@ -2938,10 +3061,12 @@ proc putWorkspaceLeaf*(store: RoCaosStore, workspaceId, path, mode: string,
     if old.mode == mode and old.oid == oid:
       return (wosOk, "")
     ltHashSubInPlace(ws.state.ltHash, ltHashForLeaf(sha1, old.mode, cpath, old.oid))
+    ws.state.notePrefixEntry(leafSyncEntry(sha1, cpath, old.mode, old.oid), -1)
   else:
     ws.state.addAncestorDirCounts(cpath)
   ws.state.leaves[cpath] = (mode: mode, oid: oid)
   ltHashAddInPlace(ws.state.ltHash, ltHashForLeaf(sha1, mode, cpath, oid))
+  ws.state.notePrefixEntry(leafSyncEntry(sha1, cpath, mode, oid), 1)
   ws.state.stepIdValid = false
   (wosOk, "")
 
@@ -2961,6 +3086,7 @@ proc deleteWorkspaceLeaf*(store: RoCaosStore, workspaceId, path: string): tuple[
   ltHashSubInPlace(ws.state.ltHash, ltHashForLeaf(ws.state.sha1Namespace, old.mode, cpath, old.oid))
   ws.state.leaves.del(cpath)
   ws.state.removeAncestorDirCounts(cpath)
+  ws.state.notePrefixEntry(leafSyncEntry(ws.state.sha1Namespace, cpath, old.mode, old.oid), -1)
   ws.state.stepIdValid = false
   (wosOk, "")
 
@@ -3001,10 +3127,12 @@ proc mountWorkspaceSubhandle*(store: RoCaosStore, parentId, prefix, childId: str
       parent.state.mounts[cprefix] = (childStepId: cStep, childHintId: childId)
       return (wosOk, cStep, "")
     ltHashSubInPlace(parent.state.ltHash, ltHashForMount(sha1, cprefix, oldM.childStepId))
+    parent.state.notePrefixEntry(mountSyncEntry(sha1, cprefix, oldM.childStepId), -1)
   else:
     parent.state.addAncestorDirCounts(cprefix)
   parent.state.mounts[cprefix] = (childStepId: cStep, childHintId: childId)
   ltHashAddInPlace(parent.state.ltHash, ltHashForMount(sha1, cprefix, cStep))
+  parent.state.notePrefixEntry(mountSyncEntry(sha1, cprefix, cStep), 1)
   parent.state.stepIdValid = false
   (wosOk, cStep, "")
 
@@ -3025,6 +3153,7 @@ proc unmountWorkspaceSubhandle*(store: RoCaosStore, parentId, prefix: string): t
   ltHashSubInPlace(parent.state.ltHash, ltHashForMount(parent.state.sha1Namespace, cprefix, oldM.childStepId))
   parent.state.mounts.del(cprefix)
   parent.state.removeAncestorDirCounts(cprefix)
+  parent.state.notePrefixEntry(mountSyncEntry(parent.state.sha1Namespace, cprefix, oldM.childStepId), -1)
   parent.state.stepIdValid = false
   (wosOk, "")
 
@@ -3068,6 +3197,8 @@ proc moveWorkspaceMount*(store: RoCaosStore, parentId, oldPrefix, newPrefix: str
   parent.state.mounts[cNew] = mVal
   parent.state.addAncestorDirCounts(cNew)
   ltHashAddInPlace(parent.state.ltHash, ltHashForMount(sha1, cNew, mVal.childStepId))
+  parent.state.notePrefixEntry(mountSyncEntry(sha1, cOld, mVal.childStepId), -1)
+  parent.state.notePrefixEntry(mountSyncEntry(sha1, cNew, mVal.childStepId), 1)
   parent.state.stepIdValid = false
   (wosOk, "")
 
@@ -3132,21 +3263,23 @@ func verifyMountedSubhandleEntries*(expectedChildStepId: Digest256,
         return false
       tmp.leaves[e.path] = (mode: e.mode, oid: e.targetId)
       tmp.addAncestorDirCounts(e.path)
-      ltHashAddInPlace(tmp.ltHash, ltHashForLeaf(sha1Namespace, e.mode, e.path, e.targetId))
     of wsekMount:
       if not canPlaceMountAt(tmp, e.path, allowReplaceSameMount = false):
         return false
       tmp.mounts[e.path] = (childStepId: e.targetId, childHintId: "")
       tmp.addAncestorDirCounts(e.path)
-      ltHashAddInPlace(tmp.ltHash, ltHashForMount(sha1Namespace, e.path, e.targetId))
+  ltHashAccumulateSyncEntries(tmp.ltHash, entries)
   ltHashStepId(tmp.ltHash) == expectedChildStepId
 
 proc applyWorkspaceBatchDelta*(store: RoCaosStore, dstId: string, sha1: bool,
                                delta: WorkspaceBatchDelta,
-                               outErr: var string): WorkspaceOpStatus =
+                               outErr: var string,
+                               mergedPrefix: ref RatelessPrefix128 = nil): WorkspaceOpStatus =
   ## Atomically validates and applies a `WorkspaceBatchDelta` (from 3-way merge or IBLT apply),
   ## verifying `P2` closure, prefix non-shadowing, and `stepId == delta.expectedFinalStepId`
   ## BEFORE mutating `store.workspaces`.
+  ## `mergedPrefix`, if given, is the already known sketch prefix of the resulting entry set and
+  ## replaces the per-entry cache updates.
   if not isValidWorkspaceId(dstId):
     outErr = "Invalid destination workspace_id"
     return wosInvalidArg
@@ -3173,6 +3306,11 @@ proc applyWorkspaceBatchDelta*(store: RoCaosStore, dstId: string, sha1: bool,
       return wosInvalidArg
     trial = cloneWorkspaceState(store.workspaces[dstId].state)
 
+  if mergedPrefix != nil:
+    trial.prefixCacheValid = false ## Assigned as a whole below
+  # Removed and added entries; hashed together once every path has been checked.
+  var subs, adds: seq[WorkspaceSyncEntry]
+
   # 1. Process mount deletions & leaf deletions first so freed prefixes don't falsely shadow additions
   for mPrefix in delta.delMounts:
     var cp: string
@@ -3180,7 +3318,7 @@ proc applyWorkspaceBatchDelta*(store: RoCaosStore, dstId: string, sha1: bool,
       outErr = "Batch delete references absent or invalid mount prefix '" & mPrefix & "'"
       return wosCorruption
     let oldM = trial.mounts[cp]
-    ltHashSubInPlace(trial.ltHash, ltHashForMount(sha1, cp, oldM.childStepId))
+    subs.add(mountSyncEntry(sha1, cp, oldM.childStepId))
     trial.mounts.del(cp)
     trial.removeAncestorDirCounts(cp)
 
@@ -3190,7 +3328,7 @@ proc applyWorkspaceBatchDelta*(store: RoCaosStore, dstId: string, sha1: bool,
       outErr = "Batch delete references absent or invalid leaf path '" & lPath & "'"
       return wosCorruption
     let oldL = trial.leaves[cp]
-    ltHashSubInPlace(trial.ltHash, ltHashForLeaf(sha1, oldL.mode, cp, oldL.oid))
+    subs.add(leafSyncEntry(sha1, cp, oldL.mode, oldL.oid))
     trial.leaves.del(cp)
     trial.removeAncestorDirCounts(cp)
 
@@ -3209,11 +3347,11 @@ proc applyWorkspaceBatchDelta*(store: RoCaosStore, dstId: string, sha1: bool,
       return wosClosure
     if cp in trial.leaves:
       let oldL = trial.leaves[cp]
-      ltHashSubInPlace(trial.ltHash, ltHashForLeaf(sha1, oldL.mode, cp, oldL.oid))
+      subs.add(leafSyncEntry(sha1, cp, oldL.mode, oldL.oid))
     else:
       trial.addAncestorDirCounts(cp)
     trial.leaves[cp] = (mode: item.mode, oid: item.oid)
-    ltHashAddInPlace(trial.ltHash, ltHashForLeaf(sha1, item.mode, cp, item.oid))
+    adds.add(leafSyncEntry(sha1, cp, item.mode, item.oid))
 
   # 3. Validate P2 closure / depth and apply mount puts (supporting bottom-up synced live workspaces!)
   var pendingPins: seq[tuple[stepId: Digest256, state: LtWorkspaceState]]
@@ -3250,16 +3388,18 @@ proc applyWorkspaceBatchDelta*(store: RoCaosStore, dstId: string, sha1: bool,
       return wosClosure
     if cp in trial.mounts:
       let oldM = trial.mounts[cp]
-      ltHashSubInPlace(trial.ltHash, ltHashForMount(sha1, cp, oldM.childStepId))
+      subs.add(mountSyncEntry(sha1, cp, oldM.childStepId))
     else:
       trial.addAncestorDirCounts(cp)
     trial.mounts[cp] = (childStepId: item.childStepId, childHintId: item.childHintId)
-    ltHashAddInPlace(trial.ltHash, ltHashForMount(sha1, cp, item.childStepId))
+    adds.add(mountSyncEntry(sha1, cp, item.childStepId))
 
   var totalDepth = 0
   if not store.checkSnapshotMountClosureAndDepth(trial, totalDepth, outErr, pendingPinMap):
     return wosInvalidArg
 
+  ltHashAccumulateSyncEntries(trial.ltHash, subs, subtract = true)
+  ltHashAccumulateSyncEntries(trial.ltHash, adds)
   trial.stepIdValid = false
   let finalStep = trial.stepId()
   if finalStep != delta.expectedFinalStepId:
@@ -3282,6 +3422,14 @@ proc applyWorkspaceBatchDelta*(store: RoCaosStore, dstId: string, sha1: bool,
     for _, mVal in trial.mounts:
       if mVal.childStepId in store.pinnedMountSnapshots:
         store.reviveMountedSnapshotClosure(store.pinnedMountSnapshots[mVal.childStepId])
+
+  if mergedPrefix != nil:
+    trial.cachedPrefix128 = mergedPrefix[]
+    trial.prefixCacheValid = true
+  else:
+    # Only after the commitment check: a refused delta costs no sketch hashing.
+    for e in subs: trial.notePrefixEntry(e, -1)
+    for e in adds: trial.notePrefixEntry(e, 1)
 
   if dstId in store.workspaces:
     store.workspaces[dstId].state = trial
@@ -3422,7 +3570,17 @@ proc mergeWorkspaces3Way*(store: RoCaosStore, baseId, branchAId, branchBId, dstI
       )
     else:
       ltHashZero()
-  let appSt = store.applyWorkspaceBatchDelta(dstId, sha1, delta, err)
+  # Combine before applying: `dstId` may be one of the operands.
+  var mergedPrefix: ref RatelessPrefix128 = nil
+  if disjoint:
+    let baseSt = store.workspaces[baseId].state
+    let aSt = store.workspaces[branchAId].state
+    let bSt = store.workspaces[branchBId].state
+    if baseSt.prefixCacheValid and aSt.prefixCacheValid and bSt.prefixCacheValid:
+      new(mergedPrefix)
+      combineRatelessPrefix3Way(mergedPrefix[], baseSt.cachedPrefix128,
+                                aSt.cachedPrefix128, bSt.cachedPrefix128)
+  let appSt = store.applyWorkspaceBatchDelta(dstId, sha1, delta, err, mergedPrefix)
   if appSt != wosOk:
     return (appSt, default(Digest256), err)
   if disjoint:
@@ -3485,10 +3643,19 @@ proc encodeWorkspaceRatelessIblt*(store: RoCaosStore, workspaceId: string,
   if workspaceId notin store.workspaces:
     outErr = "Workspace not found: " & workspaceId
     return wosNotFound
-  let ws = store.workspaces[workspaceId]
-  let entries = workspaceSyncEntries(ws.state)
-  let buckets = encodeRatelessSketch(entries, bucketCount)
-  outWire = serializeRatelessSketch(buckets, ws.state.stepId())
+  let st = store.workspaces[workspaceId].state
+  if bucketCount <= RatelessPrefixBuckets:
+    if not st.prefixCacheValid:
+      # First call since creation or load: one `O(n)` pass, then kept up to date by mutations.
+      # Writing into a frozen (shared) state is fine: the cache is a function of its entries.
+      let full = encodeRatelessSketch(workspaceSyncEntries(st), RatelessPrefixBuckets)
+      for i in 0 ..< RatelessPrefixBuckets:
+        st.cachedPrefix128[i] = full[i]
+      st.prefixCacheValid = true
+    outWire = serializeRatelessSketch(st.cachedPrefix128.toOpenArray(0, bucketCount - 1), st.stepId())
+  else:
+    let buckets = encodeRatelessSketch(workspaceSyncEntries(st), bucketCount)
+    outWire = serializeRatelessSketch(buckets, st.stepId())
   outErr = ""
   wosOk
 
@@ -3545,6 +3712,7 @@ proc planWorkspaceRatelessIbltReconcile*(store: RoCaosStore, localId: string,
 
   # Structural non-shadowing check on a trial clone (independent of P2 blob presence)
   var structural = cloneWorkspaceState(ws.state)
+  structural.prefixCacheValid = false ## Discarded after the shadowing checks
   for mp in delta.delMounts:
     structural.mounts.del(mp)
     structural.removeAncestorDirCounts(mp)

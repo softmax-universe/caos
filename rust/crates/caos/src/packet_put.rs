@@ -1,33 +1,36 @@
 //! Worker-side Phase 5 `1,280 B` Deictic IPv6 + `Fermat-65537` `Cornet` Rotary Packet Plane
-//! uploader for `caos put`.
+//! uploader for `caos put`, upgraded onto Wave 2.2 Selective-ACK (`SACK`) sliding-window
+//! reliable rotary UDP transport (`ReliableRunnerTransport`, 64 frames in flight) with seamless
+//! single-datagram fallback.
 //!
 //! When `caos runner` receives a Phase 5 `"packet_plane"` grant lease from `caosd`, it records
 //! `/cas/.packet_plane.json`. Subsequent `caos put <src> <dst>` calls inside `/worker` (such as
 //! unmodified `vulcan/forge`'s `caos_worker.sh`: `caos put "$work" "$cas/newtree"` and
 //! `caos put "$tmp/result" "$cas/out"`) stream workspace leaf diffs (`uvPut`, `uvDeltaPut`,
 //! `uvDelete`), chunked large blobs (`uvCurry`), boundary `LtHash1024` workspace tree checkpoints
-//! (`uvSeal`), and result trees (`uvMount`) over unfragmented `64 + 64 * K` (`128..=1,280 B`)
-//! IPv6 UDP datagrams directly into `caosd`'s `RoCAOS` rolling slabs — with `0` HTTP `POST /object/`
-//! calls and `0` interior workspace Git trees sent over the wire!
+//! (`uvSeal`), and result trees (`uvMount`) over pipelined `64 + 64 * K` (`128..=1,280 B`)
+//! SACK-authenticated IPv6 UDP datagrams directly into `caosd`'s `RoCAOS` rolling slabs — with
+//! `0` HTTP `POST /object/` calls and `0` interior workspace Git trees sent over the wire!
 
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use caos_rocaos_packet::{
     rocaos::Sha1Oid,
     rocaos_packet::{
-        CinvVaultState, HoroCoordFd00, PacketPlaneRunner, Phase5Datagram, IPV6_MIN_MTU_BYTES,
-        T2_ROOT_SENTINEL,
+        CinvVaultState, HoroCoordFd00, PacketPlaneRunner, Phase5Datagram, ReliableRunnerTransport,
+        IPV6_MIN_MTU_BYTES, T2_ROOT_SENTINEL,
     },
 };
 
 use crate::{hash_bytes, hash_path, write_placeholder, Body, Hashed};
 
 pub const PACKET_STATE_FILE: &str = ".packet_plane.json";
+const RELIABLE_SILENCE_TIMEOUT: Duration = Duration::from_secs(3);
 
 struct ClientSession {
     state_path: PathBuf,
@@ -35,11 +38,18 @@ struct ClientSession {
     runner: PacketPlaneRunner,
     socket: UdpSocket,
     server_addr: SocketAddr,
+    active_grant_id: u64,
+    lease_epoch16: u16,
+    lease_secret: [u8; 32],
+    use_reliable_sack: bool,
+    grant_offset: u64,
     workspace_used: bool,
     base_workspace_present: bool,
     datagrams_sent: u64,
     wire_bytes_sent: u64,
     max_datagram_bytes: u64,
+    sacks_received: u64,
+    retransmits: u64,
 }
 
 impl ClientSession {
@@ -58,9 +68,19 @@ impl ClientSession {
         let server_addr: SocketAddr = udp_addr
             .parse()
             .map_err(|e| format!("invalid packet_plane udp_addr {udp_addr:?}: {e}"))?;
-        let grant_id = v["grant_id"]
+        let base_grant_id = v["grant_id"]
             .as_u64()
             .ok_or("packet_plane missing grant_id")?;
+        let grant_count = v["grant_count"].as_u64().unwrap_or(1);
+        let grant_offset = v["grant_offset"].as_u64().unwrap_or(0);
+        let reliable_flag = v["reliable_sack"].as_bool().unwrap_or(false);
+        let use_reliable_sack = reliable_flag && grant_offset < grant_count;
+        let active_grant_id = if use_reliable_sack {
+            base_grant_id + grant_offset
+        } else {
+            base_grant_id
+        };
+
         let lease_epoch16 = v["lease_epoch16"]
             .as_u64()
             .ok_or("packet_plane missing lease_epoch16")? as u16;
@@ -82,17 +102,19 @@ impl ClientSession {
         let datagrams_sent = v["datagrams_sent"].as_u64().unwrap_or(0);
         let wire_bytes_sent = v["wire_bytes_sent"].as_u64().unwrap_or(0);
         let max_datagram_bytes = v["max_datagram_bytes"].as_u64().unwrap_or(0);
+        let sacks_received = v["sacks_received"].as_u64().unwrap_or(0);
+        let retransmits = v["retransmits"].as_u64().unwrap_or(0);
 
         let horo = HoroCoordFd00::new(
             [1, 2, 0, 3, 4, 1, 2, 0],
             [2, 0, 1, 2, 0],
             T2_ROOT_SENTINEL,
             CinvVaultState::Free,
-            ((grant_id as u32) & 0x0FFF).max(1),
+            ((active_grant_id as u32) & 0x0FFF).max(1),
         )
         .map_err(|e| e.to_string())?;
         let mut runner = PacketPlaneRunner::new(
-            grant_id,
+            active_grant_id,
             lease_epoch16,
             lease_secret,
             workspace_id,
@@ -100,7 +122,9 @@ impl ClientSession {
             horo,
             128,
         );
-        runner.set_cursor(window_gen, cage_slot, cage_bitmap8, next_xfer);
+        if !use_reliable_sack {
+            runner.set_cursor(window_gen, cage_slot, cage_bitmap8, next_xfer);
+        }
 
         let bind_addr = if server_addr.is_ipv6() {
             "[::1]:0"
@@ -109,9 +133,16 @@ impl ClientSession {
         };
         let socket = UdpSocket::bind(bind_addr)
             .map_err(|e| format!("binding Phase 5 UDP client socket {bind_addr}: {e}"))?;
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .map_err(|e| e.to_string())?;
+        if use_reliable_sack {
+            socket
+                .connect(server_addr)
+                .map_err(|e| format!("connecting Phase 5 UDP client socket {server_addr}: {e}"))?;
+            socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+        } else {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .map_err(|e| e.to_string())?;
+        }
 
         Ok(Some(Self {
             state_path,
@@ -119,15 +150,22 @@ impl ClientSession {
             runner,
             socket,
             server_addr,
+            active_grant_id,
+            lease_epoch16,
+            lease_secret,
+            use_reliable_sack,
+            grant_offset,
             workspace_used,
             base_workspace_present,
             datagrams_sent,
             wire_bytes_sent,
             max_datagram_bytes,
+            sacks_received,
+            retransmits,
         }))
     }
 
-    fn exchange(&mut self, dgram: &Phase5Datagram) -> Result<(u8, Vec<u8>), String> {
+    fn exchange_unsequenced(&mut self, dgram: &Phase5Datagram) -> Result<(u8, Vec<u8>), String> {
         let raw = dgram.encode().map_err(|e| e.to_string())?;
         if raw.len() > IPV6_MIN_MTU_BYTES || !raw.len().is_multiple_of(64) {
             return Err(format!(
@@ -160,20 +198,67 @@ impl ClientSession {
         Ok((reply[0], reply[1..n].to_vec()))
     }
 
-    fn send_batch_expect_oid(&mut self, dgrams: &[Phase5Datagram]) -> Result<Option<String>, String> {
-        let mut last_oid = None;
+    /// Streams an ordered batch of rotary operations using Wave 2.2 `ReliableRunnerTransport`
+    /// (64-frame SACK sliding window), or falls back to single-datagram unsequenced `exchange`
+    /// when `use_reliable_sack` is false.
+    fn send_all(&mut self, dgrams: &[Phase5Datagram]) -> Result<(), String> {
+        if dgrams.is_empty() {
+            return Ok(());
+        }
+        if !self.use_reliable_sack {
+            for d in dgrams {
+                let _ = self.exchange_unsequenced(d)?;
+            }
+            return Ok(());
+        }
+
+        let mut tx = ReliableRunnerTransport::new(
+            self.active_grant_id,
+            self.lease_epoch16,
+            self.lease_secret,
+        );
         for d in dgrams {
-            let (code, body) = self.exchange(d)?;
-            if code == 2 {
-                last_oid = Some(String::from_utf8_lossy(&body).trim().to_string());
+            tx.submit(d).map_err(|e| format!("reliable submit: {e}"))?;
+        }
+        let started = Instant::now();
+        let mut heard = tx.stats.sacks_received;
+        let mut last_progress = Instant::now();
+        while !tx.is_idle() {
+            let now_ms = started.elapsed().as_millis() as u64;
+            tx.poll(now_ms, &mut self.socket)
+                .map_err(|e| format!("reliable SACK transport failed: {e}"))?;
+            if tx.stats.sacks_received != heard {
+                heard = tx.stats.sacks_received;
+                last_progress = Instant::now();
+            } else if last_progress.elapsed() > RELIABLE_SILENCE_TIMEOUT {
+                return Err(format!(
+                    "caosd Phase 5 SACK transport timed out (grant {} epoch {} silent for {:?}; lease expired or fenced)",
+                    self.active_grant_id, self.lease_epoch16, RELIABLE_SILENCE_TIMEOUT
+                ));
+            }
+            if !tx.is_idle() {
+                std::thread::sleep(Duration::from_micros(150));
             }
         }
-        Ok(last_oid)
+        self.datagrams_sent += tx.stats.data_sends;
+        let wire_bytes = tx.stats.first_send_bytes + tx.stats.retransmit_bytes;
+        self.wire_bytes_sent += wire_bytes;
+        self.sacks_received += tx.stats.sacks_received;
+        self.retransmits += tx.stats.rto_retransmits + tx.stats.fast_retransmits;
+        if self.max_datagram_bytes < IPV6_MIN_MTU_BYTES as u64 && tx.stats.frames > 0 {
+            let avg = wire_bytes / tx.stats.data_sends.max(1);
+            if avg > self.max_datagram_bytes {
+                self.max_datagram_bytes = avg.min(IPV6_MIN_MTU_BYTES as u64);
+            }
+        }
+        self.grant_offset += 1;
+        Ok(())
     }
 
     fn save(&mut self) -> Result<(), String> {
         let (wgen, slot, bmap, nxfer) = self.runner.cursor();
         self.raw_state["workspace_used"] = serde_json::Value::Bool(self.workspace_used);
+        self.raw_state["grant_offset"] = serde_json::Value::from(self.grant_offset);
         self.raw_state["window_gen"] = serde_json::Value::from(wgen);
         self.raw_state["cage_slot"] = serde_json::Value::from(slot);
         self.raw_state["cage_bitmap8"] = serde_json::Value::from(bmap);
@@ -181,6 +266,8 @@ impl ClientSession {
         self.raw_state["datagrams_sent"] = serde_json::Value::from(self.datagrams_sent);
         self.raw_state["wire_bytes_sent"] = serde_json::Value::from(self.wire_bytes_sent);
         self.raw_state["max_datagram_bytes"] = serde_json::Value::from(self.max_datagram_bytes);
+        self.raw_state["sacks_received"] = serde_json::Value::from(self.sacks_received);
+        self.raw_state["retransmits"] = serde_json::Value::from(self.retransmits);
         let text = serde_json::to_vec(&self.raw_state).map_err(|e| e.to_string())?;
         std::fs::write(&self.state_path, text)
             .map_err(|e| format!("saving {}: {e}", self.state_path.display()))
@@ -207,8 +294,6 @@ struct LeafInfo {
 }
 
 /// Collects all non-CAS-symlink leaf files under `root` keyed by relative slash-separated path.
-/// Returns `Ok(None)` if any path exceeds 255 bytes or contains an empty directory or CAS symlink
-/// that requires direct tree-level `Verb::Mount` assembly.
 fn collect_plain_leaves(
     cas_real: &Path,
     root: &Path,
@@ -270,60 +355,59 @@ fn collect_plain_leaves(
             return Ok(false);
         }
     }
-    // An empty non-root subdirectory cannot be represented by leaf-only LtWorkspace alone.
     if !prefix.is_empty() && !saw_any {
         return Ok(false);
     }
     Ok(true)
 }
 
-fn send_raw_object(session: &mut ClientSession, kind: &str, content: &[u8]) -> Result<String, String> {
+fn push_raw_object_datagrams(
+    runner: &mut PacketPlaneRunner,
+    kind: &str,
+    content: &[u8],
+    out: &mut Vec<Phase5Datagram>,
+) -> Result<(), String> {
     let mut raw = format!("{kind} {}\0", content.len()).into_bytes();
     raw.extend_from_slice(content);
-    let dgrams = session
-        .runner
+    let dgrams = runner
         .build_curry_chunk_datagrams(2, &raw, &[0; 5])
         .map_err(|e| e.to_string())?;
-    session
-        .send_batch_expect_oid(&dgrams)?
-        .ok_or_else(|| "server returned no OID for raw rotary object".to_string())
+    out.extend(dgrams);
+    Ok(())
 }
 
-fn send_hashed_tree_over_rotary(session: &mut ClientSession, node: &Hashed) -> Result<(), String> {
+fn collect_hashed_tree_datagrams(
+    runner: &mut PacketPlaneRunner,
+    node: &Hashed,
+    out: &mut Vec<Phase5Datagram>,
+) -> Result<(), String> {
     match &node.body {
         Body::Stored => Ok(()),
         Body::File(path) => {
             let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let _ = send_raw_object(session, "blob", &data)?;
-            Ok(())
+            push_raw_object_datagrams(runner, "blob", &data, out)
         }
-        Body::Link(target) => {
-            let _ = send_raw_object(session, "blob", target)?;
-            Ok(())
-        }
+        Body::Link(target) => push_raw_object_datagrams(runner, "blob", target, out),
         Body::Dir(buf, children) => {
             for child in children {
-                send_hashed_tree_over_rotary(session, child)?;
+                collect_hashed_tree_datagrams(runner, child, out)?;
             }
-            let dgrams = session
-                .runner
+            let dgrams = runner
                 .build_mount_tree_datagram(buf)
                 .map_err(|e| e.to_string())?;
-            let _ = session.send_batch_expect_oid(&dgrams)?;
+            out.extend(dgrams);
             Ok(())
         }
         Body::Commit(buf, tree) => {
-            send_hashed_tree_over_rotary(session, tree)?;
-            let _ = send_raw_object(session, "commit", buf)?;
-            Ok(())
+            collect_hashed_tree_datagrams(runner, tree, out)?;
+            push_raw_object_datagrams(runner, "commit", buf, out)
         }
     }
 }
 
 /// Attempts to execute `caos put <src> <target>` over the Phase 5 `1,280 B` Deictic IPv6 +
-/// `Fermat-65537` `Cornet` rotary packet plane when `/cas/.packet_plane.json` is active.
-/// Returns `Ok(true)` if handled over Phase 5 UDP, or `Ok(false)` when no packet-plane lease
-/// is active (e.g. `CAOS_STORAGE_BACKEND=loose`).
+/// `Fermat-65537` `Cornet` rotary packet plane (Wave 2.2 SACK reliable transport) when
+/// `/cas/.packet_plane.json` is active.
 pub(crate) fn try_put_over_packet_plane(
     cas: &Path,
     cas_real: &Path,
@@ -360,14 +444,15 @@ pub(crate) fn try_put_over_packet_plane(
 
         if plain_ok && base_ok {
             session.workspace_used = true;
-            // 1. Deleted leaves (`uvDelete`)
+            let mut batch = Vec::new();
+            // 1. Deleted leaves (`uvDelete`) first so a file-to-dir transition never shadows
             for old_path in base_leaves.keys() {
                 if !new_leaves.contains_key(old_path) {
                     let d = session
                         .runner
                         .build_delete_datagram(old_path, &[0; 5])
                         .map_err(|e| e.to_string())?;
-                    let _ = session.exchange(&d)?;
+                    batch.push(d);
                 }
             }
             // 2. Added (`uvPut`) or edited (`uvDeltaPut`) leaves
@@ -390,13 +475,13 @@ pub(crate) fn try_put_over_packet_plane(
                             &[0; 5],
                         )
                         .map_err(|e| e.to_string())?;
-                    let _ = session.send_batch_expect_oid(&dgrams)?;
+                    batch.extend(dgrams);
                 } else {
                     let dgrams = session
                         .runner
                         .build_put_or_chunked_datagrams(rel_path, info.mode, &info.bytes, &[0; 5])
                         .map_err(|e| e.to_string())?;
-                    let _ = session.send_batch_expect_oid(&dgrams)?;
+                    batch.extend(dgrams);
                 }
             }
             // 3. Boundary `uvSeal` -> `rocaos_workspace_checkpoint_tree` (`0` interior trees on wire!)
@@ -404,16 +489,9 @@ pub(crate) fn try_put_over_packet_plane(
                 .runner
                 .build_seal_checkpoint_datagram()
                 .map_err(|e| e.to_string())?;
-            let (code, body) = session.exchange(&seal)?;
-            let root_hex = if code == 2 {
-                String::from_utf8_lossy(&body).trim().to_string()
-            } else {
-                return Err("caosd returned no root tree OID on Verb::Seal".into());
-            };
-            if root_hex != hashed.oid.to_string() {
-                // Defensive check (e.g. unexpected special mode): ensure exact Git tree match
-                send_hashed_tree_over_rotary(&mut session, &hashed)?;
-            }
+            batch.push(seal);
+
+            session.send_all(&batch)?;
             session.save()?;
             write_placeholder(target, kind, &hashed.oid.to_string())?;
             return Ok(true);
@@ -421,8 +499,10 @@ pub(crate) fn try_put_over_packet_plane(
     }
 
     // Standalone file or result directory (`caos put "$tmp/result" "$cas/out"`):
-    // Streams blobs + `Verb::Mount` tree directly over `<= 1,280 B` rotary datagrams.
-    send_hashed_tree_over_rotary(&mut session, &hashed)?;
+    // Streams all blobs + `Verb::Mount` trees in one pipelined 64-frame SACK sliding window.
+    let mut batch = Vec::new();
+    collect_hashed_tree_datagrams(&mut session.runner, &hashed, &mut batch)?;
+    session.send_all(&batch)?;
     session.save()?;
     write_placeholder(target, kind, &hashed.oid.to_string())?;
     Ok(true)

@@ -17,10 +17,12 @@
 
 #include <assert.h>
 #include <dirent.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "../include/rocaos.h"
@@ -666,6 +668,171 @@ static void test_active_seg_last_pack_corrupt_with_later_wal(const char* base_di
     }
 }
 
+static int count_wal_segments(const char* dir) {
+    DIR* d = opendir(dir);
+    assert(d != NULL);
+    int n = 0;
+    struct dirent* e;
+    while ((e = readdir(d)) != NULL) {
+        size_t len = strlen(e->d_name);
+        if (len > 4 && strcmp(e->d_name + len - 4, ".wal") == 0) n++;
+    }
+    closedir(d);
+    return n;
+}
+
+/* Wave 2.1: single-writer flock across fork(), 4 KiB WAL rollover and post-snapshot reclamation. */
+static void test_writer_lock_and_rolling_wal(const char* base) {
+    char dir[1024], snap[1100], hex[65];
+    snprintf(dir, sizeof(dir), "%s_lock_wal", base);
+    snprintf(snap, sizeof(snap), "%s/index.snap", dir);
+    rocaos_store_t* st = NULL;
+    rocaos_store_t* other = NULL;
+    assert(rocaos_open(dir, 2, 0, 1, &st) == ROCAOS_OK);
+    assert(rocaos_set_max_wal_segment_bytes(NULL, 4096) == ROCAOS_ERR_INVALID_ARG);
+    assert(rocaos_set_max_wal_segment_bytes(st, 4096) == ROCAOS_OK);
+    for (int i = 0; i < 200; i++) {
+        char body[32];
+        int n = snprintf(body, sizeof(body), "wal blob %d", i);
+        size_t len = 0;
+        uint8_t* raw = frame_git_object("blob", (const uint8_t*)body, (size_t)n, &len);
+        assert(rocaos_post_object_sha256(st, raw, len, hex) == ROCAOS_OK);
+        free(raw);
+    }
+    assert(count_wal_segments(dir) >= 3);
+
+    uint64_t before = store_fingerprint(dir);
+    assert(rocaos_open(dir, 2, 0, 1, &other) == ROCAOS_ERR_LOCKED && other == NULL);
+    assert(strstr(rocaos_last_error(), "locked") != NULL);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        rocaos_store_t* child = NULL;
+        _exit(rocaos_open(dir, 2, 0, 1, &child) == ROCAOS_ERR_LOCKED ? 0 : 1);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(store_fingerprint(dir) == before);
+    assert(rocaos_close(st, 0) == ROCAOS_OK);
+
+    pid = fork(); /* the child exits while holding the lock */
+    assert(pid >= 0);
+    if (pid == 0) {
+        rocaos_store_t* child = NULL;
+        _exit(rocaos_open(dir, 2, 0, 1, &child) == ROCAOS_OK ? 0 : 1);
+    }
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    assert(rocaos_open(dir, 2, 0, 1, &st) == ROCAOS_OK);
+    assert(rocaos_write_snapshot(st) == ROCAOS_OK);
+    assert(count_wal_segments(dir) == 1);
+    assert(rocaos_close(st, 0) == ROCAOS_OK);
+    FILE* f = fopen(snap, "r+b");
+    assert(f != NULL);
+    assert(fseek(f, 40, SEEK_SET) == 0);
+    int c = fgetc(f);
+    assert(fseek(f, 40, SEEK_SET) == 0);
+    fputc(c ^ 0x40, f);
+    assert(fclose(f) == 0);
+    before = store_fingerprint(dir);
+    assert(rocaos_open(dir, 2, 0, 1, &st) == ROCAOS_ERR_CORRUPTION && st == NULL);
+    assert(store_fingerprint(dir) == before);
+}
+
+/* Wave 2.4: horizon GC on a `commit -> parent` chain while `rocaos_reader_t*` threads read. */
+#define HZ_STEPS 60
+#define HZ_DEPTH 4
+
+typedef struct {
+    const rocaos_reader_t* reader;
+    char oids[HZ_DEPTH + 1][65];
+} hz_reader_arg;
+
+static void* hz_read_loop(void* p) {
+    hz_reader_arg* a = (hz_reader_arg*)p;
+    for (int round = 0; round < 200; ++round) {
+        for (int i = 0; i <= HZ_DEPTH; ++i) {
+            uint8_t* obj = NULL;
+            size_t len = 0;
+            int32_t kind = -1;
+            assert(rocaos_reader_get_object_sha256(a->reader, a->oids[i], &obj, &len, &kind) == ROCAOS_OK);
+            assert(kind == ROCAOS_OBJ_COMMIT && len > 0);
+            rocaos_free_buffer(obj);
+        }
+    }
+    return NULL;
+}
+
+static void test_commit_horizon(const char* base) {
+    char dir[320];
+    snprintf(dir, sizeof(dir), "%s_horizon", base);
+    rocaos_store_t* store = NULL;
+    assert(rocaos_open(dir, 1, 4096, 0, &store) == ROCAOS_OK);
+    int32_t depth = -1, shallow = -1;
+    assert(rocaos_set_commit_horizon(NULL, 1) == ROCAOS_ERR_INVALID_ARG);
+    assert(rocaos_get_commit_horizon(store, &depth, &shallow) == ROCAOS_OK && depth == 0 && shallow == 0);
+    assert(rocaos_set_commit_horizon(store, -3) == ROCAOS_OK);
+    assert(rocaos_get_commit_horizon(store, &depth, &shallow) == ROCAOS_OK && depth == 0 && shallow == 0);
+    assert(rocaos_set_commit_horizon(store, HZ_DEPTH) == ROCAOS_OK);
+
+    size_t raw_len = 0;
+    uint8_t* raw = frame_git_object("tree", (const uint8_t*)"", 0, &raw_len);
+    char tree[65];
+    assert(rocaos_post_object_sha256(store, raw, raw_len, tree) == ROCAOS_OK);
+    free(raw);
+
+    static char commits[HZ_STEPS][65];
+    pthread_t threads[2];
+    hz_reader_arg arg;
+    rocaos_reader_t* reader = NULL;
+    for (int i = 0; i < HZ_STEPS; ++i) {
+        char text[512], parent[80] = "";
+        if (i > 0) snprintf(parent, sizeof(parent), "parent %s\n", commits[i - 1]);
+        int len = snprintf(text, sizeof(text),
+            "tree %s\n%sauthor A <a@b> 1735000000 +0000\ncommitter A <a@b> 1735000000 +0000\n\nstep %d\n",
+            tree, parent, i);
+        raw = frame_git_object("commit", (const uint8_t*)text, (size_t)len, &raw_len);
+        assert(rocaos_post_object_sha256(store, raw, raw_len, commits[i]) == ROCAOS_OK);
+        free(raw);
+        assert(rocaos_cas_ref_sha256(store, "refs/heads/main", commits[i], NULL) == ROCAOS_OK);
+        int32_t n = 0;
+        assert(rocaos_advance_epoch(store) == ROCAOS_OK);
+        assert(rocaos_gc_stage1(store, &n) == ROCAOS_OK);
+        assert(rocaos_gc_stage2(store, &n) == ROCAOS_OK);
+        if (i == HZ_STEPS / 2) {
+            assert(rocaos_reader_open(store, &reader) == ROCAOS_OK);
+            arg.reader = reader;
+            for (int k = 0; k <= HZ_DEPTH; ++k) strcpy(arg.oids[k], commits[i - k]);
+            for (int t = 0; t < 2; ++t) assert(pthread_create(&threads[t], NULL, hz_read_loop, &arg) == 0);
+        }
+        if (i % 16 == 15) {
+            assert(rocaos_compact_segments(store, 0.6, NULL) == ROCAOS_OK);
+            assert(rocaos_write_snapshot(store) == ROCAOS_OK);
+        }
+    }
+    for (int t = 0; t < 2; ++t) assert(pthread_join(threads[t], NULL) == 0);
+    rocaos_reader_close(reader);
+
+    assert(rocaos_close(store, 1) == ROCAOS_OK);
+    assert(rocaos_open(dir, 1, 4096, 1, &store) == ROCAOS_OK);
+    assert(rocaos_get_commit_horizon(store, &depth, &shallow) == ROCAOS_OK);
+    assert(depth == HZ_DEPTH && shallow == 1);
+    for (int i = 0; i < HZ_STEPS; ++i) {
+        /* The last dropped step is still inside its grace window (tombstoned); older ones are gone. */
+        int32_t want = i >= HZ_STEPS - 1 - HZ_DEPTH ? ROCAOS_HEAD_LIVE
+                     : i == HZ_STEPS - 2 - HZ_DEPTH ? ROCAOS_HEAD_TOMBSTONED
+                     : ROCAOS_HEAD_MISSING;
+        assert(rocaos_head_object_sha256(store, commits[i], 0) == want);
+    }
+    const char* roots[1] = { commits[HZ_STEPS - 1] };
+    uint8_t* pack = NULL;
+    size_t pack_len = 0;
+    assert(rocaos_export_pack_v2(store, 0, roots, 1, &pack, &pack_len) == ROCAOS_OK);
+    assert(pack_len > 32 && memcmp(pack, "PACK", 4) == 0);
+    rocaos_free_buffer(pack);
+    assert(rocaos_close(store, 0) == ROCAOS_OK);
+}
+
 int main(int argc, char** argv) {
     char dir_buf[256];
     if (argc >= 2) {
@@ -891,7 +1058,7 @@ int main(int argc, char** argv) {
     {
         char snap_path[320], wal_path[320];
         snprintf(snap_path, sizeof(snap_path), "%s/index.snap", dir_buf);
-        snprintf(wal_path, sizeof(wal_path), "%s/handles.wal", dir_buf);
+        snprintf(wal_path, sizeof(wal_path), "%s/handles.000001.wal", dir_buf);
 
         FILE* fsnap = fopen(snap_path, "r+b");
         assert(fsnap != NULL);
@@ -1049,7 +1216,7 @@ int main(int argc, char** argv) {
         /* Spliced checkpoint tree + pre-WAL namespace guard + lock-free snapshot reader verification */
         char root_tree[65];
         char wal_p[384];
-        snprintf(wal_p, sizeof(wal_p), "%s/handles.wal", ws_dir);
+        snprintf(wal_p, sizeof(wal_p), "%s/handles.000001.wal", ws_dir);
         struct stat st_wal_before, st_wal_after;
         assert(stat(wal_p, &st_wal_before) == 0);
         assert(rocaos_workspace_checkpoint_tree(ws_store, 1, "merged_ab", root_tree) == ROCAOS_ERR_INVALID_ARG);
@@ -1099,9 +1266,84 @@ int main(int argc, char** argv) {
         assert(strcmp(reopened_step, step_merged1) == 0);
         assert(rocaos_workspace_unmount(ws_store, "br_a", "cached/ds") == ROCAOS_OK);
         assert(rocaos_workspace_delete_leaf(ws_store, "br_a", "src/main.c") == ROCAOS_OK);
+
+        /* Phase 5 packet-plane C ABI: git delta, apply_delta_put, Pack v2 export, and rotary cells */
+        const char* base_src = "fn compute(x: u64) -> u64 { x * 65537 + 1 }\nfn helper() -> u64 { 42 }\n";
+        const char* edit_src = "fn compute(x: u64) -> u64 { x * 65537 + 83 }\nfn helper() -> u64 { 42 }\n";
+        size_t base_raw_len = 0;
+        uint8_t* base_raw = frame_git_object("blob", (const uint8_t*)base_src, strlen(base_src), &base_raw_len);
+        char base_sha256[65], target_sha256[65];
+        assert(rocaos_post_object_sha256(ws_store, base_raw, base_raw_len, base_sha256) == ROCAOS_OK);
+        free(base_raw);
+
+        uint8_t* delta_buf = NULL;
+        size_t delta_len = 0;
+        assert(rocaos_create_git_delta((const uint8_t*)base_src, strlen(base_src),
+                                       (const uint8_t*)edit_src, strlen(edit_src),
+                                       &delta_buf, &delta_len) == ROCAOS_OK);
+        assert(delta_buf != NULL && delta_len >= 2);
+        assert(rocaos_apply_delta_put(ws_store, 0, base_sha256, delta_buf, delta_len, target_sha256) == ROCAOS_OK);
+        /* Missing base returns ROCAOS_ERR_CLOSURE; corrupt delta returns ROCAOS_ERR_CORRUPTION */
+        char dummy_hex[65];
+        assert(rocaos_apply_delta_put(ws_store, 0,
+               "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+               delta_buf, delta_len, dummy_hex) == ROCAOS_ERR_CLOSURE);
+        assert(rocaos_apply_delta_put(ws_store, 0, base_sha256, delta_buf, 1, dummy_hex) == ROCAOS_ERR_INVALID_ARG);
+        delta_buf[0] ^= 0x7F;
+        assert(rocaos_apply_delta_put(ws_store, 0, base_sha256, delta_buf, delta_len, dummy_hex) == ROCAOS_ERR_CORRUPTION);
+        rocaos_free_buffer(delta_buf);
+
+        uint8_t* got_edit = NULL;
+        size_t got_edit_len = 0;
+        int32_t got_edit_kind = -1;
+        assert(rocaos_get_object_sha256(ws_store, target_sha256, &got_edit, &got_edit_len, &got_edit_kind) == ROCAOS_OK);
+        assert(got_edit_kind == ROCAOS_OBJ_BLOB);
+        size_t hdr_off = strlen((const char*)got_edit) + 1;
+        assert(got_edit_len - hdr_off == strlen(edit_src));
+        assert(memcmp(got_edit + hdr_off, edit_src, strlen(edit_src)) == 0);
+        rocaos_free_buffer(got_edit);
+
+        const char* pack_roots[1] = { target_sha256 };
+        uint8_t* pack_buf = NULL;
+        size_t pack_len = 0;
+        assert(rocaos_export_pack_v2(ws_store, 0, pack_roots, 1, &pack_buf, &pack_len) == ROCAOS_OK);
+        assert(pack_buf != NULL && pack_len > 32 && memcmp(pack_buf, "PACK", 4) == 0);
+        rocaos_free_buffer(pack_buf);
+
+        /* Rotary 64-byte cell encode, IPv6 counter-rotation, path currying, and unpack */
+        uint8_t ip_a[16] = {0xfd, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        uint8_t ip_b[16] = {0xfd, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 11, 22, 33, 44, 55};
+        uint8_t path5[5] = {4, 12, 33, 7, 80};
+        char cells[19 * 64];
+        size_t cell_count = 0;
+        const uint8_t msg[] = "phase5-rotary-c-abi-payload-check-over-multiple-cells-for-ip-rehome";
+        assert(rocaos_cell_encode_commit(ROCAOS_VERB_PUT, 0, msg, sizeof(msg) - 1,
+                                         ip_a, path5, 5, 0, cells, 19, &cell_count) == ROCAOS_OK);
+        assert(cell_count == 3);
+        char rehomed0[64], curried0[64];
+        assert(rocaos_cell_rehome_ipv6(cells, ip_b, 3, rehomed0) == ROCAOS_OK);
+        assert(rocaos_cell_curry_path(rehomed0, 2, 10, curried0) == ROCAOS_OK);
+        memcpy(cells, curried0, 64);
+
+        uint8_t out_verb = 255, out_flags = 255, out_ip[16], out_path[5];
+        uint32_t out_acl = 99;
+        uint8_t* out_pay = NULL;
+        size_t out_pay_len = 0;
+        assert(rocaos_cell_unpack_single(cells, cell_count, &out_verb, &out_acl,
+                                         out_ip, out_path, &out_flags,
+                                         &out_pay, &out_pay_len) == ROCAOS_OK);
+        assert(out_verb == ROCAOS_VERB_PUT && out_flags == 3);
+        assert(memcmp(out_ip, ip_b, 16) == 0);
+        assert(out_path[2] == (uint8_t)((33 + 10) % 83));
+        assert(out_pay_len == sizeof(msg) - 1 && memcmp(out_pay, msg, out_pay_len) == 0);
+        rocaos_free_buffer(out_pay);
+
         assert(rocaos_close(ws_store, 0) == ROCAOS_OK);
     }
 
-    printf("  -> C FFI test_rocaos_c_ffi PASS (SHA-1 ABI, LtHash1024 workspaces/mounts/IBLT, rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 v5 index.snap reopen, ROCAOS_ERR_CORRUPTION zero-mutation refusal, ABI hardening).\n");
+    test_writer_lock_and_rolling_wal(dir_buf);
+    test_commit_horizon(dir_buf);
+
+    printf("  -> C FFI test_rocaos_c_ffi PASS (53-fn ABI: writer flock, rolling WAL, SHA-1/SHA-256, LtHash1024 workspaces/mounts/IBLT, Phase 5 rotary cells/deltas/Pack v2, rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 v6 index.snap reopen, commit horizon GC under reader threads, ROCAOS_ERR_CORRUPTION zero-mutation refusal).\n");
     return 0;
 }

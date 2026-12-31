@@ -334,9 +334,25 @@ fn main() {
         "loose" => None,
         "rocaos" => {
             let udp_bind = std::env::var("CAOS_PACKET_PLANE_UDP").ok();
+            let commit_horizon = match std::env::var("CAOS_ROCAOS_COMMIT_HORIZON") {
+                Ok(raw) if !raw.trim().is_empty() => Some(raw.trim().parse::<u32>().unwrap_or_else(|e| {
+                    eprintln!("fatal: invalid CAOS_ROCAOS_COMMIT_HORIZON={raw:?}: {e}");
+                    std::process::exit(1);
+                })),
+                _ => None,
+            };
+            let max_segment_bytes = std::env::var("CAOS_ROCAOS_MAX_SEGMENT_BYTES")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let max_wal_segment_bytes = std::env::var("CAOS_ROCAOS_MAX_WAL_SEGMENT_BYTES")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
             let backend = packet_plane::RocaosBackend::open(
                 std::path::Path::new(&git_dir),
                 udp_bind.as_deref(),
+                commit_horizon,
+                max_segment_bytes,
+                max_wal_segment_bytes,
                 Arc::clone(&metrics),
             )
             .unwrap_or_else(|err| {
@@ -344,8 +360,8 @@ fn main() {
                 std::process::exit(1);
             });
             eprintln!(
-                "caos-server: RoCAOS rolling-slab storage active at {}/rocaos-slabs (Phase 5 UDP: {:?})",
-                git_dir, backend.udp_addr
+                "caos-server: RoCAOS Wave 2 rolling-slab storage active at {}/rocaos-slabs (Phase 5 SACK UDP: {:?}, commit_horizon: {:?})",
+                git_dir, backend.udp_addr, commit_horizon
             );
             Some(backend)
         }
@@ -1010,6 +1026,30 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
                 .export_roots_pack_to_git_dir(&roots, std::path::Path::new(&config.git_dir))
                 .map_err(|e| HttpError::new(500, e))?;
             Ok(format!("{bytes}\n").into_bytes())
+        }
+        Method::Post if path == "/rocaos/gc" => {
+            let Some(rocaos) = &config.rocaos else {
+                return Err(HttpError::new(400, "CAOS_STORAGE_BACKEND is not rocaos"));
+            };
+            let compact_ratio = compute::query_param(&query, "compact")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.95)
+                .clamp(0.0, 1.0);
+            let report = rocaos
+                .run_horizon_gc(compact_ratio)
+                .map_err(|e| HttpError::new(500, e))?;
+            let mut out = serde_json::to_vec_pretty(&report).unwrap_or_default();
+            out.push(b'\n');
+            Ok(out)
+        }
+        Method::Post if path == "/rocaos/snapshot" => {
+            let Some(rocaos) = &config.rocaos else {
+                return Err(HttpError::new(400, "CAOS_STORAGE_BACKEND is not rocaos"));
+            };
+            rocaos
+                .write_snapshot()
+                .map_err(|e| HttpError::new(500, e))?;
+            Ok(b"ok\n".to_vec())
         }
         Method::Get if path == "/resolve-image" => compute::resolve_image_endpoint(config, &query),
         Method::Get if path == "/secrets/tool-tree" => {

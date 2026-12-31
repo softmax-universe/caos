@@ -28,6 +28,10 @@ pub enum PacketKind {
     Rib1Sketch = 4,
     /// Token-gated `cinv` occluded vault seal / read / unbox operation.
     CinvVaultOp = 5,
+    /// Sequenced reliable-session data frame (see `reliable.rs`).
+    ReliableData = 6,
+    /// Selective-ACK feedback frame of a reliable session.
+    ReliableSack = 7,
 }
 
 impl PacketKind {
@@ -39,6 +43,8 @@ impl PacketKind {
             3 => Ok(Self::Ack),
             4 => Ok(Self::Rib1Sketch),
             5 => Ok(Self::CinvVaultOp),
+            6 => Ok(Self::ReliableData),
+            7 => Ok(Self::ReliableSack),
             other => Err(PacketError::MalformedHeader(format!("unknown PacketKind {other}"))),
         }
     }

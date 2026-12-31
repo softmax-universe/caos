@@ -357,7 +357,7 @@ proc runSuite1RollingSegmentsAndCompaction(): Suite1Metrics =
     let t3Dir = baseDir / "tear3_evac_before_wal"
     copyDir(postStage2Dir, t3Dir)
     writeFile(packSegmentPath(t3Dir, sparseSegId), savedSeg1Bytes)
-    truncateFileExact(t3Dir / HandlesWalFileName, walAfterCompact - 11)
+    truncateFileExact(t3Dir / walSegmentFileName(1), walAfterCompact - 11)
     var rec3 = openRoCaosDiskStore(t3Dir, graceEpochs = 1, maxSegmentBytes = 8192'i64)
     doAssert rec3.lastRecovery.hadTruncation
     doAssert fileExists(packSegmentPath(t3Dir, sparseSegId)), "Old segment must survive when WAL frame was torn!"
@@ -460,7 +460,7 @@ proc runSuite1RollingSegmentsAndCompaction(): Suite1Metrics =
     let snapFile = mDir / IndexSnapshotFileName
     let snapBak  = baseDir / "snap_backup.ris1"
     let origSnapLen  = getFileSize(snapFile)
-    let origWalLen   = getFileSize(mDir / HandlesWalFileName)
+    let origWalLen   = getFileSize(mDir / walSegmentFileName(1))
     let origCellsLen = getFileSize(mDir / CellsSlabFileName)
     let origSeg3Len  = getFileSize(packSegmentPath(mDir, 3'u32))
     let origSeg4Len  = getFileSize(packSegmentPath(mDir, 4'u32))
@@ -474,7 +474,7 @@ proc runSuite1RollingSegmentsAndCompaction(): Suite1Metrics =
       raisedWithSnap = true
     doAssert raisedWithSnap, "Missing sealed segment S2 with index.snap must raise IOError!"
     doAssert fileExists(snapFile) and getFileSize(snapFile) == origSnapLen
-    doAssert getFileSize(mDir / HandlesWalFileName) == origWalLen
+    doAssert getFileSize(mDir / walSegmentFileName(1)) == origWalLen
     doAssert getFileSize(mDir / CellsSlabFileName) == origCellsLen
     doAssert getFileSize(packSegmentPath(mDir, 3'u32)) == origSeg3Len
     doAssert getFileSize(packSegmentPath(mDir, 4'u32)) == origSeg4Len
@@ -487,7 +487,7 @@ proc runSuite1RollingSegmentsAndCompaction(): Suite1Metrics =
     except IOError:
       raisedCold = true
     doAssert raisedCold, "Missing sealed segment S2 on cold WAL replay must raise IOError!"
-    doAssert getFileSize(mDir / HandlesWalFileName) == origWalLen
+    doAssert getFileSize(mDir / walSegmentFileName(1)) == origWalLen
     doAssert getFileSize(packSegmentPath(mDir, 3'u32)) == origSeg3Len
     doAssert getFileSize(packSegmentPath(mDir, 4'u32)) == origSeg4Len
 
@@ -712,7 +712,7 @@ proc runSuite2IndexSnapshotBenchmarkAndFallback(): Suite2Metrics =
   block tornPostSnapTail:
     let tornTailDir = baseDir / "torn_tail_after_snap"
     copyDir(storeDir, tornTailDir)
-    truncateFileExact(tornTailDir / HandlesWalFileName, walWith50Tail - 9)
+    truncateFileExact(tornTailDir / walSegmentFileName(1), walWith50Tail - 9)
     var recTorn = openRoCaosDiskStore(tornTailDir, maxSegmentBytes = 512'i64 * 1024)
     doAssert recTorn.lastRecovery.usedIndexSnapshot
     doAssert recTorn.lastRecovery.hadTruncation
@@ -757,8 +757,8 @@ proc runSuite2IndexSnapshotBenchmarkAndFallback(): Suite2Metrics =
     let rawStr = readFile(sPath)
     var snapBytesSeq = newSeq[byte](rawStr.len)
     for i, ch in rawStr: snapBytesSeq[i] = byte(ord(ch))
-    # Header layout before `segCount`: magic(4)+ver(4)+walOff(8)+cellsCnt(8)+maxSeg(8)+actSeg(4)+unlinkedTot(4)+lastTag(16)+rk(1)+grace(4)+epoch(4)+stats(18*8=144) = 209
-    const SegCountPos = 209
+    # Header layout before `segCount`: magic(4)+ver(4)+walOff(8)+cellsCnt(8)+maxSeg(8)+actSeg(4)+unlinkedTot(4)+lastTag(16)+walSegId(4)+rk(1)+grace(4)+epoch(4)+stats(18*8=144) = 213
+    const SegCountPos = 213
     snapBytesSeq[SegCountPos + 0] = 0x7F'u8
     snapBytesSeq[SegCountPos + 1] = 0xFF'u8
     snapBytesSeq[SegCountPos + 2] = 0xFF'u8
@@ -778,7 +778,7 @@ proc runSuite2IndexSnapshotBenchmarkAndFallback(): Suite2Metrics =
     dsFuzzFb.close()
 
     # Ahead-of-WAL `index.snap` fallback (snapshot written, then WAL truncated back by 20 B)
-    truncateFileExact(smallDir / HandlesWalFileName, smWalEnd - 20)
+    truncateFileExact(smallDir / walSegmentFileName(1), smWalEnd - 20)
     var dsAheadFb = openRoCaosDiskStore(smallDir, maxSegmentBytes = 8192'i64)
     doAssert dsAheadFb.lastRecovery.snapshotFallbackUsed
     doAssert dsAheadFb.lastRecovery.hadTruncation
@@ -1210,7 +1210,7 @@ proc runSuite4Sha1DualHash() =
   let torn = ds.post160(gokBlob, toBytes("torn away by a power cut\n"))
   let activeSlab = extractFilename(ds.packPath)
   ds.close()
-  for victim in [activeSlab, "handles.wal"]:
+  for victim in [activeSlab, "handles.000001.wal"]:
     let copy = base / "tear"
     copyStore(dir, copy)
     truncateFileExact(copy / victim, getFileSize(copy / victim) - 5)
@@ -1221,7 +1221,7 @@ proc runSuite4Sha1DualHash() =
     t.close()
 
   # Mid-file damage is refused and nothing on disk changes.
-  var victims = @["handles.wal"]
+  var victims = @["handles.000001.wal"]
   for sid in listOnDiskSegmentIds(dir):
     if getFileSize(packSegmentPath(dir, sid)) > 0:
       victims.add(packSegmentFileName(sid))
@@ -1316,7 +1316,7 @@ proc runSuite5StaticCAbiFfi(rocaosRootDir: string): FfiSuiteMetrics =
   for line in nmOut.splitLines:
     if line.len > 0:
       exported.add(line.splitWhitespace()[^1])
-  doAssert exported.len == 43 and exported.allIt(it.startsWith("rocaos_")), "Unexpected exports: " & $exported
+  doAssert exported.len == 53 and exported.allIt(it.startsWith("rocaos_")), "Unexpected exports: " & $exported
   let soBin = soDir / "test_rocaos_c_ffi_so"
   let (soLinkOut, soLinkRc) = execCmdEx(
     &"gcc -O2 -Wall -Wextra -Werror -I{quoteShell(incDir)} {quoteShell(cTestSrc)} {quoteShell(soPath)} " &
@@ -1337,7 +1337,8 @@ proc runSuite6ObjectCompression() =
   removeDir(base)
   createDir(base)
   defer: removeDir(base)
-  for sha1 in [false, true]:
+  for sha1It in [false, true]:
+    let sha1 = sha1It
     let dir = base / (if sha1: "sha1" else: "sha256")
     var ds = openRoCaosDiskStore(dir, maxSegmentBytes = 8192)
     var rng = initRand(0x6863)
@@ -1576,7 +1577,7 @@ proc runSuite6ObjectCompression() =
                else: ds.postGitObject256(gokBlob, tailBody).oid256
     let tailFile = extractFilename(ds.packPath)
     ds.close()
-    for file in [tailFile, HandlesWalFileName]:
+    for file in [tailFile, walSegmentFileName(1)]:
       let copy = base / "tear"
       copyStore(dir, copy)
       truncateFileExact(copy / file, getFileSize(copy / file) - 5)

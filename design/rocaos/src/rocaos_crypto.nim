@@ -724,6 +724,99 @@ func keccakF1600*(a: var array[25, uint64]) =
   a[20] = a20; a[21] = a21; a[22] = a22; a[23] = a23; a[24] = a24
 {.pop.}
 
+# ---------------------------------------------------------------------------
+# 4-way interleaved `Keccak-f[1600]` (portable Nim, no intrinsics or inline asm)
+# ---------------------------------------------------------------------------
+
+type
+  Keccak4State* = array[25, array[4, uint64]]
+    ## Four states, word-interleaved: `s[word][lane]`. The C compiler vectorizes the per-round
+    ## loop over `lane` to whatever its target has (SSE2 / NEON pairs by default, AVX2 `ymm` with
+    ## `-mavx2`). The `[lane][word]` layout does not vectorize.
+
+{.push checks: off.}
+func keccakF1600x4Interleaved*(a: var Keccak4State) =
+  ## Same permutation as `keccakF1600`, applied to all four lanes.
+  for round in 0 ..< 24:
+    for l in 0 ..< 4:
+      # Theta
+      let c0 = a[ 0][l] xor a[ 5][l] xor a[10][l] xor a[15][l] xor a[20][l]
+      let c1 = a[ 1][l] xor a[ 6][l] xor a[11][l] xor a[16][l] xor a[21][l]
+      let c2 = a[ 2][l] xor a[ 7][l] xor a[12][l] xor a[17][l] xor a[22][l]
+      let c3 = a[ 3][l] xor a[ 8][l] xor a[13][l] xor a[18][l] xor a[23][l]
+      let c4 = a[ 4][l] xor a[ 9][l] xor a[14][l] xor a[19][l] xor a[24][l]
+      let d0 = c4 xor rotl64(c1, 1)
+      let d1 = c0 xor rotl64(c2, 1)
+      let d2 = c1 xor rotl64(c3, 1)
+      let d3 = c2 xor rotl64(c4, 1)
+      let d4 = c3 xor rotl64(c0, 1)
+      # Rho & Pi
+      let b00 = a[ 0][l] xor d0
+      let b10 = rotl64(a[ 1][l] xor d1, 1)
+      let b20 = rotl64(a[ 2][l] xor d2, 62)
+      let b05 = rotl64(a[ 3][l] xor d3, 28)
+      let b15 = rotl64(a[ 4][l] xor d4, 27)
+      let b16 = rotl64(a[ 5][l] xor d0, 36)
+      let b01 = rotl64(a[ 6][l] xor d1, 44)
+      let b11 = rotl64(a[ 7][l] xor d2, 6)
+      let b21 = rotl64(a[ 8][l] xor d3, 55)
+      let b06 = rotl64(a[ 9][l] xor d4, 20)
+      let b07 = rotl64(a[10][l] xor d0, 3)
+      let b17 = rotl64(a[11][l] xor d1, 10)
+      let b02 = rotl64(a[12][l] xor d2, 43)
+      let b12 = rotl64(a[13][l] xor d3, 25)
+      let b22 = rotl64(a[14][l] xor d4, 39)
+      let b23 = rotl64(a[15][l] xor d0, 41)
+      let b08 = rotl64(a[16][l] xor d1, 45)
+      let b18 = rotl64(a[17][l] xor d2, 15)
+      let b03 = rotl64(a[18][l] xor d3, 21)
+      let b13 = rotl64(a[19][l] xor d4, 8)
+      let b14 = rotl64(a[20][l] xor d0, 18)
+      let b24 = rotl64(a[21][l] xor d1, 2)
+      let b09 = rotl64(a[22][l] xor d2, 61)
+      let b19 = rotl64(a[23][l] xor d3, 56)
+      let b04 = rotl64(a[24][l] xor d4, 14)
+      # Chi
+      a[ 0][l] = b00 xor ((not b01) and b02)
+      a[ 1][l] = b01 xor ((not b02) and b03)
+      a[ 2][l] = b02 xor ((not b03) and b04)
+      a[ 3][l] = b03 xor ((not b04) and b00)
+      a[ 4][l] = b04 xor ((not b00) and b01)
+      a[ 5][l] = b05 xor ((not b06) and b07)
+      a[ 6][l] = b06 xor ((not b07) and b08)
+      a[ 7][l] = b07 xor ((not b08) and b09)
+      a[ 8][l] = b08 xor ((not b09) and b05)
+      a[ 9][l] = b09 xor ((not b05) and b06)
+      a[10][l] = b10 xor ((not b11) and b12)
+      a[11][l] = b11 xor ((not b12) and b13)
+      a[12][l] = b12 xor ((not b13) and b14)
+      a[13][l] = b13 xor ((not b14) and b10)
+      a[14][l] = b14 xor ((not b10) and b11)
+      a[15][l] = b15 xor ((not b16) and b17)
+      a[16][l] = b16 xor ((not b17) and b18)
+      a[17][l] = b17 xor ((not b18) and b19)
+      a[18][l] = b18 xor ((not b19) and b15)
+      a[19][l] = b19 xor ((not b15) and b16)
+      a[20][l] = b20 xor ((not b21) and b22)
+      a[21][l] = b21 xor ((not b22) and b23)
+      a[22][l] = b22 xor ((not b23) and b24)
+      a[23][l] = b23 xor ((not b24) and b20)
+      a[24][l] = b24 xor ((not b20) and b21)
+      # Iota
+      a[ 0][l] = a[ 0][l] xor KeccakRoundConstants[round]
+{.pop.}
+
+func keccakF1600x4*(states: var array[4, array[25, uint64]]) =
+  ## `keccakF1600` on four independent states at once.
+  var a: Keccak4State
+  for i in 0 ..< 25:
+    for l in 0 ..< 4:
+      a[i][l] = states[l][i]
+  keccakF1600x4Interleaved(a)
+  for i in 0 ..< 25:
+    for l in 0 ..< 4:
+      states[l][i] = a[i][l]
+
 func initShake128*(): ShakeXofState {.inline.} =
   result.rate = Shake128RateBytes
   result.pos = 0
@@ -886,9 +979,49 @@ func ltHashZero*(): LtHash1024 {.inline.} =
   discard
 
 {.push checks: off.}
-func ltHashFromShake128(st: var ShakeXofState): LtHash1024 =
-  ## Finalizes `SHAKE128` (`rate = 168 B = 21 x uint64 = 42 x uint32 LE`) and squeezes
-  ## `1,024` zero-bias mod-`65537` lanes directly from the 64-bit Keccak lanes.
+func ltHashExtractWord(acc: var LtHash1024, outLane: var int, w: uint32) {.inline.} =
+  ## Zero-bias rejection sampling: `0xFFFFFFFF` is skipped, anything else fills the next lane.
+  if w != 0xFFFFFFFF'u32 and outLane < LtHashLanes:
+    let lo = w and 0xFFFF'u32
+    let hi = w shr 16
+    acc.lanes[outLane] = if lo >= hi: (lo - hi) else: (LtHashModulus - (hi - lo))
+    inc outLane
+
+func ltHashSqueezeState*(state: var array[25, uint64]): LtHash1024 =
+  ## Squeezes `1,024` lanes from a `SHAKE128` state whose last padded block has been XORed in
+  ## but not yet permuted (`rate = 168 B = 21 x uint64 = 42 x uint32 LE`).
+  var outLane = 0
+  while outLane < LtHashLanes:
+    keccakF1600(state)
+    for k in 0 ..< 21:
+      let w64 = state[k]
+      ltHashExtractWord(result, outLane, uint32(w64 and 0xFFFFFFFF'u64))
+      ltHashExtractWord(result, outLane, uint32(w64 shr 32))
+
+func ltHashSqueezeStates4(a: var Keccak4State, outs: var array[4, LtHash1024]) =
+  ## Each lane keeps its own output position, so a rejected word in one lane only makes that
+  ## lane take longer; the others ignore the extra permutations.
+  var outLane: array[4, int]
+  while outLane[0] < LtHashLanes or outLane[1] < LtHashLanes or
+        outLane[2] < LtHashLanes or outLane[3] < LtHashLanes:
+    keccakF1600x4Interleaved(a)
+    for l in 0 ..< 4:
+      for k in 0 ..< 21:
+        let w64 = a[k][l]
+        ltHashExtractWord(outs[l], outLane[l], uint32(w64 and 0xFFFFFFFF'u64))
+        ltHashExtractWord(outs[l], outLane[l], uint32(w64 shr 32))
+
+func ltHashSqueezeState4*(states: array[4, array[25, uint64]], outs: var array[4, LtHash1024]) =
+  ## `ltHashSqueezeState` on four states at once.
+  var a: Keccak4State
+  for i in 0 ..< 25:
+    for l in 0 ..< 4:
+      a[i][l] = states[l][i]
+  ltHashSqueezeStates4(a, outs)
+{.pop.}
+
+func padShake128ForLtHash(st: var ShakeXofState) =
+  ## `SHAKE128` padding XORed into the state without the final permutation.
   doAssert st.rate == Shake128RateBytes and (not st.squeezing)
   for i in st.pos ..< Shake128RateBytes:
     st.buf[i] = 0'u8
@@ -897,55 +1030,64 @@ func ltHashFromShake128(st: var ShakeXofState): LtHash1024 =
   xorRateBlock(st.state, st.buf, 0, Shake128RateBytes)
   st.squeezing = true
 
-  var outLane = 0
-  while outLane < LtHashLanes:
-    keccakF1600(st.state)
-    for k in 0 ..< 21:
-      let w64 = st.state[k]
-      let w0 = uint32(w64 and 0xFFFFFFFF'u64)
-      if w0 != 0xFFFFFFFF'u32:
-        let lo0 = w0 and 0xFFFF'u32
-        let hi0 = w0 shr 16
-        result.lanes[outLane] = if lo0 >= hi0: (lo0 - hi0) else: (LtHashModulus - (hi0 - lo0))
-        inc outLane
-        if outLane == LtHashLanes:
-          break
-      let w1 = uint32(w64 shr 32)
-      if w1 != 0xFFFFFFFF'u32:
-        let lo1 = w1 and 0xFFFF'u32
-        let hi1 = w1 shr 16
-        result.lanes[outLane] = if lo1 >= hi1: (lo1 - hi1) else: (LtHashModulus - (hi1 - lo1))
-        inc outLane
-        if outLane == LtHashLanes:
-          break
-{.pop.}
+func absorbLtHashLeaf(sha1Namespace: bool, mode, canonicalPath: string,
+                      blobOid: Digest256): ShakeXofState =
+  doAssert '\0' notin mode and '\0' notin canonicalPath, "NUL byte forbidden in LtHash1024 leaf fields"
+  result = initShake128()
+  result.absorbString("rocaos:lthash:v2:L:")
+  result.absorbByte(if sha1Namespace: 1'u8 else: 0'u8)
+  result.absorbString(mode)
+  result.absorbByte(0'u8)
+  result.absorbString(canonicalPath)
+  result.absorbByte(0'u8)
+  if sha1Namespace:
+    result.absorb(blobOid.toOpenArray(0, 19))
+  else:
+    result.absorb(blobOid)
+  padShake128ForLtHash(result)
+
+func absorbLtHashMount(sha1Namespace: bool, canonicalPrefix: string,
+                       childStepId: Digest256): ShakeXofState =
+  doAssert '\0' notin canonicalPrefix, "NUL byte forbidden in LtHash1024 mount prefix"
+  result = initShake128()
+  result.absorbString("rocaos:lthash:v2:M:")
+  result.absorbByte(if sha1Namespace: 1'u8 else: 0'u8)
+  result.absorbString(canonicalPrefix)
+  result.absorbByte(0'u8)
+  result.absorb(childStepId)
+  padShake128ForLtHash(result)
 
 func ltHashForLeaf*(sha1Namespace: bool, mode: string,
                     canonicalPath: string, blobOid: Digest256): LtHash1024 =
-  doAssert '\0' notin mode and '\0' notin canonicalPath, "NUL byte forbidden in LtHash1024 leaf fields"
-  var st = initShake128()
-  st.absorbString("rocaos:lthash:v2:L:")
-  st.absorbByte(if sha1Namespace: 1'u8 else: 0'u8)
-  st.absorbString(mode)
-  st.absorbByte(0'u8)
-  st.absorbString(canonicalPath)
-  st.absorbByte(0'u8)
-  if sha1Namespace:
-    st.absorb(blobOid.toOpenArray(0, 19))
-  else:
-    st.absorb(blobOid)
-  ltHashFromShake128(st)
+  var st = absorbLtHashLeaf(sha1Namespace, mode, canonicalPath, blobOid)
+  ltHashSqueezeState(st.state)
 
 func ltHashForMount*(sha1Namespace: bool, canonicalPrefix: string,
                      childStepId: Digest256): LtHash1024 =
-  doAssert '\0' notin canonicalPrefix, "NUL byte forbidden in LtHash1024 mount prefix"
-  var st = initShake128()
-  st.absorbString("rocaos:lthash:v2:M:")
-  st.absorbByte(if sha1Namespace: 1'u8 else: 0'u8)
-  st.absorbString(canonicalPrefix)
-  st.absorbByte(0'u8)
-  st.absorb(childStepId)
-  ltHashFromShake128(st)
+  var st = absorbLtHashMount(sha1Namespace, canonicalPrefix, childStepId)
+  ltHashSqueezeState(st.state)
+
+type
+  LtHashBatchItem* = object
+    isMount*: bool
+    sha1Namespace*: bool
+    mode*: string     ## Leaf mode; ignored for a mount
+    path*: string     ## Canonical leaf path or mount prefix
+    target*: Digest256 ## Blob / gitlink OID, or the mounted child's stepId
+
+func ltHash1024Batch4*(items: array[4, LtHashBatchItem], outs: var array[4, LtHash1024]) =
+  ## `ltHashForLeaf` / `ltHashForMount` for four entries, squeezing with the 4-way permutation.
+  ## (Absorbing stays scalar: almost every entry fits in one 168-byte block.)
+  var a: Keccak4State
+  for l in 0 ..< 4:
+    let st =
+      if items[l].isMount:
+        absorbLtHashMount(items[l].sha1Namespace, items[l].path, items[l].target)
+      else:
+        absorbLtHashLeaf(items[l].sha1Namespace, items[l].mode, items[l].path, items[l].target)
+    for i in 0 ..< 25:
+      a[i][l] = st.state[i]
+  ltHashSqueezeStates4(a, outs)
 
 {.push checks: off.}
 func ltHashAddInPlace*(acc: var LtHash1024, x: LtHash1024) {.inline.} =

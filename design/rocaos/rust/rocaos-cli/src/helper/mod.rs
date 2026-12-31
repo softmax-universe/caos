@@ -1,0 +1,274 @@
+//! The remote-helper line protocol.
+
+mod git;
+
+use std::{
+    io::{self, BufRead, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+use rocaos_cli::{
+    object::{self, Algo, Kind, Oid},
+    pack,
+    repo::{self, Objects, Repo, Snapshot},
+    Error, Result, EXIT_CONFLICT, EXIT_NOT_FOUND,
+};
+
+/// `rocaos://host:port[/prefix]` names a `rocaos serve`; the HTTP URL to reach it, if so.
+fn server_url(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("rocaos://")?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = host_port.rsplit_once(':')?;
+    let local = host.is_empty() || host.starts_with('.');
+    (!local && port.parse::<u16>().is_ok()).then(|| format!("http://{rest}"))
+}
+
+/// Hands the whole helper conversation to Git's own HTTP helper, which negotiates with the
+/// server and asks the usual credential helpers. Returns only if that cannot be started.
+fn serve_remote(remote: &str, url: &str) -> Result<()> {
+    Err(git::exec(&["remote-http", remote, url]))
+}
+
+/// `rocaos:///abs/path`, `rocaos://./rel/path`, or the bare path of `rocaos::<path>`.
+fn store_dir(url: &str) -> Result<PathBuf> {
+    let path = url.strip_prefix("rocaos://").unwrap_or(url);
+    let local = path.starts_with('/') || path.starts_with('.');
+    if path.is_empty() || path.contains("://") || (path != url && !local) {
+        return Err(Error::usage(format!(
+            "unsupported URL {url:?}: use rocaos:///abs/path or rocaos://./rel/path"
+        )));
+    }
+    Ok(PathBuf::from(path))
+}
+
+#[derive(Default)]
+struct Options {
+    object_format: bool,
+    dry_run: bool,
+    /// `--force-with-lease`: ref and the value it has to have (`None`: absent).
+    leases: Vec<(String, Option<Oid>)>,
+}
+
+impl Options {
+    fn set(&mut self, name: &str, value: &str) -> Result<bool> {
+        match name {
+            "verbosity" | "progress" | "followtags" | "cloning" => {}
+            "object-format" => self.object_format = true,
+            "dry-run" => self.dry_run = value == "true",
+            "cas" => {
+                let (name, old) = value
+                    .rsplit_once(':')
+                    .ok_or_else(|| Error::usage("bad cas option"))?;
+                let absent = old.bytes().all(|b| b == b'0');
+                let old = if absent { None } else { Some(Oid::parse(old)?) };
+                self.leases.push((name.into(), old));
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+/// The namespace to advertise: the local repository's, unless the store only has refs in the
+/// other one and the local repository is still empty (a clone).
+fn list_format(repo: &Repo) -> Result<Algo> {
+    let local = git::object_format()?;
+    let other = if local == Algo::Sha1 { Algo::Sha256 } else { Algo::Sha1 };
+    let empty = git::output(&["for-each-ref", "--count=1"])?.is_none_or(|refs| refs.is_empty());
+    Ok(if empty && repo.refs(local)?.is_empty() && !repo.refs(other)?.is_empty() {
+        other
+    } else {
+        local
+    })
+}
+
+fn list(dir: &Path, options: &Options, out: &mut impl Write) -> Result<()> {
+    let repo = Repo::open(dir).map_err(|e| {
+        Error::new(e.code, format!("{e} (create it with: rocaos init {})", dir.display()))
+    })?;
+    let algo = list_format(&repo)?;
+    if options.object_format {
+        writeln!(out, ":object-format {}", algo.name())?;
+    }
+    for (name, oid) in repo.refs(algo)? {
+        writeln!(out, "{oid} {name}")?;
+    }
+    if let Some(head) = repo.head_ref(algo)? {
+        writeln!(out, "@{head} HEAD")?;
+    }
+    writeln!(out)?;
+    Ok(())
+}
+
+/// Packs what the local repository lacks of the wanted objects and adds it in one step.
+fn fetch(dir: &Path, wants: &[Oid], out: &mut impl Write) -> Result<()> {
+    let snapshot = Snapshot::open(dir)?;
+    let mut local = git::CatFile::new(false)?;
+    let mut objects = Vec::new();
+    let boundary = repo::walk(&snapshot, wants, |oid| local.has(oid), |_, kind, body| {
+        objects.push((kind, body));
+        Ok(())
+    })?;
+    if let (false, Some(want)) = (objects.is_empty(), wants.first()) {
+        if let Some(keep) = git::index_pack(&pack::write(want.algo(), &objects))? {
+            writeln!(out, "lock {keep}")?;
+        }
+    }
+    // Commits whose parents the store pruned: record them, or git reports missing objects.
+    git::add_shallow(&boundary)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+/// Whether `old` is `new` or one of its ancestors.
+fn is_ancestor(repo: &Repo, old: Oid, new: Oid) -> Result<bool> {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![new];
+    while let Some(oid) = stack.pop() {
+        if oid == old {
+            return Ok(true);
+        }
+        if !seen.insert(oid) {
+            continue;
+        }
+        let (kind, body) = match repo.get(&oid) {
+            Err(e) if repo.shallow() && e.code == EXIT_NOT_FOUND => continue,
+            found => found?,
+        };
+        if kind == Kind::Commit {
+            stack.extend(object::parents(oid.algo(), &body)?);
+        }
+    }
+    Ok(false)
+}
+
+/// Applies one `[+]<src>:<dst>`; the error is the reason git shows for `dst`.
+fn push_one(
+    repo: &mut Repo,
+    local: &mut git::CatFile,
+    options: &Options,
+    algo: Algo,
+    force: bool,
+    src: &str,
+    dst: &str,
+) -> Result<()> {
+    let old = repo.get_ref(algo, dst)?;
+    let lease = options.leases.iter().find(|(name, _)| name == dst);
+    if lease.is_some_and(|(_, expected)| *expected != old) {
+        return Err(Error::new(EXIT_CONFLICT, "stale info"));
+    }
+    if src.is_empty() {
+        return match old {
+            Some(old) if !options.dry_run => repo.delete_ref(algo, dst, Some(old)),
+            _ => Ok(()),
+        };
+    }
+    let hex = git::output(&["rev-parse", "--verify", "--quiet", "--end-of-options", src])?
+        .ok_or_else(|| Error::not_found(format!("cannot resolve {src}")))?;
+    let new = Oid::parse(&hex)?;
+    if options.dry_run {
+        return Ok(());
+    }
+    repo.import(&[new], |oid| local.read(oid))?;
+    if dst.starts_with("refs/heads/") && repo.get(&new)?.0 != Kind::Commit {
+        return Err(Error::usage("a branch has to point to a commit"));
+    }
+    if let Some(old) = old.filter(|&old| old != new && !force && lease.is_none()) {
+        if dst.starts_with("refs/tags/") {
+            return Err(Error::new(EXIT_CONFLICT, "already exists"));
+        }
+        if !is_ancestor(repo, old, new)? {
+            return Err(Error::new(EXIT_CONFLICT, "non-fast-forward"));
+        }
+    }
+    repo.set_ref(dst, new, Some(old))
+}
+
+fn push(dir: &Path, specs: &[String], options: &Options, out: &mut impl Write) -> Result<()> {
+    let mut repo = Repo::open(dir)?;
+    let algo = git::object_format()?;
+    let mut local = git::CatFile::new(true)?;
+    let fresh = !repo.refs(algo)?.iter().any(|(name, _)| name.starts_with("refs/heads/"));
+    for spec in specs {
+        let (force, spec) = match spec.strip_prefix('+') {
+            Some(rest) => (true, rest),
+            None => (false, spec.as_str()),
+        };
+        let (src, dst) =
+            spec.split_once(':').ok_or_else(|| Error::usage(format!("bad refspec {spec:?}")))?;
+        match push_one(&mut repo, &mut local, options, algo, force, src, dst) {
+            Ok(()) => writeln!(out, "ok {dst}")?,
+            Err(e) => {
+                writeln!(out, "error {dst} {}", e.message.replace('\n', " "))?;
+                // The reader may be mid-object after a failed read.
+                local = git::CatFile::new(true)?;
+            }
+        }
+    }
+    // The first push of a repository makes its checked-out branch the default.
+    if fresh && !options.dry_run && repo.recorded_head(algo).is_none() {
+        if let Some(head) = git::output(&["symbolic-ref", "--quiet", "HEAD"])? {
+            if repo.get_ref(algo, &head)?.is_some() {
+                repo.set_head(algo, &head)?;
+            }
+        }
+    }
+    repo.close(true)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn serve(dir: &Path) -> Result<()> {
+    let mut lines = io::stdin().lock().lines();
+    let mut out = io::stdout().lock();
+    let mut options = Options::default();
+    // `fetch` and `push` come in batches ended by a blank line.
+    let mut wants = Vec::new();
+    let mut specs = Vec::new();
+    while let Some(line) = lines.next().transpose()? {
+        let (command, rest) = line.split_once(' ').unwrap_or((&line, ""));
+        match command {
+            "capabilities" => writeln!(out, "option\nfetch\npush\nobject-format\n")?,
+            "option" => {
+                let (name, value) = rest.split_once(' ').unwrap_or((rest, ""));
+                let supported = options.set(name, value)?;
+                writeln!(out, "{}", if supported { "ok" } else { "unsupported" })?;
+            }
+            "list" => list(dir, &options, &mut out)?,
+            "fetch" => wants.push(Oid::parse(rest.split(' ').next().unwrap_or_default())?),
+            "push" => specs.push(rest.to_string()),
+            "" if !wants.is_empty() => fetch(dir, &std::mem::take(&mut wants), &mut out)?,
+            "" if !specs.is_empty() => {
+                push(dir, &std::mem::take(&mut specs), &options, &mut out)?
+            }
+            "" => break,
+            _ => return Err(Error::usage(format!("unsupported command {line:?}"))),
+        }
+        out.flush()?;
+    }
+    Ok(())
+}
+
+pub fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--version") {
+        println!("git-remote-rocaos {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    let result = match args.get(1).or_else(|| args.first()) {
+        Some(url) => match server_url(url) {
+            Some(http) => serve_remote(args.first().map_or("origin", String::as_str), &http),
+            None => store_dir(url).and_then(|dir| serve(&dir)),
+        },
+        None => Err(Error::usage("usage: git-remote-rocaos <remote> <url> (run by git)")),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("git-remote-rocaos: {e}");
+            ExitCode::from(e.code)
+        }
+    }
+}

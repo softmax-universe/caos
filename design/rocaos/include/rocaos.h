@@ -29,6 +29,7 @@ typedef struct rocaos_store rocaos_store_t;
 #define ROCAOS_ERR_CAS_CONFLICT -4
 #define ROCAOS_ERR_IO           -5
 #define ROCAOS_ERR_CORRUPTION   -6
+#define ROCAOS_ERR_LOCKED       -7
 
 /* `rocaos_head_object_sha256` existence & lifecycle codes */
 #define ROCAOS_HEAD_MISSING      0
@@ -62,12 +63,23 @@ typedef struct rocaos_recovery_info {
  * Refuses mid-file corruption across WAL, cells, or rolled pack segments with
  * `ROCAOS_ERR_CORRUPTION` (-6) while leaving all on-disk files unchanged.
  * With a valid `index.snap`, slab bytes older than the snapshot are not read at open; damage
- * there is reported by `rocaos_get_object_*` as `ROCAOS_ERR_CORRUPTION`. */
+ * there is reported by `rocaos_get_object_*` as `ROCAOS_ERR_CORRUPTION`.
+ *
+ * A store has one writer at a time: the handle holds `flock(LOCK_EX)` on `<dir>/rocaos.lock`
+ * until `rocaos_close`. While another handle (in this or any process) holds it, open returns
+ * `ROCAOS_ERR_LOCKED` at once and changes nothing. A forked child must not use or close its
+ * parent's handle; the lock lasts while any inherited descriptor stays open and unreleased.
+ * Readers (`rocaos_reader_*`) take no lock. */
 int32_t rocaos_open(const char* dir_path,
                     int32_t grace_epochs,
                     int64_t max_segment_bytes,
                     int32_t sync_every_commit,
                     rocaos_store_t** out_store);
+
+/* Caps a write-ahead log segment (`handles.<seq>.wal`): the log rolls to a new segment at the
+ * first frame boundary at or past the cap. `max_bytes <= 0` is the default 64 MiB; smaller
+ * positive values are raised to 4 KiB. Not persisted: set it after each open. */
+int32_t rocaos_set_max_wal_segment_bytes(rocaos_store_t* store, int64_t max_bytes);
 
 /* Flushes pending writes (and writes `index.snap` if `write_snapshot != 0`), closes all fds,
  * and releases the store handle exactly once. */
@@ -76,7 +88,11 @@ int32_t rocaos_close(rocaos_store_t* store, int32_t write_snapshot);
 /* Enforces ordered `ext4` durability (`fsync(segments) -> fsync(cells) -> fsync(wal)`). */
 int32_t rocaos_sync(rocaos_store_t* store);
 
-/* Atomically writes `index.snap` (`RIS1`) for `< 20 ms` `O(tail)` cold startup. */
+/* Atomically writes `index.snap` (`RIS1`) for `< 20 ms` `O(tail)` cold startup, then unlinks
+ * the WAL segments it supersedes and reclaims dead `cells.slab` space. Call it periodically:
+ * without snapshots the WAL only grows. After a segment has been unlinked, `index.snap` is the
+ * only copy of that history, and `rocaos_open` returns `ROCAOS_ERR_CORRUPTION` if it is
+ * missing or damaged. */
 int32_t rocaos_write_snapshot(rocaos_store_t* store);
 
 /* Validates `<type> <size>\0<content>` (`blob`, `tree` incl. `160000` gitlinks, `commit`),
@@ -191,6 +207,16 @@ int32_t rocaos_checkpoint_tree(rocaos_store_t* store, int32_t sha1,
                                char* out_hex);
 
 /* Advances store GC epoch (`cells.slab` page-aligned). */
+/* Commit-history horizon (docs/HORIZON_COMMIT_GC.md). `max_parent_depth <= 0` (default) keeps
+ * unlimited history. `>= 1`: GC keeps at most that many parent edges behind each `refs/heads/...`
+ * and `refs/cogora/...` tip; `refs/tags/...` and `refs/rocaos/...` keep their exact target commit
+ * and tree; other refs keep full history. Older commits become ordinary garbage, and the oldest
+ * kept commit is a shallow boundary whose parent is gone. Persisted across reopen. */
+int32_t rocaos_set_commit_horizon(rocaos_store_t* store, int32_t max_parent_depth);
+/* `*out_depth` is the current horizon (0 = unlimited); `*out_shallow` is 1 if a horizon was ever
+ * set, so parents may be missing. Either pointer may be NULL. */
+int32_t rocaos_get_commit_horizon(rocaos_store_t* store, int32_t* out_depth, int32_t* out_shallow);
+
 int32_t rocaos_advance_epoch(rocaos_store_t* store);
 
 /* Runs Stage-1 tombstoning (`Live -> Tombstoned` across handles & `gitRefs256`, walking

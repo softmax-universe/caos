@@ -1,0 +1,226 @@
+//! Argument handling and dispatch.
+
+mod admin;
+mod objects;
+mod push_udp;
+mod serve;
+mod workspace;
+
+use std::{
+    io::{self, Read, Write},
+    path::Path,
+    process::ExitCode,
+};
+
+use rocaos_cli::{object::Algo, Error, Result};
+
+const USAGE: &str = "usage: rocaos <command> [options] <store_dir> ...
+
+  init <store> [--grace-epochs N] [--segment-mb M]
+  hash-object [-t blob|tree|commit|tag] [-w] <store> <file|->
+  cat-file <-t|-s|-p|--raw> <store> <oid>
+  refs list <store> [--json]
+  refs get <store> <name>
+  refs cas <store> <name> <new_oid> [<old_oid>]     old \"\" or zeros: create only
+  refs delete <store> <name> [<old_oid>]
+  refs head <store> [<branch_ref>]
+  gc <store> [--advance-epoch] [--stage1] [--stage2] [--horizon <depth>] [--compact <max_live_ratio>]
+  compact <store> [<max_live_ratio>]
+  stats <store> [--json]
+  fsck <store> [--json]
+  export-pack <store> <out.pack|-> <root_oid>...
+  import-pack <store> <in.pack|->
+  workspace create <store> <ws>
+  workspace put <store> <ws> <path> <mode> <oid>
+  workspace rm <store> <ws> <path>
+  workspace step-id <store> <ws>
+  workspace mount <store> <parent> <prefix> <child>
+  workspace unmount <store> <parent> <prefix>
+  workspace move-mount <store> <parent> <old_prefix> <new_prefix>
+  workspace merge-3way <store> <base> <branch_a> <branch_b> <dst>
+  workspace checkpoint <store> <ws> [--ref <name>]
+  workspace iblt-encode <store> <ws> <buckets> [<out_file>]
+  workspace iblt-reconcile <store> <ws> <sketch_file|-> [--apply]
+  workspace push-udp <store> <ws> <udp_addr> --grant <id> --epoch <e> --secret-hex <64hex>
+  serve <store> --http <addr:port> [--udp <addr:port> --lease-file <json>]
+        [--bearer-token-file <path>]
+
+Every command accepts --sha1 / --sha256; ids tell their namespace by length (40 or 64 hex).
+Exit codes: 0 ok, 1 not found, 2 usage, 3 corruption, 4 CAS conflict, 5 I/O, 6 missing closure.";
+
+/// Flags that take a value.
+const VALUED: [&str; 14] = [
+    "-t",
+    "--grace-epochs",
+    "--segment-mb",
+    "--compact",
+    "--horizon",
+    "--max-live-ratio",
+    "--ref",
+    "--http",
+    "--udp",
+    "--lease-file",
+    "--bearer-token-file",
+    "--grant",
+    "--epoch",
+    "--secret-hex",
+];
+
+pub struct Args {
+    pub positional: Vec<String>,
+    flags: Vec<(String, String)>,
+}
+
+impl Args {
+    /// `-t` takes a value for `hash-object` and is a switch for `cat-file`.
+    fn parse(raw: impl Iterator<Item = String>) -> Result<Args> {
+        let mut args = Args { positional: Vec::new(), flags: Vec::new() };
+        let mut raw = raw.peekable();
+        while let Some(a) = raw.next() {
+            if a.len() < 2 || !a.starts_with('-') {
+                args.positional.push(a);
+                continue;
+            }
+            let cat = args.positional.first().is_some_and(|c| c == "cat-file");
+            let value = if VALUED.contains(&a.as_str()) && !(a == "-t" && cat) {
+                raw.next().ok_or_else(|| Error::usage(format!("{a} needs a value")))?
+            } else {
+                String::new()
+            };
+            args.flags.push((a, value));
+        }
+        Ok(args)
+    }
+
+    /// Refuses flags other than `allowed` (and the global namespace flags).
+    pub fn allow(&self, allowed: &[&str]) -> Result<()> {
+        for (flag, _) in &self.flags {
+            if !allowed.contains(&flag.as_str()) && flag != "--sha1" && flag != "--sha256" {
+                return Err(Error::usage(format!("unknown option {flag}")));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has(&self, flag: &str) -> bool {
+        self.flags.iter().any(|(f, _)| f == flag)
+    }
+
+    pub fn value<T: std::str::FromStr>(&self, flag: &str) -> Result<Option<T>> {
+        self.flags
+            .iter()
+            .rev()
+            .find(|(f, _)| f == flag)
+            .map(|(_, v)| {
+                v.parse().map_err(|_| Error::usage(format!("invalid value for {flag}: {v:?}")))
+            })
+            .transpose()
+    }
+
+    /// The namespace chosen by flag, if any.
+    pub fn algo_flag(&self) -> Option<Algo> {
+        match (self.has("--sha1"), self.has("--sha256")) {
+            (true, false) => Some(Algo::Sha1),
+            (false, true) => Some(Algo::Sha256),
+            _ => None,
+        }
+    }
+
+    /// The flag's namespace, else SHA-1 (standard Git).
+    pub fn algo(&self) -> Algo {
+        self.algo_flag().unwrap_or(Algo::Sha1)
+    }
+
+    /// Exactly `N` positional arguments after the command words.
+    pub fn exactly<const N: usize>(&self, skip: usize) -> Result<[&str; N]> {
+        let rest: Vec<&str> = self.positional.iter().skip(skip).map(String::as_str).collect();
+        rest.try_into().map_err(|_| Error::usage("wrong number of arguments (see rocaos --help)"))
+    }
+}
+
+pub fn path(s: &str) -> &Path {
+    Path::new(s)
+}
+
+pub fn read_input(name: &str) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    if name == "-" {
+        io::stdin().read_to_end(&mut data)?;
+    } else {
+        data = std::fs::read(name).map_err(|e| Error::io(format!("{name}: {e}")))?;
+    }
+    Ok(data)
+}
+
+pub fn write_output(name: &str, data: &[u8]) -> Result<()> {
+    if name == "-" {
+        emit(data)
+    } else {
+        std::fs::write(name, data).map_err(|e| Error::io(format!("{name}: {e}")))
+    }
+}
+
+pub fn emit(data: &[u8]) -> Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(data)?;
+    out.flush()?;
+    Ok(())
+}
+
+pub fn line(text: impl std::fmt::Display) -> Result<()> {
+    emit(format!("{text}\n").as_bytes())
+}
+
+pub fn json_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            c if c < ' ' => out += &format!("\\u{:04x}", c as u32),
+            c => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+fn run(args: &Args) -> Result<()> {
+    let command = args.positional.first().map(String::as_str);
+    match command {
+        Some("init") => admin::init(args),
+        Some("gc") => admin::gc(args),
+        Some("compact") => admin::compact(args),
+        Some("stats") => admin::stats(args),
+        Some("fsck") => admin::fsck(args),
+        Some("hash-object") => objects::hash_object(args),
+        Some("cat-file") => objects::cat_file(args),
+        Some("refs") => objects::refs(args),
+        Some("export-pack") => objects::export_pack(args),
+        Some("import-pack") => objects::import_pack(args),
+        Some("serve") => serve::run(args),
+        Some("workspace") if args.positional.get(1).is_some_and(|c| c == "push-udp") => {
+            push_udp::run(args)
+        }
+        Some("workspace") => workspace::run(args),
+        _ => Err(Error::usage(USAGE)),
+    }
+}
+
+pub fn main() -> ExitCode {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let text = match raw.first().map(String::as_str) {
+        Some("--version" | "-V") => Some(concat!("rocaos ", env!("CARGO_PKG_VERSION"))),
+        Some("--help" | "-h" | "help") => Some(USAGE),
+        _ => None,
+    };
+    let result = match text {
+        Some(text) => line(text),
+        None => Args::parse(raw.into_iter()).and_then(|args| run(&args)),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("rocaos: {e}");
+            ExitCode::from(e.code)
+        }
+    }
+}

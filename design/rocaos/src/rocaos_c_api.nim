@@ -28,6 +28,7 @@ const
   ROCAOS_ERR_CAS_CONFLICT*  = -4'i32
   ROCAOS_ERR_IO*            = -5'i32
   ROCAOS_ERR_CORRUPTION*    = -6'i32
+  ROCAOS_ERR_LOCKED*        = -7'i32
 
   ROCAOS_HEAD_MISSING*      = 0'i32
   ROCAOS_HEAD_LIVE*         = 1'i32
@@ -122,6 +123,9 @@ proc rocaos_open*(dir_path: cstring,
       gLiveHandles.incl(rawPtr)
     out_store[] = rawPtr
     return ROCAOS_OK
+  except RoCaosLockedError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_LOCKED
   except RoCaosCorruptionError as e:
     setLastError(e.msg)
     out_store[] = nil
@@ -134,6 +138,19 @@ proc rocaos_open*(dir_path: cstring,
     setLastError(e.msg)
     out_store[] = nil
     return ROCAOS_ERR_IO
+
+proc rocaos_set_max_wal_segment_bytes*(storePtr: pointer, max_bytes: int64): int32 {.
+    exportc: "rocaos_set_max_wal_segment_bytes", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or not isLive(storePtr):
+    setLastError("NULL or closed store handle")
+    return ROCAOS_ERR_INVALID_ARG
+  let ds = cast[RoCaosDiskStore](storePtr)
+  ds.maxWalSegmentBytes =
+    if max_bytes <= 0'i64: DefaultMaxWalSegmentBytes
+    else: max(MinMaxWalSegmentBytes, max_bytes)
+  ROCAOS_OK
 
 proc rocaos_close*(storePtr: pointer, write_snapshot: int32): int32 {.exportc: "rocaos_close", cdecl, dynlib.} =
   rocaosEnsureNimInit()
@@ -743,6 +760,41 @@ proc rocaos_compact_segments*(storePtr: pointer,
   except Defect as e:
     setLastError(e.msg)
     return ROCAOS_ERR_IO
+
+proc rocaos_set_commit_horizon*(storePtr: pointer, max_parent_depth: int32): int32 {.
+    exportc: "rocaos_set_commit_horizon", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or not isLive(storePtr):
+    setLastError("NULL or closed store handle")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let ds = cast[RoCaosDiskStore](storePtr)
+    if not ds.isOpen:
+      return ROCAOS_ERR_INVALID_ARG
+    ds.setCommitHorizon(int(max_parent_depth))
+    return ROCAOS_OK
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
+proc rocaos_get_commit_horizon*(storePtr: pointer, out_depth: ptr int32,
+                                out_shallow: ptr int32): int32 {.
+    exportc: "rocaos_get_commit_horizon", cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or not isLive(storePtr):
+    setLastError("NULL or closed store handle")
+    return ROCAOS_ERR_INVALID_ARG
+  let ds = cast[RoCaosDiskStore](storePtr)
+  if not ds.isOpen:
+    return ROCAOS_ERR_INVALID_ARG
+  if out_depth != nil: out_depth[] = int32(ds.store.commitHorizonDepth)
+  if out_shallow != nil: out_shallow[] = int32(ord(ds.store.historyShallow))
+  ROCAOS_OK
 
 proc rocaos_get_recovery_info*(storePtr: pointer,
                                out_info: ptr CRocaosRecoveryInfo): int32 {.exportc: "rocaos_get_recovery_info", cdecl, dynlib.} =
@@ -1595,7 +1647,8 @@ proc verifyClosureForPackExport(ds: RoCaosDiskStore, roots: seq[Digest256], sha1
     of gokCommit:
       stack.add(grec.commitTreeOid)
       for p in grec.commitParents:
-        stack.add(p)
+        if ds.store.followsParent(p):
+          stack.add(p)
   ROCAOS_OK
 
 proc rocaos_export_pack_v2*(storePtr: pointer,

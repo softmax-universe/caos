@@ -19,6 +19,7 @@ const
   RibltSymbolBytes* = 214
   RibltBucketWireBytes* = 236
   MaxRatelessBuckets* = 4_194_304
+  RatelessPrefixBuckets* = 128
   RibltWireMagic = "RIB1"
   RibltWireHeaderBytes = 4 + 4 + 32 ## "RIB1" + numBuckets:u32BE + senderStepId:32B
   RibltWireTagBytes = 16            ## Trailing 16-byte SHA-256 integrity tag
@@ -46,6 +47,10 @@ type
     count*: int32
     checksum128*: array[16, byte]
     symbolXor*: RibltSymbol214
+
+  RatelessPrefix128* = array[RatelessPrefixBuckets, RatelessIbltBucket]
+    ## Buckets `0 ..< 128` of a set's sketch. Bucket `i` does not depend on how many buckets are
+    ## produced, and a bucket is a signed count plus XORs, so entries can be added and removed.
 
   ReconcileStatus* = enum
     rsOk
@@ -199,6 +204,29 @@ func ltHashForSyncEntry*(e: WorkspaceSyncEntry): LtHash1024 =
     ltHashForLeaf(e.sha1Namespace, e.mode, e.path, e.targetId)
   of wsekMount:
     ltHashForMount(e.sha1Namespace, e.path, e.targetId)
+
+func toLtHashBatchItem(e: WorkspaceSyncEntry): LtHashBatchItem {.inline.} =
+  LtHashBatchItem(isMount: e.kind == wsekMount, sha1Namespace: e.sha1Namespace,
+                  mode: e.mode, path: e.path, target: e.targetId)
+
+proc ltHashAccumulateSyncEntries*(acc: var LtHash1024, entries: openArray[WorkspaceSyncEntry],
+                                  subtract: bool = false) =
+  ## Adds (or subtracts) the hashes of `entries`, four at a time where possible.
+  var i = 0
+  while i + 4 <= entries.len:
+    var items: array[4, LtHashBatchItem]
+    var hashes: array[4, LtHash1024]
+    for l in 0 ..< 4:
+      items[l] = toLtHashBatchItem(entries[i + l])
+    ltHash1024Batch4(items, hashes)
+    for l in 0 ..< 4:
+      if subtract: ltHashSubInPlace(acc, hashes[l])
+      else: ltHashAddInPlace(acc, hashes[l])
+    i += 4
+  while i < entries.len:
+    if subtract: ltHashSubInPlace(acc, ltHashForSyncEntry(entries[i]))
+    else: ltHashAddInPlace(acc, ltHashForSyncEntry(entries[i]))
+    inc i
 
 func serializeSyncEntryRaw*(e: WorkspaceSyncEntry, outRaw: var seq[byte]): bool =
   ## Canonical byte layout: `1B kind + 1B ns + 1B modeCode + 2B pathLenBE + 32B targetId + pathBytes`.
@@ -438,6 +466,36 @@ proc encodeRatelessSketch*(entries: openArray[WorkspaceSyncEntry],
       applySymbolToBucket(result[bIdx], 1'i32, chk, sym)
       bIdx = stream.nextBucketIndex()
 
+# ---------------------------------------------------------------------------
+# Incremental 128-bucket prefix
+# ---------------------------------------------------------------------------
+
+proc updateRatelessPrefix*(prefix: var RatelessPrefix128, entry: WorkspaceSyncEntry, sign: int32) =
+  ## Adds (`sign = 1`) or removes (`sign = -1`) one entry. Costs one hashing pass over the entry's
+  ## symbols, independent of the set size. The caller keeps the set duplicate-free.
+  var symbols: seq[RibltSymbol214]
+  let ok = splitEntryIntoSymbols(entry, symbols)
+  doAssert ok, "Invalid WorkspaceSyncEntry passed to updateRatelessPrefix"
+  for sym in symbols:
+    let chk = computeSymbolChecksum128(sym)
+    var stream = initSymbolBucketStream(sym)
+    var bIdx = stream.nextBucketIndex()
+    while bIdx < RatelessPrefixBuckets:
+      applySymbolToBucket(prefix[bIdx], sign, chk, sym)
+      bIdx = stream.nextBucketIndex()
+
+{.push checks: off.}
+proc combineRatelessPrefix3Way*(dst: var RatelessPrefix128, base, branchA, branchB: RatelessPrefix128) =
+  ## `A + B - base`, the sketch of a disjoint 3-way merge. `dst` may alias an operand.
+  for i in 0 ..< RatelessPrefixBuckets:
+    let (o, a, b) = (base[i], branchA[i], branchB[i])
+    dst[i].count = cast[int32](cast[uint32](a.count) + cast[uint32](b.count) - cast[uint32](o.count))
+    for k in 0 ..< 16:
+      dst[i].checksum128[k] = a.checksum128[k] xor b.checksum128[k] xor o.checksum128[k]
+    for k in 0 ..< RibltSymbolBytes:
+      dst[i].symbolXor[k] = a.symbolXor[k] xor b.symbolXor[k] xor o.symbolXor[k]
+{.pop.}
+
 func putU32BE(dst: var openArray[byte], off: int, v: uint32) {.inline.} =
   dst[off]     = byte((v shr 24) and 0xFF'u32)
   dst[off + 1] = byte((v shr 16) and 0xFF'u32)
@@ -646,10 +704,8 @@ proc reassembleAndVerifyPeeled(peeled: openArray[tuple[sym: RibltSymbol214, sign
   localOnly.sort(syncEntryCmp)
 
   var candidateLt = localLtHash
-  for e in remoteOnly:
-    ltHashAddInPlace(candidateLt, ltHashForSyncEntry(e))
-  for e in localOnly:
-    ltHashSubInPlace(candidateLt, ltHashForSyncEntry(e))
+  ltHashAccumulateSyncEntries(candidateLt, remoteOnly)
+  ltHashAccumulateSyncEntries(candidateLt, localOnly, subtract = true)
   let candidateStepId = ltHashStepId(candidateLt)
 
   if hasRemoteStepId and candidateStepId != remoteStepId:

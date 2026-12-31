@@ -10,6 +10,7 @@ pub const ROCAOS_ERR_CLOSURE: i32 = -3;
 pub const ROCAOS_ERR_CAS_CONFLICT: i32 = -4;
 pub const ROCAOS_ERR_IO: i32 = -5;
 pub const ROCAOS_ERR_CORRUPTION: i32 = -6;
+pub const ROCAOS_ERR_LOCKED: i32 = -7;
 pub const ROCAOS_HEAD_MISSING: i32 = 0;
 pub const ROCAOS_HEAD_LIVE: i32 = 1;
 pub const ROCAOS_HEAD_TOMBSTONED: i32 = 2;
@@ -69,6 +70,7 @@ pub struct rocaos_tree_leaf_t {
 
 extern "C" {
     pub fn rocaos_open(dir_path: *const c_char, grace_epochs: i32, max_segment_bytes: i64, sync_every_commit: i32, out_store: *mut *mut rocaos_store_t) -> i32;
+    pub fn rocaos_set_max_wal_segment_bytes(store: *mut rocaos_store_t, max_bytes: i64) -> i32;
     pub fn rocaos_close(store: *mut rocaos_store_t, write_snapshot: i32) -> i32;
     pub fn rocaos_sync(store: *mut rocaos_store_t) -> i32;
     pub fn rocaos_write_snapshot(store: *mut rocaos_store_t) -> i32;
@@ -86,6 +88,8 @@ extern "C" {
     pub fn rocaos_delete_ref_sha1(store: *mut rocaos_store_t, ref_name: *const c_char, expected_old_hex40: *const c_char) -> i32;
     pub fn rocaos_get_ref_sha1(store: *mut rocaos_store_t, ref_name: *const c_char, out_hex40: *mut c_char) -> i32;
     pub fn rocaos_checkpoint_tree(store: *mut rocaos_store_t, sha1: i32, leaves: *const rocaos_tree_leaf_t, leaf_count: usize, out_hex: *mut c_char) -> i32;
+    pub fn rocaos_set_commit_horizon(store: *mut rocaos_store_t, max_parent_depth: i32) -> i32;
+    pub fn rocaos_get_commit_horizon(store: *mut rocaos_store_t, out_depth: *mut i32, out_shallow: *mut i32) -> i32;
     pub fn rocaos_advance_epoch(store: *mut rocaos_store_t) -> i32;
     pub fn rocaos_gc_stage1(store: *mut rocaos_store_t, out_tombstoned: *mut i32) -> i32;
     pub fn rocaos_gc_stage2(store: *mut rocaos_store_t, out_reclaimed: *mut i32) -> i32;

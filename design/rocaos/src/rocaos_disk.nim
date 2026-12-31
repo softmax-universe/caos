@@ -1,5 +1,5 @@
 ## RoCAOS Production `ext4` Append-Only Disk Engine (`pack_delta.<seg>.slab`, `cells.slab`,
-## `handles.wal`, `index.snap`), Zero-Move Segment GC & Sparse Evacuation, `O(tail)` Snapshot
+## `handles.<seq>.wal`, `index.snap`), Zero-Move Segment GC & Sparse Evacuation, `O(tail)` Snapshot
 ## Startup, Full `256-Bit` Git Object Support (`blob`, `tree`, `commit`, `160000` Gitlinks),
 ## Strict Ordered `fsync` Crash-Closure Recovery, and Loopback UDP Transport (`Nim 2.2.6`).
 ##
@@ -13,14 +13,17 @@
 ##      `compactSparseSegments` evacuates sparse sealed segments with strict crash ordering:
 ##      `fsync(activeSeg) -> write+fsync(walEvacuatePackSegment) -> unlink(oldSeg) + fsyncDir`.
 ##   2. `cells.slab`: Append-only `64-byte` `RoCaosCell` stream (`4,096-byte` page-aligned on
-##      checkpoint/epoch flush, readable via `std/memfiles` `mmap` or `pread`).
-##   3. `handles.wal`: Append-only `RWL1` transactional journal with 128-bit SHA-256 tags.
+##      checkpoint/epoch flush, readable via `std/memfiles` `mmap` or `pread`). Cell indices are
+##      stable; dead blocks are dropped by a sparse rewrite after a checkpoint.
+##   3. `handles.<seq>.wal`: Rolling `RWL1` transactional journal with 128-bit SHA-256 tags, under
+##      one writer (`rocaos.lock`); see `docs/ROLLING_WAL_AND_LOCKING.md`.
 ##   4. `index.snap`: Atomic `RIS1` startup index snapshot with 128-bit SHA-256 trailer chained
-##      to `handles.wal`, enabling `< 20 ms` `O(tail)` cold startup with automatic fallback to
+##      to the WAL, enabling `< 20 ms` `O(tail)` cold startup with automatic fallback to
 ##      byte-`0` full cold replay on any corruption or active-tail mismatch.
 
 import std/[algorithm, memfiles, nativesockets, net, os, posix, sequtils, sets, strutils, tables]
-import ./[rocaos_crypto, rocaos_deflate, rocaos_git_delta, rocaos_cell, rocaos_store]
+import ./[rocaos_crypto, rocaos_deflate, rocaos_git_delta, rocaos_cell, rocaos_store, rocaos_disk_ridx]
+export rocaos_disk_ridx
 
 func packSegmentFileName*(segId: uint32): string =
   doAssert segId >= 1'u32, "Segment IDs must be >= 1"
@@ -35,7 +38,13 @@ const
 
   PackSlabFileName*       = "pack_delta.000001.slab"
   CellsSlabFileName*      = "cells.slab"
-  HandlesWalFileName*     = "handles.wal"
+  HandlesWalFileName*     = "handles.wal" ## Legacy single-file WAL, replayed as segment `0`
+  WriterLockFileName*     = "rocaos.lock"
+  CellsSlabTmpPrefix      = "cells.slab.tmp."
+
+  DefaultMaxWalSegmentBytes* = 64'i64 * 1024 * 1024
+  MinMaxWalSegmentBytes*     = 4096'i64
+  CellReclaimMinBytes        = 64'i64 * 1024 ## Smallest dead space worth a `cells.slab` rewrite
   IndexSnapshotFileName*  = "index.snap"
   IndexSnapshotTmpPrefix  = "index.snap.tmp."
 
@@ -47,6 +56,11 @@ const
   IndexSnapshotVersionRecipes = 4'u32    ## Physical record table plus tree-recipe id set
   IndexSnapshotVersionFramed = 3'u32     ## Adds the physical record table (compressed/delta records)
   IndexSnapshotVersionWorkspaces = 5'u32 ## Adds pinned mount snapshots & LtHash1024 workspaces
+  IndexSnapshotVersionSegmentedWal = 6'u32
+    ## Records the covered WAL segment; carries every section above. Written unless a commit
+    ## horizon was ever set, so such stores stay readable by earlier builds.
+  IndexSnapshotVersionHorizon = 7'u32
+    ## `v6` plus `commitHorizonDepth` after the WAL segment id; history may be shallow.
 
   PackKindFullBase*      = 0'u8 ## Full Git blob (`gokBlob`)
   PackKindRefDelta*      = 1'u8 ## Standard Git `REF_DELTA` blob (`gokBlob`)
@@ -93,6 +107,9 @@ func fullKindOf*(kind: uint8): uint8 {.inline.} =
   if kind == PackKindRefDelta: PackKindFullBase else: kind and 0x1F'u8
 
 type
+  RoCaosLockedError* = object of IOError
+    ## Another writer holds `<dir>/rocaos.lock`. Nothing on disk was touched.
+
   RoCaosCorruptionError* = object of IOError
     ## Raised when mid-file on-disk corruption (or missing committed slab files) is detected
     ## ahead of valid trailing frames/records; startup refuses with zero on-disk mutations.
@@ -122,6 +139,8 @@ type
     walWorkspaceUnmount    = 19'u8
     walWorkspaceMoveMount  = 20'u8
     walWorkspaceBatchApply = 21'u8
+    walSegmentHeader       = 22'u8 ## First frame of a rolled segment; chains it to its predecessor
+    walSetCommitHorizon    = 23'u8
 
   WalPutSubKind = enum
     wpskApplyCellCommit = 0'u8
@@ -219,7 +238,15 @@ type
 
     packEndOffset*: uint64
     cellsEndCount*: uint64
-    walEndOffset*: uint64
+    walEndOffset*: uint64 ## End of the active WAL segment, pending frames included
+
+    maxWalSegmentBytes*: int64
+    walSegId*: uint32 ## Active WAL segment; `0` is the legacy `handles.wal`
+    walFirstSegId*: uint32 ## Oldest WAL segment on disk
+    walSegBytes: uint64 ## Bytes written to the active WAL segment
+    walHistoryPruned*: bool ## Older segments are gone: `index.snap` holds the only copy of the prefix
+    lockFd: cint
+    lockOwnerPid: int
 
     pendingCellsBytes: seq[byte]
     pendingWalBytes: seq[byte]
@@ -229,6 +256,14 @@ type
     packBlobLocs*: Table[Digest256, PackSlabLoc]
     canonicalCellSpans*: Table[CanonicalC32, tuple[startIdx: uint64, count: uint16]]
     coordPathMap*: Table[tuple[handleId: string, coords: ArgTreeCoords5], string]
+
+    activeOids: seq[Digest256] ## Records in the active segment
+    unsealedOids: Table[uint32, seq[Digest256]] ## Records of sealed segments not yet indexed
+    looseOids: HashSet[Digest256] ## Objects possibly read through cells or a tree recipe
+    ridxSealed: Table[uint32, SealedSegment]
+    ridxStamp: array[3, int]
+    ridxHold: bool
+    ridxFilesWritten, ridxFilesRejected: int
 
     fsyncCountPack*: int
     fsyncCountCells*: int
@@ -248,229 +283,49 @@ type
     bytesSent*: int
     bytesReceived*: int
 
+include ./rocaos_disk_codec
+
 # ---------------------------------------------------------------------------
-# 1. Low-Level Big-Endian Serialization & POSIX File I/O Helpers
+# 1B. Multi-Process Writer Exclusion (`<dir>/rocaos.lock`)
 # ---------------------------------------------------------------------------
 
-proc c_rename_atomic(oldname, newname: cstring): cint {.importc: "rename", header: "<stdio.h>".}
+proc c_flock(fd, operation: cint): cint {.importc: "flock", header: "<sys/file.h>".}
+var
+  LOCK_EX {.importc, header: "<sys/file.h>".}: cint
+  LOCK_NB {.importc, header: "<sys/file.h>".}: cint
+  LOCK_UN {.importc, header: "<sys/file.h>".}: cint
+  O_CLOEXEC_FLAG {.importc: "O_CLOEXEC", header: "<fcntl.h>".}: cint
 
-func putU16BE(dst: var seq[byte], v: uint16) {.inline.} =
-  dst.add(byte((v shr 8) and 0xFF'u16))
-  dst.add(byte(v and 0xFF'u16))
-
-func putU32BE(dst: var seq[byte], v: uint32) {.inline.} =
-  dst.add(byte((v shr 24) and 0xFF'u32))
-  dst.add(byte((v shr 16) and 0xFF'u32))
-  dst.add(byte((v shr 8) and 0xFF'u32))
-  dst.add(byte(v and 0xFF'u32))
-
-func putI32BE(dst: var seq[byte], v: int32) {.inline.} =
-  dst.putU32BE(cast[uint32](v))
-
-func putU64BE(dst: var seq[byte], v: uint64) {.inline.} =
-  for shift in [56, 48, 40, 32, 24, 16, 8, 0]:
-    dst.add(byte((v shr uint64(shift)) and 0xFF'u64))
-
-func putI64BE(dst: var seq[byte], v: int64) {.inline.} =
-  dst.putU64BE(cast[uint64](v))
-
-func putString16(dst: var seq[byte], s: string) {.inline.} =
-  doAssert s.len <= 65535
-  dst.putU16BE(uint16(s.len))
-  for ch in s:
-    dst.add(byte(ord(ch)))
-
-func putBytes32(dst: var seq[byte], b32: array[32, byte]) {.inline.} =
-  for b in b32:
-    dst.add(b)
-
-func putCell64(dst: var seq[byte], cell: RoCaosCell) {.inline.} =
-  for i in 0 ..< CellBytes:
-    dst.add(byte(ord(cell[i])))
-
-{.push checks: off.}
-func readU16BE(src: openArray[byte], pos: var int, outVal: var uint16): bool {.inline.} =
-  if pos + 2 > src.len: return false
-  outVal = (uint16(src[pos]) shl 8) or uint16(src[pos + 1])
-  pos += 2
-  true
-
-func readU32BE(src: openArray[byte], pos: var int, outVal: var uint32): bool {.inline.} =
-  if pos + 4 > src.len: return false
-  outVal = (uint32(src[pos]) shl 24) or (uint32(src[pos + 1]) shl 16) or
-           (uint32(src[pos + 2]) shl 8) or uint32(src[pos + 3])
-  pos += 4
-  true
-
-func readI32BE(src: openArray[byte], pos: var int, outVal: var int32): bool {.inline.} =
-  var u: uint32
-  if not readU32BE(src, pos, u): return false
-  outVal = cast[int32](u)
-  true
-
-func readU64BE(src: openArray[byte], pos: var int, outVal: var uint64): bool {.inline.} =
-  if pos + 8 > src.len: return false
-  var r = 0'u64
-  for i in 0 ..< 8:
-    r = (r shl 8) or uint64(src[pos + i])
-  pos += 8
-  outVal = r
-  true
-
-func readI64BE(src: openArray[byte], pos: var int, outVal: var int64): bool {.inline.} =
-  var u: uint64
-  if not readU64BE(src, pos, u): return false
-  outVal = cast[int64](u)
-  true
-
-proc readString16(src: openArray[byte], pos: var int, outStr: var string): bool {.inline.} =
-  var slen: uint16
-  if not readU16BE(src, pos, slen): return false
-  let n = int(slen)
-  if pos + n > src.len: return false
-  outStr = newString(n)
-  if n > 0:
-    copyMem(addr outStr[0], unsafeAddr src[pos], n)
-  pos += n
-  true
-
-proc readBytesFixed[N: static[int]](src: openArray[byte], pos: var int,
-                                    outArr: var array[N, byte]): bool {.inline.} =
-  if pos + N > src.len: return false
-  when N > 0:
-    copyMem(addr outArr[0], unsafeAddr src[pos], N)
-  pos += N
-  true
-
-proc readCell64(src: openArray[byte], pos: var int, outCell: var RoCaosCell): bool {.inline.} =
-  if pos + CellBytes > src.len: return false
-  copyMem(addr outCell[0], unsafeAddr src[pos], CellBytes)
-  pos += CellBytes
-  true
-{.pop.}
-
-func computeTag16(data: openArray[byte]): array[16, byte] {.inline.} =
-  let d = sha256Digest(data)
-  for i in 0 ..< 16:
-    result[i] = d[i]
-
-func isZeroDigest(d: Digest256): bool {.inline.} =
-  for b in d:
-    if b != 0'u8: return false
-  true
-
-func isZeroPadCell*(cell: RoCaosCell): bool {.inline.} =
-  for ch in cell:
-    if ch != '\0': return false
-  true
-
-proc writeAllFd(fd: cint, data: openArray[byte]) =
-  var written = 0
-  while written < data.len:
-    let rc = posix.write(fd, unsafeAddr data[written], data.len - written)
-    if rc < 0:
-      if errno == EINTR:
-        continue
-      raiseOSError(osLastError(), "posix.write failed on slab/wal fd")
-    if rc == 0:
-      raise newException(IOError, "posix.write returned 0 bytes on slab/wal fd")
-    written += rc
-
-proc fsyncChecked(fd: cint) =
+proc acquireWriterLock(dir: string): tuple[fd: cint, created: bool] =
+  ## Non-blocking exclusive `flock`. It belongs to the open file description, so a second
+  ## writer in the same process conflicts exactly like one in another process.
+  let path = dir / WriterLockFileName
   while true:
-    let rc = posix.fsync(fd)
-    if rc == 0:
-      return
-    if errno == EINTR:
-      continue
-    raiseOSError(osLastError(), "posix.fsync failed")
-
-proc ftruncateChecked(fd: cint, targetLen: int64) =
-  while true:
-    let rc = posix.ftruncate(fd, Off(targetLen))
-    if rc == 0:
-      return
-    if errno == EINTR:
-      continue
-    raiseOSError(osLastError(), "posix.ftruncate failed")
-
-proc seekEndChecked(fd: cint): int64 =
-  let pos = posix.lseek(fd, Off(0), SEEK_END)
-  if pos < 0:
-    raiseOSError(osLastError(), "posix.lseek(SEEK_END) failed")
-  int64(pos)
-
-proc fdSizeChecked(fd: cint): int64 =
-  var st: Stat
-  if posix.fstat(fd, st) != 0:
-    raiseOSError(osLastError(), "posix.fstat failed")
-  int64(st.st_size)
-
-proc preadExactFd(fd: cint, startOff: int64, len: int): seq[byte] =
-  if len <= 0:
-    return @[]
-  result = newSeq[byte](len)
-  var got = 0
-  while got < len:
-    let rc = posix.pread(fd, addr result[got], len - got, Off(startOff + int64(got)))
-    if rc < 0:
-      if errno == EINTR:
+    var created = false
+    var fd = posix.open(path.cstring, O_RDWR or O_CLOEXEC_FLAG)
+    if fd < 0 and errno == ENOENT:
+      fd = posix.open(path.cstring, O_RDWR or O_CREAT or O_EXCL or O_CLOEXEC_FLAG, 0o644)
+      if fd < 0 and errno == EEXIST:
         continue
-      raiseOSError(osLastError(), "posix.pread failed")
-    if rc == 0:
-      result.setLen(got)
-      break
-    got += rc
-
-proc readEntireFd(fd: cint): seq[byte] =
-  let sz = int(fdSizeChecked(fd))
-  if sz <= 0:
-    return @[]
-  preadExactFd(fd, 0'i64, sz)
-
-proc unlinkIdempotent(path: string): bool =
-  let rc = posix.unlink(path.cstring)
-  if rc == 0:
-    return true
-  if errno == ENOENT:
-    return false
-  raiseOSError(osLastError(), "posix.unlink failed on " & path)
-
-proc fsyncDirectory(dirPath: string) =
-  let dfd = posix.open(dirPath.cstring, O_RDONLY)
-  if dfd >= 0:
-    try:
-      fsyncChecked(dfd)
-    finally:
-      discard posix.close(dfd)
-
-func parsePackSegmentIdFromFileName*(fname: string, outSegId: var uint32): bool =
-  ## Matches `"pack_delta.<6-digits>.slab"` with `segId >= 1`.
-  if fname.len != 22:
-    return false
-  if not fname.startsWith("pack_delta.") or not fname.endsWith(".slab"):
-    return false
-  var acc = 0'u64
-  for i in 11 ..< 17:
-    let ch = fname[i]
-    if ch notin {'0' .. '9'}:
-      return false
-    acc = acc * 10'u64 + uint64(ord(ch) - ord('0'))
-  if acc == 0'u64 or acc > uint64(high(uint32)):
-    return false
-  outSegId = uint32(acc)
-  true
-
-proc packSegmentPath*(ds: RoCaosDiskStore, segId: uint32 = 0'u32): string =
-  let id = if segId == 0'u32: ds.activeSegId else: segId
-  packSegmentPath(ds.dir, id)
-
-proc activeSegmentIds*(ds: RoCaosDiskStore): seq[uint32] =
-  ## Returns all currently non-unlinked segment IDs in ascending order.
-  for segId, seg in ds.segments:
-    if not seg.unlinked:
-      result.add(segId)
-  result.sort()
+      created = true
+    if fd < 0:
+      raiseOSError(osLastError(), "Failed to open writer lock " & path)
+    if c_flock(fd, LOCK_EX or LOCK_NB) != 0:
+      let err = osLastError()
+      discard posix.close(fd)
+      if int32(err) == EWOULDBLOCK:
+        raise newException(RoCaosLockedError,
+          "RoCAOS store is locked by another writer: " & path)
+      if int32(err) == EINTR:
+        continue
+      raiseOSError(err, "flock failed on " & path)
+    # A failed open may have removed the file between our `open` and `flock`.
+    var held, named: Stat
+    if posix.fstat(fd, held) != 0 or posix.stat(path.cstring, named) != 0 or
+       held.st_ino != named.st_ino or held.st_dev != named.st_dev:
+      discard posix.close(fd)
+      continue
+    return (fd, created)
 
 # ---------------------------------------------------------------------------
 # 2. Linux `statfs` `ext4` Verification & Physical `st_blocks * 512` Inspector
@@ -925,1801 +780,11 @@ proc attachLazyLoaders(ds: RoCaosDiskStore) =
                                  outCells: var seq[RoCaosCell]): bool =
     weakDs.preadCellSpan(startIdx, count, outCells)
 
-# ---------------------------------------------------------------------------
-# 5. Strict Ordered `ext4` Flush & Dependency-Closure Audits
-# ---------------------------------------------------------------------------
+include ./rocaos_disk_audit
 
-proc flushDirtyTouchesToWal(ds: RoCaosDiskStore)
+include ./rocaos_disk_sealed
 
-proc raiseDiskInvariant(msg: string) {.noinline.} =
-  raise newException(IOError, msg)
-
-proc checkDiskInvariant(cond: bool, msg: string) {.inline.} =
-  if not cond:
-    raiseDiskInvariant(msg)
-
-proc raiseDiskCorruption(msg: string) {.noinline.} =
-  raise newException(RoCaosCorruptionError, msg)
-
-proc checkNoDiskCorruption(cond: bool, msg: string) {.inline.} =
-  if not cond:
-    raiseDiskCorruption(msg)
-
-proc syncOrdered*(ds: RoCaosDiskStore) =
-  ## Enforces the strict `ext4` ordered crash-closure barrier across rolling slab segments:
-  ##   1. Write & `posix.fsync` every dirty `pack_delta.<seg>.slab` segment FIRST,
-  ##   2. Write & `posix.fsync` `cells.slab` SECOND,
-  ##   3. Write & `posix.fsync` `handles.wal` THIRD (LAST, including queued `P3` touch epochs).
-  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
-  ds.flushDirtyTouchesToWal()
-  var dirtySegIds: seq[uint32]
-  for segId, seg in ds.segments:
-    if (not seg.unlinked) and seg.pendingBytes.len > 0:
-      dirtySegIds.add(segId)
-  dirtySegIds.sort()
-  for segId in dirtySegIds:
-    var seg = ds.segments[segId]
-    writeAllFd(seg.fd, seg.pendingBytes)
-    seg.committedBytes += uint64(seg.pendingBytes.len)
-    seg.pendingBytes.setLen(0)
-    ds.segments[segId] = seg
-    fsyncChecked(seg.fd)
-    inc ds.fsyncCountPack
-
-  if ds.pendingCellsBytes.len > 0:
-    writeAllFd(ds.cellsFd, ds.pendingCellsBytes)
-    ds.pendingCellsBytes.setLen(0)
-    fsyncChecked(ds.cellsFd)
-    inc ds.fsyncCountCells
-
-  if ds.pendingWalBytes.len > 0:
-    writeAllFd(ds.walFd, ds.pendingWalBytes)
-    ds.pendingWalBytes.setLen(0)
-    fsyncChecked(ds.walFd)
-    inc ds.fsyncCountWal
-
-proc totalFsyncCalls*(ds: RoCaosDiskStore): int {.inline.} =
-  ds.fsyncCountPack + ds.fsyncCountCells + ds.fsyncCountWal + ds.fsyncCountSnap
-
-proc verifySegmentAccounting*(ds: RoCaosDiskStore) =
-  ## The physical record table, the location aliases held by the object index, and the
-  ## per-segment live counters that decide what may be unlinked must agree. Part of the full
-  ## audit, not of open: stores written by earlier builds may over-count (which only keeps a
-  ## segment alive) and have to stay readable.
-  let st = ds.store
-  var counts = initCountTable[uint32]()
-  var byteCounts = initCountTable[uint32]()
-  for oid, meta in ds.packObjectLocs:
-    checkDiskInvariant(meta.segId in ds.segments and not ds.segments[meta.segId].unlinked,
-                       "Physical record references missing/unlinked segment " & oidHex(oid))
-    checkDiskInvariant(ds.packBlobLocs.getOrDefault(oid) == (meta.segId, meta.offset),
-                       "Physical record location aliases disagree")
-    counts.inc(meta.segId)
-    byteCounts.inc(meta.segId, meta.recBytes)
-    if oid in st.gitObjects256 and st.gitObjects256[oid].lifecycle != olcReclaimed:
-      let grec = st.gitObjects256[oid]
-      # A cell-backed blob need not name its record; a tree or commit must.
-      checkDiskInvariant(
-        (grec.kind == gokBlob and not grec.hasDiskLoc) or
-        (grec.hasDiskLoc and grec.diskSegId == meta.segId and grec.diskRecOffset == meta.offset),
-        "Git object location alias disagrees: " & oidHex(oid))
-    if oid in st.packBlobs and st.packBlobs[oid].lifecycle != olcReclaimed and
-       not st.packBlobs[oid].storedInCellSlabs:
-      let brec = st.packBlobs[oid]
-      checkDiskInvariant(brec.hasDiskLoc and brec.diskSegId == meta.segId and
-                         brec.diskRecOffset == meta.offset, "Pack blob location alias disagrees")
-  for sid, seg in ds.segments:
-    checkDiskInvariant(seg.nonReclaimedRecordCount == counts.getOrDefault(sid) and
-                       seg.nonReclaimedRecordBytes == int64(byteCounts.getOrDefault(sid)),
-                       "Segment live-record accounting disagrees with physical record table: " & $sid)
-proc verifyDiskStoreClosure*(ds: RoCaosDiskStore) =
-  ## Verifies 100% dependency closure across `gitRefs256`, `gitObjects256`, `packBlobs`,
-  ## `objects`, `segments`, and `handles`. Raises catchable `IOError` on any on-disk corruption.
-  let st = ds.store
-  for oid, brec in st.packBlobs.mpairs:
-    if brec.lifecycle != olcReclaimed:
-      if brec.kind == pskGitDelta:
-        checkDiskInvariant(
-          brec.baseBlobOid in st.packBlobs and
-          st.packBlobs[brec.baseBlobOid].lifecycle != olcReclaimed,
-          "Delta blob points to missing/reclaimed base blob!"
-        )
-        var cur = oid
-        var hops = 0
-        while cur in st.packBlobs and st.packBlobs[cur].kind == pskGitDelta:
-          inc hops
-          checkDiskInvariant(hops <= MaxGitDeltaChainDepth, "Delta chain exceeds MaxGitDeltaChainDepth")
-          cur = st.packBlobs[cur].baseBlobOid
-        checkDiskInvariant(
-          cur in st.packBlobs and st.packBlobs[cur].lifecycle != olcReclaimed,
-          "Delta chain terminates at missing/reclaimed base"
-        )
-
-      if brec.hasDiskLoc:
-        checkDiskInvariant(
-          brec.diskSegId in ds.segments and (not ds.segments[brec.diskSegId].unlinked),
-          "PackBlob references missing or unlinked segment " & $brec.diskSegId
-        )
-        checkDiskInvariant(
-          brec.diskRecOffset + uint64(PackMinRecordBytes) <= ds.segments[brec.diskSegId].queuedEndOffset,
-          "PackBlob offset out of bounds in segment " & $brec.diskSegId
-        )
-      elif brec.storedInCellSlabs:
-        var hasLiveCarrier = false
-        for cc in brec.carrierCells:
-          if cc in st.objects and st.objects[cc].lifecycle != olcReclaimed:
-            hasLiveCarrier = true
-            break
-        checkDiskInvariant(hasLiveCarrier, "Cell-backed blob missing non-reclaimed carrier cell")
-
-      if brec.payloadLoaded:
-        var checkChainLoaded = true
-        var cur = oid
-        while cur in st.packBlobs:
-          if not st.packBlobs[cur].payloadLoaded:
-            checkChainLoaded = false
-            break
-          if st.packBlobs[cur].kind == pskFullBaseBlob:
-            break
-          cur = st.packBlobs[cur].baseBlobOid
-        if checkChainLoaded:
-          let uncompExpected = brec.uncompressedLen
-          var resolved: seq[byte]
-          checkDiskInvariant(
-            st.resolveGitBlobBytes(oid, resolved),
-            "Dangling or unresolvable Git delta base for blob " & oidHex(oid)
-          )
-          checkDiskInvariant(
-            resolved.len == uncompExpected,
-            "Resolved blob length mismatch for " & oidHex(oid)
-          )
-          checkDiskInvariant(
-            gitObjectKey("blob", resolved, isSha1Key(oid)).digest == oid,
-            "Resolved blob hash mismatch for " & oidHex(oid)
-          )
-
-  for oid, meta in ds.packObjectLocs:
-    if isDeltaKind(meta.rpkKind):
-      checkDiskInvariant(
-        meta.baseOid in ds.packObjectLocs or
-        (meta.rpkKind == PackKindRefDelta and meta.baseOid in st.packBlobs),
-        "Delta record lost its base record: " & oidHex(oid)
-      )
-
-  for oid, grec in st.gitObjects256.mpairs:
-    if grec.lifecycle != olcReclaimed:
-      if grec.hasDiskLoc:
-        checkDiskInvariant(
-          grec.diskSegId in ds.segments and (not ds.segments[grec.diskSegId].unlinked),
-          "GitObject256 references missing/unlinked segment " & $grec.diskSegId
-        )
-        checkDiskInvariant(
-          grec.diskRecOffset + uint64(PackMinRecordBytes) <= ds.segments[grec.diskSegId].queuedEndOffset,
-          "GitObject256 offset out of segment bounds"
-        )
-      if grec.isTreeRecipe:
-        checkDiskInvariant(grec.kind == gokTree and not grec.hasDiskLoc and
-          st.ensureGitObjectContentLoaded(oid), "Invalid historical tree recipe " & oidHex(oid))
-      case grec.kind
-      of gokBlob:
-        checkDiskInvariant(
-          oid in st.packBlobs and st.packBlobs[oid].lifecycle != olcReclaimed,
-          "Blob GitObject256 missing backing PackBlobRecord"
-        )
-      of gokTree:
-        for te in grec.treeEntries:
-          if te.mode == "160000":
-            if te.childOid in st.gitObjects256 and st.gitObjects256[te.childOid].lifecycle != olcReclaimed:
-              checkDiskInvariant(
-                st.gitObjects256[te.childOid].kind == gokCommit,
-                "160000 gitlink targets non-commit object"
-              )
-          elif te.mode == "40000":
-            checkDiskInvariant(
-              te.childOid in st.gitObjects256 and
-              st.gitObjects256[te.childOid].lifecycle != olcReclaimed and
-              st.gitObjects256[te.childOid].kind == gokTree,
-              "Tree 40000 entry targets missing or non-tree object"
-            )
-          else:
-            checkDiskInvariant(
-              te.childOid in st.gitObjects256 and
-              st.gitObjects256[te.childOid].lifecycle != olcReclaimed and
-              st.gitObjects256[te.childOid].kind == gokBlob,
-              "Tree file entry targets missing or non-blob object"
-            )
-      of gokCommit:
-        checkDiskInvariant(
-          grec.commitTreeOid in st.gitObjects256 and
-          st.gitObjects256[grec.commitTreeOid].lifecycle != olcReclaimed and
-          st.gitObjects256[grec.commitTreeOid].kind == gokTree,
-          "Commit targets missing or non-tree root"
-        )
-        for p in grec.commitParents:
-          checkDiskInvariant(
-            p in st.gitObjects256 and
-            st.gitObjects256[p].lifecycle != olcReclaimed and
-            st.gitObjects256[p].kind == gokCommit,
-            "Commit targets missing or non-commit parent"
-          )
-
-  for refName, refOid in st.gitRefs256.mpairs:
-    checkDiskInvariant(
-      refOid in st.gitObjects256 and st.gitObjects256[refOid].lifecycle == olcLive,
-      "Pinned Git ref '" & refName & "' points to non-live object " & oidHex(refOid)
-    )
-
-  for c, orec in st.objects.mpairs:
-    if orec.lifecycle != olcReclaimed:
-      if orec.hasDiskCellSpan:
-        checkDiskInvariant(
-          orec.diskCellCount >= 1'u16 and
-          orec.diskCellStartIdx + uint64(orec.diskCellCount) <= ds.cellsEndCount,
-          "CanonicalObjectRecord diskCellSpan out of bounds"
-        )
-      if orec.cellsLoaded:
-        checkDiskInvariant(orec.rawCells.len >= 1, "Live/tombstoned object missing rawCells")
-        let info = inspectCell(orec.rawCells[0])
-        checkDiskInvariant(
-          info.validAlphabet and info.integrityOk and info.c == c,
-          "Unverified cell detected in store.objects!"
-        )
-
-  for hid, h in st.handles.mpairs:
-    for path, ent in h.entries.mpairs:
-      checkDiskInvariant(ent.canonical in st.objects, "Handle " & hid & " entry missing canonical object: " & path)
-      checkDiskInvariant(
-        st.objects[ent.canonical].lifecycle == olcLive and
-        st.objects[ent.canonical].refCount >= 1,
-        "Handle " & hid & " entry points to non-live canonical object: " & path
-      )
-      if not ds.lastRecovery.usedIndexSnapshot:
-        let cInfo = inspectCell(ent.cell)
-        checkDiskInvariant(
-          cInfo.validAlphabet and cInfo.integrityOk and cInfo.c == ent.canonical,
-          "Unverified cell on handle " & hid
-        )
-      if ent.hasGitBlob:
-        checkDiskInvariant(ent.gitBlobOid in st.packBlobs, "Handle entry missing packBlob")
-        checkDiskInvariant(
-          st.packBlobs[ent.gitBlobOid].lifecycle == olcLive and
-          st.packBlobs[ent.gitBlobOid].refCount >= 1,
-          "Handle " & hid & " entry points to non-live packBlob: " & path
-        )
-        checkDiskInvariant(
-          ent.gitBlobOid in st.gitObjects256 and
-          st.gitObjects256[ent.gitBlobOid].lifecycle == olcLive,
-          "Handle " & hid & " entry points to non-live gitObjects256: " & path
-        )
-
-    # Verify Two-Gear algebraic ring closure (both sealed AND mid-epoch with pendingDiffs!)
-    var checkSolid = h.solidRing
-    if h.pendingDiffs.len > 0:
-      var netDiffs: seq[RingDiffItem]
-      for key, pd in h.pendingDiffs:
-        if pd.hadAtLastSeal and pd.hasNow:
-          if pd.digestAtLastSeal != pd.digestNow:
-            netDiffs.add(RingDiffItem(key: key, sign: -1, valueDigest: pd.digestAtLastSeal))
-            netDiffs.add(RingDiffItem(key: key, sign: +1, valueDigest: pd.digestNow))
-        elif pd.hadAtLastSeal and not pd.hasNow:
-          netDiffs.add(RingDiffItem(key: key, sign: -1, valueDigest: pd.digestAtLastSeal))
-        elif (not pd.hadAtLastSeal) and pd.hasNow:
-          netDiffs.add(RingDiffItem(key: key, sign: +1, valueDigest: pd.digestNow))
-      applyNetDiffsToSolid(checkSolid, netDiffs)
-    checkDiskInvariant(
-      projectSolidToLiquid(checkSolid).lanes == h.liquidRing.lanes,
-      "Two-Gear ring projection mismatch after recovery on handle " & hid
-    )
-
-  proc verifyWorkspaceStateClosure(label: string, wsSt: LtWorkspaceState) =
-    checkDiskInvariant(wsSt != nil, "Nil LtWorkspaceState on " & label)
-    if wsSt.stepIdValid:
-      checkDiskInvariant(
-        wsSt.cachedStepId == ltHashStepId(wsSt.ltHash),
-        "Cached stepId mismatch on " & label
-      )
-    var mDepth = 0
-    var dErr: string
-    checkDiskInvariant(
-      st.checkSnapshotMountClosureAndDepth(wsSt, mDepth, dErr),
-      "Workspace mount closure failure on " & label & ": " & dErr
-    )
-    for path, leaf in wsSt.leaves:
-      checkDiskInvariant(
-        isValidCanonicalGitPath(path) and isValidLeafMode(leaf.mode) and
-        isSha1Key(leaf.oid) == wsSt.sha1Namespace,
-        "Invalid leaf metadata on " & label & ": " & path
-      )
-      if leaf.mode == "160000":
-        if leaf.oid in st.gitObjects256 and st.gitObjects256[leaf.oid].lifecycle != olcReclaimed:
-          checkDiskInvariant(
-            st.gitObjects256[leaf.oid].kind == gokCommit,
-            "Workspace 160000 gitlink targets non-commit object on " & label
-          )
-      else:
-        checkDiskInvariant(
-          leaf.oid in st.gitObjects256 and
-          st.gitObjects256[leaf.oid].lifecycle == olcLive and
-          st.gitObjects256[leaf.oid].kind == gokBlob,
-          "Workspace " & label & " leaf '" & path & "' points to non-live blob " & oidHex(leaf.oid)
-        )
-    for mPrefix, mVal in wsSt.mounts:
-      checkDiskInvariant(
-        isValidCanonicalGitPath(mPrefix) and mVal.childStepId in st.pinnedMountSnapshots and
-        st.pinnedMountSnapshots[mVal.childStepId].sha1Namespace == wsSt.sha1Namespace,
-        "Workspace " & label & " mount '" & mPrefix & "' references missing/mismatched snapshot"
-      )
-
-  for wid, ws in st.workspaces.mpairs:
-    checkDiskInvariant(isValidWorkspaceId(wid) and ws != nil and ws.workspaceId == wid,
-                       "Invalid workspace record key: " & wid)
-    verifyWorkspaceStateClosure("workspace:" & wid, ws.state)
-
-  let reachableSnaps = st.collectReachablePinnedMountSnapshots(includeLiveFrozenWorkspaces = true)
-  for sid in reachableSnaps:
-    checkDiskInvariant(sid in st.pinnedMountSnapshots,
-                       "Missing reachable pinnedMountSnapshot " & digestToHex(sid))
-    let snap = st.pinnedMountSnapshots[sid]
-    checkDiskInvariant(snap.frozen and snap.stepId() == sid,
-                       "Pinned mount snapshot stepId/frozen invariant broken for " & digestToHex(sid))
-    verifyWorkspaceStateClosure("pinnedSnap:" & digestToHex(sid), snap)
-
-proc verifyCleanSnapshotFastClosure(ds: RoCaosDiskStore) =
-  ## Fast `O(|handles| + |refs| + |segments|)` invariant verification for an authenticated
-  ## `RIS1` snapshot reopen with `0` post-snapshot tail mutations.
-  let st = ds.store
-  checkDiskInvariant(
-    ds.activeSegId in ds.segments and (not ds.segments[ds.activeSegId].unlinked),
-    "Active segment missing or marked unlinked in snapshot"
-  )
-  for refName, refOid in st.gitRefs256.mpairs:
-    checkDiskInvariant(
-      refOid in st.gitObjects256 and st.gitObjects256[refOid].lifecycle == olcLive,
-      "Pinned Git ref '" & refName & "' points to non-live object"
-    )
-  for hid, h in st.handles.mpairs:
-    var checkSolid = h.solidRing
-    if h.pendingDiffs.len > 0:
-      var netDiffs: seq[RingDiffItem]
-      for key, pd in h.pendingDiffs.mpairs:
-        if pd.hadAtLastSeal and pd.hasNow:
-          if pd.digestAtLastSeal != pd.digestNow:
-            netDiffs.add(RingDiffItem(key: key, sign: -1, valueDigest: pd.digestAtLastSeal))
-            netDiffs.add(RingDiffItem(key: key, sign: +1, valueDigest: pd.digestNow))
-        elif pd.hadAtLastSeal and not pd.hasNow:
-          netDiffs.add(RingDiffItem(key: key, sign: -1, valueDigest: pd.digestAtLastSeal))
-        elif (not pd.hadAtLastSeal) and pd.hasNow:
-          netDiffs.add(RingDiffItem(key: key, sign: +1, valueDigest: pd.digestNow))
-      applyNetDiffsToSolid(checkSolid, netDiffs)
-    checkDiskInvariant(
-      projectSolidToLiquid(checkSolid).lanes == h.liquidRing.lanes,
-      "Two-Gear ring projection mismatch on snapshot reopen for handle " & hid
-    )
-
-proc verifyFullDiskContents*(ds: RoCaosDiskStore) =
-  ## Deep `caosd doctor`-style full-byte disk audit: reads & verifies every on-disk `RPK1` tag,
-  ## every `64-byte` cell in `cells.slab`, every `256-bit` Git object SHA-256 (`blob`, `tree`,
-  ## `commit`), every delta chain, and full dependency/ring closure.
-  ds.verifySegmentAccounting()
-  let st = ds.store
-  for oid, meta in ds.packObjectLocs:
-    var rpkKind: uint8
-    var payload, fullRec: seq[byte]
-    checkDiskInvariant(
-      ds.preadVerifiedPackRecord(meta.segId, meta.offset, oid, rpkKind, payload, fullRec),
-      "Corrupted on-disk RPK1 record for " & oidHex(oid)
-    )
-    checkDiskInvariant(fullRec.len == meta.recBytes, "RPK1 record byte length mismatch")
-
-  var cellKeys: seq[CanonicalC32]
-  for c, orec in st.objects:
-    if orec.lifecycle != olcReclaimed:
-      cellKeys.add(c)
-  for c in cellKeys:
-    checkDiskInvariant(st.ensureCanonicalCellsLoaded(c), "Failed to load canonical cells from cells.slab")
-
-  var gitKeys: seq[Digest256]
-  for oid, grec in st.gitObjects256:
-    if grec.lifecycle != olcReclaimed:
-      gitKeys.add(oid)
-  for oid in gitKeys:
-    let got = st.getGitObject256InMemory(oid, allowTombstoned = true, countTouch = false)
-    checkDiskInvariant(got.ok, "Full 256-bit Git SHA-256 verification failed for " & oidHex(oid))
-
-  for _, h in st.handles:
-    for _, ent in h.entries:
-      let cInfo = inspectCell(ent.cell)
-      checkDiskInvariant(
-        cInfo.validAlphabet and cInfo.integrityOk and cInfo.c == ent.canonical,
-        "Unverified handle cell during full disk audit"
-      )
-
-  ds.verifyDiskStoreClosure()
-
-# ---------------------------------------------------------------------------
-# 6. `index.snap` (`RIS1`) Atomic Snapshot Serializer & Fast-Startup Deserializer
-# ---------------------------------------------------------------------------
-
-proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]): seq[byte] =
-  let st = ds.store
-  result = newSeqOfCap[byte](4096 + st.gitObjects256.len * 128)
-  for ch in IndexSnapshotMagic:
-    result.add(byte(ord(ch)))
-  var hasSha1 = false
-  for oid in st.gitObjects256.keys:
-    if isSha1Key(oid):
-      hasSha1 = true
-      break
-  for name in st.gitRefs256.keys:
-    if name.startsWith(Sha1RefPrefix):
-      hasSha1 = true
-      break
-  var hasFramed = false
-  for oid, meta in ds.packObjectLocs:
-    # Sections 3 and 4 can only name the plain record of a pack-backed object. Anything else
-    # (compressed or delta framed, a cell-backed blob that also has a record, a full record of
-    # a delta blob, the record of a refused write) needs the physical record table.
-    if isFramedKind(meta.rpkKind) or oid notin st.gitObjects256 or
-       st.gitObjects256[oid].lifecycle == olcReclaimed or ## retained delta base
-       (oid in st.packBlobs and
-        (st.packBlobs[oid].storedInCellSlabs or
-         (st.packBlobs[oid].kind == pskGitDelta) != (meta.rpkKind == PackKindRefDelta))):
-      hasFramed = true
-      break
-  var recipeIds: seq[Digest256]
-  for oid, grec in st.gitObjects256:
-    if grec.isTreeRecipe and grec.lifecycle != olcReclaimed: recipeIds.add(oid)
-  recipeIds.sort(proc(a, b: Digest256): int = cmp(oidHex(a), oidHex(b)))
-  let hasRecipes = recipeIds.len > 0
-  let hasWorkspaces = st.workspaces.len > 0
-  result.putU32BE(if hasWorkspaces: IndexSnapshotVersionWorkspaces
-                  elif hasRecipes: IndexSnapshotVersionRecipes
-                  elif hasFramed: IndexSnapshotVersionFramed
-                  elif hasSha1: IndexSnapshotVersionSha1
-                  else: IndexSnapshotVersion)
-  result.putU64BE(ds.walEndOffset)
-  result.putU64BE(ds.cellsEndCount)
-  result.putI64BE(ds.maxSegmentBytes)
-  result.putU32BE(ds.activeSegId)
-  result.putI32BE(int32(ds.segmentsUnlinkedTotal))
-  for b in lastWalTag16:
-    result.add(b)
-
-  # Store configuration & statistics
-  result.add(uint8(ord(st.ringKind)))
-  result.putI32BE(int32(st.graceEpochs))
-  result.putI32BE(int32(st.currentEpoch))
-  result.putI64BE(int64(st.stats.packetsIngested))
-  result.putI64BE(int64(st.stats.wirePayloadBytesIngested))
-  result.putI64BE(int64(st.stats.cellsAppendedToSlabs))
-  result.putI64BE(int64(st.stats.pagesAllocated))
-  result.putI64BE(int64(st.stats.packSlabEntriesAppended))
-  result.putI64BE(int64(st.stats.packSlabBytesAppended))
-  result.putI64BE(int64(st.stats.packSlabLiveBytes))
-  result.putI64BE(int64(st.stats.singlePacketGitDeltasApplied))
-  result.putI64BE(int64(st.stats.packSlabGitDeltasApplied))
-  result.putI64BE(int64(st.stats.uniqueCanonicalObjects))
-  result.putI64BE(int64(st.stats.canonicalDedupHits))
-  result.putI64BE(int64(st.stats.reducerHijacksRejected))
-  result.putI64BE(int64(st.stats.corruptedCellsIsolated))
-  result.putI64BE(int64(st.stats.sealsEmitted))
-  result.putI64BE(int64(st.stats.conflictsEmitted))
-  result.putI64BE(int64(st.stats.tombstonedObjects))
-  result.putI64BE(int64(st.stats.revivedObjects))
-  result.putI64BE(int64(st.stats.reclaimedObjects))
-
-  # Section 1: Segment Table
-  var segIds: seq[uint32]
-  for sid in ds.segments.keys: segIds.add(sid)
-  segIds.sort()
-  result.putU32BE(uint32(segIds.len))
-  for sid in segIds:
-    let seg = ds.segments[sid]
-    result.putU32BE(seg.segId)
-    result.putU64BE(seg.committedBytes)
-    var sflags = 0'u8
-    if seg.sealed:   sflags = sflags or 0x01'u8
-    if seg.unlinked: sflags = sflags or 0x02'u8
-    result.add(sflags)
-    result.putI32BE(int32(seg.nonReclaimedRecordCount))
-    result.putI64BE(seg.nonReclaimedRecordBytes)
-
-  # Section 2: Canonical Cell Objects (`store.objects` + `canonicalCellSpans`), assigning `0 ..< objCount` indices
-  var objIdxMap = initTable[CanonicalC32, uint32](max(16, st.objects.len * 2))
-  var curObjIdx = 0'u32
-  result.putU32BE(uint32(st.objects.len))
-  for c, orec in st.objects.mpairs:
-    objIdxMap[c] = curObjIdx
-    inc curObjIdx
-    result.putBytes32(c)
-    result.add(uint8(ord(orec.lifecycle)))
-    result.putI32BE(int32(orec.refCount))
-    result.putI32BE(int32(orec.createdEpoch))
-    result.putI32BE(int32(orec.tombstonedEpoch))
-    result.putBytes32(orec.invariantDigest)
-    var hasSpan = false
-    var spanStart = 0'u64
-    var spanCount = 0'u16
-    if c in ds.canonicalCellSpans:
-      hasSpan = true
-      spanStart = ds.canonicalCellSpans[c].startIdx
-      spanCount = ds.canonicalCellSpans[c].count
-    elif orec.hasDiskCellSpan:
-      hasSpan = true
-      spanStart = orec.diskCellStartIdx
-      spanCount = orec.diskCellCount
-    if hasSpan:
-      result.add(1'u8)
-      result.putU64BE(spanStart)
-      result.putU16BE(spanCount)
-      if orec.invariantBytes.len == 32 and spanCount == 1'u16:
-        result.add(1'u8)
-        for b in orec.invariantBytes: result.add(b)
-      else:
-        result.add(0'u8)
-    else:
-      result.add(0'u8)
-      if orec.lifecycle != olcReclaimed and orec.cellsLoaded:
-        result.putU16BE(uint16(orec.rawCells.len))
-        for cell in orec.rawCells: result.putCell64(cell)
-        result.putU32BE(uint32(orec.invariantBytes.len))
-        for b in orec.invariantBytes: result.add(b)
-      else:
-        result.putU16BE(0'u16)
-        result.putU32BE(0'u32)
-
-  # Section 3: Pack Blobs (`store.packBlobs`), assigning `0 ..< pbCount` indices & embedding `packObjectLocs`
-  var pbIdxMap = initTable[Digest256, uint32](max(16, st.packBlobs.len * 2))
-  var curPbIdx = 0'u32
-  result.putU32BE(uint32(st.packBlobs.len))
-  for oid, brec in st.packBlobs.mpairs:
-    pbIdxMap[oid] = curPbIdx
-    inc curPbIdx
-    result.putBytes32(oid)
-    result.add(uint8(ord(brec.lifecycle)))
-    result.add(uint8(ord(brec.kind)))
-    result.putI32BE(int32(brec.refCount))
-    result.putI32BE(int32(brec.createdEpoch))
-    result.putI32BE(int32(brec.tombstonedEpoch))
-    result.putI32BE(int32(brec.lastTouchedEpoch))
-    result.putI32BE(int32(brec.chainDepth))
-    result.putI32BE(int32(brec.uncompressedLen))
-    result.add(if brec.storedInCellSlabs: 1'u8 else: 0'u8)
-    result.putU16BE(uint16(brec.carrierCells.len))
-    for cc in brec.carrierCells:
-      result.putU32BE(objIdxMap[cc])
-    result.putI32BE(int32(brec.packSlabEntryBytes))
-    if brec.kind == pskGitDelta:
-      result.putBytes32(brec.baseBlobOid)
-      result.add(if brec.hasPinnedBaseCell: 1'u8 else: 0'u8)
-      if brec.hasPinnedBaseCell:
-        result.putU32BE(objIdxMap[brec.pinnedBaseCellC])
-    if oid in ds.packObjectLocs and not brec.storedInCellSlabs:
-      let meta = ds.packObjectLocs[oid]
-      result.add(1'u8)
-      result.putU32BE(meta.segId)
-      result.putU64BE(meta.offset)
-      result.putI32BE(int32(meta.recBytes))
-    else:
-      result.add(0'u8)
-
-  # Section 4: Non-`packBlobs` `256-Bit` Git Objects (`gokTree`, `gokCommit`)
-  var nonPbGitCount = 0'u32
-  for _, grec in st.gitObjects256.mpairs:
-    if not grec.backedByPackBlobs:
-      inc nonPbGitCount
-  result.putU32BE(nonPbGitCount)
-  for oid, grec in st.gitObjects256.mpairs:
-    if grec.backedByPackBlobs:
-      continue
-    result.putBytes32(oid)
-    result.add(uint8(ord(grec.kind)))
-    result.add(uint8(ord(grec.lifecycle)))
-    result.putI32BE(int32(grec.createdEpoch))
-    result.putI32BE(int32(grec.tombstonedEpoch))
-    result.putI32BE(int32(grec.lastTouchedEpoch))
-    result.putI32BE(int32(grec.uncompressedLen))
-    if oid in ds.packObjectLocs:
-      let meta = ds.packObjectLocs[oid]
-      result.add(1'u8)
-      result.putU32BE(meta.segId)
-      result.putU64BE(meta.offset)
-      result.putI32BE(int32(meta.recBytes))
-    else:
-      result.add(0'u8)
-
-    if grec.lifecycle != olcReclaimed:
-      case grec.kind
-      of gokBlob:
-        discard
-      of gokTree:
-        let listed = if grec.isTreeRecipe: 0 else: grec.treeEntries.len
-        result.putU32BE(uint32(listed))
-        for te in grec.treeEntries.toOpenArray(0, listed - 1):
-          result.putString16(te.mode)
-          result.putString16(te.name)
-          result.putBytes32(te.childOid)
-      of gokCommit:
-        result.putBytes32(grec.commitTreeOid)
-        result.putU16BE(uint16(grec.commitParents.len))
-        for p in grec.commitParents:
-          result.putBytes32(p)
-
-  # Section 6: Pinned `256-Bit` Git Refs (`store.gitRefs256`)
-  result.putU32BE(uint32(st.gitRefs256.len))
-  for refName, targetOid in st.gitRefs256:
-    result.putString16(refName)
-    result.putBytes32(targetOid)
-
-  # Section 7: Handles (`store.handles`)
-  result.putU32BE(uint32(st.handles.len))
-  for hid, h in st.handles:
-    result.putString16(hid)
-    result.add(uint8(ord(h.pinnedReducer)))
-    result.putU32BE(h.ownerAcl)
-    result.add(uint8(ord(h.ringKind)))
-    for i in 0 ..< LiquidLanes:
-      result.putU32BE(h.liquidRing.lanes[i])
-    for i in 0 ..< SolidLanes:
-      result.putU32BE(h.solidRing.lanes[i])
-    result.putU64BE(h.logSl2.a)
-    result.putU64BE(h.logSl2.b)
-    result.putU64BE(h.logSl2.c)
-    result.putU64BE(h.logSl2.d)
-    result.putU64BE(h.nextLogSeq)
-    result.add(if h.hasHeadCommit: 1'u8 else: 0'u8)
-    result.putBytes32(h.headCommitC)
-    result.putI32BE(int32(h.liquidOpsSinceSeal))
-    result.putI32BE(int32(h.solidDiffsExpandedTotal))
-
-    var sortedEntryKeys: seq[string]
-    for path in h.entries.keys:
-      sortedEntryKeys.add(path)
-    if h.pinnedReducer == mrArgTreeCurry:
-      sortedEntryKeys.sort()
-    result.putU32BE(uint32(sortedEntryKeys.len))
-    for path in sortedEntryKeys:
-      let ent = h.entries[path]
-      let sameDigestAsObj = (ent.payloadDigest == st.objects[ent.canonical].invariantDigest)
-      var eflags = 0'u8
-      if ent.hasGitBlob:  eflags = eflags or 0x01'u8
-      if sameDigestAsObj: eflags = eflags or 0x02'u8
-      result.putString16(path)
-      for b in ent.argCoords: result.add(b)
-      result.putCell64(ent.cell)
-      result.putU32BE(objIdxMap[ent.canonical])
-      result.add(eflags)
-      if ent.hasGitBlob:
-        result.putU32BE(pbIdxMap[ent.gitBlobOid])
-      if not sameDigestAsObj:
-        result.putBytes32(ent.payloadDigest)
-      result.putU64BE(ent.hlcTick)
-
-    result.putU32BE(uint32(h.pendingDiffs.len))
-    for key, pd in h.pendingDiffs:
-      result.putString16(key)
-      var dflags = 0'u8
-      if pd.hadAtLastSeal: dflags = dflags or 0x01'u8
-      if pd.hasNow:        dflags = dflags or 0x02'u8
-      result.add(dflags)
-      result.putBytes32(pd.digestAtLastSeal)
-      result.putBytes32(pd.digestNow)
-
-    result.putU32BE(uint32(h.sealCells.len))
-    for sc in h.sealCells:
-      result.putCell64(sc)
-    result.putU32BE(uint32(h.conflictCells.len))
-    for cc in h.conflictCells:
-      result.putCell64(cc)
-
-  # Section 8: Extra `coordPathMap` overrides not already implied by `h.entries`
-  var extraByHandle = initTable[string, seq[tuple[coords: ArgTreeCoords5, path: string]]]()
-  for k, v in ds.coordPathMap.mpairs:
-    var impliedByEntry = false
-    if k.handleId in st.handles and v in st.handles[k.handleId].entries:
-      if st.handles[k.handleId].entries[v].argCoords == k.coords:
-        impliedByEntry = true
-    if not impliedByEntry:
-      extraByHandle.mgetOrPut(k.handleId, @[]).add((k.coords, v))
-  result.putU32BE(uint32(extraByHandle.len))
-  for chid, list in extraByHandle.mpairs:
-    result.putString16(chid)
-    result.putU32BE(uint32(list.len))
-    for item in list:
-      for b in item.coords: result.add(b)
-      result.putString16(item.path)
-
-  # Section 9 (version >= 3): physical record table, including retained delta bases
-  if hasFramed or hasRecipes or hasWorkspaces:
-    result.putU32BE(uint32(ds.packObjectLocs.len))
-    for oid, meta in ds.packObjectLocs:
-      result.putBytes32(oid)
-      result.putU32BE(meta.segId)
-      result.putU64BE(meta.offset)
-      result.putU32BE(uint32(meta.recBytes))
-      result.add(meta.rpkKind)
-      result.putU32BE(uint32(meta.uncompressedLen))
-      result.putBytes32(meta.baseOid)
-
-  # Section 10 (version >= 4): recipe entries as step deltas, every base before the recipes built on it.
-  # Lifecycle fields are in section 4, which lists no entries for a recipe.
-  if hasRecipes or hasWorkspaces:
-    result.putU32BE(uint32(recipeIds.len))
-    var written = initHashSet[Digest256]()
-    for first in recipeIds:
-      var chain: seq[Digest256]
-      var inChain = initHashSet[Digest256]()
-      var cur = first
-      while cur notin written and cur notin inChain:
-        chain.add(cur)
-        inChain.incl(cur)
-        let base = st.gitObjects256[cur].recipeBase
-        if base notin st.gitObjects256 or not st.gitObjects256[base].isTreeRecipe or
-           st.gitObjects256[base].lifecycle == olcReclaimed:
-          break
-        cur = base
-      for i in countdown(chain.high, 0):
-        let oid = chain[i]
-        let base = st.gitObjects256[oid].recipeBase
-        # A base that is not written yet closes a cycle of hints: write this one in full.
-        if base in written:
-          result.putTreeRecipe(oid, base, st.gitObjects256[base].treeEntries,
-                               st.gitObjects256[oid].treeEntries)
-        else:
-          result.putTreeRecipe(oid, default(Digest256), [], st.gitObjects256[oid].treeEntries)
-        written.incl(oid)
-
-  # Section 11 (version >= 5): topologically ordered pinned mount snapshots + LtHash1024 workspaces
-  if hasWorkspaces:
-    proc putWorkspaceEntries(dst: var seq[byte], wsSt: LtWorkspaceState) =
-      var lpaths: seq[string]
-      for lp in wsSt.leaves.keys: lpaths.add(lp)
-      lpaths.sort()
-      dst.putU32BE(uint32(lpaths.len))
-      for lp in lpaths:
-        let lv = wsSt.leaves[lp]
-        dst.putString16(lp)
-        dst.putString16(lv.mode)
-        dst.putBytes32(lv.oid)
-      var mprefs: seq[string]
-      for mp in wsSt.mounts.keys: mprefs.add(mp)
-      mprefs.sort()
-      dst.putU32BE(uint32(mprefs.len))
-      for mp in mprefs:
-        let mv = wsSt.mounts[mp]
-        dst.putString16(mp)
-        dst.putBytes32(mv.childStepId)
-        dst.putString16(mv.childHintId)
-
-    var allSnapIds: seq[Digest256]
-    for sid in st.pinnedMountSnapshots.keys:
-      allSnapIds.add(sid)
-    allSnapIds.sort(proc(a, b: Digest256): int = cmp(digestToHex(a), digestToHex(b)))
-
-    var orderedSnaps: seq[Digest256]
-    var emittedSnaps = initHashSet[Digest256]()
-    var visitingSnaps = initHashSet[Digest256]()
-    proc emitSnapTopo(sid: Digest256) =
-      if sid in emittedSnaps:
-        return
-      doAssert sid notin visitingSnaps, "Cycle in pinnedMountSnapshots during RIS1 v5 encode"
-      doAssert sid in st.pinnedMountSnapshots, "Missing child pinnedMountSnapshot during RIS1 v5 encode"
-      visitingSnaps.incl(sid)
-      let snap = st.pinnedMountSnapshots[sid]
-      var childPrefs: seq[string]
-      for mp in snap.mounts.keys: childPrefs.add(mp)
-      childPrefs.sort()
-      for mp in childPrefs:
-        emitSnapTopo(snap.mounts[mp].childStepId)
-      visitingSnaps.excl(sid)
-      emittedSnaps.incl(sid)
-      orderedSnaps.add(sid)
-
-    for sid in allSnapIds:
-      emitSnapTopo(sid)
-
-    result.putU32BE(uint32(orderedSnaps.len))
-    for sid in orderedSnaps:
-      let snap = st.pinnedMountSnapshots[sid]
-      result.putBytes32(sid)
-      result.add(if snap.sha1Namespace: 1'u8 else: 0'u8)
-      let serLt = serializeLtHash1024(snap.ltHash)
-      for b in serLt: result.add(b)
-      putWorkspaceEntries(result, snap)
-
-    var wsIds: seq[string]
-    for wid in st.workspaces.keys: wsIds.add(wid)
-    wsIds.sort()
-    result.putU32BE(uint32(wsIds.len))
-    for wid in wsIds:
-      let ws = st.workspaces[wid]
-      let sid = ws.state.stepId()
-      let reusesPinned = ws.state.frozen and (sid in st.pinnedMountSnapshots) and
-                         (st.pinnedMountSnapshots[sid] == ws.state)
-      var wflags = 0'u8
-      if ws.state.sha1Namespace: wflags = wflags or 0x01'u8
-      if ws.state.frozen:        wflags = wflags or 0x02'u8
-      if reusesPinned:           wflags = wflags or 0x04'u8
-      result.putString16(wid)
-      result.add(wflags)
-      result.putBytes32(sid)
-      let serLt = serializeLtHash1024(ws.state.ltHash)
-      for b in serLt: result.add(b)
-      if not reusesPinned:
-        putWorkspaceEntries(result, ws.state)
-
-  # Trailing 16-byte SHA-256 snapshot checksum
-  let snapTag = computeTag16(result)
-  for b in snapTag:
-    result.add(b)
-
-proc writeIndexSnapshot*(ds: RoCaosDiskStore) =
-  ## Persists an atomic `RIS1` startup index snapshot (`index.snap`) after `ds.syncOrdered()`:
-  ## writes `index.snap.tmp.<pid>.<seq>` -> `fsync` -> `close` -> `rename` -> `fsyncDirectory`.
-  doAssert ds.isOpen, "RoCaosDiskStore is closed"
-  ds.store.pruneUnreachablePinnedMountSnapshots()
-  ds.flushDirtyTouchesToWal()
-  ds.syncOrdered()
-
-  var lastWalTag16: array[16, byte]
-  if ds.walEndOffset >= uint64(RecordTagBytes):
-    let tagSeq = preadExactFd(ds.walFd, int64(ds.walEndOffset) - int64(RecordTagBytes), RecordTagBytes)
-    doAssert tagSeq.len == RecordTagBytes
-    for i in 0 ..< RecordTagBytes:
-      lastWalTag16[i] = tagSeq[i]
-
-  let img = ds.encodeIndexSnapshotImage(lastWalTag16)
-  inc ds.snapshotWriteSeq
-  let pid = getCurrentProcessId()
-  let tmpPath = ds.dir / (IndexSnapshotTmpPrefix & $pid & "." & $ds.snapshotWriteSeq)
-  let tmpFd = posix.open(tmpPath.cstring, O_WRONLY or O_CREAT or O_TRUNC, 0o644)
-  if tmpFd < 0:
-    raiseOSError(osLastError(), "Failed to create temporary index snapshot " & tmpPath)
-  try:
-    writeAllFd(tmpFd, img)
-    fsyncChecked(tmpFd)
-    inc ds.fsyncCountSnap
-  finally:
-    discard posix.close(tmpFd)
-
-  if c_rename_atomic(tmpPath.cstring, ds.snapPath.cstring) != 0:
-    discard unlinkIdempotent(tmpPath)
-    raiseOSError(osLastError(), "Atomic rename to index.snap failed")
-  fsyncDirectory(ds.dir)
-  ds.walFramesSinceSnapshot = 0
-
-type
-  WalSegmentPreScan = object
-    unlinkedSegs: HashSet[uint32]
-    sealedSegBytes: Table[uint32, uint64]
-    seg1HasPackBytes: bool
-    maxCommittedSegId: uint32
-    firstStopOffset: int
-    stoppedEarly: bool
-    hasCellCommits: bool
-
-  ParsedIndexSnapshot = object
-    snapWalOffset: uint64
-    snapCellsCount: uint64
-    maxSegmentBytes: int64
-    activeSegId: uint32
-    segmentsUnlinkedTotal: int
-    lastWalTag16: array[16, byte]
-    store: RoCaosStore
-    segments: Table[uint32, PackSegmentInfo]
-    packObjectLocs: Table[Digest256, PackRecordMeta]
-    packBlobLocs: Table[Digest256, PackSlabLoc]
-    canonicalCellSpans: Table[CanonicalC32, tuple[startIdx: uint64, count: uint16]]
-    coordPathMap: Table[tuple[handleId: string, coords: ArgTreeCoords5], string]
-
-func safeSnapTableCap(cnt: uint64): int {.inline.} =
-  max(16, int(min(cnt * 2'u64, 16_777_216'u64)))
-
-proc hasValidWalFrameAfter(walSlice: openArray[byte], searchFrom: int): bool =
-  ## Scans `walSlice[searchFrom .. ^1]` byte-by-byte for any header- and 128-bit-tag-valid
-  ## `RWL1` frame. Distinguishes mid-WAL corruption from an actual torn tail frame.
-  if searchFrom >= walSlice.len or walSlice.len - max(0, searchFrom) < WalMinRecordBytes:
-    return false
-  var off = max(0, searchFrom)
-  let limit = walSlice.len - WalMinRecordBytes
-  while off <= limit:
-    if walSlice[off] != byte(ord('R')) or walSlice[off + 1] != byte(ord('W')) or
-       walSlice[off + 2] != byte(ord('L')) or walSlice[off + 3] != byte(ord('1')):
-      inc off
-      continue
-    var hdrPos = off + 4
-    var bodyLenU32: uint32
-    if (not readU32BE(walSlice, hdrPos, bodyLenU32)) or
-       int(bodyLenU32) < WalCommonBodyHeaderBytes or
-       int64(bodyLenU32) > MaxSlabPayloadBytes:
-      inc off
-      continue
-    let bodyLen = int(bodyLenU32)
-    let recTotal = WalHeaderBytes + bodyLen + RecordTagBytes
-    if off + recTotal > walSlice.len:
-      inc off
-      continue
-    var pos = off + WalHeaderBytes
-    let opByte = walSlice[pos]; inc pos
-    let rkByte = walSlice[pos]; inc pos
-    var recGraceU16: uint16
-    var reqActiveSegId: uint32
-    if opByte > uint8(ord(high(WalOpKind))) or
-       rkByte > uint8(ord(high(RingModulusKind))) or
-       (not readU16BE(walSlice, pos, recGraceU16)) or recGraceU16 == 0'u16 or
-       (not readU32BE(walSlice, pos, reqActiveSegId)) or reqActiveSegId == 0'u32:
-      inc off
-      continue
-    let expectedTag = computeTag16(walSlice.toOpenArray(off, off + WalHeaderBytes + bodyLen - 1))
-    var gotTag: array[16, byte]
-    var tagPos = off + WalHeaderBytes + bodyLen
-    if readBytesFixed[16](walSlice, tagPos, gotTag) and gotTag == expectedTag:
-      return true
-    inc off
-  false
-
-proc preScanWalSegments(walSlice: openArray[byte]): WalSegmentPreScan =
-  ## Pre-scans checksum-valid `RWL1` frames for:
-  ##   - `unlinkedSegs` (`walUnlinkPackSegment` & `walEvacuatePackSegment`),
-  ##   - `sealedSegBytes` (`walRollPackSegment(sealedSegId, sealedBytes, newSegId)`),
-  ##   - `seg1HasPackBytes` (whether any checksum-valid frame references pack bytes in seg `1` or rolls past seg `1`),
-  ##   - mid-WAL corruption lookahead (refuses with `RoCaosCorruptionError` if a valid `RWL1` frame follows a bad byte).
-  result.unlinkedSegs = initHashSet[uint32]()
-  result.sealedSegBytes = initTable[uint32, uint64]()
-  result.maxCommittedSegId = 1'u32
-  var wOff = 0
-  while wOff + WalMinRecordBytes <= walSlice.len:
-    if walSlice[wOff + 0] != byte(ord('R')) or walSlice[wOff + 1] != byte(ord('W')) or
-       walSlice[wOff + 2] != byte(ord('L')) or walSlice[wOff + 3] != byte(ord('1')):
-      break
-    var hdrPos = wOff + 4
-    var bodyLenU32: uint32
-    if not readU32BE(walSlice, hdrPos, bodyLenU32): break
-    if int(bodyLenU32) < WalCommonBodyHeaderBytes or int64(bodyLenU32) > MaxSlabPayloadBytes:
-      break
-    let bodyLen = int(bodyLenU32)
-    let recTotal = WalHeaderBytes + bodyLen + RecordTagBytes
-    if wOff + recTotal > walSlice.len:
-      break
-    let expectedTag = computeTag16(walSlice.toOpenArray(wOff, wOff + WalHeaderBytes + bodyLen - 1))
-    var gotTag: array[16, byte]
-    var tagPos = wOff + WalHeaderBytes + bodyLen
-    if not readBytesFixed[16](walSlice, tagPos, gotTag) or gotTag != expectedTag:
-      break
-    var hdrBodyPos = wOff + WalHeaderBytes + 4
-    var reqActiveSegId: uint32
-    var reqPackEnd, reqCellsEnd: uint64
-    if readU32BE(walSlice, hdrBodyPos, reqActiveSegId) and
-       readU64BE(walSlice, hdrBodyPos, reqPackEnd) and
-       readU64BE(walSlice, hdrBodyPos, reqCellsEnd):
-      if (reqActiveSegId == 1'u32 and reqPackEnd > 0'u64) or reqActiveSegId > 1'u32:
-        result.seg1HasPackBytes = true
-      if reqActiveSegId > result.maxCommittedSegId:
-        result.maxCommittedSegId = reqActiveSegId
-      if reqCellsEnd > 0'u64:
-        result.hasCellCommits = true
-    let opByte = walSlice[wOff + WalHeaderBytes]
-    if opByte <= uint8(ord(high(WalOpKind))):
-      let op = WalOpKind(opByte)
-      var payloadPos = wOff + WalHeaderBytes + WalCommonBodyHeaderBytes
-      let bodyEnd = wOff + WalHeaderBytes + bodyLen
-      if op == walRollPackSegment and payloadPos + 16 == bodyEnd:
-        var sealedSegId, newSegId: uint32
-        var sealedBytes: uint64
-        if readU32BE(walSlice, payloadPos, sealedSegId) and
-           readU64BE(walSlice, payloadPos, sealedBytes) and
-           readU32BE(walSlice, payloadPos, newSegId) and
-           sealedSegId >= 1'u32 and newSegId == sealedSegId + 1'u32:
-          result.sealedSegBytes[sealedSegId] = sealedBytes
-          if newSegId > result.maxCommittedSegId:
-            result.maxCommittedSegId = newSegId
-          if sealedSegId == 1'u32:
-            result.seg1HasPackBytes = true
-      elif op == walUnlinkPackSegment and payloadPos + 4 == bodyEnd:
-        var uSeg: uint32
-        if readU32BE(walSlice, payloadPos, uSeg) and uSeg >= 1'u32:
-          result.unlinkedSegs.incl(uSeg)
-      elif op == walEvacuatePackSegment and payloadPos + 8 <= bodyEnd:
-        var oldSeg: uint32
-        if readU32BE(walSlice, payloadPos, oldSeg) and oldSeg >= 1'u32:
-          result.unlinkedSegs.incl(oldSeg)
-    wOff += recTotal
-  result.firstStopOffset = wOff
-  result.stoppedEarly = (wOff < walSlice.len)
-  if result.stoppedEarly and hasValidWalFrameAfter(walSlice, wOff + 1):
-    raiseDiskCorruption(
-      "Mid-file corruption in handles.wal: valid RWL1 frame follows corrupt byte at offset " & $wOff
-    )
-
-proc verifyCommittedSegmentsPresentOnDisk(scan: WalSegmentPreScan,
-                                          diskSegSizes: Table[uint32, int64],
-                                          checkSeg1: bool = true) =
-  for sid, reqBytes in scan.sealedSegBytes:
-    if sid notin scan.unlinkedSegs:
-      checkNoDiskCorruption(
-        sid in diskSegSizes and diskSegSizes[sid] >= int64(reqBytes),
-        "Missing or truncated committed sealed pack segment " & packSegmentFileName(sid)
-      )
-  if checkSeg1 and (1'u32 notin scan.unlinkedSegs):
-    if scan.seg1HasPackBytes or (diskSegSizes.len > 0 and 1'u32 notin diskSegSizes):
-      checkNoDiskCorruption(
-        1'u32 in diskSegSizes,
-        "Missing committed pack segment " & packSegmentFileName(1'u32)
-      )
-
-proc tryDecodeAndValidateIndexSnapshot(dir: string, walFd: cint,
-                                       origWalBytes, origCellsBytes: int64,
-                                       diskSegSizes: Table[uint32, int64],
-                                       outSnap: var ParsedIndexSnapshot,
-                                       outTailWalBuf: var seq[byte],
-                                       outTailScan: var WalSegmentPreScan): bool =
-  let snapPath = dir / IndexSnapshotFileName
-  let sfd = posix.open(snapPath.cstring, O_RDONLY)
-  if sfd < 0:
-    return false
-  var buf: seq[byte]
-  try:
-    buf = readEntireFd(sfd)
-  finally:
-    discard posix.close(sfd)
-
-  if buf.len < 8 + RecordTagBytes:
-    return false
-  if buf[0] != byte(ord('R')) or buf[1] != byte(ord('I')) or
-     buf[2] != byte(ord('S')) or buf[3] != byte(ord('1')):
-    return false
-
-  let payloadEnd = buf.len - RecordTagBytes
-  let expectedTag = computeTag16(buf.toOpenArray(0, payloadEnd - 1))
-  var gotTag: array[16, byte]
-  var tagPos = payloadEnd
-  if not readBytesFixed[16](buf, tagPos, gotTag) or gotTag != expectedTag:
-    return false
-
-  var pos = 4
-  var ver: uint32
-  if not readU32BE(buf, pos, ver) or
-     ver notin [IndexSnapshotVersion, IndexSnapshotVersionSha1, IndexSnapshotVersionFramed,
-                IndexSnapshotVersionRecipes, IndexSnapshotVersionWorkspaces]:
-    return false
-  if not readU64BE(buf, pos, outSnap.snapWalOffset): return false
-  if not readU64BE(buf, pos, outSnap.snapCellsCount): return false
-  if not readI64BE(buf, pos, outSnap.maxSegmentBytes): return false
-  if outSnap.maxSegmentBytes < MinMaxSegmentBytes: return false
-  if not readU32BE(buf, pos, outSnap.activeSegId) or outSnap.activeSegId == 0'u32: return false
-  var unlinkedTotI32: int32
-  if not readI32BE(buf, pos, unlinkedTotI32) or unlinkedTotI32 < 0: return false
-  outSnap.segmentsUnlinkedTotal = int(unlinkedTotI32)
-  if not readBytesFixed[16](buf, pos, outSnap.lastWalTag16): return false
-
-  # Cross-verify WAL & cells.slab watermarks before deserializing tables!
-  if outSnap.snapWalOffset > uint64(origWalBytes):
-    return false
-  if outSnap.snapCellsCount > uint64(origCellsBytes div int64(CellBytes)):
-    return false
-  if outSnap.snapWalOffset > 0'u64:
-    if walFd < 0 or outSnap.snapWalOffset < uint64(WalMinRecordBytes):
-      return false
-    let diskTag = preadExactFd(walFd, int64(outSnap.snapWalOffset) - int64(RecordTagBytes), RecordTagBytes)
-    if diskTag.len != RecordTagBytes:
-      return false
-    for i in 0 ..< RecordTagBytes:
-      if diskTag[i] != outSnap.lastWalTag16[i]:
-        return false
-
-  # Pre-scan post-snapshot WAL tail (`O(tail)`) so any post-snapshot unlinks or newly sealed
-  # segments are accounted for before verifying on-disk segment files (`design/caos-store-and-gc.md:83`).
-  let tailWalLen = int(origWalBytes - int64(outSnap.snapWalOffset))
-  if tailWalLen > 0 and walFd < 0:
-    return false
-  outTailWalBuf =
-    if tailWalLen > 0: preadExactFd(walFd, int64(outSnap.snapWalOffset), tailWalLen)
-    else: @[]
-  outTailScan = preScanWalSegments(outTailWalBuf)
-  verifyCommittedSegmentsPresentOnDisk(outTailScan, diskSegSizes, checkSeg1 = false)
-
-  if pos >= payloadEnd: return false
-  let rkByte = buf[pos]; inc pos
-  if rkByte > uint8(ord(high(RingModulusKind))): return false
-  var graceI32, epochI32: int32
-  if not readI32BE(buf, pos, graceI32) or graceI32 < 1: return false
-  if not readI32BE(buf, pos, epochI32) or epochI32 < 0: return false
-
-  var st = newRoCaosStore(graceEpochs = int(graceI32), ringKind = RingModulusKind(rkByte))
-  st.currentEpoch = int(epochI32)
-
-  var statVals: array[18, int64]
-  for i in 0 ..< 18:
-    if not readI64BE(buf, pos, statVals[i]): return false
-  st.stats.packetsIngested              = int(statVals[0])
-  st.stats.wirePayloadBytesIngested     = int(statVals[1])
-  st.stats.cellsAppendedToSlabs         = int(statVals[2])
-  st.stats.pagesAllocated               = int(statVals[3])
-  st.stats.packSlabEntriesAppended      = int(statVals[4])
-  st.stats.packSlabBytesAppended        = int(statVals[5])
-  st.stats.packSlabLiveBytes            = int(statVals[6])
-  st.stats.singlePacketGitDeltasApplied = int(statVals[7])
-  st.stats.packSlabGitDeltasApplied     = int(statVals[8])
-  st.stats.uniqueCanonicalObjects       = int(statVals[9])
-  st.stats.canonicalDedupHits           = int(statVals[10])
-  st.stats.reducerHijacksRejected       = int(statVals[11])
-  st.stats.corruptedCellsIsolated       = int(statVals[12])
-  st.stats.sealsEmitted                 = int(statVals[13])
-  st.stats.conflictsEmitted             = int(statVals[14])
-  st.stats.tombstonedObjects            = int(statVals[15])
-  st.stats.revivedObjects               = int(statVals[16])
-  st.stats.reclaimedObjects             = int(statVals[17])
-
-  # Section 1: Segment Table + physical segment size verification
-  var segCount: uint32
-  if not readU32BE(buf, pos, segCount) or segCount == 0'u32: return false
-  if not hasRemainingRecords(uint64(segCount), 25, pos, payloadEnd): return false
-  outSnap.segments = initTable[uint32, PackSegmentInfo](safeSnapTableCap(uint64(segCount)))
-  for _ in 0'u32 ..< segCount:
-    var sid: uint32
-    var commBytes: uint64
-    var recCntI32: int32
-    var recBytesI64: int64
-    if not readU32BE(buf, pos, sid) or sid == 0'u32 or sid > outSnap.activeSegId:
-      return false
-    if not readU64BE(buf, pos, commBytes): return false
-    if pos >= payloadEnd: return false
-    let sflags = buf[pos]; inc pos
-    if not readI32BE(buf, pos, recCntI32) or recCntI32 < 0: return false
-    if not readI64BE(buf, pos, recBytesI64) or recBytesI64 < 0: return false
-    let isSealed = (sflags and 0x01'u8) != 0'u8
-    let isUnlinked = (sflags and 0x02'u8) != 0'u8
-    if (not isUnlinked) and (sid notin outTailScan.unlinkedSegs):
-      if isSealed:
-        checkNoDiskCorruption(
-          sid in diskSegSizes and uint64(diskSegSizes[sid]) >= commBytes,
-          "Missing or truncated committed sealed pack segment " & packSegmentFileName(sid)
-        )
-        if uint64(diskSegSizes[sid]) != commBytes:
-          return false
-      else:
-        if sid in outTailScan.sealedSegBytes:
-          let reqSealed = outTailScan.sealedSegBytes[sid]
-          checkNoDiskCorruption(
-            sid in diskSegSizes and uint64(diskSegSizes[sid]) >= reqSealed,
-            "Missing or truncated committed sealed pack segment " & packSegmentFileName(sid)
-          )
-        else:
-          checkNoDiskCorruption(
-            sid in diskSegSizes,
-            "Missing active pack segment " & packSegmentFileName(sid)
-          )
-          if uint64(diskSegSizes[sid]) < commBytes:
-            return false
-    outSnap.segments[sid] = PackSegmentInfo(
-      segId: sid,
-      fd: -1,
-      committedBytes: commBytes,
-      queuedEndOffset: commBytes,
-      sealed: isSealed,
-      unlinked: isUnlinked,
-      nonReclaimedRecordCount: int(recCntI32),
-      nonReclaimedRecordBytes: recBytesI64
-    )
-  if outSnap.activeSegId notin outSnap.segments:
-    return false
-  let actSeg = outSnap.segments[outSnap.activeSegId]
-  if actSeg.unlinked or actSeg.sealed:
-    return false
-
-  # Section 2: Canonical Cell Objects (`0 ..< objCount`)
-  var objCount: uint32
-  if not readU32BE(buf, pos, objCount): return false
-  if not hasRemainingRecords(uint64(objCount), 78, pos, payloadEnd): return false
-  var objKeys = newSeq[CanonicalC32](int(objCount))
-  st.objects = initTable[CanonicalC32, CanonicalObjectRecord](safeSnapTableCap(uint64(objCount)))
-  outSnap.canonicalCellSpans = initTable[CanonicalC32, tuple[startIdx: uint64, count: uint16]](safeSnapTableCap(uint64(objCount)))
-  for idx in 0 ..< int(objCount):
-    var c: CanonicalC32
-    var invDig: Digest256
-    var refI32, crI32, tombI32: int32
-    if not readBytesFixed[32](buf, pos, c): return false
-    objKeys[idx] = c
-    if pos >= payloadEnd: return false
-    let lcByte = buf[pos]; inc pos
-    if lcByte > uint8(ord(high(ObjectLifecycle))): return false
-    if not readI32BE(buf, pos, refI32): return false
-    if not readI32BE(buf, pos, crI32): return false
-    if not readI32BE(buf, pos, tombI32): return false
-    if not readBytesFixed[32](buf, pos, invDig): return false
-    if pos >= payloadEnd: return false
-    let hasSpan = buf[pos] != 0'u8; inc pos
-    var orec = CanonicalObjectRecord(
-      c: c,
-      lifecycle: ObjectLifecycle(lcByte),
-      refCount: int(refI32),
-      createdEpoch: int(crI32),
-      tombstonedEpoch: int(tombI32),
-      invariantDigest: invDig
-    )
-    if hasSpan:
-      var sStart: uint64
-      var sCount: uint16
-      if not readU64BE(buf, pos, sStart): return false
-      if not readU16BE(buf, pos, sCount) or sCount == 0'u16: return false
-      if sStart + uint64(sCount) > outSnap.snapCellsCount: return false
-      if pos >= payloadEnd: return false
-      let hasInv32 = buf[pos] != 0'u8; inc pos
-      if hasInv32:
-        var inv32: array[32, byte]
-        if not readBytesFixed[32](buf, pos, inv32): return false
-        orec.invariantBytes = @(inv32)
-      orec.hasDiskCellSpan = true
-      orec.diskCellStartIdx = sStart
-      orec.diskCellCount = sCount
-      orec.cellsLoaded = false
-      if orec.lifecycle != olcReclaimed:
-        outSnap.canonicalCellSpans[c] = (sStart, sCount)
-    else:
-      var rawCnt: uint16
-      if not readU16BE(buf, pos, rawCnt): return false
-      if not hasRemainingRecords(uint64(rawCnt), CellBytes, pos, payloadEnd): return false
-      orec.rawCells = newSeq[RoCaosCell](int(rawCnt))
-      for k in 0 ..< int(rawCnt):
-        if not readCell64(buf, pos, orec.rawCells[k]): return false
-      var invLen: uint32
-      if not readU32BE(buf, pos, invLen) or int64(invLen) > MaxSlabPayloadBytes: return false
-      if not hasRemainingRecords(uint64(invLen), 1, pos, payloadEnd): return false
-      orec.invariantBytes = newSeq[byte](int(invLen))
-      for k in 0 ..< int(invLen):
-        orec.invariantBytes[k] = buf[pos + k]
-      pos += int(invLen)
-      orec.cellsLoaded = (rawCnt > 0'u16)
-    st.objects[c] = ensureMove(orec)
-
-  # Section 3: Pack Blobs (`0 ..< pbCount`) + `packObjectLocs` reconstruction
-  var pbCount: uint32
-  if not readU32BE(buf, pos, pbCount): return false
-  if not hasRemainingRecords(uint64(pbCount), 66, pos, payloadEnd): return false
-  var pbKeys = newSeq[Digest256](int(pbCount))
-  st.packBlobs = initTable[Digest256, PackBlobRecord](safeSnapTableCap(uint64(pbCount)))
-  outSnap.packObjectLocs = initTable[Digest256, PackRecordMeta](64)
-  outSnap.packBlobLocs = initTable[Digest256, PackSlabLoc](64)
-  for idx in 0 ..< int(pbCount):
-    var oid: Digest256
-    if not readBytesFixed[32](buf, pos, oid): return false
-    pbKeys[idx] = oid
-    if pos + 2 > payloadEnd: return false
-    let lcByte = buf[pos]; inc pos
-    let pkByte = buf[pos]; inc pos
-    if lcByte > uint8(ord(high(ObjectLifecycle))) or pkByte > uint8(ord(high(PackStorageKind))):
-      return false
-    var refI32, crI32, tombI32, touchI32, depthI32, uncompI32, entryBytesI32: int32
-    if not readI32BE(buf, pos, refI32): return false
-    if not readI32BE(buf, pos, crI32): return false
-    if not readI32BE(buf, pos, tombI32): return false
-    if not readI32BE(buf, pos, touchI32): return false
-    if not readI32BE(buf, pos, depthI32): return false
-    if not readI32BE(buf, pos, uncompI32): return false
-    if pos >= payloadEnd: return false
-    let inCellSlabs = buf[pos] != 0'u8; inc pos
-    var carrierCnt: uint16
-    if not readU16BE(buf, pos, carrierCnt): return false
-    if not hasRemainingRecords(uint64(carrierCnt), 4, pos, payloadEnd): return false
-    var carriers = newSeq[CanonicalC32](int(carrierCnt))
-    for k in 0 ..< int(carrierCnt):
-      var cIdx: uint32
-      if not readU32BE(buf, pos, cIdx) or cIdx >= objCount: return false
-      carriers[k] = objKeys[int(cIdx)]
-    if not readI32BE(buf, pos, entryBytesI32): return false
-
-    let pk = PackStorageKind(pkByte)
-    var baseOid: Digest256
-    var hasPinCell = false
-    var pinCellC: CanonicalC32
-    if pk == pskGitDelta:
-      if not readBytesFixed[32](buf, pos, baseOid): return false
-      if pos >= payloadEnd: return false
-      hasPinCell = buf[pos] != 0'u8; inc pos
-      if hasPinCell:
-        var pinIdx: uint32
-        if not readU32BE(buf, pos, pinIdx) or pinIdx >= objCount: return false
-        pinCellC = objKeys[int(pinIdx)]
-
-    if pos >= payloadEnd: return false
-    let hasLoc = buf[pos] != 0'u8; inc pos
-    var locSeg = 0'u32
-    var locOff = 0'u64
-    var locRecBytesI32 = 0'i32
-    if hasLoc:
-      if not readU32BE(buf, pos, locSeg): return false
-      if not readU64BE(buf, pos, locOff): return false
-      if not readI32BE(buf, pos, locRecBytesI32) or locRecBytesI32 < PackMinRecordBytes: return false
-      if locSeg notin outSnap.segments or outSnap.segments[locSeg].unlinked:
-        return false
-      if locOff + uint64(locRecBytesI32) > outSnap.segments[locSeg].committedBytes:
-        return false
-      if ObjectLifecycle(lcByte) != olcReclaimed:
-        let rkind =
-          if pk == pskGitDelta: PackKindRefDelta
-          else: rpkKindFor(gokBlob, isSha1Key(oid))
-        outSnap.packObjectLocs[oid] = PackRecordMeta(
-          segId: locSeg,
-          offset: locOff,
-          recBytes: int(locRecBytesI32),
-          rpkKind: rkind,
-          uncompressedLen: int(uncompI32),
-          baseOid: baseOid
-        )
-        outSnap.packBlobLocs[oid] = (locSeg, locOff)
-
-    var brec =
-      case pk
-      of pskFullBaseBlob:
-        PackBlobRecord(
-          gitBlobOid: oid,
-          lifecycle: ObjectLifecycle(lcByte),
-          refCount: int(refI32),
-          createdEpoch: int(crI32),
-          tombstonedEpoch: int(tombI32),
-          lastTouchedEpoch: int(touchI32),
-          chainDepth: int(depthI32),
-          uncompressedLen: int(uncompI32),
-          storedInCellSlabs: inCellSlabs,
-          carrierCells: carriers,
-          packSlabEntryBytes: int(entryBytesI32),
-          hasDiskLoc: hasLoc,
-          diskSegId: locSeg,
-          diskRecOffset: locOff,
-          payloadLoaded: false,
-          kind: pskFullBaseBlob
-        )
-      of pskGitDelta:
-        PackBlobRecord(
-          gitBlobOid: oid,
-          lifecycle: ObjectLifecycle(lcByte),
-          refCount: int(refI32),
-          createdEpoch: int(crI32),
-          tombstonedEpoch: int(tombI32),
-          lastTouchedEpoch: int(touchI32),
-          chainDepth: int(depthI32),
-          uncompressedLen: int(uncompI32),
-          storedInCellSlabs: inCellSlabs,
-          carrierCells: carriers,
-          packSlabEntryBytes: int(entryBytesI32),
-          hasDiskLoc: hasLoc,
-          diskSegId: locSeg,
-          diskRecOffset: locOff,
-          payloadLoaded: false,
-          kind: pskGitDelta,
-          baseBlobOid: baseOid,
-          hasPinnedBaseCell: hasPinCell,
-          pinnedBaseCellC: pinCellC
-        )
-    st.packBlobs[oid] = ensureMove(brec)
-
-  # Section 4: Unified `256-Bit` Git Object Index (seed from `packBlobs.mpairs`, then load `tree`/`commit`s)
-  var goCount: uint32
-  if not readU32BE(buf, pos, goCount): return false
-  if not hasRemainingRecords(uint64(goCount), 51, pos, payloadEnd): return false
-  st.gitObjects256 = initTable[Digest256, GitObject256Record](safeSnapTableCap(uint64(pbCount) + uint64(goCount)))
-  for oid, brec in st.packBlobs.mpairs:
-    st.gitObjects256[oid] = GitObject256Record(
-      oid256: oid,
-      kind: gokBlob,
-      lifecycle: brec.lifecycle,
-      createdEpoch: brec.createdEpoch,
-      tombstonedEpoch: brec.tombstonedEpoch,
-      lastTouchedEpoch: brec.lastTouchedEpoch,
-      uncompressedLen: brec.uncompressedLen,
-      backedByPackBlobs: true,
-      hasDiskLoc: brec.hasDiskLoc,
-      diskSegId: brec.diskSegId,
-      diskRecOffset: brec.diskRecOffset,
-      contentLoaded: false
-    )
-  for _ in 0'u32 ..< goCount:
-    var oid: Digest256
-    if not readBytesFixed[32](buf, pos, oid): return false
-    if pos + 2 > payloadEnd: return false
-    let gkByte = buf[pos]; inc pos
-    let lcByte = buf[pos]; inc pos
-    if gkByte > uint8(ord(high(GitObjectKind))) or lcByte > uint8(ord(high(ObjectLifecycle))):
-      return false
-    var crI32, tombI32, touchI32, uncompI32: int32
-    if not readI32BE(buf, pos, crI32): return false
-    if not readI32BE(buf, pos, tombI32): return false
-    if not readI32BE(buf, pos, touchI32): return false
-    if not readI32BE(buf, pos, uncompI32): return false
-    if pos >= payloadEnd: return false
-    let hasLoc = buf[pos] != 0'u8; inc pos
-    var locSeg = 0'u32
-    var locOff = 0'u64
-    var locRecBytesI32 = 0'i32
-    let gk = GitObjectKind(gkByte)
-    let lc = ObjectLifecycle(lcByte)
-    if hasLoc:
-      if not readU32BE(buf, pos, locSeg): return false
-      if not readU64BE(buf, pos, locOff): return false
-      if not readI32BE(buf, pos, locRecBytesI32) or locRecBytesI32 < PackMinRecordBytes: return false
-      if locSeg notin outSnap.segments or outSnap.segments[locSeg].unlinked:
-        return false
-      if locOff + uint64(locRecBytesI32) > outSnap.segments[locSeg].committedBytes:
-        return false
-      if lc != olcReclaimed:
-        let rkind = rpkKindFor(gk, isSha1Key(oid))
-        outSnap.packObjectLocs[oid] = PackRecordMeta(
-          segId: locSeg,
-          offset: locOff,
-          recBytes: int(locRecBytesI32),
-          rpkKind: rkind,
-          uncompressedLen: int(uncompI32)
-        )
-        outSnap.packBlobLocs[oid] = (locSeg, locOff)
-
-    var treeEnts: seq[GitTreeEntry]
-    var cTree: Digest256
-    var cParents: seq[Digest256]
-    if lc != olcReclaimed:
-      case gk
-      of gokBlob:
-        discard
-      of gokTree:
-        var teCnt: uint32
-        if not readU32BE(buf, pos, teCnt): return false
-        if not hasRemainingRecords(uint64(teCnt), 36, pos, payloadEnd): return false
-        treeEnts = newSeq[GitTreeEntry](int(teCnt))
-        for k in 0 ..< int(teCnt):
-          if not readString16(buf, pos, treeEnts[k].mode): return false
-          if not readString16(buf, pos, treeEnts[k].name): return false
-          if not readBytesFixed[32](buf, pos, treeEnts[k].childOid): return false
-      of gokCommit:
-        var pCnt: uint16
-        if not readBytesFixed[32](buf, pos, cTree): return false
-        if not readU16BE(buf, pos, pCnt): return false
-        if not hasRemainingRecords(uint64(pCnt), 32, pos, payloadEnd): return false
-        cParents = newSeq[Digest256](int(pCnt))
-        for k in 0 ..< int(pCnt):
-          if not readBytesFixed[32](buf, pos, cParents[k]): return false
-
-    st.gitObjects256[oid] = GitObject256Record(
-      oid256: oid,
-      kind: gk,
-      lifecycle: lc,
-      createdEpoch: int(crI32),
-      tombstonedEpoch: int(tombI32),
-      lastTouchedEpoch: int(touchI32),
-      uncompressedLen: int(uncompI32),
-      backedByPackBlobs: false,
-      hasDiskLoc: hasLoc,
-      diskSegId: locSeg,
-      diskRecOffset: locOff,
-      contentLoaded: false,
-      treeEntries: treeEnts,
-      commitTreeOid: cTree,
-      commitParents: cParents
-    )
-
-  # Section 6: `gitRefs256`
-  var refCount: uint32
-  if not readU32BE(buf, pos, refCount): return false
-  if not hasRemainingRecords(uint64(refCount), 34, pos, payloadEnd): return false
-  st.gitRefs256 = initTable[string, Digest256](safeSnapTableCap(uint64(refCount)))
-  for _ in 0'u32 ..< refCount:
-    var rname: string
-    var roid: Digest256
-    if not readString16(buf, pos, rname): return false
-    if not readBytesFixed[32](buf, pos, roid): return false
-    st.gitRefs256[rname] = roid
-
-  # Section 7: `handles` (also reconstructs entry-bound `coordPathMap` without duplicate strings!)
-  var hCount: uint32
-  if not readU32BE(buf, pos, hCount): return false
-  if not hasRemainingRecords(uint64(hCount), 4200, pos, payloadEnd): return false
-  st.handles = initTable[string, RoCaosHandle](safeSnapTableCap(uint64(hCount)))
-  outSnap.coordPathMap = initTable[tuple[handleId: string, coords: ArgTreeCoords5], string](safeSnapTableCap(uint64(pbCount)))
-  for _ in 0'u32 ..< hCount:
-    var hid: string
-    if not readString16(buf, pos, hid): return false
-    if pos >= payloadEnd: return false
-    let redByte = buf[pos]; inc pos
-    if redByte > uint8(ord(high(MergeReducerKind))): return false
-    var acl: uint32
-    if not readU32BE(buf, pos, acl): return false
-    if pos >= payloadEnd: return false
-    let hrkByte = buf[pos]; inc pos
-    if hrkByte > uint8(ord(high(RingModulusKind))): return false
-    let h = st.registerHandle(hid, MergeReducerKind(redByte), acl)
-    h.ringKind = RingModulusKind(hrkByte)
-    h.liquidRing = initLiquidRing16(h.ringKind)
-    h.solidRing = initSolidSisRing1024(h.ringKind)
-    for i in 0 ..< LiquidLanes:
-      if not readU32BE(buf, pos, h.liquidRing.lanes[i]): return false
-    for i in 0 ..< SolidLanes:
-      if not readU32BE(buf, pos, h.solidRing.lanes[i]): return false
-    if not readU64BE(buf, pos, h.logSl2.a): return false
-    if not readU64BE(buf, pos, h.logSl2.b): return false
-    if not readU64BE(buf, pos, h.logSl2.c): return false
-    if not readU64BE(buf, pos, h.logSl2.d): return false
-    if not readU64BE(buf, pos, h.nextLogSeq): return false
-    if pos >= payloadEnd: return false
-    h.hasHeadCommit = buf[pos] != 0'u8; inc pos
-    if not readBytesFixed[32](buf, pos, h.headCommitC): return false
-    var liqOpsI32, solDiffI32: int32
-    if not readI32BE(buf, pos, liqOpsI32): return false
-    if not readI32BE(buf, pos, solDiffI32): return false
-    h.liquidOpsSinceSeal = int(liqOpsI32)
-    h.solidDiffsExpandedTotal = int(solDiffI32)
-
-    var entCnt: uint32
-    if not readU32BE(buf, pos, entCnt): return false
-    if not hasRemainingRecords(uint64(entCnt), 84, pos, payloadEnd): return false
-    h.entries = initTable[string, HandleEntry](safeSnapTableCap(uint64(entCnt)))
-    if h.pinnedReducer == mrArgTreeCurry:
-      h.flatArgCells = newSeqOfCap[RoCaosCell](int(entCnt))
-    for _ in 0'u32 ..< entCnt:
-      var epath: string
-      var ecoords: ArgTreeCoords5
-      var ecell: RoCaosCell
-      var ecanIdx: uint32
-      var eblob: Digest256
-      var epdig: Digest256
-      var ehlc: uint64
-      if not readString16(buf, pos, epath): return false
-      if not readBytesFixed[5](buf, pos, ecoords): return false
-      if not readCell64(buf, pos, ecell): return false
-      if not readU32BE(buf, pos, ecanIdx) or ecanIdx >= objCount: return false
-      let ecan = objKeys[int(ecanIdx)]
-      if pos >= payloadEnd: return false
-      let eflags = buf[pos]; inc pos
-      let ehasBlob = (eflags and 0x01'u8) != 0'u8
-      let sameDigest = (eflags and 0x02'u8) != 0'u8
-      if ehasBlob:
-        var ebIdx: uint32
-        if not readU32BE(buf, pos, ebIdx) or ebIdx >= pbCount: return false
-        eblob = pbKeys[int(ebIdx)]
-      if sameDigest:
-        epdig = st.objects[ecan].invariantDigest
-      else:
-        if not readBytesFixed[32](buf, pos, epdig): return false
-      if not readU64BE(buf, pos, ehlc): return false
-      h.entries[epath] = HandleEntry(
-        path: epath,
-        argCoords: ecoords,
-        cell: ecell,
-        canonical: ecan,
-        hasGitBlob: ehasBlob,
-        gitBlobOid: eblob,
-        payloadDigest: epdig,
-        hlcTick: ehlc
-      )
-      if h.pinnedReducer == mrArgTreeCurry:
-        h.flatArgCells.add(ecell)
-      outSnap.coordPathMap[(hid, ecoords)] = epath
-
-    var pdCnt: uint32
-    if not readU32BE(buf, pos, pdCnt): return false
-    if not hasRemainingRecords(uint64(pdCnt), 67, pos, payloadEnd): return false
-    for _ in 0'u32 ..< pdCnt:
-      var pkey: string
-      var dLast, dNow: Digest256
-      if not readString16(buf, pos, pkey): return false
-      if pos >= payloadEnd: return false
-      let dflags = buf[pos]; inc pos
-      if not readBytesFixed[32](buf, pos, dLast): return false
-      if not readBytesFixed[32](buf, pos, dNow): return false
-      h.pendingDiffs[pkey] = PendingKeyDiff(
-        hadAtLastSeal: (dflags and 0x01'u8) != 0'u8,
-        digestAtLastSeal: dLast,
-        hasNow: (dflags and 0x02'u8) != 0'u8,
-        digestNow: dNow
-      )
-
-    var scCnt: uint32
-    if not readU32BE(buf, pos, scCnt): return false
-    if not hasRemainingRecords(uint64(scCnt), CellBytes, pos, payloadEnd): return false
-    h.sealCells = newSeq[RoCaosCell](int(scCnt))
-    for k in 0 ..< int(scCnt):
-      if not readCell64(buf, pos, h.sealCells[k]): return false
-    var ccCnt: uint32
-    if not readU32BE(buf, pos, ccCnt): return false
-    if not hasRemainingRecords(uint64(ccCnt), CellBytes, pos, payloadEnd): return false
-    h.conflictCells = newSeq[RoCaosCell](int(ccCnt))
-    for k in 0 ..< int(ccCnt):
-      if not readCell64(buf, pos, h.conflictCells[k]): return false
-
-  # Section 8: Extra `coordPathMap` overrides grouped by `handleId`
-  var cpHandleCnt: uint32
-  if not readU32BE(buf, pos, cpHandleCnt): return false
-  if not hasRemainingRecords(uint64(cpHandleCnt), 6, pos, payloadEnd): return false
-  for _ in 0'u32 ..< cpHandleCnt:
-    var chid: string
-    var itemCnt: uint32
-    if not readString16(buf, pos, chid): return false
-    if not readU32BE(buf, pos, itemCnt): return false
-    if not hasRemainingRecords(uint64(itemCnt), 7, pos, payloadEnd): return false
-    for _ in 0'u32 ..< itemCnt:
-      var ccoords: ArgTreeCoords5
-      var cpath: string
-      if not readBytesFixed[5](buf, pos, ccoords): return false
-      if not readString16(buf, pos, cpath): return false
-      outSnap.coordPathMap[(chid, ccoords)] = ensureMove(cpath)
-
-  if ver >= IndexSnapshotVersionFramed:
-    var locCnt: uint32
-    if not readU32BE(buf, pos, locCnt): return false
-    if not hasRemainingRecords(uint64(locCnt), 85, pos, payloadEnd): return false
-    outSnap.packObjectLocs.clear()
-    outSnap.packBlobLocs.clear()
-    for _ in 0'u32 ..< locCnt:
-      var oid: Digest256
-      var meta: PackRecordMeta
-      var recBytesU32, uncompU32: uint32
-      if not readBytesFixed[32](buf, pos, oid): return false
-      if not readU32BE(buf, pos, meta.segId): return false
-      if not readU64BE(buf, pos, meta.offset): return false
-      if not readU32BE(buf, pos, recBytesU32): return false
-      if pos >= payloadEnd: return false
-      meta.rpkKind = buf[pos]; inc pos
-      if not readU32BE(buf, pos, uncompU32): return false
-      if not readBytesFixed[32](buf, pos, meta.baseOid): return false
-      meta.recBytes = int(recBytesU32)
-      meta.uncompressedLen = int(uncompU32)
-      if meta.rpkKind notin PackKinds or meta.recBytes < PackMinRecordBytes or
-         meta.segId notin outSnap.segments or outSnap.segments[meta.segId].unlinked or
-         meta.offset + uint64(meta.recBytes) > outSnap.segments[meta.segId].committedBytes:
-        return false
-      outSnap.packObjectLocs[oid] = meta
-      outSnap.packBlobLocs[oid] = (meta.segId, meta.offset)
-
-  if ver >= IndexSnapshotVersionRecipes:
-    var recipeCount: uint32
-    if not readU32BE(buf, pos, recipeCount) or
-       not hasRemainingRecords(uint64(recipeCount), 72, pos, payloadEnd): return false
-    for _ in 0'u32 ..< recipeCount:
-      var oid, baseOid: Digest256
-      var entries: seq[GitTreeEntry]
-      if not readTreeRecipe(buf, pos, payloadEnd, st.gitObjects256, oid, baseOid, entries) or
-         oid notin st.gitObjects256: return false
-      var grec = st.gitObjects256[oid]
-      if grec.kind != gokTree or grec.hasDiskLoc or grec.lifecycle == olcReclaimed or
-         grec.isTreeRecipe or grec.treeEntries.len > 0 or oid in outSnap.packObjectLocs or
-         serializeTreeRecipe(entries, isSha1Key(oid)).len != grec.uncompressedLen:
-        return false
-      grec.isTreeRecipe = true
-      grec.treeEntries = entries
-      grec.recipeBase = baseOid
-      st.gitObjects256[oid] = grec
-
-  if ver >= IndexSnapshotVersionWorkspaces:
-    proc decodeSnapWorkspaceEntries(src: openArray[byte], p: var int, pEnd: int,
-                                    sha1Ns: bool, outState: var LtWorkspaceState): bool =
-      var wsSt = newLtWorkspaceState(sha1Ns)
-      var leafCnt: uint32
-      if not readU32BE(src, p, leafCnt) or
-         not hasRemainingRecords(uint64(leafCnt), 43, p, pEnd):
-        return false
-      for _ in 0'u32 ..< leafCnt:
-        var lpath, lmode: string
-        var loid: Digest256
-        if not readString16(src, p, lpath) or p > pEnd: return false
-        if not readString16(src, p, lmode) or p > pEnd: return false
-        if not readBytesFixed[32](src, p, loid) or p > pEnd: return false
-        if not isValidCanonicalGitPath(lpath) or not isValidLeafMode(lmode) or
-           isSha1Key(loid) != sha1Ns or lpath in wsSt.leaves or
-           not canPlaceLeafAt(wsSt, lpath):
-          return false
-        if lmode == "160000":
-          if loid in st.gitObjects256 and st.gitObjects256[loid].lifecycle != olcReclaimed:
-            if st.gitObjects256[loid].kind != gokCommit:
-              return false
-        else:
-          if loid notin st.gitObjects256 or st.gitObjects256[loid].lifecycle != olcLive or
-             st.gitObjects256[loid].kind != gokBlob:
-            return false
-        wsSt.leaves[lpath] = (mode: lmode, oid: loid)
-        wsSt.addAncestorDirCounts(lpath)
-        ltHashAddInPlace(wsSt.ltHash, ltHashForLeaf(sha1Ns, lmode, lpath, loid))
-
-      var mntCnt: uint32
-      if not readU32BE(src, p, mntCnt) or
-         not hasRemainingRecords(uint64(mntCnt), 37, p, pEnd):
-        return false
-      for _ in 0'u32 ..< mntCnt:
-        var mpref, chint: string
-        var csid: Digest256
-        if not readString16(src, p, mpref) or p > pEnd: return false
-        if not readBytesFixed[32](src, p, csid) or p > pEnd: return false
-        if not readString16(src, p, chint) or p > pEnd: return false
-        if not isValidCanonicalGitPath(mpref) or
-           (chint.len > 0 and not isValidWorkspaceId(chint)) or
-           not canPlaceMountAt(wsSt, mpref, allowReplaceSameMount = false) or
-           csid notin st.pinnedMountSnapshots or
-           st.pinnedMountSnapshots[csid].sha1Namespace != sha1Ns:
-          return false
-        wsSt.mounts[mpref] = (childStepId: csid, childHintId: chint)
-        wsSt.addAncestorDirCounts(mpref)
-        ltHashAddInPlace(wsSt.ltHash, ltHashForMount(sha1Ns, mpref, csid))
-
-      outState = wsSt
-      true
-
-    template snapSlice: untyped = buf.toOpenArray(0, payloadEnd - 1)
-    var snapCount: uint32
-    if not readU32BE(snapSlice, pos, snapCount) or
-       not hasRemainingRecords(uint64(snapCount), 2217, pos, payloadEnd):
-      return false
-    for _ in 0'u32 ..< snapCount:
-      var sid: Digest256
-      if not readBytesFixed[32](snapSlice, pos, sid) or pos >= payloadEnd: return false
-      let sha1Byte = snapSlice[pos]; inc pos
-      if sha1Byte > 1'u8 or sid in st.pinnedMountSnapshots: return false
-      var ltBytes: array[LtHashSerializedBytes, byte]
-      var storedLt: LtHash1024
-      if not readBytesFixed[LtHashSerializedBytes](snapSlice, pos, ltBytes): return false
-      if not deserializeLtHash1024(ltBytes, storedLt) or ltHashStepId(storedLt) != sid:
-        return false
-      var snapState: LtWorkspaceState
-      if not decodeSnapWorkspaceEntries(snapSlice, pos, payloadEnd, sha1Byte == 1'u8, snapState):
-        return false
-      if snapState.ltHash != storedLt:
-        return false
-      snapState.frozen = true
-      snapState.cachedStepId = sid
-      snapState.stepIdValid = true
-      var mDepth = 0
-      var dErr: string
-      if not st.checkSnapshotMountClosureAndDepth(snapState, mDepth, dErr):
-        return false
-      st.pinnedMountSnapshots[sid] = snapState
-
-    var wsCount: uint32
-    if not readU32BE(snapSlice, pos, wsCount) or wsCount == 0'u32 or
-       not hasRemainingRecords(uint64(wsCount), 2212, pos, payloadEnd):
-      return false
-    for _ in 0'u32 ..< wsCount:
-      var wid: string
-      if not readString16(snapSlice, pos, wid) or pos >= payloadEnd: return false
-      if not isValidWorkspaceId(wid) or wid in st.workspaces: return false
-      let wflags = snapSlice[pos]; inc pos
-      if (wflags and 0xF8'u8) != 0'u8: return false
-      let sha1Ns = (wflags and 0x01'u8) != 0'u8
-      let isFrozen = (wflags and 0x02'u8) != 0'u8
-      let reusesPinned = (wflags and 0x04'u8) != 0'u8
-      var sid: Digest256
-      var ltBytes: array[LtHashSerializedBytes, byte]
-      var storedLt: LtHash1024
-      if not readBytesFixed[32](snapSlice, pos, sid): return false
-      if not readBytesFixed[LtHashSerializedBytes](snapSlice, pos, ltBytes): return false
-      if not deserializeLtHash1024(ltBytes, storedLt) or ltHashStepId(storedLt) != sid:
-        return false
-      if reusesPinned:
-        if (not isFrozen) or sid notin st.pinnedMountSnapshots or
-           st.pinnedMountSnapshots[sid].sha1Namespace != sha1Ns or
-           st.pinnedMountSnapshots[sid].ltHash != storedLt:
-          return false
-        st.workspaces[wid] = LtWorkspace(workspaceId: wid, state: st.pinnedMountSnapshots[sid])
-      else:
-        var wsState: LtWorkspaceState
-        if not decodeSnapWorkspaceEntries(snapSlice, pos, payloadEnd, sha1Ns, wsState):
-          return false
-        if wsState.ltHash != storedLt:
-          return false
-        wsState.frozen = isFrozen
-        wsState.cachedStepId = sid
-        wsState.stepIdValid = true
-        var mDepth = 0
-        var dErr: string
-        if not st.checkSnapshotMountClosureAndDepth(wsState, mDepth, dErr):
-          return false
-        if isFrozen and sid notin st.pinnedMountSnapshots:
-          st.pinnedMountSnapshots[sid] = wsState
-        st.workspaces[wid] = LtWorkspace(workspaceId: wid, state: wsState)
-
-  for oid in outSnap.packObjectLocs.keys:
-    if (oid in st.gitObjects256 and st.gitObjects256[oid].lifecycle == olcReclaimed) or
-       (oid in st.packBlobs and st.packBlobs[oid].lifecycle == olcReclaimed):
-      st.ghostBases.incl(oid)
-
-  if pos != payloadEnd:
-    return false
-  outSnap.store = st
-  true
+include ./rocaos_disk_snapshot
 
 # ---------------------------------------------------------------------------
 # 7. Cold Disk Open, `index.snap` `O(tail)` Fast Path & Power-Cut Recovery
@@ -3036,7 +1101,8 @@ proc openRoCaosDiskStore*(dir: string,
                           ringKind: RingModulusKind = rmkCunningham65521,
                           syncEveryCommit: bool = true,
                           maxSegmentBytes: int64 = DefaultMaxSegmentBytes,
-                          snapshotEveryWalFrames: int = 0): RoCaosDiskStore =
+                          snapshotEveryWalFrames: int = 0,
+                          maxWalSegmentBytes: int64 = DefaultMaxWalSegmentBytes): RoCaosDiskStore =
   ## Opens (or creates) a rolling-segment `RoCaosDiskStore` in `dir`:
   ##   - Fast path (`index.snap` present & valid): restores in-memory index directly from `RIS1`
   ##     snapshot without reading or re-hashing historical slab bytes, scanning & replaying ONLY
@@ -3048,6 +1114,16 @@ proc openRoCaosDiskStore*(dir: string,
   if not dirExists(dir):
     createDir(dir)
 
+  # Before anything is read or changed. Released by `close`, or here when the open fails.
+  let lock = acquireWriterLock(dir)
+  var openSucceeded = false
+  defer:
+    if not openSucceeded:
+      if lock.created: ## a refused open leaves the directory as it found it
+        discard posix.unlink((dir / WriterLockFileName).cstring)
+      discard c_flock(lock.fd, LOCK_UN)
+      discard posix.close(lock.fd)
+
   # Discover existing `pack_delta.<seg>.slab` and stale `index.snap.tmp.*` files WITHOUT mutating
   # anything on disk prior to Phase 4 (so mid-file corruption refusal leaves 0 unlinks / 0 truncates).
   var staleTmpPaths: seq[string]
@@ -3055,7 +1131,7 @@ proc openRoCaosDiskStore*(dir: string,
   for kind, childPath in walkDir(dir):
     if kind == pcFile:
       let fname = extractFilename(childPath)
-      if fname.startsWith(IndexSnapshotTmpPrefix):
+      if fname.startsWith(IndexSnapshotTmpPrefix) or fname.startsWith(CellsSlabTmpPrefix):
         staleTmpPaths.add(childPath)
       else:
         var sid: uint32
@@ -3063,33 +1139,35 @@ proc openRoCaosDiskStore*(dir: string,
           diskSegSizes[sid] = getFileSize(childPath)
 
   let cellsPath = dir / CellsSlabFileName
-  let walPath   = dir / HandlesWalFileName
   let snapPath  = dir / IndexSnapshotFileName
 
   let createFlags = O_RDWR or O_CREAT
   var cellsFd = openExistingRdWrOrMinusOne(cellsPath)
-  var walFd: cint = -1
-  try:
-    walFd = openExistingRdWrOrMinusOne(walPath)
-  except CatchableError:
-    if cellsFd >= 0: discard posix.close(cellsFd)
-    raise
-
+  var wal: WalFiles
   var openSegFds = initTable[uint32, cint]()
-  var openSucceeded = false
   defer:
     if not openSucceeded:
       for _, sfd in openSegFds:
         if sfd >= 0: discard posix.close(sfd)
-      if walFd >= 0: discard posix.close(walFd)
+      for _, wfd in wal.fds:
+        discard posix.close(wfd)
       if cellsFd >= 0: discard posix.close(cellsFd)
 
+  var origWalBytes = 0'i64
+  for kind, childPath in walkDir(dir):
+    var id: uint32
+    if kind == pcFile and parseWalSegmentIdFromFileName(extractFilename(childPath), id):
+      let wfd = openExistingRdWrOrMinusOne(childPath)
+      if wfd >= 0:
+        wal.fds[id] = wfd
+        wal.sizes[id] = fdSizeChecked(wfd)
+        origWalBytes += wal.sizes[id]
+
   let origCellsBytes = if cellsFd >= 0: fdSizeChecked(cellsFd) else: 0'i64
-  let origWalBytes   = if walFd >= 0: fdSizeChecked(walFd) else: 0'i64
   let hadSnapOnEntry = fileExists(snapPath)
 
-  if walFd < 0 and (hadSnapOnEntry or origCellsBytes > 0'i64 or diskSegSizes.len > 0):
-    raiseDiskCorruption("Missing handles.wal in non-empty RoCAOS store: " & walPath)
+  if wal.fds.len == 0 and (hadSnapOnEntry or origCellsBytes > 0'i64 or diskSegSizes.len > 0):
+    raiseDiskCorruption("Missing handles.wal segments in non-empty RoCAOS store: " & dir)
   if cellsFd < 0 and (hadSnapOnEntry or origWalBytes > 0'i64 or diskSegSizes.len > 0):
     raiseDiskCorruption("Missing cells.slab in non-empty RoCAOS store: " & cellsPath)
 
@@ -3098,11 +1176,12 @@ proc openRoCaosDiskStore*(dir: string,
   var unlinkInvalidSnapInPhase4 = false
   var parsedSnap: ParsedIndexSnapshot
   var walBuf: seq[byte]
+  var walChunks: seq[WalChunk]
   var activeWalScan: WalSegmentPreScan
 
   if hadSnapOnEntry:
-    if tryDecodeAndValidateIndexSnapshot(dir, walFd, origWalBytes, origCellsBytes,
-                                         diskSegSizes, parsedSnap, walBuf, activeWalScan):
+    if tryDecodeAndValidateIndexSnapshot(dir, wal, origCellsBytes, diskSegSizes, parsedSnap,
+                                         walBuf, walChunks, activeWalScan):
       usedSnapshot = true
       report.usedIndexSnapshot = true
 
@@ -3110,9 +1189,20 @@ proc openRoCaosDiskStore*(dir: string,
     # Cold byte-0 open or snapshot fallback: read full `handles.wal`, check mid-WAL corruption,
     # and verify that EVERY WAL-committed non-unlinked sealed segment is present on disk BEFORE
     # unlinking `index.snap` or running any Phase 4 truncation (`design/caos-store-and-gc.md:83`).
-    walBuf =
-      if origWalBytes > 0'i64 and walFd >= 0: readEntireFd(walFd)
-      else: @[]
+    # Byte-`0` replay needs the whole history: the legacy `handles.wal`, or a segment `1` that
+    # never had a predecessor. Once older segments are pruned only `index.snap` holds them.
+    var firstId = high(uint32)
+    for id in wal.sizes.keys: firstId = min(firstId, id)
+    if wal.sizes.len > 0:
+      checkNoDiskCorruption(
+        firstId == 0'u32 or (firstId == 1'u32 and not startsWithSegmentHeader(wal, 1'u32)),
+        "Older WAL segments were pruned behind index.snap, which is missing or damaged: " & dir)
+      readWalChunks(wal, firstId, 0, walBuf, walChunks)
+      if hadSnapOnEntry and validWalFrameLen(walBuf, 0) == 0:
+        var hasData = origCellsBytes > 0'i64
+        for size in diskSegSizes.values: hasData = hasData or size > 0'i64
+        checkNoDiskCorruption(not hasData,
+          "index.snap is damaged and no leading WAL frame survives to rebuild from: " & dir)
     activeWalScan = preScanWalSegments(walBuf)
     verifyCommittedSegmentsPresentOnDisk(activeWalScan, diskSegSizes, checkSeg1 = true)
     if hadSnapOnEntry:
@@ -3136,10 +1226,11 @@ proc openRoCaosDiskStore*(dir: string,
   new(result)
   result.dir = dir
   result.cellsPath = cellsPath
-  result.walPath = walPath
   result.snapPath = snapPath
   result.cellsFd = cellsFd
-  result.walFd = walFd
+  result.walFd = -1
+  result.lockFd = -1
+  result.maxWalSegmentBytes = max(MinMaxWalSegmentBytes, maxWalSegmentBytes)
   result.isOpen = true
   result.syncEveryCommit = syncEveryCommit
   result.snapshotEveryWalFrames = max(0, snapshotEveryWalFrames)
@@ -3409,6 +1500,10 @@ proc openRoCaosDiskStore*(dir: string,
     if rkByte > uint8(ord(high(RingModulusKind))): break
     let recRingKind = RingModulusKind(rkByte)
 
+    if op == walSegmentHeader: ## verified by `readWalChunks`; changes no state
+      wOff += recTotal
+      continue
+
     var recGraceU16: uint16
     if not readU16BE(walBuf, pos, recGraceU16) or recGraceU16 == 0'u16: break
 
@@ -3449,6 +1544,8 @@ proc openRoCaosDiskStore*(dir: string,
 
     var replayOk = false
     case op
+    of walSegmentHeader:
+      discard # skipped above
     of walRollPackSegment:
       var sealedSegId, newSegId: uint32
       var sealedBytes: uint64
@@ -4102,6 +2199,12 @@ proc openRoCaosDiskStore*(dir: string,
           discard memStore.reviveGitObjectClosure(root)
           replayOk = true
 
+    of walSetCommitHorizon:
+      var depthI32: int32
+      if readI32BE(walBuf, pos, depthI32) and depthI32 >= 0 and pos == bodyEnd:
+        memStore.setCommitHorizon(int(depthI32))
+        replayOk = true
+
     of walPinGitRef256:
       var refName: string
       var targetOid: Digest256
@@ -4109,7 +2212,7 @@ proc openRoCaosDiskStore*(dir: string,
          readBytesFixed[32](walBuf, pos, targetOid) and pos == bodyEnd:
         if targetOid in memStore.gitObjects256 and
            memStore.gitObjects256[targetOid].lifecycle != olcReclaimed:
-          discard memStore.reviveGitObjectClosure(targetOid)
+          discard memStore.reviveGitObjectClosure(targetOid, memStore.refParentBudget(refName))
           memStore.gitRefs256[refName] = targetOid
           replayOk = true
 
@@ -4299,7 +2402,6 @@ proc openRoCaosDiskStore*(dir: string,
       $activeWalScan.maxCommittedSegId & " > replayed seg " & $committedActiveSegId & ")"
     )
 
-  let validWalBytes = int64(startWalOffset) + int64(wOff)
   # Count intact WAL frames past `wOff` rolled back due to missing/corrupted slab dependencies
   var scanOff = wOff
   while scanOff + WalMinRecordBytes <= walBuf.len:
@@ -4368,11 +2470,14 @@ proc openRoCaosDiskStore*(dir: string,
       raiseOSError(osLastError(), "Failed to create " & cellsPath)
     result.cellsFd = cellsFd
     dirMutated = true
-  if walFd < 0:
-    walFd = posix.open(walPath.cstring, createFlags, 0o644)
-    if walFd < 0:
-      raiseOSError(osLastError(), "Failed to create " & walPath)
-    result.walFd = walFd
+  if wal.fds.len == 0:
+    let path = walSegmentPath(dir, 1'u32)
+    let wfd = posix.open(path.cstring, createFlags, 0o644)
+    if wfd < 0:
+      raiseOSError(osLastError(), "Failed to create " & path)
+    wal.fds[1'u32] = wfd
+    wal.sizes[1'u32] = 0'i64
+    walChunks = @[WalChunk(segId: 1'u32)]
     dirMutated = true
   if (not usedSnapshot) and diskSegSizes.len == 0 and origWalBytes == 0'i64 and origCellsBytes == 0'i64 and
      (1'u32 notin openSegFds):
@@ -4389,11 +2494,30 @@ proc openRoCaosDiskStore*(dir: string,
       segments[1'u32] = s1
     dirMutated = true
 
-  if origWalBytes != validWalBytes:
-    ftruncateChecked(walFd, validWalBytes)
-    fsyncChecked(walFd)
-    report.walBytesTruncated = origWalBytes - validWalBytes
+  # The segment holding the last replayed frame stays active; anything after it is rolled back
+  # (newest first, so that a second power cut leaves a gapless prefix).
+  var last = 0
+  for k in 1 ..< walChunks.len:
+    if walChunks[k].bufStart < wOff: last = k
+  for k in countdown(walChunks.high, last + 1):
+    if unlinkIdempotent(walSegmentPath(dir, walChunks[k].segId)):
+      dirMutated = true
+      if walChunks[k].size > 0:
+        report.walBytesTruncated += walChunks[k].size
+        report.hadTruncation = true
+  if last < walChunks.high:
+    fsyncDirectory(dir)
+  let activeWalId = walChunks[last].segId
+  let activeWalBytes = walChunks[last].fileStart + int64(wOff - walChunks[last].bufStart)
+  if activeWalBytes != walChunks[last].size:
+    ftruncateChecked(wal.fds[activeWalId], activeWalBytes)
+    fsyncChecked(wal.fds[activeWalId])
+    report.walBytesTruncated += walChunks[last].size - activeWalBytes
     report.hadTruncation = true
+  # Finish a reclamation that a power cut interrupted after `index.snap` was committed.
+  for id in wal.sizes.keys:
+    if id < walChunks[0].segId and unlinkIdempotent(walSegmentPath(dir, id)):
+      dirMutated = true
 
   if origCellsBytes != targetCellsBytes:
     ftruncateChecked(cellsFd, targetCellsBytes)
@@ -4447,7 +2571,7 @@ proc openRoCaosDiskStore*(dir: string,
     fsyncDirectory(dir)
 
   discard seekEndChecked(cellsFd)
-  discard seekEndChecked(walFd)
+  discard seekEndChecked(wal.fds[activeWalId])
 
   checkDiskInvariant(committedActiveSegId in segments, "Missing active pack segment entry")
   let activeFd = segments[committedActiveSegId].fd
@@ -4460,7 +2584,13 @@ proc openRoCaosDiskStore*(dir: string,
   result.store = memStore
   result.packEndOffset = committedActivePackOffset
   result.cellsEndCount = committedCellsCount
-  result.walEndOffset = uint64(validWalBytes)
+  result.walSegId = activeWalId
+  result.walFirstSegId = walChunks[0].segId
+  result.walSegBytes = uint64(activeWalBytes)
+  result.walEndOffset = uint64(activeWalBytes)
+  result.walPath = walSegmentPath(dir, activeWalId)
+  result.walHistoryPruned = walChunks[0].segId > 1'u32 or
+    (walChunks[0].segId == 1'u32 and startsWithSegmentHeader(wal, 1'u32))
   result.packBlobLocs = move(packBlobLocs)
   result.canonicalCellSpans = move(canonicalCellSpans)
   result.coordPathMap = move(coordPathMap)
@@ -4469,7 +2599,13 @@ proc openRoCaosDiskStore*(dir: string,
 
   if cleanSnapshot: ## otherwise the full closure was audited before Phase 4
     result.verifyCleanSnapshotFastClosure()
+  result.walFd = wal.fds[activeWalId]
+  for id, wfd in wal.fds:
+    if id != activeWalId: discard posix.close(wfd)
+  result.lockFd = lock.fd
+  result.lockOwnerPid = getCurrentProcessId()
   openSucceeded = true
+  result.ridxAttach()
 
 proc close*(ds: RoCaosDiskStore, writeSnapshot: bool = false) =
   if ds != nil and ds.isOpen:
@@ -4490,7 +2626,14 @@ proc close*(ds: RoCaosDiskStore, writeSnapshot: bool = false) =
       if ds.cellsFd >= 0:
         discard posix.close(ds.cellsFd)
         ds.cellsFd = -1
+      if ds.lockFd >= 0:
+        # A forked child shares the lock: only its owner may drop it early.
+        if ds.lockOwnerPid == getCurrentProcessId():
+          discard c_flock(ds.lockFd, LOCK_UN)
+        discard posix.close(ds.lockFd)
+        ds.lockFd = -1
       ds.clearDeltaBaseCache()
+      ds.ridxSealed.clear()
       # The loaders capture `ds`: drop the cycle so ARC builds free the store.
       ds.store.packPayloadLoader = nil
       ds.store.cellSpanLoader = nil
@@ -4501,131 +2644,9 @@ proc close*(ds: RoCaosDiskStore, writeSnapshot: bool = false) =
 # 8. Rolling Slab Segments, Append-Only Transactions & Sparse Evacuation
 # ---------------------------------------------------------------------------
 
-proc queueWalFrame(ds: RoCaosDiskStore, op: WalOpKind, opPayload: openArray[byte]) =
-  let frame = encodeWalRecordFrame(
-    op = op,
-    ringKind = ds.store.ringKind,
-    graceEpochs = ds.store.graceEpochs,
-    activeSegId = ds.activeSegId,
-    packEndOffset = ds.packEndOffset,
-    cellsEndCount = ds.cellsEndCount,
-    opPayload = opPayload
-  )
-  for b in frame: ds.pendingWalBytes.add(b)
-  ds.walEndOffset += uint64(frame.len)
-  inc ds.walFramesSinceSnapshot
+include ./rocaos_disk_wal
 
-proc flushDirtyTouchesToWal(ds: RoCaosDiskStore) =
-  if ds.dirtyTouchedInEpoch.len == 0:
-    return
-  var body = newSeqOfCap[byte](8 + ds.dirtyTouchedInEpoch.len * 32)
-  body.putI32BE(int32(ds.store.currentEpoch))
-  body.putU32BE(uint32(ds.dirtyTouchedInEpoch.len))
-  for oid in ds.dirtyTouchedInEpoch:
-    body.putBytes32(oid)
-  ds.dirtyTouchedInEpoch.clear()
-  ds.queueWalFrame(walTouchGitObjects, body)
-
-proc rollPackSegment*(ds: RoCaosDiskStore, emitWalFrame: bool = true): uint32 {.discardable.} =
-  ## Seals & `fsync`s the current active `pack_delta.<seg>.slab`, opens
-  ## `pack_delta.<activeSegId + 1:06d>.slab`, `fsync`s the parent directory, and records
-  ## `walRollPackSegment` so sealed `(segId, offset)` coordinates never move (`P10`).
-  doAssert ds.isOpen, "RoCaosDiskStore is closed"
-  let oldSegId = ds.activeSegId
-  var oldSeg = ds.segments[oldSegId]
-  if oldSeg.pendingBytes.len > 0:
-    writeAllFd(oldSeg.fd, oldSeg.pendingBytes)
-    oldSeg.committedBytes += uint64(oldSeg.pendingBytes.len)
-    oldSeg.pendingBytes.setLen(0)
-    fsyncChecked(oldSeg.fd)
-    inc ds.fsyncCountPack
-  let sealedBytes = oldSeg.queuedEndOffset
-  oldSeg.sealed = true
-  ds.segments[oldSegId] = oldSeg
-
-  let newSegId = oldSegId + 1'u32
-  let newPath = packSegmentPath(ds.dir, newSegId)
-  let newFd = posix.open(newPath.cstring, O_RDWR or O_CREAT, 0o644)
-  if newFd < 0:
-    raiseOSError(osLastError(), "Failed to create next slab segment " & newPath)
-  if fdSizeChecked(newFd) != 0'i64:
-    ftruncateChecked(newFd, 0'i64)
-    fsyncChecked(newFd)
-  fsyncDirectory(ds.dir)
-
-  ds.segments[newSegId] = PackSegmentInfo(
-    segId: newSegId,
-    fd: newFd,
-    committedBytes: 0'u64,
-    queuedEndOffset: 0'u64,
-    sealed: false,
-    unlinked: false
-  )
-  ds.activeSegId = newSegId
-  ds.packPath = newPath
-  ds.packFd = newFd
-  ds.packEndOffset = 0'u64
-
-  if emitWalFrame:
-    var body: seq[byte]
-    body.putU32BE(oldSegId)
-    body.putU64BE(sealedBytes)
-    body.putU32BE(newSegId)
-    ds.queueWalFrame(walRollPackSegment, body)
-
-  newSegId
-
-proc queuePackRecord(ds: RoCaosDiskStore, kind: uint8, uncompressedLen: int,
-                     oid256, baseBlobOid: Digest256,
-                     rawOrDeltaBytes: openArray[byte]): PackSlabLoc =
-  let rec = encodePackDeltaRecord(kind, uncompressedLen, oid256, baseBlobOid, rawOrDeltaBytes)
-  var curSeg = ds.segments[ds.activeSegId]
-  # Roll over when non-empty active segment would exceed `maxSegmentBytes`
-  # (allowing a single jumbo record `> maxSegmentBytes` onto an empty `queuedEndOffset == 0` segment).
-  if curSeg.queuedEndOffset > 0'u64 and
-     curSeg.queuedEndOffset + uint64(rec.len) > uint64(ds.maxSegmentBytes):
-    discard ds.rollPackSegment(emitWalFrame = true)
-    curSeg = ds.segments[ds.activeSegId]
-
-  let segId = ds.activeSegId
-  let off = curSeg.queuedEndOffset
-  for b in rec:
-    curSeg.pendingBytes.add(b)
-  curSeg.queuedEndOffset += uint64(rec.len)
-  ds.packEndOffset = curSeg.queuedEndOffset
-
-  ds.segments[segId] = curSeg
-  attachPackRecord(ds.segments, ds.packObjectLocs, ds.packBlobLocs, oid256, PackRecordMeta(
-    segId: segId,
-    offset: off,
-    recBytes: rec.len,
-    rpkKind: kind,
-    uncompressedLen: uncompressedLen,
-    baseOid: (if isDeltaKind(kind): baseBlobOid else: default(Digest256))
-  ))
-  ds.store.setPackBlobDiskLoc(oid256, segId, off)
-  (segId, off)
-
-proc queueCells(ds: RoCaosDiskStore, cells: openArray[RoCaosCell]): uint64 =
-  result = ds.cellsEndCount
-  for cell in cells:
-    ds.pendingCellsBytes.putCell64(cell)
-  ds.cellsEndCount += uint64(cells.len)
-
-proc queuePageAlignCells(ds: RoCaosDiskStore) =
-  ## Pads `cells.slab` to a `4,096-byte` (`64`-cell) page boundary on checkpoint / epoch flush.
-  let rem = int(ds.cellsEndCount mod uint64(CellsPerPage))
-  if rem != 0:
-    let padCells = CellsPerPage - rem
-    for _ in 0 ..< (padCells * CellBytes):
-      ds.pendingCellsBytes.add(0'u8)
-    ds.cellsEndCount += uint64(padCells)
-
-proc maybeAutoSync(ds: RoCaosDiskStore) {.inline.} =
-  if ds.syncEveryCommit:
-    ds.syncOrdered()
-    if ds.snapshotEveryWalFrames > 0 and ds.walFramesSinceSnapshot >= ds.snapshotEveryWalFrames:
-      ds.writeIndexSnapshot()
+include ./rocaos_disk_segments
 
 proc registerHandle*(ds: RoCaosDiskStore, handleId: string,
                      pinnedReducer: MergeReducerKind,
@@ -4682,6 +2703,9 @@ proc applyCommitToHandle*(ds: RoCaosDiskStore, handleId: string,
   if result.ok and result.wireCells.len == 0:
     return
 
+  if commit.hasPlainPayload:
+    ds.ridxNoteHandleBlob(gitBlobDigestOnly(commit.payload))
+
   var cellStartIdx: uint64
   var cellCount: uint16
   var hasRotHead = false
@@ -4722,6 +2746,7 @@ proc applyCommitToHandle*(ds: RoCaosDiskStore, handleId: string,
       if entKey in h.entries and h.entries[entKey].hasGitBlob:
         hasUvMeta = true
         uvTargetOid = h.entries[entKey].gitBlobOid
+        ds.ridxNoteHandleBlob(uvTargetOid)
         uvPayloadDig = h.entries[entKey].payloadDigest
         uvUncompLen = uint32(ds.store.packBlobs[uvTargetOid].uncompressedLen)
 
@@ -4798,6 +2823,7 @@ proc putBulkOrGitDelta*(ds: RoCaosDiskStore, handleId: string,
     return
 
   let payloadDigest = sha256Digest(fullPayload)
+  defer: ds.ridxNoteHandleBlob(gitBlobDigestOnly(fullPayload))
 
   if result.conflictEmitted:
     let targetBlobOid = gitBlobDigestOnly(fullPayload)
@@ -5049,228 +3075,7 @@ proc sealHandle*(ds: RoCaosDiskStore, handleId: string,
   ds.queueWalFrame(walSealHandle, body)
   ds.maybeAutoSync()
 
-proc advanceEpoch*(ds: RoCaosDiskStore, alignPageOnEpoch: bool = true) =
-  doAssert ds.isOpen
-  ds.flushDirtyTouchesToWal()
-  if alignPageOnEpoch:
-    ds.queuePageAlignCells()
-  ds.store.advanceEpoch()
-  let empty: array[0, byte] = []
-  ds.queueWalFrame(walAdvanceEpoch, empty)
-  ds.maybeAutoSync()
-
-proc sweepGcStage1Tombstone*(ds: RoCaosDiskStore): int =
-  doAssert ds.isOpen
-  ds.flushDirtyTouchesToWal()
-  result = ds.store.sweepGcStage1Tombstone()
-  let empty: array[0, byte] = []
-  ds.queueWalFrame(walGcStage1, empty)
-  ds.maybeAutoSync()
-
-proc unlinkZeroLiveSealedSegment(ds: RoCaosDiskStore, segId: uint32): int64 =
-  ## Commits `walUnlinkPackSegment(segId)` durably to `handles.wal` FIRST, then closes &
-  ## physically `posix.unlink`s `pack_delta.<segId:06d>.slab` and `fsync`s `ds.dir` (`P10`).
-  var seg = ds.segments[segId]
-  doAssert seg.sealed and (not seg.unlinked) and segId < ds.activeSegId and
-           seg.nonReclaimedRecordCount == 0
-  let reclaimedBytes = int64(seg.committedBytes)
-  var body: seq[byte]
-  body.putU32BE(segId)
-  ds.queueWalFrame(walUnlinkPackSegment, body)
-  ds.syncOrdered()
-
-  if seg.fd >= 0:
-    discard posix.close(seg.fd)
-  seg.fd = -1
-  seg.unlinked = true
-  ds.segments[segId] = seg
-
-  discard unlinkIdempotent(packSegmentPath(ds.dir, segId))
-  fsyncDirectory(ds.dir)
-  inc ds.segmentsUnlinkedTotal
-  reclaimedBytes
-
-proc sweepGcStage2Reclaim*(ds: RoCaosDiskStore): int =
-  doAssert ds.isOpen
-  ds.flushDirtyTouchesToWal()
-  result = ds.store.sweepGcStage2Reclaim()
-  adjustSegCountersOnReclaim(ds.segments, ds.packObjectLocs, ds.packBlobLocs, ds.store)
-
-  var deadCells: seq[CanonicalC32]
-  for c in ds.canonicalCellSpans.keys:
-    if c in ds.store.objects and ds.store.objects[c].lifecycle == olcReclaimed:
-      deadCells.add(c)
-  for c in deadCells: ds.canonicalCellSpans.del(c)
-
-  let empty: array[0, byte] = []
-  ds.queueWalFrame(walGcStage2, empty)
-
-  # Zero-move physical `unlink` of any sealed segment whose non-reclaimed record count reached `0`!
-  var zeroLiveSealed: seq[uint32]
-  for sid, seg in ds.segments:
-    if seg.sealed and (not seg.unlinked) and sid < ds.activeSegId and seg.nonReclaimedRecordCount == 0:
-      zeroLiveSealed.add(sid)
-  zeroLiveSealed.sort()
-
-  if zeroLiveSealed.len > 0:
-    for sid in zeroLiveSealed:
-      discard ds.unlinkZeroLiveSealedSegment(sid)
-  else:
-    ds.maybeAutoSync()
-
-proc compactSparseSegments*(ds: RoCaosDiskStore,
-                            maxLiveRatio: float = 0.25): SegmentCompactionStats =
-  ## Copy-forward compaction of sparse sealed segments (`live+tombstoned bytes / segment bytes <= maxLiveRatio`):
-  ##   1. Copies surviving `RPK1` records verbatim into the active head segment and `posix.fsync`s
-  ##      the destination segment(s) FIRST.
-  ##   2. Writes & `posix.fsync`s `walEvacuatePackSegment(oldSegId, remappedLocs)` in `handles.wal`
-  ##      SECOND (atomically switching in-memory `(segId, offset)` pointers).
-  ##   3. Closes & `posix.unlink`s `pack_delta.<oldSegId:06d>.slab` + `fsyncDirectory(dir)` LAST.
-  doAssert ds.isOpen, "RoCaosDiskStore is closed"
-  ds.flushDirtyTouchesToWal()
-  ds.syncOrdered()
-
-  var candidateIds: seq[uint32]
-  for sid, seg in ds.segments:
-    if seg.sealed and (not seg.unlinked) and sid < ds.activeSegId:
-      candidateIds.add(sid)
-  candidateIds.sort()
-
-  for oldSegId in candidateIds:
-    let oldSeg = ds.segments[oldSegId]
-    if oldSeg.unlinked or (not oldSeg.sealed) or oldSegId >= ds.activeSegId:
-      continue
-    inc result.segmentsEvaluated
-
-    if oldSeg.nonReclaimedRecordCount == 0:
-      result.bytesReclaimedOnDisk += ds.unlinkZeroLiveSealedSegment(oldSegId)
-      inc result.segmentsCompacted
-      continue
-
-    let ratio = float(oldSeg.nonReclaimedRecordBytes) / float(max(1'u64, oldSeg.committedBytes))
-    if ratio > maxLiveRatio:
-      continue
-
-    # Gather surviving (`olcLive` or `olcTombstoned`) records in ascending file-offset order
-    type SurvivingRec = tuple[oid: Digest256, meta: PackRecordMeta]
-    var surviving: seq[SurvivingRec]
-    var totalEvacBytes = 0'u64
-    for oid, meta in ds.packObjectLocs:
-      if meta.segId == oldSegId:
-        surviving.add((oid, meta))
-        totalEvacBytes += uint64(meta.recBytes)
-    surviving.sort(proc(a, b: SurvivingRec): int = cmp(a.meta.offset, b.meta.offset))
-
-    if surviving.len == 0:
-      var zseg = ds.segments[oldSegId]
-      zseg.nonReclaimedRecordCount = 0
-      zseg.nonReclaimedRecordBytes = 0'i64
-      ds.segments[oldSegId] = zseg
-      result.bytesReclaimedOnDisk += ds.unlinkZeroLiveSealedSegment(oldSegId)
-      inc result.segmentsCompacted
-      continue
-
-    # If all evacuated records fit cleanly in a fresh segment but overflow the current active head,
-    # roll the active head upfront so evacuation stays single-destination and zero-waste!
-    var actSeg = ds.segments[ds.activeSegId]
-    if actSeg.queuedEndOffset > 0'u64 and
-       actSeg.queuedEndOffset + totalEvacBytes > uint64(ds.maxSegmentBytes) and
-       totalEvacBytes <= uint64(ds.maxSegmentBytes):
-      discard ds.rollPackSegment(emitWalFrame = true)
-      ds.syncOrdered()
-
-    type EvacPlaced = tuple[oid: Digest256, newSegId: uint32, newOffset: uint64, meta: PackRecordMeta]
-    var placed = newSeqOfCap[EvacPlaced](surviving.len)
-    var touchedDstSegs = initHashSet[uint32]()
-
-    for item in surviving:
-      var rkind: uint8
-      var payBytes, fullRecBytes: seq[byte]
-      let okRead = ds.preadVerifiedPackRecord(
-        oldSegId, item.meta.offset, item.oid, rkind, payBytes, fullRecBytes
-      )
-      checkDiskInvariant(
-        okRead and fullRecBytes.len == item.meta.recBytes,
-        "Failed RPK1 checksum audit while evacuating sparse segment " & $oldSegId
-      )
-
-      var curDst = ds.segments[ds.activeSegId]
-      if curDst.queuedEndOffset > 0'u64 and
-         curDst.queuedEndOffset + uint64(fullRecBytes.len) > uint64(ds.maxSegmentBytes):
-        discard ds.rollPackSegment(emitWalFrame = true)
-        curDst = ds.segments[ds.activeSegId]
-
-      let dstSegId = ds.activeSegId
-      let dstOff = curDst.queuedEndOffset
-      for b in fullRecBytes:
-        curDst.pendingBytes.add(b)
-      curDst.queuedEndOffset += uint64(fullRecBytes.len)
-      ds.packEndOffset = curDst.queuedEndOffset
-      ds.segments[dstSegId] = curDst
-      touchedDstSegs.incl(dstSegId)
-
-      placed.add((item.oid, dstSegId, dstOff, item.meta))
-      result.bytesCopiedForward += int64(fullRecBytes.len)
-      inc result.recordsEvacuated
-
-    # STEP 1 (CRASH ORDER): Write & `posix.fsync` destination active segment(s) FIRST!
-    var dstIds: seq[uint32]
-    for dsid in touchedDstSegs: dstIds.add(dsid)
-    dstIds.sort()
-    for dsid in dstIds:
-      var dseg = ds.segments[dsid]
-      if dseg.pendingBytes.len > 0:
-        writeAllFd(dseg.fd, dseg.pendingBytes)
-        dseg.committedBytes += uint64(dseg.pendingBytes.len)
-        dseg.pendingBytes.setLen(0)
-        ds.segments[dsid] = dseg
-        fsyncChecked(dseg.fd)
-        inc ds.fsyncCountPack
-
-    # STEP 2 (CRASH ORDER): Write & `posix.fsync` atomic `walEvacuatePackSegment` in `handles.wal` SECOND,
-    # and switch in-memory `(segId, offset)` locations together with the WAL commit!
-    var walBody = newSeqOfCap[byte](8 + placed.len * 85)
-    walBody.putU32BE(oldSegId)
-    walBody.putU32BE(uint32(placed.len))
-    for p in placed:
-      walBody.putBytes32(p.oid)
-      walBody.putU32BE(p.newSegId)
-      walBody.putU64BE(p.newOffset)
-      walBody.putU32BE(uint32(p.meta.recBytes))
-      walBody.add(p.meta.rpkKind)
-      walBody.putU32BE(uint32(p.meta.uncompressedLen))
-      walBody.putBytes32(p.meta.baseOid)
-    ds.queueWalFrame(walEvacuatePackSegment, walBody)
-    ds.syncOrdered()
-
-    for p in placed:
-      var newMeta = p.meta
-      newMeta.segId = p.newSegId
-      newMeta.offset = p.newOffset
-      ds.packObjectLocs[p.oid] = newMeta
-      ds.packBlobLocs[p.oid] = (p.newSegId, p.newOffset)
-      ds.store.setPackBlobDiskLoc(p.oid, p.newSegId, p.newOffset)
-      var dseg = ds.segments[p.newSegId]
-      inc dseg.nonReclaimedRecordCount
-      dseg.nonReclaimedRecordBytes += int64(p.meta.recBytes)
-      ds.segments[p.newSegId] = dseg
-
-    var oseg = ds.segments[oldSegId]
-    let oldFileBytes = int64(oseg.committedBytes)
-    if oseg.fd >= 0:
-      discard posix.close(oseg.fd)
-    oseg.fd = -1
-    oseg.unlinked = true
-    oseg.nonReclaimedRecordCount = 0
-    oseg.nonReclaimedRecordBytes = 0'i64
-    ds.segments[oldSegId] = oseg
-
-    # STEP 3 (CRASH ORDER): Physically `posix.unlink` old sealed segment & `fsyncDirectory` LAST!
-    discard unlinkIdempotent(packSegmentPath(ds.dir, oldSegId))
-    fsyncDirectory(ds.dir)
-    inc ds.segmentsUnlinkedTotal
-    inc result.segmentsCompacted
-    result.bytesReclaimedOnDisk += (oldFileBytes - int64(totalEvacBytes))
+include ./rocaos_disk_gc
 
 # ---------------------------------------------------------------------------
 # 9. Direct `caosd` `/object` `256-Bit` Git Object & CAS Ref Operations
@@ -5291,12 +3096,16 @@ proc postGitObjectKeyed(ds: RoCaosDiskStore,
   var commitTree: Digest256
   var commitParents: seq[Digest256]
   var verr: string
-  if not ds.store.validateGitObjectClosureP2(kind, content, treeEntries, commitTree, commitParents, verr,
-                                             sha1 = sha1):
-    return (false, default(Digest256), "", verr)
-
   let (oid256, _) = gitObjectKey(gitKindString(kind), content, sha1)
   let hex64 = oidHex(oid256)
+
+  # A stored shallow boundary commit may be posted again although its parent is gone.
+  let storedShallow = kind == gokCommit and ds.store.historyShallow and
+    oid256 in ds.store.gitObjects256 and ds.store.gitObjects256[oid256].lifecycle != olcReclaimed
+  if not storedShallow and
+     not ds.store.validateGitObjectClosureP2(kind, content, treeEntries, commitTree, commitParents,
+                                             verr, sha1 = sha1):
+    return (false, default(Digest256), "", verr)
 
   # Check if already present and non-reclaimed (e.g., inline `<= 28 B` cell blob or tombstoned object!)
   if oid256 in ds.store.gitObjects256 and ds.store.gitObjects256[oid256].lifecycle != olcReclaimed:
@@ -5482,6 +3291,7 @@ proc publishTreeCheckpoint*(ds: RoCaosDiskStore, leaves: openArray[GitTreeLeaf],
   # Flush earlier read touches before the write-barrier revival, matching replay order.
   ds.flushDirtyTouchesToWal()
   for (recipe, base) in fresh:
+    ds.ridxNoteLoose(recipe.oid)
     checkDiskInvariant(ds.store.registerTreeRecipe(recipe.oid, recipe.entries), "Recipe preflight mismatch")
     if ds.store.gitObjects256[recipe.oid].isTreeRecipe:
       ds.store.gitObjects256[recipe.oid].recipeBase = base
@@ -5645,7 +3455,7 @@ proc pinGitRefKeyed(ds: RoCaosDiskStore, refName: string, targetOid256: Digest25
       if refName notin ds.store.gitRefs256 or ds.store.gitRefs256[refName] != expectedOldOid256:
         return false
 
-  discard ds.store.reviveGitObjectClosure(targetOid256)
+  discard ds.store.reviveGitObjectClosure(targetOid256, ds.store.refParentBudget(refName))
   ds.store.gitRefs256[refName] = targetOid256
 
   var body: seq[byte]
@@ -5770,307 +3580,6 @@ proc getGitRef160*(ds: RoCaosDiskStore, refName: string): tuple[ok: bool, oid160
   let oid = narrowOid160(ds.store.gitRefs256[key])
   (true, oid, digest160ToHex(oid))
 
-# ---------------------------------------------------------------------------
-# 10. Real Loopback UDP Datagram Transport (`RoCaosUdpEndpoint`)
-# ---------------------------------------------------------------------------
+include ./rocaos_disk_udp
 
-proc newRoCaosUdpEndpoint*(overlayIpv6: OverlayIPv6,
-                           bindHost: string = "127.0.0.1",
-                           bindPort: Port = Port(0)): RoCaosUdpEndpoint =
-  new(result)
-  result.sock = newSocket(nativesockets.AF_INET, nativesockets.SOCK_DGRAM,
-                          nativesockets.IPPROTO_UDP, buffered = false)
-  let rawFd = result.sock.getFd()
-  var bufBytes: cint = 1024 * 1024
-  discard posix.setsockopt(rawFd, cint(SOL_SOCKET), cint(SO_RCVBUF),
-                           addr bufBytes, SockLen(sizeof(cint)))
-  discard posix.setsockopt(rawFd, cint(SOL_SOCKET), cint(SO_SNDBUF),
-                           addr bufBytes, SockLen(sizeof(cint)))
-  result.sock.bindAddr(bindPort, bindHost)
-  let (actualHost, actualPort) = result.sock.getLocalAddr()
-  result.host = actualHost
-  result.port = actualPort
-  result.overlayIpv6 = overlayIpv6
-  result.isOpen = true
-
-proc close*(ep: RoCaosUdpEndpoint) =
-  if ep != nil and ep.isOpen:
-    ep.sock.close()
-    ep.isOpen = false
-
-proc sendPacket*(sender: RoCaosUdpEndpoint, dstHost: string, dstPort: Port,
-                 pkt: RoCaosPacket): int =
-  doAssert sender.isOpen, "Sender UDP endpoint is closed"
-  doAssert pkt.cells.len >= 1 and pkt.cells.len <= MaxCellsPerPacket
-  let wirePayload = serializePacketPayload(pkt)
-  doAssert wirePayload.len >= CellBytes and wirePayload.len <= MaxCellsPerPacket * CellBytes and
-           (wirePayload.len mod CellBytes) == 0
-  sender.sock.sendTo(dstHost, dstPort, wirePayload)
-  inc sender.packetsSent
-  sender.bytesSent += wirePayload.len
-  wirePayload.len
-
-proc tryRecvPacket*(receiver: RoCaosUdpEndpoint,
-                    srcIpv6Hint: OverlayIPv6 = default(OverlayIPv6)): tuple[
-                      ok: bool, pkt: RoCaosPacket, senderHost: string, senderPort: Port, datagramBytes: int] =
-  if receiver == nil or (not receiver.isOpen):
-    raise newException(IOError, "Receiver UDP endpoint is closed")
-  var buf = newString(2048)
-  var fromHost = ""
-  var fromPort: Port
-  let n = receiver.sock.recvFrom(buf, 2048, fromHost, fromPort)
-  if not isValidPacketPayloadLen(n):
-    inc receiver.malformedDatagramsDropped
-    return (false, default(RoCaosPacket), fromHost, fromPort, n)
-  buf.setLen(n)
-  let pkt = parsePacketPayload(buf, srcIpv6Hint, receiver.overlayIpv6)
-  inc receiver.packetsReceived
-  receiver.bytesReceived += n
-  (true, pkt, fromHost, fromPort, n)
-
-proc recvPacket*(receiver: RoCaosUdpEndpoint,
-                 srcIpv6Hint: OverlayIPv6 = default(OverlayIPv6)): tuple[
-                   pkt: RoCaosPacket, senderHost: string, senderPort: Port, datagramBytes: int] =
-  let res = receiver.tryRecvPacket(srcIpv6Hint = srcIpv6Hint)
-  if not res.ok:
-    raise newException(ValueError, "Invalid UDP RoCAOS datagram length: " & $res.datagramBytes)
-  (res.pkt, res.senderHost, res.senderPort, res.datagramBytes)
-
-proc recvAndIngestPacket*(receiver: RoCaosUdpEndpoint,
-                          ds: RoCaosDiskStore,
-                          handleId: string,
-                          srcIpv6Hint: OverlayIPv6 = default(OverlayIPv6),
-                          sealIngressIpv6: bool = true,
-                          hlcBaseTick: uint64 = 0'u64): seq[ApplyResult] =
-  let res = receiver.tryRecvPacket(srcIpv6Hint = srcIpv6Hint)
-  if not res.ok:
-    return @[]
-  ds.ingestPacket(
-    handleId = handleId,
-    pkt = res.pkt,
-    sealIngressIpv6 = sealIngressIpv6,
-    hlcBaseTick = hlcBaseTick
-  )
-
-# ---------------------------------------------------------------------------
-# 10. Durable `LtWorkspace` Operations, Sub-Handle Mounts, 3-Way Merge, Checkpoint & Rateless IBLT
-# ---------------------------------------------------------------------------
-
-proc encodeWorkspaceBatchWalBody(dstId: string, sha1: bool, delta: WorkspaceBatchDelta): seq[byte] =
-  result = newSeqOfCap[byte](128 + (delta.putLeaves.len + delta.putMounts.len) * 64)
-  result.putString16(dstId)
-  result.add(if sha1: 1'u8 else: 0'u8)
-  result.putString16(delta.cloneFromWorkspaceId)
-  result.putBytes32(delta.expectedFinalStepId)
-  result.putU32BE(uint32(delta.delMounts.len))
-  for mp in delta.delMounts:
-    result.putString16(mp)
-  result.putU32BE(uint32(delta.delLeaves.len))
-  for lp in delta.delLeaves:
-    result.putString16(lp)
-  result.putU32BE(uint32(delta.putLeaves.len))
-  for item in delta.putLeaves:
-    result.putString16(item.path)
-    result.putString16(item.mode)
-    result.putBytes32(item.oid)
-  result.putU32BE(uint32(delta.putMounts.len))
-  for item in delta.putMounts:
-    result.putString16(item.prefix)
-    result.putBytes32(item.childStepId)
-    result.putString16(item.childHintId)
-
-proc createWorkspace*(ds: RoCaosDiskStore, workspaceId: string,
-                      sha1: bool = false): tuple[status: WorkspaceOpStatus, err: string] =
-  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
-  let cr = ds.store.createWorkspace(workspaceId, sha1)
-  if cr.status != wosOk:
-    return (cr.status, cr.err)
-  if cr.createdNew:
-    ds.flushDirtyTouchesToWal()
-    var body: seq[byte]
-    body.putString16(workspaceId)
-    body.add(if sha1: 1'u8 else: 0'u8)
-    ds.queueWalFrame(walCreateWorkspace, body)
-    ds.maybeAutoSync()
-  (wosOk, "")
-
-proc putWorkspaceLeaf*(ds: RoCaosDiskStore, workspaceId, path, mode: string,
-                       oid: Digest256): tuple[status: WorkspaceOpStatus, err: string] =
-  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
-  let pr = ds.store.putWorkspaceLeaf(workspaceId, path, mode, oid)
-  if pr.status != wosOk:
-    return pr
-  ds.flushDirtyTouchesToWal()
-  var body: seq[byte]
-  body.putString16(workspaceId)
-  body.putString16(path)
-  body.putString16(mode)
-  body.putBytes32(oid)
-  ds.queueWalFrame(walWorkspacePutLeaf, body)
-  ds.maybeAutoSync()
-  (wosOk, "")
-
-proc deleteWorkspaceLeaf*(ds: RoCaosDiskStore, workspaceId, path: string): tuple[
-    status: WorkspaceOpStatus, err: string] =
-  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
-  let dr = ds.store.deleteWorkspaceLeaf(workspaceId, path)
-  if dr.status != wosOk:
-    return dr
-  ds.flushDirtyTouchesToWal()
-  var body: seq[byte]
-  body.putString16(workspaceId)
-  body.putString16(path)
-  ds.queueWalFrame(walWorkspaceDeleteLeaf, body)
-  ds.maybeAutoSync()
-  (wosOk, "")
-
-proc mountWorkspaceSubhandle*(ds: RoCaosDiskStore, parentId, prefix, childId: string): tuple[
-    status: WorkspaceOpStatus, childStepId: Digest256, err: string] =
-  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
-  let mr = ds.store.mountWorkspaceSubhandle(parentId, prefix, childId)
-  if mr.status != wosOk:
-    return mr
-  ds.flushDirtyTouchesToWal()
-  var body: seq[byte]
-  body.putString16(parentId)
-  body.putString16(prefix)
-  body.putString16(childId)
-  body.putBytes32(mr.childStepId)
-  ds.queueWalFrame(walWorkspaceMount, body)
-  ds.maybeAutoSync()
-  mr
-
-proc unmountWorkspaceSubhandle*(ds: RoCaosDiskStore, parentId, prefix: string): tuple[
-    status: WorkspaceOpStatus, err: string] =
-  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
-  let ur = ds.store.unmountWorkspaceSubhandle(parentId, prefix)
-  if ur.status != wosOk:
-    return ur
-  ds.flushDirtyTouchesToWal()
-  var body: seq[byte]
-  body.putString16(parentId)
-  body.putString16(prefix)
-  ds.queueWalFrame(walWorkspaceUnmount, body)
-  ds.maybeAutoSync()
-  (wosOk, "")
-
-proc moveWorkspaceMount*(ds: RoCaosDiskStore, parentId, oldPrefix, newPrefix: string): tuple[
-    status: WorkspaceOpStatus, err: string] =
-  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
-  let mvr = ds.store.moveWorkspaceMount(parentId, oldPrefix, newPrefix)
-  if mvr.status != wosOk:
-    return mvr
-  ds.flushDirtyTouchesToWal()
-  var body: seq[byte]
-  body.putString16(parentId)
-  body.putString16(oldPrefix)
-  body.putString16(newPrefix)
-  ds.queueWalFrame(walWorkspaceMoveMount, body)
-  ds.maybeAutoSync()
-  (wosOk, "")
-
-proc tryGetWorkspaceStepId*(ds: RoCaosDiskStore, workspaceId: string,
-                            outStepId: var Digest256): WorkspaceOpStatus =
-  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
-  ds.store.tryGetWorkspaceStepId(workspaceId, outStepId)
-
-proc getWorkspaceStepId*(ds: RoCaosDiskStore, workspaceId: string): Digest256 =
-  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
-  ds.store.getWorkspaceStepId(workspaceId)
-
-proc tryGetWorkspaceLtHash*(ds: RoCaosDiskStore, workspaceId: string,
-                            outLtHash: var LtHash1024): WorkspaceOpStatus =
-  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
-  ds.store.tryGetWorkspaceLtHash(workspaceId, outLtHash)
-
-proc getWorkspaceLtHash*(ds: RoCaosDiskStore, workspaceId: string): LtHash1024 =
-  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
-  ds.store.getWorkspaceLtHash(workspaceId)
-
-proc mergeWorkspaces3Way*(ds: RoCaosDiskStore, baseId, branchAId, branchBId, dstId: string): tuple[
-    status: WorkspaceOpStatus, stepId: Digest256, err: string] =
-  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
-  var sha1: bool
-  var delta: WorkspaceBatchDelta
-  var disjoint: bool
-  var err: string
-  let planSt = ds.store.planMergeWorkspaces3Way(baseId, branchAId, branchBId, dstId,
-                                                sha1, delta, disjoint, err)
-  if planSt != wosOk:
-    return (planSt, default(Digest256), err)
-  let body = encodeWorkspaceBatchWalBody(dstId, sha1, delta)
-  if body.len > MaxSlabPayloadBytes - WalCommonBodyHeaderBytes:
-    return (wosInvalidArg, default(Digest256), "3-way merge WAL frame exceeds MaxSlabPayloadBytes")
-  let expectedRing =
-    if disjoint:
-      ltHashMerge3Way(
-        ds.store.workspaces[baseId].state.ltHash,
-        ds.store.workspaces[branchAId].state.ltHash,
-        ds.store.workspaces[branchBId].state.ltHash
-      )
-    else:
-      ltHashZero()
-  let appSt = ds.store.applyWorkspaceBatchDelta(dstId, sha1, delta, err)
-  if appSt != wosOk:
-    return (appSt, default(Digest256), err)
-  if disjoint:
-    doAssert ds.store.workspaces[dstId].state.ltHash == expectedRing
-  ds.flushDirtyTouchesToWal()
-  ds.queueWalFrame(walWorkspaceBatchApply, body)
-  ds.maybeAutoSync()
-  (wosOk, ds.store.workspaces[dstId].state.stepId(), "")
-
-proc checkpointWorkspaceTreeStatus*(ds: RoCaosDiskStore, workspaceId: string): tuple[
-    status: WorkspaceOpStatus, root: Digest256, err: string] =
-  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
-  var leaves: seq[GitTreeLeaf]
-  var sha1: bool
-  var err: string
-  let colSt = ds.store.collectSplicedWorkspaceLeaves(workspaceId, leaves, sha1, err)
-  if colSt != wosOk:
-    return (colSt, default(Digest256), err)
-  let pub = ds.publishTreeCheckpoint(leaves, sha1)
-  if not pub.ok:
-    if pub.err.len >= 2 and pub.err[0..1] == "P2":
-      return (wosClosure, default(Digest256), pub.err)
-    return (wosInvalidArg, default(Digest256), pub.err)
-  (wosOk, pub.root, "")
-
-proc checkpointWorkspaceTree*(ds: RoCaosDiskStore, workspaceId: string): tuple[
-    ok: bool, root: Digest256, err: string] =
-  let res = ds.checkpointWorkspaceTreeStatus(workspaceId)
-  (res.status == wosOk, res.root, res.err)
-
-proc encodeWorkspaceRatelessIblt*(ds: RoCaosDiskStore, workspaceId: string,
-                                  bucketCount: int,
-                                  outWire: var seq[byte],
-                                  outErr: var string): WorkspaceOpStatus =
-  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
-  ds.store.encodeWorkspaceRatelessIblt(workspaceId, bucketCount, outWire, outErr)
-
-proc reconcileWorkspaceRatelessIblt*(ds: RoCaosDiskStore, localId: string,
-                                     remoteWireBytes: openArray[byte],
-                                     applyToLocal: bool): tuple[
-                                       status: WorkspaceOpStatus,
-                                       addedCount, removedCount: int,
-                                       err: string] =
-  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
-  var sha1: bool
-  var delta: WorkspaceBatchDelta
-  var added, removed: int
-  var err: string
-  let st = ds.store.planWorkspaceRatelessIbltReconcile(localId, remoteWireBytes,
-                                                       sha1, delta, added, removed, err)
-  if st != wosOk:
-    return (st, 0, 0, err)
-  if applyToLocal:
-    let body = encodeWorkspaceBatchWalBody(localId, sha1, delta)
-    if body.len > MaxSlabPayloadBytes - WalCommonBodyHeaderBytes:
-      return (wosInvalidArg, 0, 0, "Rateless IBLT batch WAL frame exceeds MaxSlabPayloadBytes")
-    let appSt = ds.store.applyWorkspaceBatchDelta(localId, sha1, delta, err)
-    if appSt != wosOk:
-      return (appSt, 0, 0, err)
-    ds.flushDirtyTouchesToWal()
-    ds.queueWalFrame(walWorkspaceBatchApply, body)
-    ds.maybeAutoSync()
-  (wosOk, added, removed, "")
+include ./rocaos_disk_workspaces

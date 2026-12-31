@@ -10,6 +10,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rocaos-cli"
+version = "0.1.0"
+dependencies = [
+ "rocaos",
+ "rocaos-packet",
+]
+
+[[package]]
 name = "rocaos-packet"
 version = "0.1.0"
 dependencies = [

@@ -501,6 +501,38 @@ impl CornetLeaseLedger {
         self.grants.get(&grant_id)
     }
 
+    /// Gate for reliable-session frames: the same epoch fence, `Leased` check and MAC as
+    /// [`Self::verify_and_fence_wire`], without the 8-packet cage (the session's own
+    /// sequence window suppresses duplicates). Mutates nothing but the fence counter.
+    pub fn verify_and_fence_reliable(
+        &mut self,
+        header: &DeicticHeader,
+        ticket: &CornetTicket,
+        cells: &[RotaryCell],
+    ) -> Result<()> {
+        let Some(entry) = self.grants.get(&ticket.grant_id) else {
+            return Err(PacketError::LeaseNotActive(format!(
+                "unknown grant_id {}",
+                ticket.grant_id
+            )));
+        };
+        if ticket.lease_epoch16 != entry.active_epoch16 {
+            self.fenced_stale_packets += 1;
+            return Err(PacketError::StaleEpochFenced {
+                grant_id: ticket.grant_id,
+                packet_epoch: ticket.lease_epoch16,
+                active_epoch: entry.active_epoch16,
+            });
+        }
+        if entry.state != CornetState::Leased || ticket.state != CornetState::Leased {
+            return Err(PacketError::LeaseNotActive(format!(
+                "grant {} is {:?}, not Leased",
+                ticket.grant_id, entry.state
+            )));
+        }
+        ticket.verify_mac(&entry.lease_secret, header, cells)
+    }
+
     /// Wire-ingest gate: verifies 4-state `Leased` authority, `16`-epoch Fermat fencing,
     /// cryptographic Fermat/MAC tags, `cornet_deficit == 0` on `Committed`, and `<= 8`-packet
     /// replay/splice cage deduplication BEFORE touching any `RoCAOS` slab.

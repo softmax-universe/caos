@@ -30,11 +30,18 @@ pub struct OpenOptions {
     pub max_segment_bytes: u64,
     /// `fsync` on every write. Without it, call [`Store::sync`].
     pub sync_every_commit: bool,
+    /// WAL segment cap; `0` is the 64 MiB default, smaller values are raised to 4 KiB.
+    pub max_wal_segment_bytes: u64,
 }
 
 impl Default for OpenOptions {
     fn default() -> Self {
-        Self { grace_epochs: 2, max_segment_bytes: 0, sync_every_commit: true }
+        Self {
+            grace_epochs: 2,
+            max_segment_bytes: 0,
+            sync_every_commit: true,
+            max_wal_segment_bytes: 0,
+        }
     }
 }
 
@@ -53,7 +60,10 @@ impl OpenOptions {
         };
         check(rc, last_error)?;
         let raw = NonNull::new(raw).ok_or_else(|| RocaosError::Io("no store handle".into()))?;
-        Ok(Store { raw: Mutex::new(Raw(raw)) })
+        let store = Store { raw: Mutex::new(Raw(raw)) };
+        let wal_cap = i64::try_from(self.max_wal_segment_bytes).unwrap_or(i64::MAX);
+        store.call(|s| unsafe { sys::rocaos_set_max_wal_segment_bytes(s, wal_cap) })?;
+        Ok(store)
     }
 }
 
@@ -181,6 +191,21 @@ impl Store {
 
     pub fn write_snapshot(&self) -> Result<()> {
         self.call(|s| unsafe { sys::rocaos_write_snapshot(s) }).map(drop)
+    }
+
+    /// Bounds the commit history that GC keeps behind `refs/heads/*` and `refs/cogora/*` to
+    /// `max_parent_depth` parent edges; `0` is unlimited. Persisted in the store.
+    pub fn set_commit_horizon(&self, max_parent_depth: u32) -> Result<()> {
+        let depth = i32::try_from(max_parent_depth).unwrap_or(i32::MAX);
+        self.call(|s| unsafe { sys::rocaos_set_commit_horizon(s, depth) }).map(drop)
+    }
+
+    /// The horizon (`0` = unlimited) and whether history may be shallow, which is so once any
+    /// horizon was set.
+    pub fn commit_horizon(&self) -> Result<(u32, bool)> {
+        let (mut depth, mut shallow) = (0, 0);
+        self.call(|s| unsafe { sys::rocaos_get_commit_horizon(s, &mut depth, &mut shallow) })?;
+        Ok((depth as u32, shallow != 0))
     }
 
     pub fn advance_epoch(&self) -> Result<()> {
@@ -583,6 +608,7 @@ fn check(rc: i32, message: impl FnOnce() -> String) -> Result<i32> {
         sys::ROCAOS_ERR_CLOSURE => RocaosError::Closure(message()),
         sys::ROCAOS_ERR_CAS_CONFLICT => RocaosError::CasConflict,
         sys::ROCAOS_ERR_CORRUPTION => RocaosError::Corruption(message()),
+        sys::ROCAOS_ERR_LOCKED => RocaosError::Locked(message()),
         _ => RocaosError::Io(message()),
     })
 }
@@ -606,4 +632,59 @@ fn hex_cstring<I: ObjectId>(id: &I) -> Result<CString> {
 fn parse_hex<I: ObjectId>(buf: &[c_char; 65]) -> Result<I> {
     let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
     String::from_utf8_lossy(&bytes).parse()
+}
+
+#[cfg(test)]
+mod writer_lock_and_wal_tests {
+    use super::*;
+    use std::{fs, path::PathBuf};
+
+    struct TmpDir(PathBuf);
+
+    impl TmpDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("rocaos-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn second_writer_is_locked_until_the_first_closes() {
+        let tmp = TmpDir::new("lock");
+        let first = Store::open(&tmp.0).unwrap();
+        let id: Sha256Oid = first.post(ObjectKind::Blob, b"one writer").unwrap();
+        let reader = first.reader().unwrap();
+        assert!(matches!(Store::open(&tmp.0), Err(RocaosError::Locked(_))));
+        assert_eq!(reader.get(&id).unwrap().body(), b"one writer");
+        first.close(false).unwrap();
+        Store::open(&tmp.0).unwrap();
+    }
+
+    #[test]
+    fn wal_rolls_and_a_snapshot_reclaims_it() {
+        let tmp = TmpDir::new("wal");
+        let options = OpenOptions { max_wal_segment_bytes: 4096, ..Default::default() };
+        let store = options.open(&tmp.0).unwrap();
+        for i in 0..200u32 {
+            let _: Sha256Oid = store.post(ObjectKind::Blob, format!("blob {i}").as_bytes()).unwrap();
+        }
+        let segments = || {
+            fs::read_dir(&tmp.0)
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".wal"))
+                .count()
+        };
+        assert!(segments() >= 3);
+        store.close(true).unwrap();
+        assert_eq!(segments(), 1);
+        fs::write(tmp.0.join("index.snap"), b"damaged").unwrap();
+        assert!(matches!(Store::open(&tmp.0), Err(RocaosError::Corruption(_))));
+    }
 }

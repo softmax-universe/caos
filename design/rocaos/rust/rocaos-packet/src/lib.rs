@@ -17,7 +17,9 @@
 
 mod cornet;
 mod deictic;
+mod faulty_link;
 mod plane;
+mod reliable;
 mod rotary;
 
 pub use cornet::{
@@ -29,6 +31,11 @@ pub use deictic::{
     solve_camoptmag_scale_q8, verify_t2_kraft_homing, CinvVaultSlot, CinvVaultState,
     CinvVaultTable, DeicticHeader, HoroCoordFd00, PacketKind, DEICTIC_HEADER_BYTES, DEICTIC_MAGIC,
     MASK48, T2_FULL_MASK, T2_ROOT_SENTINEL,
+};
+pub use faulty_link::{FaultConfig, FaultStats, FaultyEnd, FaultyLinkSimulator};
+pub use reliable::{
+    DatagramLink, ReliableRunnerTransport, ReliableServerEndpoint, ReliableStats, ServerStats,
+    UdpReplyLink, Handled, RELIABLE_MAX_INNER_PAYLOAD, RELIABLE_WINDOW,
 };
 pub use plane::{
     IngestOutcome, PacketError, PacketPlaneRunner, PacketPlaneServer, Phase5Datagram, Result,

@@ -12,7 +12,7 @@ use rocaos::{
 use crate::{
     encode_commit_cells, encode_delta_put_cells, rehome_packet_cells_ipv6, unpack_commit_cells,
     CinvVaultTable, CornetLeaseLedger, CornetState, CornetTicket, DeicticHeader, HoroCoordFd00,
-    PacketKind, RotaryCell, Verb, CELL_BYTES, CORNET_TICKET_BYTES, DEICTIC_HEADER_BYTES,
+    PacketKind, RotaryCell, UnpackedRotaryCommit, Verb, CELL_BYTES, CORNET_TICKET_BYTES, DEICTIC_HEADER_BYTES,
 };
 
 pub const WIRE_HEADER_BYTES: usize = DEICTIC_HEADER_BYTES + CORNET_TICKET_BYTES; // 64 B
@@ -418,6 +418,8 @@ impl PacketPlaneServer {
         let epoch = self
             .cornet
             .issue_lease(grant_id, lease_secret, initial_client_ipv6)?;
+        // A new epoch never completes a transfer that an older one started.
+        self.purge_reassembly(grant_id);
         self.grant_workspaces
             .insert(grant_id, (workspace_id.to_string(), sha1));
         Ok(epoch)
@@ -432,6 +434,16 @@ impl PacketPlaneServer {
         // Gate 1: `¡F -> !F` private-to-public collar firewall (`0` slab writes on failure)
         dgram.header.enforce_collar_firewall()?;
 
+        // Reliable-session frames are only accepted by `ReliableServerEndpoint`.
+        if matches!(
+            dgram.header.kind,
+            PacketKind::ReliableData | PacketKind::ReliableSack
+        ) {
+            return Err(PacketError::MalformedHeader(
+                "reliable frame on the unsequenced ingest path".into(),
+            ));
+        }
+
         // Gate 2: `48`-bit `cinv` occluded vault capability token check (`0` leaks / `0` slab writes)
         self.vaults.authorize_wire_header(&dgram.header)?;
 
@@ -445,6 +457,27 @@ impl PacketPlaneServer {
         }
 
         let commit = unpack_commit_cells(&dgram.cells)?;
+        self.apply_commit(&dgram, commit)
+    }
+
+    /// Drops every partial multi-packet transfer of `grant_id`.
+    pub(crate) fn purge_reassembly(&mut self, grant_id: u64) {
+        self.rib1_reassembly.retain(|k, _| k.0 != grant_id);
+        self.curry_reassembly.retain(|k, _| k.0 != grant_id);
+    }
+
+    /// Number of partial multi-packet transfers buffered for `grant_id`.
+    pub fn pending_transfers(&self, grant_id: u64) -> usize {
+        self.rib1_reassembly.keys().filter(|k| k.0 == grant_id).count()
+            + self.curry_reassembly.keys().filter(|k| k.0 == grant_id).count()
+    }
+
+    /// Applies an already authenticated and fenced commit.
+    pub(crate) fn apply_commit(
+        &mut self,
+        dgram: &Phase5Datagram,
+        commit: UnpackedRotaryCommit,
+    ) -> Result<IngestOutcome> {
         let (workspace_id, sha1) = self
             .grant_workspaces
             .get(&dgram.ticket.grant_id)
@@ -840,7 +873,10 @@ impl PacketPlaneServer {
                     "unsupported DataCells verb {other:?}"
                 ))),
             },
-            PacketKind::SynAck | PacketKind::CinvVaultOp => Err(PacketError::MalformedHeader(
+            PacketKind::SynAck
+            | PacketKind::CinvVaultOp
+            | PacketKind::ReliableData
+            | PacketKind::ReliableSack => Err(PacketError::MalformedHeader(
                 "unexpected server-inbound PacketKind".into(),
             )),
         }
@@ -1088,6 +1124,25 @@ impl PacketPlaneRunner {
         )
     }
 
+    /// Emits the `ACK` answering an already verified `SYN-ACK` (as a reliable session returns it).
+    pub fn build_ack_datagram(&mut self, syn_ack: &TorsorSynAck) -> Result<Phase5Datagram> {
+        let ip = self.current_ipv6();
+        let ack = TorsorAck {
+            locked_ipv6: ip,
+            active_epoch16: syn_ack.active_epoch16,
+        };
+        let cells = encode_commit_cells(Verb::Grant, 0, &ack.encode_bytes(), &ip, &[0; 5], 0, false)?;
+        self.wrap_cells(
+            PacketKind::Ack,
+            cells,
+            CornetState::Leased,
+            false,
+            true,
+            0,
+            0,
+        )
+    }
+
     /// Verifies `SYN-ACK` and emits `ACK` locking the new roaming `fd00::/8` endpoint.
     pub fn handle_syn_ack_and_build_ack(
         &mut self,
@@ -1102,21 +1157,7 @@ impl PacketPlaneRunner {
             .verify_mac(&self.lease_secret, &dgram.header, &dgram.cells)?;
         let unpacked = unpack_commit_cells(&dgram.cells)?;
         let syn_ack = TorsorSynAck::decode_bytes(&unpacked.payload)?;
-        let ip = self.current_ipv6();
-        let ack = TorsorAck {
-            locked_ipv6: ip,
-            active_epoch16: syn_ack.active_epoch16,
-        };
-        let cells = encode_commit_cells(Verb::Grant, 0, &ack.encode_bytes(), &ip, &[0; 5], 0, false)?;
-        let ack_dgram = self.wrap_cells(
-            PacketKind::Ack,
-            cells,
-            CornetState::Leased,
-            false,
-            true,
-            0,
-            0,
-        )?;
+        let ack_dgram = self.build_ack_datagram(&syn_ack)?;
         Ok((syn_ack, ack_dgram))
     }
 

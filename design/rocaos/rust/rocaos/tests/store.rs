@@ -245,7 +245,7 @@ fn workspaces_mounts_3way_merge_checkpoint_and_rateless_iblt() {
     );
 
     // Pre-WAL namespace mismatch check on workspace_checkpoint_tree
-    let wal_path = tmp.0.join("handles.wal");
+    let wal_path = tmp.0.join("handles.000001.wal");
     let wal_len_before = fs::metadata(&wal_path).unwrap().len();
     assert!(matches!(
         store.workspace_checkpoint_tree::<Sha1Oid>("merged_ab"),

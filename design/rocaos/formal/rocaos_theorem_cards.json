@@ -1,0 +1,3229 @@
+{
+  "schema": "caos.env.v1.theorem_card_bundle",
+  "database": "rocaos_invariants.mm",
+  "database_lines": 4372,
+  "database_bytes": 283558,
+  "database_sha256": "c6435ba3515a5a2660dda2258a9392de8cd380b675db0cd608849a42273d4483",
+  "placeholder_count": 0,
+  "total_theorems_proved": 104,
+  "core_theorems_proved": 54,
+  "supporting_lemmas_proved": 50,
+  "total_rpn_proof_tokens": 35230,
+  "timings_ms": {
+    "mm_compile_ms": 67.106,
+    "python_rpn_verifier_ms": 44.199,
+    "forematics_full_db_median_ms": 13.177,
+    "finite_model_verify_ms": 206.674
+  },
+  "finite_model_checks": {
+    "f83_rotary_pairs_checked": 13778,
+    "f83_counter_rot_triples_checked": 571787,
+    "f83i_unit_rotor_count": 84,
+    "f83i_norm_products_checked": 578676,
+    "f65537_debruijn_steps_checked": 131074,
+    "f65537_rotary_grid_checked": 65536,
+    "f65537_u32_non_ffffffff_words_verified": 4294967295,
+    "f65537_exact_multiplicity_per_residue": 65535,
+    "twogear_1024_moduli_checked": [
+      65521,
+      65537
+    ],
+    "finite_model_verify_ms": 206.674
+  },
+  "wave2_finite_model_checks": {
+    "p11_crash_cut_states": 13,
+    "p11_frame_damage_patterns": 510,
+    "p12_seeded_dags": 300,
+    "p13_receiver_states": 64,
+    "p13_window64_peak_held": 63,
+    "p14_cache_ops_vs_rebuild": 200
+  },
+  "wave34_finite_model_checks": {
+    "p15_reachable_states_depth7": 3635,
+    "p15_crash_cuts": 14686,
+    "p15_dangling_cuts_without_release": 1,
+    "p16_writer_sequences": 1555,
+    "p16_byte_flips_detected": 183,
+    "p16_zeroed_live_cells_undetected": 2,
+    "p17_transfers": 86040,
+    "p17_ref_updates": 6912,
+    "p17_partial_ref_vectors_at_crash_cuts": 756
+  },
+  "theorem_cards": [
+    {
+      "label": "lem-id",
+      "category": "supporting_lemma",
+      "statement": "|- ( ph -> ph )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "ph"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 8,
+      "rpn_proof_token_count": 40,
+      "proof_sha256": "7649d924008ce69b0c39c7d9da2685e035577bd564890faabdb30b21b8b596d1",
+      "sealed_body_hash": "f7e2cc76a59a24e76670cc3887b303e6fc5eb72b6701622a4b5ed7924a7791c3",
+      "card_sha256": "6427018e9edfa0106d79c72b02b4f9ed04136930f2aa245b87ce0f88a9522ec3",
+      "forematics_verify_ms": 6.463
+    },
+    {
+      "label": "lem-syl",
+      "category": "supporting_lemma",
+      "statement": "|- ( ph -> ch )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "ph"
+        ],
+        [
+          "wff",
+          "ps"
+        ],
+        [
+          "wff",
+          "ch"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ph -> ps )",
+        "|- ( ps -> ch )"
+      ],
+      "interface_token_count": 24,
+      "rpn_proof_token_count": 40,
+      "proof_sha256": "d09edfc1a486f9ef6f9bbc2ae03080764d271718f8fbec4b96389a475ba34106",
+      "sealed_body_hash": "2f2596e115dcc7663485e5e733f9084ef02ef2d7dc5065155719e1ecd2a95771",
+      "card_sha256": "a423389143e997aa0b4d3b8a686abf6174c9d3b1b5ef83cea3adc1df8a7cc022",
+      "forematics_verify_ms": 5.418
+    },
+    {
+      "label": "lem-notnotr",
+      "category": "supporting_lemma",
+      "statement": "|- ( ~ ~ ph -> ph )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "ph"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 10,
+      "rpn_proof_token_count": 105,
+      "proof_sha256": "a813a6bde17a5f8ccf711270058738297c5ae3b04d10d1b5569505ddc13ef7e0",
+      "sealed_body_hash": "7987da68ddb25b0b2ec9f32ed435ebb8de688a480575dc1d0f7d7eb3f87ac533",
+      "card_sha256": "624b2b6ea3d8663416d8eea89cc93febcf62a1cb4432a561c9c1edbb3766dabc",
+      "forematics_verify_ms": 5.641
+    },
+    {
+      "label": "lem-notnot1",
+      "category": "supporting_lemma",
+      "statement": "|- ( ph -> ~ ~ ph )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "ph"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 10,
+      "rpn_proof_token_count": 21,
+      "proof_sha256": "5dce23bc05add71a865068081eec4fa62f9367754cd55936f309447971e5ddf0",
+      "sealed_body_hash": "ac34ec30f2084594e944caafac624d8b937d226732e769d77ecfe5423a5f703f",
+      "card_sha256": "ff914090cec53ce38d87dde20d47fee68c8d0c82576bfe2cb1c74fa05a7369d2",
+      "forematics_verify_ms": 5.917
+    },
+    {
+      "label": "lem-mt",
+      "category": "supporting_lemma",
+      "statement": "|- ~ ph",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "ph"
+        ],
+        [
+          "wff",
+          "ps"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ~ ps",
+        "|- ( ph -> ps )"
+      ],
+      "interface_token_count": 16,
+      "rpn_proof_token_count": 43,
+      "proof_sha256": "8bb1c2c634bccf842accc6d62690a62917c6345cd2dd252c7a4f575e3462da68",
+      "sealed_body_hash": "b816e2cc3ce4506cd2d77fd0c58d778da575db3d8309d87950137d3952ec40a8",
+      "card_sha256": "b8573d80a5c3737226783ce3b00d648677558579fefa7429886aed430084386b",
+      "forematics_verify_ms": 5.599
+    },
+    {
+      "label": "lem-eq-sym",
+      "category": "supporting_lemma",
+      "statement": "|- ( b = a )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( a = b )"
+      ],
+      "interface_token_count": 16,
+      "rpn_proof_token_count": 11,
+      "proof_sha256": "999f48d72fb34e71a0906bffee2c8f7cfb1bf972ba3396d8f3f4ead8bd3c18a9",
+      "sealed_body_hash": "c84aebd030e063824ecddebfead12daa7a4d696b61afe4d70cf83b6ce4c4fc60",
+      "card_sha256": "d395e10179a9a2626de3d520ea42b152af5f9ca9a66a4a95cc1c8f98a43d5388",
+      "forematics_verify_ms": 5.806
+    },
+    {
+      "label": "lem-eq-trans",
+      "category": "supporting_lemma",
+      "statement": "|- ( a = c )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ],
+        [
+          "ring",
+          "c"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( a = b )",
+        "|- ( b = c )"
+      ],
+      "interface_token_count": 24,
+      "rpn_proof_token_count": 24,
+      "proof_sha256": "42454c123eaac2034c7cb336f0db5035313afbde6ccf7c615bc659e375e6e046",
+      "sealed_body_hash": "392ee021aa135ac85ec0ab15adcc984914501de6f178e8351492e496eb6cb853",
+      "card_sha256": "a9bdccc3b3c90039d5ef95671d9022e0ff14921a0ff54a22afadc8a2225e9655",
+      "forematics_verify_ms": 5.707
+    },
+    {
+      "label": "lem-sub-cong",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( a - c ) = ( b - d ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ],
+        [
+          "ring",
+          "c"
+        ],
+        [
+          "ring",
+          "d"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( a = b )",
+        "|- ( c = d )"
+      ],
+      "interface_token_count": 34,
+      "rpn_proof_token_count": 49,
+      "proof_sha256": "39afc7512c9083a2340e5fca1052168d28dca3d628cbf58fd15e95ce6793679f",
+      "sealed_body_hash": "58fdeca00b30961b8ab5fa7612d55b64224c1159b0fec833499a44c06269b750",
+      "card_sha256": "168dd34f8bf57b4f52ed626f92e35c499c684e6d8a69f339b3b3b26bddc3aee7",
+      "forematics_verify_ms": 5.909
+    },
+    {
+      "label": "lem-sq-cong",
+      "category": "supporting_lemma",
+      "statement": "|- ( sq ( a ) = sq ( b ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( a = b )"
+      ],
+      "interface_token_count": 22,
+      "rpn_proof_token_count": 34,
+      "proof_sha256": "ef9b41d201e7ee71d4404ecbc83e54968c5bafd6c4f82002d5247d3a5c8e5cc9",
+      "sealed_body_hash": "fbd80e64561c87544f28f2cd347947d11b732ed816e00215005dea3966c93d6a",
+      "card_sha256": "6f498430f537847d7e93db02fea3ab718a5220b021c6e6704d5f5c5ec4d76891",
+      "forematics_verify_ms": 5.986
+    },
+    {
+      "label": "lem-zero-add",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( 0 + a ) = a )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 12,
+      "rpn_proof_token_count": 13,
+      "proof_sha256": "425ca6f1d9405b2ee2aad83f6d3d658fd31ce084a38b845f8e5e0858264aabda",
+      "sealed_body_hash": "8ba854c3a7b0af1426f7b7d2e5f70f9509835a7343adc9c1e2845bce18c68cd9",
+      "card_sha256": "c024c56293933e907053a67d8b8f81ac22a52fa5ab23da4a2391ffd6a4773409",
+      "forematics_verify_ms": 6.114
+    },
+    {
+      "label": "lem-neg-add",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( ( - a ) + a ) = 0 )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 15,
+      "rpn_proof_token_count": 16,
+      "proof_sha256": "7954b78de2e2556109ae2d340e80585efe19a8d7b3136bb3b3265d9b6065becc",
+      "sealed_body_hash": "84310833dd836f6aaccafa4ecf90bd006f43731bae55b092e5260cd497b91812",
+      "card_sha256": "ae7394da780fd759a5da960f5f0d63a9247befba6f79b345293d9633a4e81737",
+      "forematics_verify_ms": 5.688
+    },
+    {
+      "label": "lem-one-mul",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( 1 * a ) = a )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 12,
+      "rpn_proof_token_count": 13,
+      "proof_sha256": "7e5b4bf502c77216f6e7c91685364f8870bc1700d1e4fd875a11cb0c6148ae0e",
+      "sealed_body_hash": "c9853105ef3eccd2feb7d8ff8f8efbd0b69591f239058d8c639e8ba268cbc55a",
+      "card_sha256": "3aaa6c69dbf1a89f2dbad45bd48ddc017ef8995d86477e654a54dad8379131e1",
+      "forematics_verify_ms": 5.598
+    },
+    {
+      "label": "lem-distrib-r",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( ( a + b ) * c ) = ( ( a * c ) + ( b * c ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ],
+        [
+          "ring",
+          "c"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 32,
+      "rpn_proof_token_count": 66,
+      "proof_sha256": "9a8c2abb2727348ec6f5450d70823c99f11b8480d28bb18f65225ca336047e33",
+      "sealed_body_hash": "5da440499c0d05fb8bc9a021581182566ac0935ac799aa80980fe8e84652b381",
+      "card_sha256": "5eb1ca2901e9f83b3eead1000fbaeb3a6a0506f661836419b64394107b54610f",
+      "forematics_verify_ms": 5.694
+    },
+    {
+      "label": "lem-add-left-comm",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( a + ( b + c ) ) = ( b + ( a + c ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ],
+        [
+          "ring",
+          "c"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 28,
+      "rpn_proof_token_count": 65,
+      "proof_sha256": "a780049fa419488bb23c8663505492ed0c782fce9c1ac628efdb3e90f09aee40",
+      "sealed_body_hash": "869a6422197518f72fc836a29497cb2f3328248bae9fdf9a22291dcd3fd96015",
+      "card_sha256": "350790d75daef0f937a1087561ad65242fd18e2642d6dc28730490de05516f3a",
+      "forematics_verify_ms": 5.715
+    },
+    {
+      "label": "lem-mul-left-comm",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( a * ( b * c ) ) = ( b * ( a * c ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ],
+        [
+          "ring",
+          "c"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 28,
+      "rpn_proof_token_count": 65,
+      "proof_sha256": "2cd7ed51ee022ccf4c0926f3de378a98578d4a12bb70922a26b15b26415db502",
+      "sealed_body_hash": "9dbb21f9c851489d98246831e7e8ea1e956548bba0c9bc9e91df9fc1685d8619",
+      "card_sha256": "a3927a37814c7fa54477576067f76e4429a1d6dbdb08b7147ebfed9144f3a3e3",
+      "forematics_verify_ms": 5.717
+    },
+    {
+      "label": "lem-cancel-head-pn",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( a + ( ( - a ) + b ) ) = b )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 21,
+      "rpn_proof_token_count": 59,
+      "proof_sha256": "4fff5e832c21ff6bc28380cf2f58a476c8b061285edbcd01051166a397f760e9",
+      "sealed_body_hash": "126a52600f0ae68c1ccc8402c611ed39df048f065356b5dd21597617d55664a0",
+      "card_sha256": "1e7688b5adf619cb80e78e0cb6ba0a87c22b61b3715bb150247c34dd74709025",
+      "forematics_verify_ms": 5.644
+    },
+    {
+      "label": "lem-cancel-head-np",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( ( - a ) + ( a + b ) ) = b )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 21,
+      "rpn_proof_token_count": 59,
+      "proof_sha256": "ded46e2e1bb5e0b97da7991e8728aad2b5380af2a15a894efb652eb42127a4e9",
+      "sealed_body_hash": "8c57bc657027cfcee56f1b090fe6f8bcf1a8ec655bd57f257d83cc46024bf09d",
+      "card_sha256": "33712262d9fe6bd3e6125dc45d925be407883602694229f1554f7961113fc7e1",
+      "forematics_verify_ms": 5.669
+    },
+    {
+      "label": "lem-add-cancel-r",
+      "category": "supporting_lemma",
+      "statement": "|- ( a = c )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ],
+        [
+          "ring",
+          "c"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ( a + b ) = ( c + b ) )"
+      ],
+      "interface_token_count": 26,
+      "rpn_proof_token_count": 147,
+      "proof_sha256": "af76ba44c4e62bebe0716a86af7fae276bc66d6bc3f21527754d3ccea09a3156",
+      "sealed_body_hash": "a7481be119c368c0323ff18b85ee0a3288417241aec5b0d949b00c67cb6988dc",
+      "card_sha256": "44b2ff96c5a24dae82c862c08bcc329430efa0ae1db81e008d736068a80d6a35",
+      "forematics_verify_ms": 5.581
+    },
+    {
+      "label": "lem-mul-zero",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( a * 0 ) = 0 )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 12,
+      "rpn_proof_token_count": 81,
+      "proof_sha256": "eb61f4e49505aae56b5832808d75e807beb430d07f2a5d3aeddf805f8e35de39",
+      "sealed_body_hash": "7054d177935db19da630212c52db84f24b842932485831f7ce482154604e493b",
+      "card_sha256": "9dab0859df2c16dedbf7fa4a9301783fd563cd047ebd46b45e27fbfcbdcceb4e",
+      "forematics_verify_ms": 5.458
+    },
+    {
+      "label": "lem-zero-mul",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( 0 * a ) = 0 )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 12,
+      "rpn_proof_token_count": 13,
+      "proof_sha256": "4b8984f63e7c85f55edfbd07214cc270cf1481a002995bc31a9b23583d2c0e6b",
+      "sealed_body_hash": "5377032f593bc661d13d527cb05ef8f4ce32cae8d796b77daf43c7ffe6e56d77",
+      "card_sha256": "db7a2e2484e17313849953d0f728bc3bb70bda76a6a2fc609bf37d92ef361292",
+      "forematics_verify_ms": 5.913
+    },
+    {
+      "label": "lem-neg-unique",
+      "category": "supporting_lemma",
+      "statement": "|- ( a = ( - b ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ( a + b ) = 0 )"
+      ],
+      "interface_token_count": 23,
+      "rpn_proof_token_count": 23,
+      "proof_sha256": "4270872e1ae9fa9820e7030be71f4fbee25e2fbb5ba2d6dc2f2eaa73e5de3562",
+      "sealed_body_hash": "364a526b82717c84a3f8c32f415e673848626695d0added7d01cdf86d64b17e4",
+      "card_sha256": "287b1f29e9e7339a40c3fb4cb73549e7994dba4d4fef32e0c2605847dcfd30fe",
+      "forematics_verify_ms": 5.715
+    },
+    {
+      "label": "lem-neg-zero",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( - 0 ) = 0 )",
+      "mandatory_f_hyps": [],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 9,
+      "rpn_proof_token_count": 9,
+      "proof_sha256": "ee8902e31591b0b3bcf78cb5ad992a3da68e0235171a4b5b64d0b6fb810c800e",
+      "sealed_body_hash": "7919e41919ed9e2df08c603df6dea8845785c72f5c9bf5d972d4e44e01e9ca64",
+      "card_sha256": "103e3412880a9579408a554dfed3ee26977934c3b12fcf5dd9311c04a3283434",
+      "forematics_verify_ms": 5.587
+    },
+    {
+      "label": "lem-neg-neg",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( - ( - a ) ) = a )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 14,
+      "rpn_proof_token_count": 11,
+      "proof_sha256": "6c9ed5a3ed802957eaeba893b0833ecb6e26a030e81bdd5eef103247180cbf5f",
+      "sealed_body_hash": "1b36895e27eeffa3b5d6bed50fb8bf634fcfebf1947f7b86000f11cf29f4557d",
+      "card_sha256": "0c3f7540261d09bdb45e1f06936796f46e1a096b91a421209a46b839c35a0ac0",
+      "forematics_verify_ms": 6.16
+    },
+    {
+      "label": "lem-mul-neg-r",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( a * ( - b ) ) = ( - ( a * b ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 24,
+      "rpn_proof_token_count": 73,
+      "proof_sha256": "a8d5afd07b8d28fad7fc4a17dd3d3575ec7b71f8fea9a6d6b0da06b5b4fe9550",
+      "sealed_body_hash": "9769c9a1cef0ccc3e5555ad05bd5616d2056d7bc0583dfbf329560ebd8905d6f",
+      "card_sha256": "28bef2bc4d3d1ebc734ac52c1c2ded2c33fd23a44404460143cddf4459a1438a",
+      "forematics_verify_ms": 5.698
+    },
+    {
+      "label": "lem-mul-neg-l",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( ( - a ) * b ) = ( - ( a * b ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 24,
+      "rpn_proof_token_count": 43,
+      "proof_sha256": "4c7859229f3d68166d1a55ed0bf130661d8cdd4caf382d8699d43dbc71442729",
+      "sealed_body_hash": "25f5f0944cbc6d07de91da5e970c9460ab00e3c9816ba4cf517b0814833e42c8",
+      "card_sha256": "8ffea87495b8469e65ad59caea27c0188bad7172fad5c01a69bd8b8b23edfa23",
+      "forematics_verify_ms": 5.629
+    },
+    {
+      "label": "lem-neg-mul-neg",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( ( - a ) * ( - b ) ) = ( a * b ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 24,
+      "rpn_proof_token_count": 50,
+      "proof_sha256": "9eeb3404cdf5cc5374b9b72d1ce35a9a244758dc52f95b4f0ff53251938177dc",
+      "sealed_body_hash": "cbfc0afa5d25a8cf676c412b1d2dccb0a065fca76fa3ca06b4b69cee2bc3828c",
+      "card_sha256": "ea44c32c66bde1d4b0c3132d3a963cdbd0de32cc69ca4bbd99192d42da1355fa",
+      "forematics_verify_ms": 5.706
+    },
+    {
+      "label": "lem-neg-distrib",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( - ( a + b ) ) = ( ( - a ) + ( - b ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 27,
+      "rpn_proof_token_count": 126,
+      "proof_sha256": "1a970fc744b5b5b30042e950f0a506d3cc4dcf3e2fedff32b7b2cf2cb614ac1a",
+      "sealed_body_hash": "1403608a3b9d75d70023bc2b3d0430a9de14faaf8b6261fa787e5d2a6eed6b52",
+      "card_sha256": "26c2a203072a604a0a09c0622b054b6b349c1ad80d5be300597cdacbebcceedb",
+      "forematics_verify_ms": 5.883
+    },
+    {
+      "label": "lem-rotary-sum-poly",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( rotU ( inv2 , c , th ) + rotV ( inv2 , c , th ) ) = ( ( 2 * inv2 ) * c ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "c"
+        ],
+        [
+          "ring",
+          "th"
+        ],
+        [
+          "ring",
+          "inv2"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 38,
+      "rpn_proof_token_count": 849,
+      "proof_sha256": "119075bb2c3fcbdfa0bd18f6391b20e14dec3c03b15466b2ac2e1592f1d502ea",
+      "sealed_body_hash": "646821a570bed6cb061e54a75f44833661af625c02a01d6f433475a71cd3f2f5",
+      "card_sha256": "dc2a907890d076fa4b27d16135a5c9f0d7be3c62d46de5faa2fdebd44a293c16",
+      "forematics_verify_ms": 6.172
+    },
+    {
+      "label": "lem-rotary-diff-poly",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( rotU ( inv2 , c , th ) - rotV ( inv2 , c , th ) ) = ( ( 2 * inv2 ) * th ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "c"
+        ],
+        [
+          "ring",
+          "th"
+        ],
+        [
+          "ring",
+          "inv2"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 38,
+      "rpn_proof_token_count": 1027,
+      "proof_sha256": "775e48ac800a44f437b9c9ac6687ce1005ba168a787b2db4f77cae6c8b8d4460",
+      "sealed_body_hash": "3bd428cba90f18f3cf33d8c724d109293093df7dc143493b695aac62b1ba8263",
+      "card_sha256": "9491a71e797396599b1a7e01cab3f278076fc4c54d890acca010a50fd4106a48",
+      "forematics_verify_ms": 6.294
+    },
+    {
+      "label": "thm-rotary-enc-dec-c",
+      "category": "core_theorem",
+      "statement": "|- ( ( rotU ( inv2 , c , th ) + rotV ( inv2 , c , th ) ) = c )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "c"
+        ],
+        [
+          "ring",
+          "th"
+        ],
+        [
+          "ring",
+          "inv2"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ( 2 * inv2 ) = 1 )"
+      ],
+      "interface_token_count": 40,
+      "rpn_proof_token_count": 48,
+      "proof_sha256": "54450767a42ed67dce10a7b30d3d9b181cf8aab816e431d5b8e3161519eadf30",
+      "sealed_body_hash": "74db895961f7dd9f770f79ac7b3d69e193162e0ae470b3bb815700c4a2e6106c",
+      "card_sha256": "47e54a4f0123bf8c61a2e81ec10da3a822b251e65268cd792a8badccadb240e6",
+      "forematics_verify_ms": 5.825
+    },
+    {
+      "label": "thm-rotary-enc-dec-theta",
+      "category": "core_theorem",
+      "statement": "|- ( ( rotU ( inv2 , c , th ) - rotV ( inv2 , c , th ) ) = th )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "c"
+        ],
+        [
+          "ring",
+          "th"
+        ],
+        [
+          "ring",
+          "inv2"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ( 2 * inv2 ) = 1 )"
+      ],
+      "interface_token_count": 40,
+      "rpn_proof_token_count": 48,
+      "proof_sha256": "808cfbdeec7cf5b85d1ad7ee7d87eaa5ba95e77190c83cee4cf7398c12a521d7",
+      "sealed_body_hash": "599723a1c9fc2246d118e00e7c50775e0f553e88118c7da7b91a541f9b5f824c",
+      "card_sha256": "d898e56b38d39a9ca2f4ab9bd8463cbfb21c13ab52056bda236658dff1dacf15",
+      "forematics_verify_ms": 5.621
+    },
+    {
+      "label": "thm-rotary-dec-enc",
+      "category": "core_theorem",
+      "statement": "|- ( rotEnc ( inv2 , ( u + v ) , ( u - v ) ) =p < u , v > )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "u"
+        ],
+        [
+          "ring",
+          "v"
+        ],
+        [
+          "ring",
+          "inv2"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ( 2 * inv2 ) = 1 )"
+      ],
+      "interface_token_count": 41,
+      "rpn_proof_token_count": 1369,
+      "proof_sha256": "ac49cd132658f7de6a49f178d048cf794a8910536b2aaca8c661730fcbf87a4c",
+      "sealed_body_hash": "6400b14932bff3791d5585d2ca744ed525046f6d99b96420f379ea38306ccdba",
+      "card_sha256": "012adc96623be8682ef6303681c6b017486f8dfe7ec0ed0e10c4b2629e81463f",
+      "forematics_verify_ms": 5.78
+    },
+    {
+      "label": "lem-two-mul-double",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( 2 * a ) = ( a + a ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 16,
+      "rpn_proof_token_count": 111,
+      "proof_sha256": "55cdaebc02696c8edade0fb49778e87e6e58a474f27316de270a2fbab8685c52",
+      "sealed_body_hash": "3542b25608615c6e25ff27403b5d6b4f5d1a04eaf41541478b59e56e170ec691",
+      "card_sha256": "31a65f1b0ee8a52d4d4998d5170869c1d2533cd22b92ede1b2b594d985cfcb6d",
+      "forematics_verify_ms": 5.881
+    },
+    {
+      "label": "lem-ring-2-mul-42-eq-84",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( 2 * 42 ) = ( 83 + 1 ) )",
+      "mandatory_f_hyps": [],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 14,
+      "rpn_proof_token_count": 1726,
+      "proof_sha256": "aaf472fa1f617adc7a6b8652b36670a2d44f6b917c00d62173f0509482855d82",
+      "sealed_body_hash": "d0671e2970cd808bacc73bd942d547932579625126a1bf655f402bc0a2de38f6",
+      "card_sha256": "249965d753f0fd685f4a8d4663a9598acd49dca89a9780396c227e8e3295aaab",
+      "forematics_verify_ms": 6.065
+    },
+    {
+      "label": "thm-f83-two-mul-42",
+      "category": "core_theorem",
+      "statement": "|- ( ( 2 * 42 ) = 1 )",
+      "mandatory_f_hyps": [],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( 83 = 0 )"
+      ],
+      "interface_token_count": 16,
+      "rpn_proof_token_count": 29,
+      "proof_sha256": "83dfbaf308dd5d39b39767364bdb12e425909225479bde69e9b300f50ada6763",
+      "sealed_body_hash": "3253163a46d34dd817177993d2e78595b61bcd31dd0d8c1590e3e8cfc01b54dd",
+      "card_sha256": "3562ecc8ec9fb00c354fb9de22d335775bfd712ad80c176f5dda1cefdbb724bd",
+      "forematics_verify_ms": 5.66
+    },
+    {
+      "label": "thm-f83-rotary-enc-dec-c",
+      "category": "core_theorem",
+      "statement": "|- ( ( rotU ( 42 , c , th ) + rotV ( 42 , c , th ) ) = c )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "c"
+        ],
+        [
+          "ring",
+          "th"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( 83 = 0 )"
+      ],
+      "interface_token_count": 34,
+      "rpn_proof_token_count": 6,
+      "proof_sha256": "2bfaba646dacd861ea0d47bb4b0dd62f7d9531ebd04971bc038b098deacb9fcf",
+      "sealed_body_hash": "8d123171b16afa6f5d422128211cecb52daeff70fc52e3bd337f29af34cc2465",
+      "card_sha256": "7810a06f7e2730957dd4b67c22081b869e31ff617243fe8fb5369b31d1c0ce55",
+      "forematics_verify_ms": 5.846
+    },
+    {
+      "label": "thm-f83-rotary-enc-dec-theta",
+      "category": "core_theorem",
+      "statement": "|- ( ( rotU ( 42 , c , th ) - rotV ( 42 , c , th ) ) = th )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "c"
+        ],
+        [
+          "ring",
+          "th"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( 83 = 0 )"
+      ],
+      "interface_token_count": 34,
+      "rpn_proof_token_count": 6,
+      "proof_sha256": "20753754f75c30da615b5b2d162e8b7b08fb44d04a14ebba7a94b8ce78a971f0",
+      "sealed_body_hash": "bf3541d053804f7d428a0a3f205c286bc915e9c61aac40be9b7fd65aa9a718b4",
+      "card_sha256": "d0b0c8f4abf090a459fe81c2008b538df45d383359dd535c59504ea2941aa10d",
+      "forematics_verify_ms": 5.697
+    },
+    {
+      "label": "thm-counter-rot-c-invariant",
+      "category": "core_theorem",
+      "statement": "|- ( ( ( u + d ) + ( v - d ) ) = ( u + v ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "d"
+        ],
+        [
+          "ring",
+          "u"
+        ],
+        [
+          "ring",
+          "v"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 28,
+      "rpn_proof_token_count": 270,
+      "proof_sha256": "0c8c1a343ee1098825bf2233161ef4c0e8a5ae49e91f5b0c3472cd24e219844a",
+      "sealed_body_hash": "18ba2e023711e907c42f6d7479433f032eefa9d8c2c112a173e9f332b816ce53",
+      "card_sha256": "6428fb45d671894c6be7ca8e4687c3d20c02a62a7db41643b425b60fca5e108e",
+      "forematics_verify_ms": 5.668
+    },
+    {
+      "label": "thm-counter-rot-theta-covariant",
+      "category": "core_theorem",
+      "statement": "|- ( ( ( u + d ) - ( v - d ) ) = ( ( u - v ) + ( 2 * d ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "d"
+        ],
+        [
+          "ring",
+          "u"
+        ],
+        [
+          "ring",
+          "v"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 36,
+      "rpn_proof_token_count": 738,
+      "proof_sha256": "3f3e3538355b4910f2fb44e88f1b1008bcbc9ca949e5d60398ce1f9b8e785f60",
+      "sealed_body_hash": "ac95fa314515325f6669a7d24877904445ffaab3c747c77e097419111005571d",
+      "card_sha256": "cb87300dbb550192d140cf698033ad654aa756e6ed3966880afa2aa747e8f9c5",
+      "forematics_verify_ms": 5.758
+    },
+    {
+      "label": "thm-counter-rot-exact-shift",
+      "category": "core_theorem",
+      "statement": "|- ( ( ( u + ( inv2 * s ) ) - ( v - ( inv2 * s ) ) ) = ( ( u - v ) + s ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "u"
+        ],
+        [
+          "ring",
+          "v"
+        ],
+        [
+          "ring",
+          "inv2"
+        ],
+        [
+          "ring",
+          "s"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ( 2 * inv2 ) = 1 )"
+      ],
+      "interface_token_count": 52,
+      "rpn_proof_token_count": 100,
+      "proof_sha256": "2c7a8e631476f3e47590be17ab662ab3f339a435406faf263befe8084eaad82b",
+      "sealed_body_hash": "400552a91a78cf3f2050306691148d581a7e8cf7604faaaf28cdf1d8a9d14b7b",
+      "card_sha256": "cd01508f65a5d028d91b6feffea4977a23137edfb0c063e214617026b8987254",
+      "forematics_verify_ms": 5.464
+    },
+    {
+      "label": "thm-odd-debruijn-step-invertible",
+      "category": "core_theorem",
+      "statement": "|- ( ( inv2 * ( ( ( 2 * a ) + b ) - b ) ) = a )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ],
+        [
+          "ring",
+          "inv2"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ( 2 * inv2 ) = 1 )"
+      ],
+      "interface_token_count": 38,
+      "rpn_proof_token_count": 697,
+      "proof_sha256": "7427a6afe26a7276891624425f191cf55f3319cca62de824025c3d0e4a5ad2d0",
+      "sealed_body_hash": "d4762fbd099e174851456341367b5f811db1874086a8f7cc9c85b58c620015e5",
+      "card_sha256": "98c01605ae21b80350f1220896b5047ec4e22b9acacb81f15d91737a7401a525",
+      "forematics_verify_ms": 5.994
+    },
+    {
+      "label": "thm-cprefix-rot-invariant",
+      "category": "core_theorem",
+      "statement": "|- ( prefixTag ( f , ( u + d ) , ( v - d ) ) = prefixTag ( f , u , v ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "d"
+        ],
+        [
+          "ring",
+          "u"
+        ],
+        [
+          "ring",
+          "v"
+        ],
+        [
+          "fn",
+          "f"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 36,
+      "rpn_proof_token_count": 79,
+      "proof_sha256": "31d75f9c58ff0b7d89bb7b2d9d5116acb6a6a6da186a7f3e69169dc27a884d8d",
+      "sealed_body_hash": "0b0359fc3ae2d0a13759871b19ac4871d5f42da6cd70e3460bcf8b29aa1685dd",
+      "card_sha256": "cf83bc1a7b4842ed113857ae4cb4635133ae3ad7694ddac5fd6bce708d89c2ef",
+      "forematics_verify_ms": 5.576
+    },
+    {
+      "label": "thm-cprefix-cross-mode-disjoint",
+      "category": "core_theorem",
+      "statement": "|- ~ ( prefixTag ( f , ( u + d ) , ( v - d ) ) = tagB )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "d"
+        ],
+        [
+          "ring",
+          "u"
+        ],
+        [
+          "ring",
+          "v"
+        ],
+        [
+          "ring",
+          "tagA"
+        ],
+        [
+          "ring",
+          "tagB"
+        ],
+        [
+          "fn",
+          "f"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( prefixTag ( f , u , v ) = tagA )",
+        "|- ~ ( tagA = tagB )"
+      ],
+      "interface_token_count": 54,
+      "rpn_proof_token_count": 81,
+      "proof_sha256": "1e69063e074af2bcc51a2e825d7464db1ffafc86537da7693c20cfbb5b192f7e",
+      "sealed_body_hash": "56fc7e9ea47bdc07385c0aed98603a4c55e8dd666389b38270a6a1d9f3844c4a",
+      "card_sha256": "95c1e65c8496a900af4e1d118764c0cbc08c3571255ceba274fabc5e917aa4fb",
+      "forematics_verify_ms": 5.622
+    },
+    {
+      "label": "thm-cprefix-chain-disjoint",
+      "category": "core_theorem",
+      "statement": "|- ~ ( prefixTag ( f , ( ( u + d ) + s ) , ( ( v - d ) - s ) ) = tagB )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "d"
+        ],
+        [
+          "ring",
+          "u"
+        ],
+        [
+          "ring",
+          "v"
+        ],
+        [
+          "ring",
+          "s"
+        ],
+        [
+          "ring",
+          "tagA"
+        ],
+        [
+          "ring",
+          "tagB"
+        ],
+        [
+          "fn",
+          "f"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( prefixTag ( f , u , v ) = tagA )",
+        "|- ~ ( tagA = tagB )"
+      ],
+      "interface_token_count": 64,
+      "rpn_proof_token_count": 32,
+      "proof_sha256": "41991f90b2dc63beb9b5b6c4f4ae10fc5be4aefb1bce1532ecfa7db33d7b5c4c",
+      "sealed_body_hash": "2fb8cf9fd760016f7cb909d2b7ea7c27e96fc77aea6c00e9249a15aa338b0b54",
+      "card_sha256": "cbcb626493029217e1949a1d6ba835ea8b315c10bd4e412a4db0027e41d34ae9",
+      "forematics_verify_ms": 5.303
+    },
+    {
+      "label": "thm-f83i-mul-re-im",
+      "category": "core_theorem",
+      "statement": "|- ( ( ( u + ( i * v ) ) * ( a + ( i * b ) ) ) = ( ( ( u * a ) - ( v * b ) ) + ( i * ( ( u * b ) + ( v * a ) ) ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ],
+        [
+          "ring",
+          "u"
+        ],
+        [
+          "ring",
+          "v"
+        ],
+        [
+          "ring",
+          "i"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ( i * i ) = ( - 1 ) )"
+      ],
+      "interface_token_count": 81,
+      "rpn_proof_token_count": 4807,
+      "proof_sha256": "a31df2300c7a3d75631cc70f996888ade71fc4123f05ba8bdf6d2a60d27a1ec3",
+      "sealed_body_hash": "cd85c5f38df9c7a7ee780dd2a2887e5d823fde14255e80e96a3e86455a60ef81",
+      "card_sha256": "8ac829c9f5cdaef854ad32d96352d4381ec459d9677b8043cc5883ce30b0ac20",
+      "forematics_verify_ms": 6.51
+    },
+    {
+      "label": "thm-brahmagupta-fibonacci",
+      "category": "core_theorem",
+      "statement": "|- ( ( sq ( ( ( u * a ) - ( v * b ) ) ) + sq ( ( ( u * b ) + ( v * a ) ) ) ) = ( ( sq ( u ) + sq ( v ) ) * ( sq ( a ) + sq ( b ) ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ],
+        [
+          "ring",
+          "u"
+        ],
+        [
+          "ring",
+          "v"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 72,
+      "rpn_proof_token_count": 8292,
+      "proof_sha256": "92cbd54e5594a6a243876308e465cb7c33c174da7a271091c784ec4b8c3e7f34",
+      "sealed_body_hash": "8914449df4cf4f87f665df485d3e0ca64153d0b9a22bfae549462dfcca27ef16",
+      "card_sha256": "c85f65b0484a69d834ee7767d5b1e7c13051a07825f814f4d9e0ac1ba1ecf75c",
+      "forematics_verify_ms": 7.235
+    },
+    {
+      "label": "thm-f83i-brahmagupta-norm",
+      "category": "core_theorem",
+      "statement": "|- ( ( sq ( ( ( u * a ) - ( v * b ) ) ) + sq ( ( ( u * b ) + ( v * a ) ) ) ) = ( sq ( u ) + sq ( v ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ],
+        [
+          "ring",
+          "u"
+        ],
+        [
+          "ring",
+          "v"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ( sq ( a ) + sq ( b ) ) = 1 )"
+      ],
+      "interface_token_count": 74,
+      "rpn_proof_token_count": 101,
+      "proof_sha256": "c72bec1e099636419922afe19251ef6798d3fabe2401762c39e66dd1458085b5",
+      "sealed_body_hash": "b8fa524987f1f3d46a241668aa2584f320d63a74a29caa0e280544c2c5a84758",
+      "card_sha256": "3acb73160be74fb567ddd1038b33c2941d97ed9460f97a15abfd9c44135e80ef",
+      "forematics_verify_ms": 5.717
+    },
+    {
+      "label": "lem-pi-zero",
+      "category": "supporting_lemma",
+      "statement": "|- ( pi ( 0s ) = 0 )",
+      "mandatory_f_hyps": [],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 9,
+      "rpn_proof_token_count": 60,
+      "proof_sha256": "4e55170fd0fd08084edb56022f8b57f4b1d0cf2475809fe127656ee1877ab1aa",
+      "sealed_body_hash": "5e374871cbd30e59275da2bff3fc22a2db5540e5ddb8754a6bda7efe6854bae8",
+      "card_sha256": "94538987032d9270f6a7209c1a543027115090f284f18bbd49fb661dc1dd2674",
+      "forematics_verify_ms": 5.575
+    },
+    {
+      "label": "lem-pi-neg",
+      "category": "supporting_lemma",
+      "statement": "|- ( pi ( ( negS s1 ) ) = ( - pi ( s1 ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "solid",
+          "s1"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 20,
+      "rpn_proof_token_count": 79,
+      "proof_sha256": "7d6cf342037ac124744bc4ae26a679823efb2cd0246da9424f591ea5bbd37afb",
+      "sealed_body_hash": "4c39e598ff0d4d7025d63fba8c02b449ab00c280982c1ce2d3a7f5299256fc81",
+      "card_sha256": "f0dcf35cac2a87538fa8ea01d6927c5ff0bbb5f0ad400565f0249946d9a03d98",
+      "forematics_verify_ms": 5.464
+    },
+    {
+      "label": "thm-pi-sub-hom",
+      "category": "core_theorem",
+      "statement": "|- ( pi ( ( s1 -s s2 ) ) = ( pi ( s1 ) - pi ( s2 ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "solid",
+          "s1"
+        ],
+        [
+          "solid",
+          "s2"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 27,
+      "rpn_proof_token_count": 97,
+      "proof_sha256": "b393c91105bd26a89732868cdd42b2db8fe6173f055932570f39576d07b0478b",
+      "sealed_body_hash": "9cecfe234473b545279c3b5ff66704f9efa87c140fa7d7cfce09bc905fe9913c",
+      "card_sha256": "fdc57a0f0a43e3d5f999cb8e053a6de6df8100770513f1c1fb133f49aae797bb",
+      "forematics_verify_ms": 5.544
+    },
+    {
+      "label": "lem-pfst-sub-hom",
+      "category": "supporting_lemma",
+      "statement": "|- ( pfst ( ( < a , b > -p < c , d > ) ) = ( pfst ( < a , b > ) - pfst ( < c , d > ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ],
+        [
+          "ring",
+          "c"
+        ],
+        [
+          "ring",
+          "d"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 47,
+      "rpn_proof_token_count": 97,
+      "proof_sha256": "45ed74895f3b2ed8eb0644ac35f1a0c2d08fa6eac251a9c9988dcef01e0f8f70",
+      "sealed_body_hash": "f42432e528280b66835c193d74463683aafe4978b8dc1a56bd4e74a0347c20f7",
+      "card_sha256": "cbcc2070a2def3efae358aea228be7ef21b3f28d6a16e6da9ea22ddae9967754",
+      "forematics_verify_ms": 5.611
+    },
+    {
+      "label": "thm-twogear-prefix-telescoping",
+      "category": "core_theorem",
+      "statement": "|- ( pi ( ( s0 +s ( x3 -s x0 ) ) ) = ( ( ( l0 + ( pi ( x1 ) - pi ( x0 ) ) ) + ( pi ( x2 ) - pi ( x1 ) ) ) + ( pi ( x3 ) - pi ( x2 ) ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "l0"
+        ],
+        [
+          "solid",
+          "s0"
+        ],
+        [
+          "solid",
+          "x0"
+        ],
+        [
+          "solid",
+          "x1"
+        ],
+        [
+          "solid",
+          "x2"
+        ],
+        [
+          "solid",
+          "x3"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( pi ( s0 ) = l0 )"
+      ],
+      "interface_token_count": 80,
+      "rpn_proof_token_count": 1155,
+      "proof_sha256": "c55be1277212b9aab112288c34bc9c0c4831356e0f3f7014f8c5359b765c0e36",
+      "sealed_body_hash": "1865f4c46b8903e2da3c4b874987a4ce3fd56071f621e3ec9e9d6bc7bad8dc67",
+      "card_sha256": "273a24fd8a4d805b2dcc85b7f3e4edb8fe45e561ef4a32099c776e389065add7",
+      "forematics_verify_ms": 5.953
+    },
+    {
+      "label": "thm-twogear-inductive-step",
+      "category": "core_theorem",
+      "statement": "|- ( pi ( ( s0 +s ( xn -s x0 ) ) ) = ( lm + ( pi ( xn ) - pi ( xm ) ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "lm"
+        ],
+        [
+          "solid",
+          "s0"
+        ],
+        [
+          "solid",
+          "x0"
+        ],
+        [
+          "solid",
+          "xm"
+        ],
+        [
+          "solid",
+          "xn"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( pi ( ( s0 +s ( xm -s x0 ) ) ) = lm )"
+      ],
+      "interface_token_count": 58,
+      "rpn_proof_token_count": 926,
+      "proof_sha256": "7b9eacec29defbb7d8c9686c9376b08b1cb7605ba4a30a899a9ff08215c4040c",
+      "sealed_body_hash": "f43830f7a19219ede7188126807bb7cac8c2b815ceca26710080f52156e840cf",
+      "card_sha256": "6aa750d37bcb86d10e51feb65e04b9e1227dabfdacdfc39ed6cd13f818863e57",
+      "forematics_verify_ms": 5.819
+    },
+    {
+      "label": "thm-fermat16-lo-minus-hi",
+      "category": "core_theorem",
+      "statement": "|- ( ( ( a + ( b * c ) ) = ( a - c ) ) /\\ ( ( ( b - 1 ) * ( b + 1 ) ) = ( ( b * b ) - 1 ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "a"
+        ],
+        [
+          "ring",
+          "b"
+        ],
+        [
+          "ring",
+          "c"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ( b + 1 ) = 0 )"
+      ],
+      "interface_token_count": 62,
+      "rpn_proof_token_count": 1310,
+      "proof_sha256": "3dcaa0e5783a02fdd80f88ebae7075f4e7e810e6b83a769d51331dd8fec4929f",
+      "sealed_body_hash": "f66af5ed947ebfe3ba11011d7db950fe262d5a34d928dc4bf3a6dc2d0ff85cd6",
+      "card_sha256": "43e09211d9f8cd05c902a450bed84793a43b2ca87e4d200848b4a68b6e60c48e",
+      "forematics_verify_ms": 5.962
+    },
+    {
+      "label": "lem-ssub-cong",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( s1 -s x1 ) =s ( s2 -s x2 ) )",
+      "mandatory_f_hyps": [
+        [
+          "solid",
+          "s1"
+        ],
+        [
+          "solid",
+          "s2"
+        ],
+        [
+          "solid",
+          "x1"
+        ],
+        [
+          "solid",
+          "x2"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( s1 =s s2 )",
+        "|- ( x1 =s x2 )"
+      ],
+      "interface_token_count": 34,
+      "rpn_proof_token_count": 49,
+      "proof_sha256": "ab14899f7f627fbc53f3268ab1572ca28cab0501c7caac09a5df5a364dc02634",
+      "sealed_body_hash": "a095379acae9143935917790be70b0264ca20118eb6b31f03febda44934625f7",
+      "card_sha256": "906b2a55ebb87301902ae5bd2d26e0182dc7d69206bee668625b047cf4bf98d8",
+      "forematics_verify_ms": 5.517
+    },
+    {
+      "label": "lem-sadd-cancel-sub",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( ( s1 +s s2 ) -s s2 ) =s s1 )",
+      "mandatory_f_hyps": [
+        [
+          "solid",
+          "s1"
+        ],
+        [
+          "solid",
+          "s2"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 18,
+      "rpn_proof_token_count": 67,
+      "proof_sha256": "ec8aa1186c2712403384589ab6f493a3eb509289dade268e18ef83b8e205fec0",
+      "sealed_body_hash": "00a3e8c4f7f3dc47a0f4bc9fdb3292d7bb30bd47a3b6a53a3dfff3b532be10e3",
+      "card_sha256": "3dcc35f31aca848c9eba415af57683e9105c450f1b8f4b4aae4f47cfe04b0e17",
+      "forematics_verify_ms": 5.412
+    },
+    {
+      "label": "lem-ssub-add-cancel",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( ( s1 -s s2 ) +s s2 ) =s s1 )",
+      "mandatory_f_hyps": [
+        [
+          "solid",
+          "s1"
+        ],
+        [
+          "solid",
+          "s2"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 18,
+      "rpn_proof_token_count": 112,
+      "proof_sha256": "f51db1544a855ece4d8a03e6bc051232e898a0ae39cdf81eff4f5ea22392e1e6",
+      "sealed_body_hash": "36e96ce988312c9f3d08c4a3813726b7dcbac91530b790916ffa29f7abd15141",
+      "card_sha256": "e69fde75f779aa4d439be93bcac7bf1adf7fc0c53fec8ff2e9a370e01a464a42",
+      "forematics_verify_ms": 5.751
+    },
+    {
+      "label": "lem-sadd-right-comm",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( ( s1 +s s2 ) +s s3 ) =s ( ( s1 +s s3 ) +s s2 ) )",
+      "mandatory_f_hyps": [
+        [
+          "solid",
+          "s1"
+        ],
+        [
+          "solid",
+          "s2"
+        ],
+        [
+          "solid",
+          "s3"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 28,
+      "rpn_proof_token_count": 65,
+      "proof_sha256": "6a8d6be028923c5b85d5fe286d2e4b0825ae7c8451b0bbeb90bcdd1fd7a49893",
+      "sealed_body_hash": "3d3bb859566740fc3c14f29adc98b404e7df05d31654fec720115ed47967a25a",
+      "card_sha256": "6d8ae8b9d5d7d09f5b461cbcd5454c289fc015d854a2fa38bc8a127af36658ad",
+      "forematics_verify_ms": 5.489
+    },
+    {
+      "label": "thm-lthash-3way-merge-comm",
+      "category": "core_theorem",
+      "statement": "|- ( ( ( s1 +s ( s2 -s s0 ) ) =s ( s2 +s ( s1 -s s0 ) ) ) /\\ ( ( ( s0 +s x1 ) +s ( ( s0 +s x2 ) -s s0 ) ) =s ( s0 +s ( x1 +s x2 ) ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "solid",
+          "s0"
+        ],
+        [
+          "solid",
+          "s1"
+        ],
+        [
+          "solid",
+          "s2"
+        ],
+        [
+          "solid",
+          "x1"
+        ],
+        [
+          "solid",
+          "x2"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 64,
+      "rpn_proof_token_count": 246,
+      "proof_sha256": "353ed01c77fcb8d6985406efc2e92982ccd75663b4404322ae78f870ffbf68ee",
+      "sealed_body_hash": "5c7872c886cc5d6a5928c9dec306598f613024eb2b8fcba8ce2436b8e4cd67c4",
+      "card_sha256": "a12a49f139de43db63cfde77415dd8554c56e32043368aef1fb352b31a7b249d",
+      "forematics_verify_ms": 5.673
+    },
+    {
+      "label": "thm-lthash-mount-move-cancel",
+      "category": "core_theorem",
+      "statement": "|- ( ( ( ( ( s0 +s x1 ) -s x1 ) +s x2 ) =s ( s0 +s x2 ) ) /\\ ( ( ( ( ( ( s0 +s x1 ) -s x1 ) +s x2 ) -s x2 ) +s x1 ) =s ( s0 +s x1 ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "solid",
+          "s0"
+        ],
+        [
+          "solid",
+          "x1"
+        ],
+        [
+          "solid",
+          "x2"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 60,
+      "rpn_proof_token_count": 125,
+      "proof_sha256": "42b08a0a981d2355899493aa510dfeb9e14dede3a4faf71cad7b768ae6e21874",
+      "sealed_body_hash": "1f4397ca04101cb738e29cfb85d7747160735092249bdbabdb068d49eadeca26",
+      "card_sha256": "20c0c5119b2bf8a2a118863220b8d6be866544b213f9e861d48921d4bfe5265b",
+      "forematics_verify_ms": 5.683
+    },
+    {
+      "label": "thm-lthash-iblt-diff-verify",
+      "category": "core_theorem",
+      "statement": "|- ( ( ( s1 +s x2 ) -s x1 ) =s s2 )",
+      "mandatory_f_hyps": [
+        [
+          "solid",
+          "s1"
+        ],
+        [
+          "solid",
+          "s2"
+        ],
+        [
+          "solid",
+          "x1"
+        ],
+        [
+          "solid",
+          "x2"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ( s1 -s x1 ) =s ( s2 -s x2 ) )"
+      ],
+      "interface_token_count": 36,
+      "rpn_proof_token_count": 111,
+      "proof_sha256": "12f4a8a05da0e14b10094703d77355b662ff750cfbb51dd567271573a9ec766f",
+      "sealed_body_hash": "4698d6831411c28df50b2e5ddcf0f72cfdac872fef4f4b6906d4187574c5fdb5",
+      "card_sha256": "a850e8768d516263ae7b794764a46eefcf717eb86cc13b301666287808eb133b",
+      "forematics_verify_ms": 5.442
+    },
+    {
+      "label": "lem-mpd",
+      "category": "supporting_lemma",
+      "statement": "|- ( ph -> ch )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "ph"
+        ],
+        [
+          "wff",
+          "ps"
+        ],
+        [
+          "wff",
+          "ch"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ph -> ps )",
+        "|- ( ph -> ( ps -> ch ) )"
+      ],
+      "interface_token_count": 28,
+      "rpn_proof_token_count": 26,
+      "proof_sha256": "3ccceb3414ad52defdd0c122461f4f1b6d98cdf7e148d17aaf1e823da89c493e",
+      "sealed_body_hash": "d377a8695b09cd638cbb776f45748d680fef6dd84c450bf5d5311d7809746dec",
+      "card_sha256": "9c5e54fdeacc1384b1aa13682fa95bdb741e4762c2ed71173d2412b705a9e735",
+      "forematics_verify_ms": 5.559
+    },
+    {
+      "label": "lem-jca",
+      "category": "supporting_lemma",
+      "statement": "|- ( ph -> ( ps /\\ ch ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "ph"
+        ],
+        [
+          "wff",
+          "ps"
+        ],
+        [
+          "wff",
+          "ch"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ph -> ps )",
+        "|- ( ph -> ch )"
+      ],
+      "interface_token_count": 28,
+      "rpn_proof_token_count": 19,
+      "proof_sha256": "e1020f6bc4e1cf13c7e2d653f632d8ddf630cc56393291e4267ffdd23ceade1a",
+      "sealed_body_hash": "c4ad379230f71c4a809f039bf636331d515a6b447b9b2584eb0f75e7c57fc6f7",
+      "card_sha256": "eb216e503dc2a09c6ba914be00caabd45b860f91c77976c29d720c20582e4d83",
+      "forematics_verify_ms": 5.479
+    },
+    {
+      "label": "lem-con3",
+      "category": "supporting_lemma",
+      "statement": "|- ( ~ ps -> ~ ph )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "ph"
+        ],
+        [
+          "wff",
+          "ps"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ph -> ps )"
+      ],
+      "interface_token_count": 18,
+      "rpn_proof_token_count": 37,
+      "proof_sha256": "6142a934ee73a502785421734ac3d7e4084662a2185e0bec958023de8b5403d2",
+      "sealed_body_hash": "20a80eac6b71b9a3c0727bd178616edc6d5365d4a54249c2b170e4ba40142266",
+      "card_sha256": "3c648f4aa2544e494b3eba66d7fd6e24a20f02a20ffac79d2f1e5196ad725c23",
+      "forematics_verify_ms": 5.598
+    },
+    {
+      "label": "lem-cases",
+      "category": "supporting_lemma",
+      "statement": "|- ps",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "ph"
+        ],
+        [
+          "wff",
+          "ps"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ph -> ps )",
+        "|- ( ~ ph -> ps )"
+      ],
+      "interface_token_count": 19,
+      "rpn_proof_token_count": 93,
+      "proof_sha256": "05ef9a94649995d733f61a708a80d88764930441cf8441b7a09c7c3737e3295d",
+      "sealed_body_hash": "6a07b0e1c33f43b7e17a5a161dbb923f54bdc73a7388e4b123a34339b8444334",
+      "card_sha256": "b03b18fd725770c9037a72d289c0cc6be1088e6d6bc346999a3fb8cf9e91742b",
+      "forematics_verify_ms": 5.554
+    },
+    {
+      "label": "lem-refute",
+      "category": "supporting_lemma",
+      "statement": "|- ~ ph",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "ph"
+        ],
+        [
+          "wff",
+          "ps"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ph -> ps )",
+        "|- ( ph -> ~ ps )"
+      ],
+      "interface_token_count": 20,
+      "rpn_proof_token_count": 28,
+      "proof_sha256": "3f4eaa0978bd72cc49f1272b2cda139fa017ce2f105f8883f3cc082f55c68a3e",
+      "sealed_body_hash": "2aee55fbd560cd09079d39b84ca8fdd7efad526ed358fd29e0330a96ae15b70e",
+      "card_sha256": "be05c3657ea62ada2371c320fb81e9a38b0ae8f0c0db41ae0d9903343ba8a4eb",
+      "forematics_verify_ms": 5.412
+    },
+    {
+      "label": "lem-jao",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( ph \\/ ps ) -> ch )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "ph"
+        ],
+        [
+          "wff",
+          "ps"
+        ],
+        [
+          "wff",
+          "ch"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ph -> ch )",
+        "|- ( ps -> ch )"
+      ],
+      "interface_token_count": 28,
+      "rpn_proof_token_count": 28,
+      "proof_sha256": "11c782804f236ee855df1abc5e02cf67d939283d8ee27e3799a924d5299e6e21",
+      "sealed_body_hash": "fd9278450aa2477f29b308994cd2e049164d140e6052d97b3ec7425d4f0afc2f",
+      "card_sha256": "e3b6e02f9e2e222c80f99be158125461ca2b482ba6e231361505e21d4a26b048",
+      "forematics_verify_ms": 5.479
+    },
+    {
+      "label": "thm-wal-crash-recoverable",
+      "category": "core_theorem",
+      "statement": "|- ( q4 /\\ ( q1 -> q0 ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "wff",
+          "q2"
+        ],
+        [
+          "wff",
+          "q3"
+        ],
+        [
+          "wff",
+          "q4"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q1 -> q2 )",
+        "|- ( q2 -> q0 )",
+        "|- ( ~ q1 -> q3 )",
+        "|- ( q0 -> q4 )",
+        "|- ( ( ~ q0 /\\ q3 ) -> q4 )"
+      ],
+      "interface_token_count": 56,
+      "rpn_proof_token_count": 55,
+      "proof_sha256": "75a3f55380f547850f3130b919b180f2281c0e43e00afb9ebe593cce2953f34f",
+      "sealed_body_hash": "3d9324a14722bf6a1d2bb4db5d676f8122ce1f5dae05bc030688a9e7208398c0",
+      "card_sha256": "470b5decef50261970317c2be61cd72548d57bc3cd2e25c9e1915724a1b71877",
+      "forematics_verify_ms": 5.659
+    },
+    {
+      "label": "thm-wal-no-unlinked-ref",
+      "category": "core_theorem",
+      "statement": "|- ~ ( q5 /\\ q6 )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q5"
+        ],
+        [
+          "wff",
+          "q6"
+        ],
+        [
+          "wff",
+          "q7"
+        ],
+        [
+          "nat",
+          "nj"
+        ],
+        [
+          "nat",
+          "nw"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q5 -> ( nj lt nw ) )",
+        "|- ( q5 -> q0 )",
+        "|- ( ( q0 /\\ q6 ) -> q7 )",
+        "|- ( q7 -> ~ ( nj lt nw ) )"
+      ],
+      "interface_token_count": 56,
+      "rpn_proof_token_count": 93,
+      "proof_sha256": "7c182c299b415305a58320aec904a7f67cf6a62438085798d2963562ae0d69ad",
+      "sealed_body_hash": "a4ab30a2a8c6be534834ec5f56d5a25c4ac820544b6f7526507047bc7a5c4e93",
+      "card_sha256": "ffd8e7dc01d489186ba623f70b84900b62c354e77e2a809c0508ec7bfb6576c0",
+      "forematics_verify_ms": 5.561
+    },
+    {
+      "label": "lem-notg",
+      "category": "supporting_lemma",
+      "statement": "|- ( ~ ph -> ( ph -> ps ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "ph"
+        ],
+        [
+          "wff",
+          "ps"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 15,
+      "rpn_proof_token_count": 19,
+      "proof_sha256": "7362df5e15c14ced703d92681042e233095b97e19b5b540c7c2d62a224e2295f",
+      "sealed_body_hash": "7b233f3115abe2c1dbdc17eb174b4ad073bb02b9394b0081e456b4014172a3b0",
+      "card_sha256": "e52e97c4cdb76ede3e6d8ac12ddcb0a104bd1ae3dc3f5188754160b6c3b42529",
+      "forematics_verify_ms": 5.673
+    },
+    {
+      "label": "lem-syld",
+      "category": "supporting_lemma",
+      "statement": "|- ( ph -> ( q9 -> ch ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "ph"
+        ],
+        [
+          "wff",
+          "ps"
+        ],
+        [
+          "wff",
+          "ch"
+        ],
+        [
+          "wff",
+          "q9"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ph -> ( q9 -> ps ) )",
+        "|- ( ph -> ( ps -> ch ) )"
+      ],
+      "interface_token_count": 38,
+      "rpn_proof_token_count": 43,
+      "proof_sha256": "f78c59e6ad11e2877dd36ef9342102028571f2651ef5697f419d5157dfc61cb1",
+      "sealed_body_hash": "96c3bd487b55cfd8d7c63f972c8571ceef4edf36d32efad5c755722f2bf51cfb",
+      "card_sha256": "0b6d6b2122980222e350bb5f9d250641cb1f86873e6524cf70841384a852187d",
+      "forematics_verify_ms": 5.591
+    },
+    {
+      "label": "lem-pm201",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( ph -> ~ ph ) -> ~ ph )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "ph"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 14,
+      "rpn_proof_token_count": 74,
+      "proof_sha256": "90c627abc493984080de69f318183f4ffc7f786f202b66774fe73512ab2dda0e",
+      "sealed_body_hash": "90d3b750068bd86b5c96f82f732f2f3abeb00e707c94b18f926a255d963c6096",
+      "card_sha256": "57bf2b60b0e9c0494191cc41571fc8622dec2e99560504babade6c850ddea776",
+      "forematics_verify_ms": 5.634
+    },
+    {
+      "label": "thm-wal-interior-corrupt-zero-mutation",
+      "category": "core_theorem",
+      "statement": "|- ( q0 -> ( q4 /\\ ~ q3 ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "wff",
+          "q2"
+        ],
+        [
+          "wff",
+          "q3"
+        ],
+        [
+          "wff",
+          "q4"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q0 -> ~ q1 )",
+        "|- ( q0 -> ~ q2 )",
+        "|- ( q3 -> ( q1 \\/ q2 ) )",
+        "|- ( q0 -> q4 )"
+      ],
+      "interface_token_count": 51,
+      "rpn_proof_token_count": 158,
+      "proof_sha256": "cb8e72c9cead0d8fd3c2dd9bddafb0a0cfed54dafcd63aca9f50a6f466d22e32",
+      "sealed_body_hash": "b050a2ee29540bed94471959f2687837155103be98c5cd70b793ec51dc8bfaff",
+      "card_sha256": "fd3f1bafd3d0a8c5b448fa890501b55fe26f8a2349eab075c26904b315e94a78",
+      "forematics_verify_ms": 5.589
+    },
+    {
+      "label": "thm-horizon-head-base",
+      "category": "core_theorem",
+      "statement": "|- ( q0 -> ( q1 /\\ ( 0n lt suc nh ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "nat",
+          "nh"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( 0n lt nh )",
+        "|- ( q0 -> q1 )"
+      ],
+      "interface_token_count": 33,
+      "rpn_proof_token_count": 55,
+      "proof_sha256": "e80277058d809cea1f2ac7c90630dbe73e1815bbb7ef1a22ed44d26b2dedc41f",
+      "sealed_body_hash": "af005f8a66f1e471fde164f988a7dbb8484883cf892d10fabc54f548b5b4249d",
+      "card_sha256": "79d76164f08f89f91b90b5d9ba680f6195bf28bf05a2fe7d2369dc736d0ffc5b",
+      "forematics_verify_ms": 5.705
+    },
+    {
+      "label": "thm-horizon-parent-step",
+      "category": "core_theorem",
+      "statement": "|- ( ( q0 /\\ ( q1 /\\ ( nd lt nh ) ) ) -> ( q2 /\\ ( suc nd lt suc nh ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "wff",
+          "q2"
+        ],
+        [
+          "nat",
+          "nd"
+        ],
+        [
+          "nat",
+          "nh"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ( q0 /\\ ( q1 /\\ ( nd lt nh ) ) ) -> q2 )"
+      ],
+      "interface_token_count": 56,
+      "rpn_proof_token_count": 90,
+      "proof_sha256": "99ff258c6772d86cfcb96a3a527c68ccdc2ff4d7699182e4333447325a4dd0b7",
+      "sealed_body_hash": "f70a79b431cd556f188a8306b0c3087b500563e62f9aae5494ba315ae0378a8d",
+      "card_sha256": "8588b1fc5e41229a43103a24e1bcafae41305ad89a2328dd87087b46fe956571",
+      "forematics_verify_ms": 5.432
+    },
+    {
+      "label": "thm-horizon-commit-closure",
+      "category": "core_theorem",
+      "statement": "|- ( q0 -> ( q7 /\\ ( q8 /\\ ( ( q2 -> q9 ) /\\ ( ( q4 -> q10 ) /\\ ( q4 -> q11 ) ) ) ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "wff",
+          "q2"
+        ],
+        [
+          "wff",
+          "q3"
+        ],
+        [
+          "wff",
+          "q4"
+        ],
+        [
+          "wff",
+          "q5"
+        ],
+        [
+          "wff",
+          "q6"
+        ],
+        [
+          "wff",
+          "q7"
+        ],
+        [
+          "wff",
+          "q8"
+        ],
+        [
+          "wff",
+          "q9"
+        ],
+        [
+          "wff",
+          "q10"
+        ],
+        [
+          "wff",
+          "q11"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q0 -> q1 )",
+        "|- ( ( q1 /\\ q2 ) -> q3 )",
+        "|- ( ( q1 /\\ q4 ) -> q5 )",
+        "|- ( q5 -> q6 )",
+        "|- ( q0 -> q7 )",
+        "|- ( q1 -> q8 )",
+        "|- ( q3 -> q9 )",
+        "|- ( q5 -> q10 )",
+        "|- ( q6 -> q11 )"
+      ],
+      "interface_token_count": 120,
+      "rpn_proof_token_count": 257,
+      "proof_sha256": "281f8fe686ee32c10de880cc85b55c910fdab7c07071986b3d897b2d55c8eea5",
+      "sealed_body_hash": "f6889b7c28477601fb69025b7d065a804da31c45de06d4da86665ae6917c5ec7",
+      "card_sha256": "ef51a338ec899e53a7b3d58cc5be067aa9c5e47714c3d6f18164f110ee30f6f0",
+      "forematics_verify_ms": 5.75
+    },
+    {
+      "label": "thm-horizon-pin-exempt",
+      "category": "core_theorem",
+      "statement": "|- ( ( q0 \\/ q1 ) -> ~ q3 )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "wff",
+          "q2"
+        ],
+        [
+          "wff",
+          "q3"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q0 -> q2 )",
+        "|- ( q1 -> q2 )",
+        "|- ( q2 -> ~ q3 )"
+      ],
+      "interface_token_count": 38,
+      "rpn_proof_token_count": 36,
+      "proof_sha256": "e13152e26e784735fa89e25e94ea1bfb7299d04d3f31d09307eb4faf1f896d59",
+      "sealed_body_hash": "b96ab110f5ec103d53db962586977075d5cee2717fdeba446786ce2046f1ed99",
+      "card_sha256": "4dab61bef0c35779c809f57989c11b9e4a8a084d7732f5ecd063411a9ff5a4cc",
+      "forematics_verify_ms": 5.483
+    },
+    {
+      "label": "thm-horizon-delta-base-chain",
+      "category": "core_theorem",
+      "statement": "|- ( ( q0 /\\ ( q1 /\\ q4 ) ) -> ( q2 /\\ ( ~ q3 /\\ ( q5 /\\ ~ q6 ) ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "wff",
+          "q2"
+        ],
+        [
+          "wff",
+          "q3"
+        ],
+        [
+          "wff",
+          "q4"
+        ],
+        [
+          "wff",
+          "q5"
+        ],
+        [
+          "wff",
+          "q6"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ( q0 /\\ q1 ) -> q2 )",
+        "|- ( q2 -> ~ q3 )",
+        "|- ( ( q2 /\\ q4 ) -> q5 )",
+        "|- ( q5 -> ~ q6 )"
+      ],
+      "interface_token_count": 76,
+      "rpn_proof_token_count": 489,
+      "proof_sha256": "454690ccad21e2e6d5581ac742886fc8483495643f6ef366f27bedb12df8de11",
+      "sealed_body_hash": "c0d8b1d95df4386873424d51808028030381ab8ae62a4ee6beabf73a7f7475d2",
+      "card_sha256": "2e2aca7b0f1ac338e89efc8b4a230e01a1e8db105d129569d68390983c57d458",
+      "forematics_verify_ms": 5.883
+    },
+    {
+      "label": "lem-com12",
+      "category": "supporting_lemma",
+      "statement": "|- ( ps -> ( ph -> ch ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "ph"
+        ],
+        [
+          "wff",
+          "ps"
+        ],
+        [
+          "wff",
+          "ch"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ph -> ( ps -> ch ) )"
+      ],
+      "interface_token_count": 26,
+      "rpn_proof_token_count": 29,
+      "proof_sha256": "edbdb20fa30423c669ae753aa4bede4171c60f782d2cb823eeb9e1b57c57cc53",
+      "sealed_body_hash": "26c1f2c868d5ba82502c98aa3115f516c9cc1337c02ea8c753d11039a696ba9e",
+      "card_sha256": "a65f5dd66277faa3934e4757b5ee1b53592390114592c4c0fcb909cb80b19bd7",
+      "forematics_verify_ms": 5.811
+    },
+    {
+      "label": "thm-sack-at-most-once",
+      "category": "core_theorem",
+      "statement": "|- ( ( ( suc ns =n nn ) \\/ ( suc ns lt nn ) ) -> ~ q0 )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "nat",
+          "ns"
+        ],
+        [
+          "nat",
+          "nn"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q0 -> ( ns =n nn ) )"
+      ],
+      "interface_token_count": 37,
+      "rpn_proof_token_count": 217,
+      "proof_sha256": "1f250c1a5b92e22e3396baa2d92816b23529a4839177dfdc4c470c9ef90c6e6d",
+      "sealed_body_hash": "e0b0fd77490d9caaa7c36d9eaf713e16058c3f37519fac4a2063d55ed43f1cdd",
+      "card_sha256": "f56657adc0a608ce2068dc43a53a4339fd7d6cb39b601a32f6fdaf6c4d974fa4",
+      "forematics_verify_ms": 5.997
+    },
+    {
+      "label": "thm-sack-delivery-monotone",
+      "category": "core_theorem",
+      "statement": "|- ( q0 -> ( ( ( suc ns =n nn ) \\/ ( suc ns lt nn ) ) -> ( ( suc ns =n nm ) \\/ ( suc ns lt nm ) ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "nat",
+          "ns"
+        ],
+        [
+          "nat",
+          "nn"
+        ],
+        [
+          "nat",
+          "nm"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q0 -> ( ( nm =n nn ) \\/ ( nm =n suc nn ) ) )"
+      ],
+      "interface_token_count": 65,
+      "rpn_proof_token_count": 1858,
+      "proof_sha256": "4f26204a1cbd9d90c52371e8dd3409c06baa6a3f91fa107a03aa91faadd7cd23",
+      "sealed_body_hash": "d63f4e1231761ddc39841ab2cdf874f66ddbe3ec28da98091cdd62eb2575b06e",
+      "card_sha256": "a10c5fd1b306b9107b17eaef4196750c20193f15a78d70c6afc248880016ae2f",
+      "forematics_verify_ms": 6.078
+    },
+    {
+      "label": "thm-cornet-stale-epoch-fenced",
+      "category": "core_theorem",
+      "statement": "|- ( ( ne lt na ) -> ( ~ q0 /\\ ( ~ q1 /\\ ( ne lt suc na ) ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "nat",
+          "ne"
+        ],
+        [
+          "nat",
+          "na"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q0 -> ( ne =n na ) )",
+        "|- ( q1 -> ( ne =n na ) )"
+      ],
+      "interface_token_count": 53,
+      "rpn_proof_token_count": 295,
+      "proof_sha256": "482443745acf97e8fd29b16ced1265da0d51e75eb89f689bf08a802854d5907e",
+      "sealed_body_hash": "70cf8f8d5e2bc8a3ab09b7ceeb8e0e3a9e80fd65b6f025753801b544a2e2c70d",
+      "card_sha256": "57d51e7a1b93756585e7498e65984dc07e0e2a32be7c9a5b4a34a2e50f487dd5",
+      "forematics_verify_ms": 5.769
+    },
+    {
+      "label": "thm-sack-relay-content-invariant",
+      "category": "core_theorem",
+      "statement": "|- ( ( ( ( u + d ) + s ) + ( ( v - d ) - s ) ) = ( u + v ) )",
+      "mandatory_f_hyps": [
+        [
+          "ring",
+          "d"
+        ],
+        [
+          "ring",
+          "u"
+        ],
+        [
+          "ring",
+          "v"
+        ],
+        [
+          "ring",
+          "s"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 38,
+      "rpn_proof_token_count": 764,
+      "proof_sha256": "54c0f2da9f5edfb05e1caf13cacd6f0147131b872997ef3884510c709a109c8c",
+      "sealed_body_hash": "fad20ccb4581e87e3b20e9ae7798c57fa8b4bdd10c71bfd1050e41c229057703",
+      "card_sha256": "ad37dd91ad8e2cdead9e6fec767fcff6961162fa3b73623aa9741672dd3b18ce",
+      "forematics_verify_ms": 5.968
+    },
+    {
+      "label": "thm-iblt-insert-step",
+      "category": "core_theorem",
+      "statement": "|- ( ( x0 +s s1 ) =s ( x1 +s s1 ) )",
+      "mandatory_f_hyps": [
+        [
+          "solid",
+          "s1"
+        ],
+        [
+          "solid",
+          "x0"
+        ],
+        [
+          "solid",
+          "x1"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( x0 =s x1 )"
+      ],
+      "interface_token_count": 26,
+      "rpn_proof_token_count": 8,
+      "proof_sha256": "2aca478153ba1c1f3b17354c110e48a0fc116e0fbf2f005797960efd97f6d242",
+      "sealed_body_hash": "d1683caab98c7f93a348091628ebffe3c1e1f0d1518bbb12d6d86995397dc6e9",
+      "card_sha256": "fadf7995909bda1f49756e978421231eff96bf610932775f4fa9a14da6cebfde",
+      "forematics_verify_ms": 5.56
+    },
+    {
+      "label": "thm-iblt-erase-step",
+      "category": "core_theorem",
+      "statement": "|- ( ( x0 -s s1 ) =s x1 )",
+      "mandatory_f_hyps": [
+        [
+          "solid",
+          "s1"
+        ],
+        [
+          "solid",
+          "x0"
+        ],
+        [
+          "solid",
+          "x1"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( x0 =s ( x1 +s s1 ) )"
+      ],
+      "interface_token_count": 26,
+      "rpn_proof_token_count": 23,
+      "proof_sha256": "76289e5f10c68ed6d2df97dfbf67e26178ba2710adba4f293a577aedaeabaece",
+      "sealed_body_hash": "a831b466bb3d8a87e14a745d53773ce3486267d0d5e6af8709a8c034ce2a613d",
+      "card_sha256": "76c7405e804079e388e2dc4ad7f7660e9758eee679d75d81be92149aaa9f98c7",
+      "forematics_verify_ms": 5.751
+    },
+    {
+      "label": "thm-iblt-overwrite-step",
+      "category": "core_theorem",
+      "statement": "|- ( ( ( x0 -s s1 ) +s s2 ) =s ( x1 +s s2 ) )",
+      "mandatory_f_hyps": [
+        [
+          "solid",
+          "s1"
+        ],
+        [
+          "solid",
+          "s2"
+        ],
+        [
+          "solid",
+          "x0"
+        ],
+        [
+          "solid",
+          "x1"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( x0 =s ( x1 +s s1 ) )"
+      ],
+      "interface_token_count": 36,
+      "rpn_proof_token_count": 14,
+      "proof_sha256": "86b8c51f0221b626536843af05d4ec4e73a0047c16ecf76b7f1b473d973db5bb",
+      "sealed_body_hash": "fb6f6aea337e1ca59330148be0c5dccca64a0e44cf56a630d905f6e7fdf5f99d",
+      "card_sha256": "56664c5be993b6b272ba5680bb3ff680c159d0ed0630cf0d8f0c462c51daa3bb",
+      "forematics_verify_ms": 5.546
+    },
+    {
+      "label": "thm-iblt-trace-equals-rebuild",
+      "category": "core_theorem",
+      "statement": "|- ( ( ( ( ( 0s +s s1 ) +s s2 ) +s s3 ) -s s2 ) =s ( ( 0s +s s1 ) +s s3 ) )",
+      "mandatory_f_hyps": [
+        [
+          "solid",
+          "s1"
+        ],
+        [
+          "solid",
+          "s2"
+        ],
+        [
+          "solid",
+          "s3"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 36,
+      "rpn_proof_token_count": 20,
+      "proof_sha256": "fa6dd89e951bc6fc59b39adcdf213f97f02fe89640f3a0cb99c484f1ba566a51",
+      "sealed_body_hash": "f1dc31bfb9b40c8204d61db8147a2f77e5383cecfc78588d6619e8b00e22a969",
+      "card_sha256": "66bed4f50a9a828733497d4314b90d16b46d430ea53a7a6a7c3aedbafc8706c7",
+      "forematics_verify_ms": 5.66
+    },
+    {
+      "label": "thm-iblt-cached-3way-merge",
+      "category": "core_theorem",
+      "statement": "|- ( ( ( x0 +s x3 ) -s s0 ) =s ( s0 +s ( x1 +s x2 ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "solid",
+          "s0"
+        ],
+        [
+          "solid",
+          "x0"
+        ],
+        [
+          "solid",
+          "x1"
+        ],
+        [
+          "solid",
+          "x2"
+        ],
+        [
+          "solid",
+          "x3"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( x0 =s ( s0 +s x1 ) )",
+        "|- ( x3 =s ( s0 +s x2 ) )"
+      ],
+      "interface_token_count": 52,
+      "rpn_proof_token_count": 262,
+      "proof_sha256": "5249f59e6c165d92ce62fd6e75b0ab6b8d6e6a536d5f4b56beaaadabe6bc6517",
+      "sealed_body_hash": "061c5c467428bf6c817629ebeae06a1d36b81538149df5f4b3749e019275c9d6",
+      "card_sha256": "7608d4f4d44a2ed03ad2282f1d759a7545227ce84f6cb7d7baab3e93475485a6",
+      "forematics_verify_ms": 5.633
+    },
+    {
+      "label": "lem-con2t",
+      "category": "supporting_lemma",
+      "statement": "|- ( ( ph -> ~ ps ) -> ( ps -> ~ ph ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "ph"
+        ],
+        [
+          "wff",
+          "ps"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 20,
+      "rpn_proof_token_count": 132,
+      "proof_sha256": "42b6e689642eaa01f762e493bc6a02ad7606101980d3b9875a5f5c57f5b84a99",
+      "sealed_body_hash": "a89a6d61ac01958fd52e489452c1307aa20b70a2e7dbed0db92f726b504641d5",
+      "card_sha256": "e0f673302d41e09f63474efb1318694c7a3aec32e8074cd7d7e025b1b3dcfbc4",
+      "forematics_verify_ms": 5.812
+    },
+    {
+      "label": "thm-tier-evict-lookup",
+      "category": "core_theorem",
+      "statement": "|- ( nd =n na )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "nat",
+          "nj"
+        ],
+        [
+          "nat",
+          "nw"
+        ],
+        [
+          "nat",
+          "na"
+        ],
+        [
+          "nat",
+          "nd"
+        ],
+        [
+          "nat",
+          "nh"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q0 -> ( na =n nh ) )",
+        "|- ( q0 -> ( rec ( nj , nw ) =n nh ) )",
+        "|- ( q0 -> ( nd =n rec ( nj , nw ) ) )",
+        "|- ( ~ q0 -> ( nd =n na ) )"
+      ],
+      "interface_token_count": 69,
+      "rpn_proof_token_count": 76,
+      "proof_sha256": "90d711ecb2ec51008eada7c9cbde00a4bbc228608b816c0ee0e7195dd9c111be",
+      "sealed_body_hash": "b19780c785a5348cdfaedb8480097c0b5199588f1aa6c993b050323e92d0e230",
+      "card_sha256": "043013ad17d54bbcfdaada629a4d387f630e62de1fa0e5abe54ff88c265581d7",
+      "forematics_verify_ms": 5.429
+    },
+    {
+      "label": "thm-tier-evict-liveness",
+      "category": "core_theorem",
+      "statement": "|- ( ( ( na =n ns ) -> ( nd =n ns ) ) /\\ ( ( nd =n ns ) -> ( na =n ns ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "nat",
+          "nj"
+        ],
+        [
+          "nat",
+          "nw"
+        ],
+        [
+          "nat",
+          "ns"
+        ],
+        [
+          "nat",
+          "na"
+        ],
+        [
+          "nat",
+          "nd"
+        ],
+        [
+          "nat",
+          "nh"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q0 -> ( na =n nh ) )",
+        "|- ( q0 -> ( rec ( nj , nw ) =n nh ) )",
+        "|- ( q0 -> ( nd =n rec ( nj , nw ) ) )",
+        "|- ( ~ q0 -> ( nd =n na ) )"
+      ],
+      "interface_token_count": 95,
+      "rpn_proof_token_count": 131,
+      "proof_sha256": "3e2ac576b37023a1f1a7dc2439dbdaf66c53df970812b5c98e23328ed154ee27",
+      "sealed_body_hash": "065ba8e5c8b852dca8054c8246f2e3e71679e8f421cd7bc483f9ecf22d4da2ea",
+      "card_sha256": "d658420749c04fd865b33247a5274dc732ae1462f328d77d63ed91eae3a51d05",
+      "forematics_verify_ms": 5.709
+    },
+    {
+      "label": "thm-tier-cold-reopen",
+      "category": "core_theorem",
+      "statement": "|- ( rec ( nm , ne ) =n nh )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "nat",
+          "nj"
+        ],
+        [
+          "nat",
+          "nw"
+        ],
+        [
+          "nat",
+          "nm"
+        ],
+        [
+          "nat",
+          "ne"
+        ],
+        [
+          "nat",
+          "nh"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q0 -> ( nm =n nj ) )",
+        "|- q0",
+        "|- ( ne =n nw )",
+        "|- ( rec ( nj , nw ) =n nh )"
+      ],
+      "interface_token_count": 52,
+      "rpn_proof_token_count": 78,
+      "proof_sha256": "1ab557bb5e0a23ee6f4a3189a7524c7bbba97dc80c8faa66f28a3e84f255fd19",
+      "sealed_body_hash": "d17c45e6a677159cdfaac976d5eedd86dfb9c7b5cb4c70d446048dd6d40f1b0d",
+      "card_sha256": "548906337e62124cf16ed4bc5c9117f5f0f6b714bbcd10f0b907a21bb3cbccee",
+      "forematics_verify_ms": 5.578
+    },
+    {
+      "label": "lem-nand",
+      "category": "supporting_lemma",
+      "statement": "|- ( ~ ( ph /\\ ps ) -> ( ph -> ~ ps ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "ph"
+        ],
+        [
+          "wff",
+          "ps"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [],
+      "interface_token_count": 20,
+      "rpn_proof_token_count": 373,
+      "proof_sha256": "f999d83e9c8787ffec0cdd786f8df16fb7a47eb5d689c89610102146a0dc588c",
+      "sealed_body_hash": "e51d3ec4c62be3aac973523715dcb00fb41f20424ac38f5b9c8b5b2f3169e01d",
+      "card_sha256": "9bb5bc099762f189a0dfa12bcb6ec726c639d8eaf6e18c2ca21481664f4fa4d8",
+      "forematics_verify_ms": 5.565
+    },
+    {
+      "label": "thm-tier-preunlink-no-dangling",
+      "category": "core_theorem",
+      "statement": "|- ( ~ ( q0 /\\ q2 ) /\\ ~ ( q0 /\\ q7 ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "wff",
+          "q2"
+        ],
+        [
+          "wff",
+          "q3"
+        ],
+        [
+          "wff",
+          "q4"
+        ],
+        [
+          "wff",
+          "q5"
+        ],
+        [
+          "wff",
+          "q6"
+        ],
+        [
+          "wff",
+          "q7"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q0 -> q1 )",
+        "|- ( q1 -> q6 )",
+        "|- ( q1 -> ( q3 -> q4 ) )",
+        "|- ( q6 -> ~ q5 )",
+        "|- ( q2 -> ( ( q3 /\\ ~ q4 ) \\/ ( q4 /\\ q5 ) ) )",
+        "|- ( q7 -> ( q2 \\/ ~ q1 ) )"
+      ],
+      "interface_token_count": 91,
+      "rpn_proof_token_count": 1101,
+      "proof_sha256": "ada3d167584b0cede2552e345863a01e8451fe82c6f77898c746eef85bfe95a1",
+      "sealed_body_hash": "7a24aae15be262de91de95e26b12cef71dda5925249dfe938c13f2336fe14dbd",
+      "card_sha256": "0397611f63da79b1c2d2ad3e3ef2240b153d7be567bcdcaf4ae8e1e0f3ec8324",
+      "forematics_verify_ms": 5.859
+    },
+    {
+      "label": "thm-snap-pinned-byte-stable",
+      "category": "core_theorem",
+      "statement": "|- ( ( q0 \\/ q1 ) -> ( ( ns lt nw ) -> ( nd =n nh ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "wff",
+          "q2"
+        ],
+        [
+          "nat",
+          "nw"
+        ],
+        [
+          "nat",
+          "ns"
+        ],
+        [
+          "nat",
+          "nd"
+        ],
+        [
+          "nat",
+          "nh"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q0 -> ( q2 -> ~ ( ns lt nw ) ) )",
+        "|- ( q1 -> ~ q2 )",
+        "|- ( ~ q2 -> ( nd =n nh ) )"
+      ],
+      "interface_token_count": 69,
+      "rpn_proof_token_count": 86,
+      "proof_sha256": "c80a66a79d4b5bb65aa8650d85cb39bfb6b20317d22646f14a799fde3d3aa62f",
+      "sealed_body_hash": "fedc408bb29c283ce20cafa7252d1de96ca9be20a1234556a30d77a542efaeaa",
+      "card_sha256": "a978610e2db42aafc652ac70ec2a34d84fcae17f85295f47e29c002194ca7532",
+      "forematics_verify_ms": 5.556
+    },
+    {
+      "label": "thm-snap-watermark-step",
+      "category": "core_theorem",
+      "statement": "|- ( q0 -> ( nw lt suc nm ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "nat",
+          "nw"
+        ],
+        [
+          "nat",
+          "nn"
+        ],
+        [
+          "nat",
+          "nm"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( nw lt suc nn )",
+        "|- ( q0 -> ( ( nm =n nn ) \\/ ( nn lt nm ) ) )"
+      ],
+      "interface_token_count": 44,
+      "rpn_proof_token_count": 130,
+      "proof_sha256": "b0d7ffdb6e310c46364627a491dfaa63523ad52383a0351e8bcca4cb16e614f6",
+      "sealed_body_hash": "2698e819c7710ab2f85f582bdef9779b4704692ef273b583977672c5f0edadb8",
+      "card_sha256": "0a99c1a167f8f34150addadcc4cfec48b56efa1139237565201299a46e005e87",
+      "forematics_verify_ms": 5.474
+    },
+    {
+      "label": "thm-snap-scrub-verdict-stable",
+      "category": "core_theorem",
+      "statement": "|- ( ( q0 \\/ q1 ) -> ( ( ns lt nw ) -> ( rec ( nd , ns ) =n rec ( nh , ns ) ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "wff",
+          "q2"
+        ],
+        [
+          "nat",
+          "nw"
+        ],
+        [
+          "nat",
+          "ns"
+        ],
+        [
+          "nat",
+          "nd"
+        ],
+        [
+          "nat",
+          "nh"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q0 -> ( q2 -> ~ ( ns lt nw ) ) )",
+        "|- ( q1 -> ~ q2 )",
+        "|- ( ~ q2 -> ( nd =n nh ) )"
+      ],
+      "interface_token_count": 79,
+      "rpn_proof_token_count": 106,
+      "proof_sha256": "5c3032a4eb636424bdd673fe58c62eaed57c0159f9b4797f8493573c0ff4430c",
+      "sealed_body_hash": "e8c1dddc8e040e9defa0b845bfe381f5bcf7822626ba0dfc3b4a8ccf4fe20d87",
+      "card_sha256": "d8d55a062786f000d4f2d2224bcf2c4f6522ff6ed09a879921cdc7677e99d994",
+      "forematics_verify_ms": 5.53
+    },
+    {
+      "label": "thm-snap-backup-clone-stable",
+      "category": "core_theorem",
+      "statement": "|- ( nd =n nh )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "wff",
+          "q2"
+        ],
+        [
+          "wff",
+          "q3"
+        ],
+        [
+          "nat",
+          "nd"
+        ],
+        [
+          "nat",
+          "nh"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q0 \\/ q1 )",
+        "|- ( q0 -> ~ q2 )",
+        "|- ( q1 -> ~ q3 )",
+        "|- ( q0 -> ( ~ q2 -> ( nd =n nh ) ) )",
+        "|- ( q1 -> ( ~ q3 -> ( nd =n nh ) ) )"
+      ],
+      "interface_token_count": 68,
+      "rpn_proof_token_count": 32,
+      "proof_sha256": "5ac177918ac5406d838b60cfc86e4a978063e328c6730758fa927d82ebd6ce95",
+      "sealed_body_hash": "84bed9c15902bb6491f22863825014fdde34edbc8148b429ecc6302c7cff43ce",
+      "card_sha256": "b7dd6c534bcd05c0406b166fe451fdd28c8973cadd8e1ac466161e697ee1296b",
+      "forematics_verify_ms": 5.398
+    },
+    {
+      "label": "thm-snap-scrub-detects",
+      "category": "core_theorem",
+      "statement": "|- ( ( ( q0 /\\ ( ( ns lt nw ) /\\ q1 ) ) -> q3 ) /\\ ~ q4 )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "wff",
+          "q2"
+        ],
+        [
+          "wff",
+          "q3"
+        ],
+        [
+          "wff",
+          "q4"
+        ],
+        [
+          "nat",
+          "nw"
+        ],
+        [
+          "nat",
+          "ns"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ( q0 /\\ ( ( ns lt nw ) /\\ q1 ) ) -> q2 )",
+        "|- ( q2 -> q3 )",
+        "|- ~ q4"
+      ],
+      "interface_token_count": 64,
+      "rpn_proof_token_count": 65,
+      "proof_sha256": "345136248787079ccc5253e32f4ef783d29ad82e615ad02f9ec38408ab6236d9",
+      "sealed_body_hash": "8d42cf37c473403fdc1c0c65b9a9a6ae8df1971dea41351232df9de0318f1ba6",
+      "card_sha256": "3face8918ae46d1c4997b53480f130a63c614913e1cd2c94c3ebff0ce35dac80",
+      "forematics_verify_ms": 5.399
+    },
+    {
+      "label": "thm-repl-transfer-closes-wants",
+      "category": "core_theorem",
+      "statement": "|- ( q0 -> q4 )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "wff",
+          "q2"
+        ],
+        [
+          "wff",
+          "q3"
+        ],
+        [
+          "wff",
+          "q4"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q1 -> q3 )",
+        "|- ( ( q0 /\\ ~ q1 ) -> ( q2 \\/ q3 ) )",
+        "|- ( ( q3 \\/ q2 ) -> q4 )"
+      ],
+      "interface_token_count": 47,
+      "rpn_proof_token_count": 162,
+      "proof_sha256": "f66b2133752cf96acf78dface87824ad3d1e30c12f3ea08ecd6c70a42523a76a",
+      "sealed_body_hash": "edf882b5fc929ff1954b39f3acf3e6d24e88a95e3a75e8202fee6dee1aa3c94e",
+      "card_sha256": "ff84a157b82722bff9c8e8a3c40ac4951804a0433fedfb7d7a54f076936f0252",
+      "forematics_verify_ms": 5.793
+    },
+    {
+      "label": "thm-repl-no-resend",
+      "category": "core_theorem",
+      "statement": "|- ( q1 -> ~ q2 )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "wff",
+          "q2"
+        ],
+        [
+          "wff",
+          "q3"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q1 -> q3 )",
+        "|- ( q2 -> ~ q3 )"
+      ],
+      "interface_token_count": 26,
+      "rpn_proof_token_count": 19,
+      "proof_sha256": "09d76cbacbb54b5edbc892d2b879ca9e0d533125bf7bce47d25dcd2798128a4d",
+      "sealed_body_hash": "22c3a21fa1bd2d737e52ad053e209d7ee1f5eef4acebb9c43a9ba61f42568d46",
+      "card_sha256": "21df027f4da6f83a7310104787772c8c1d4fbb2e62a170ef54a1831e5b40fe8f",
+      "forematics_verify_ms": 5.67
+    },
+    {
+      "label": "thm-repl-prefix-closed",
+      "category": "core_theorem",
+      "statement": "|- ( ( ( q0 \\/ ( q2 /\\ ( nj lt ns ) ) ) /\\ q4 ) -> ( q1 \\/ ( q3 /\\ ( nw lt ns ) ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "wff",
+          "q2"
+        ],
+        [
+          "wff",
+          "q3"
+        ],
+        [
+          "wff",
+          "q4"
+        ],
+        [
+          "nat",
+          "nj"
+        ],
+        [
+          "nat",
+          "nw"
+        ],
+        [
+          "nat",
+          "ns"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( ( q0 /\\ q4 ) -> q1 )",
+        "|- ( ( q2 /\\ q4 ) -> ( q1 \\/ ( q3 /\\ ( nw lt nj ) ) ) )"
+      ],
+      "interface_token_count": 82,
+      "rpn_proof_token_count": 1165,
+      "proof_sha256": "633a3d6a039c8912a0c36c7e6bf30648c5741952e28b9930430a58488160297c",
+      "sealed_body_hash": "3e2d346ec23844dcb214122f1cf6200a9ab98c648321c210975b5353b308e743",
+      "card_sha256": "f73fd3df4782d0e1a97b8e11bb953b1e94066b91be40c521d3e346958a569ce9",
+      "forematics_verify_ms": 6.057
+    },
+    {
+      "label": "thm-repl-cas-all-or-nothing",
+      "category": "core_theorem",
+      "statement": "|- ( ( ( ( nd =n nw ) /\\ ( na =n nm ) ) \\/ ( ( nd =n nh ) /\\ ( na =n ne ) ) ) /\\ ( q2 -> ( ( nd =n nh ) /\\ ( na =n ne ) ) ) )",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "wff",
+          "q2"
+        ],
+        [
+          "nat",
+          "nw"
+        ],
+        [
+          "nat",
+          "nm"
+        ],
+        [
+          "nat",
+          "ne"
+        ],
+        [
+          "nat",
+          "na"
+        ],
+        [
+          "nat",
+          "nd"
+        ],
+        [
+          "nat",
+          "nh"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q1 -> q0 )",
+        "|- ( q1 -> ( ( nd =n nw ) /\\ ( na =n nm ) ) )",
+        "|- ( ~ q1 -> ( ( nd =n nh ) /\\ ( na =n ne ) ) )",
+        "|- ( q2 -> ~ q0 )"
+      ],
+      "interface_token_count": 118,
+      "rpn_proof_token_count": 232,
+      "proof_sha256": "29630540bf450146bf90e7cbe2b97f16135fd6198d4efe240a126d5b98e295ae",
+      "sealed_body_hash": "1c48b97bbe46016eb4be63eadc4a936e18db46e64922a4fe2c9b638a0b31a858",
+      "card_sha256": "bd5bf26d8489b34e50e5d5383a67e2ee5a51bd2392b50431c8e666ef39d12dec",
+      "forematics_verify_ms": 5.496
+    },
+    {
+      "label": "thm-repl-cas-crash-cut-closed",
+      "category": "core_theorem",
+      "statement": "|- q4",
+      "mandatory_f_hyps": [
+        [
+          "wff",
+          "q0"
+        ],
+        [
+          "wff",
+          "q1"
+        ],
+        [
+          "wff",
+          "q2"
+        ],
+        [
+          "wff",
+          "q3"
+        ],
+        [
+          "wff",
+          "q4"
+        ]
+      ],
+      "mandatory_d_pairs": [],
+      "mandatory_e_hyps": [
+        "|- ( q0 \\/ q1 )",
+        "|- q2",
+        "|- q3",
+        "|- ( q0 -> ( q2 -> q4 ) )",
+        "|- ( q1 -> ( q3 -> q4 ) )"
+      ],
+      "interface_token_count": 42,
+      "rpn_proof_token_count": 38,
+      "proof_sha256": "179f6a52b8345a68c21fe279ca9aedb0c0291673fc8c7221683f60dd6234d8bc",
+      "sealed_body_hash": "436fe4ccdca91d25cb2877976aac7167deef421929bcfb3e92bc8081fb39c913",
+      "card_sha256": "7d78b5fcc882710f7e82bc3374f854ac77a457997cb695ef3230a65cac349b9a",
+      "forematics_verify_ms": 5.484
+    }
+  ]
+}

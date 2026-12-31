@@ -37,7 +37,9 @@ reads; damage is `ROCAOS_ERR_CORRUPTION`, described by `rocaos_reader_last_error
   command lines now fail to compile).
 
 [`rust/`](./rust/) holds `rocaos-sys` (raw bindings; `build.rs` builds `librocaos.a` with `nim`, or
-links `$ROCAOS_LIB_DIR`) and `rocaos` (safe `Store` and `Reader`, `Send + Sync`):
+links `$ROCAOS_LIB_DIR`), `rocaos` (safe `Store` and `Reader`, `Send + Sync`), and `rocaos-packet`
+(zero-dependency Phase 5 `64 + 64*K <= 1,280 B` Deictic IPv6 + `Fermat-65537` `Cornet` rotary packet
+plane for distributed `CAOS` `runnerd` / `caosd` / `caos-iroh` sessions):
 
 ```sh
 cargo test --manifest-path rust/Cargo.toml --jobs 2
@@ -95,8 +97,8 @@ remain mandatory on the target runner. Existing numeric tables are historical.
 - [`PROPOSAL.md`](./PROPOSAL.md) — Architectural specification and security guardrails.
 - [`site/`](./site/) — Softmax internal project web page & [`site/data/rocaos_project.json`](./site/data/rocaos_project.json) live architecture/benchmark/roadmap data (verified by [`scripts/check_site.py`](./scripts/check_site.py), deployed via [`scripts/deploy_site.sh`](./scripts/deploy_site.sh)).
 - [`scripts/check_rocaos.sh`](./scripts/check_rocaos.sh) — Single self-contained verification gate (`--checks` for Vulcan & local manager verification).
-- [`include/rocaos.h`](./include/rocaos.h) & [`src/rocaos_c_api.nim`](./src/rocaos_c_api.nim) — Zero-dependency C ABI header (`43` exported `rocaos_*` C functions) and library entrypoint (`librocaos.a`, or `librocaos.so` with `--app:lib`).
-- [`src/rocaos_reader.nim`](./src/rocaos_reader.nim) & [`rust/`](./rust/) — Concurrent snapshot readers and the safe Rust wrapper (`Store`, `Reader`, `ReconcileOutcome`).
+- [`include/rocaos.h`](./include/rocaos.h) & [`src/rocaos_c_api.nim`](./src/rocaos_c_api.nim) — Zero-dependency C ABI header (`50` exported `rocaos_*` C functions) and library entrypoint (`librocaos.a`, or `librocaos.so` with `--app:lib`).
+- [`src/rocaos_reader.nim`](./src/rocaos_reader.nim) & [`rust/`](./rust/) — Concurrent snapshot readers, the safe Rust wrapper (`Store`, `Reader`, `ReconcileOutcome`), and `rust/rocaos-packet` (`64 + 64*K <= 1,280 B` Deictic IPv6 + `Fermat-65537` `Cornet` rotary packet plane).
 - [`src/rocaos_crypto.nim`](./src/rocaos_crypto.nim) — SHA-1 (`Digest160` + `40-hex`), SHA-256 (`Digest256` + `64-hex`), FIPS 202 `SHAKE128`/`SHAKE256`, zero-bias `LtHash1024` (`F_65537^1024`), `LiquidRing16` / `SolidSisRing1024` prime accumulators, `64-bit` determinant-1 matrix accumulator, `fd00::/8` Overlay IPv6 derivation, and `(2x + b) mod 83` deep path folding.
 - [`src/rocaos_iblt.nim`](./src/rocaos_iblt.nim) — Pure-integer `SHAKE128` 1-RTT `O(Delta)` Rateless IBLT set reconciler (`isqrt64`, `214`-byte multi-chunk path symbols up to `65,535` B, `"RIB1"` wire codec, and `LtHash1024` Byzantine verification).
 - [`src/rocaos_git_delta.nim`](./src/rocaos_git_delta.nim) — Authentic `gitformat-pack(5)` 16-byte rolling-window delta encoder (`createGitDelta`), `patch-delta.c` decoder (`applyGitDelta`), and Pack v2 (`OBJ_COMMIT`, `OBJ_TREE`, `OBJ_BLOB`, `OBJ_OFS_DELTA`, `OBJ_REF_DELTA`) builder.
@@ -106,7 +108,7 @@ remain mandatory on the target runner. Existing numeric tables are historical.
 - [`tests/test_rocaos.nim`](./tests/test_rocaos.nim) — 8 core codec, tamper-rejection, delta, GC, and `/usr/bin/git` pack-export test suites.
 - [`tests/test_rocaos_disk_crash.nim`](./tests/test_rocaos_disk_crash.nim) — Loopback UDP streaming, `38/38` power-cut & mid-write tear campaigns, and `500`-write physical `ext4` (`st_blocks * 512`) benchmark.
 - [`tests/test_rocaos_v2_prod.nim`](./tests/test_rocaos_v2_prod.nim), [`tests/test_rocaos_lthash_mounts.nim`](./tests/test_rocaos_lthash_mounts.nim) & [`tests/test_rocaos_c_ffi.c`](./tests/test_rocaos_c_ffi.c) — Rolling `8 KiB` segment GC/compaction + `4/4` segment power-cut tears, `5,000`-object `index.snap` startup benchmark & fault fallbacks, `256-bit` Git + `160000` gitlink GC suite, `LtHash1024` + `50,000`-file `O(1)` sub-handle mounts + `RIS1` v5 + `10,000`-entry Rateless IBLT suite, and `gcc`-linked `librocaos.a` / `librocaos.so` C FFI tests.
-- [`results/`](./results/) — Recorded JSON benchmarks ([`rocaos_benchmark.json`](./results/rocaos_benchmark.json), [`rocaos_ext4_benchmark.json`](./results/rocaos_ext4_benchmark.json), [`rocaos_v2_prod_benchmark.json`](./results/rocaos_v2_prod_benchmark.json)).
+- [`results/`](./results/) — Recorded JSON benchmarks ([`rocaos_benchmark.json`](./results/rocaos_benchmark.json), [`rocaos_ext4_benchmark.json`](./results/rocaos_ext4_benchmark.json), [`rocaos_v2_prod_benchmark.json`](./results/rocaos_v2_prod_benchmark.json), [`rocaos_phase5_packet_plane_benchmark.json`](./results/rocaos_phase5_packet_plane_benchmark.json)).
 - [`formal/`](./formal/) & [`neural_rope/`](./neural_rope/) — Companion Metamath invariant checks (`61` theorems verified by `Forematics`) and 5-arm rotary representation benchmark.
 
 ---

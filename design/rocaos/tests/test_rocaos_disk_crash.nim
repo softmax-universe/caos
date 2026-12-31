@@ -14,7 +14,7 @@
 ##     durable benchmark (`fsync` every `16`-op batch + `32`-write single-op `fsync` sample) against
 ##     a real zlib-wrapped Git loose-object + dirty Git `tree` writer (`write + fsync + rename`),
 ##     measuring physical `st_blocks * 512` bytes and inode counts via `posix.lstat` and saving
-##     structured JSON to `design/rocaos/results/rocaos_ext4_benchmark.json`.
+##     structured JSON to `users/eshear/rocaos/results/rocaos_ext4_benchmark.json`.
 
 import std/[algorithm, json, monotimes, net, os, osproc, posix, random, sets, strformat, strutils, tables, times]
 import ../src/[rocaos_crypto, rocaos_git_delta, rocaos_cell, rocaos_store, rocaos_disk]
@@ -602,7 +602,7 @@ proc runSuiteB38PowerCutCampaigns() =
 
     let pFile = packSegmentPath(cloneDir, 1'u32)
     let cFile = cloneDir / CellsSlabFileName
-    let wFile = cloneDir / HandlesWalFileName
+    let wFile = cloneDir / walSegmentFileName(1)
 
     if spec.targetPackLen >= 0:  truncateFileExact(pFile, spec.targetPackLen)
     if spec.targetCellsLen >= 0: truncateFileExact(cFile, spec.targetCellsLen)
@@ -830,7 +830,7 @@ proc runSuiteCExt4DurableBenchmark(jsonOutPath: string) =
   let rocaosDisk = measureDirPhysicalDisk(rocaosDir)
   let packUsage  = getFileInfo(packSegmentPath(rocaosDir, 1'u32)).size
   let cellsUsage = getFileInfo(rocaosDir / CellsSlabFileName).size
-  let walUsage   = getFileInfo(rocaosDir / HandlesWalFileName).size
+  let walUsage   = getFileInfo(rocaosDir / walSegmentFileName(1)).size
 
   # Cold-reopen verification on benchmark store
   var dsVerify = openRoCaosDiskStore(rocaosDir)
@@ -1235,7 +1235,7 @@ proc runSuiteDMidFileCorruptionRefusal() =
     let d = baseDir / (&"c1_wal_nosnap_{idx}")
     copyDir(masterDir, d)
     removeFile(d / IndexSnapshotFileName)
-    flipByteAt(d / HandlesWalFileName, wFlip)
+    flipByteAt(d / walSegmentFileName(1), wFlip)
     assertRefusesWithZeroDiskChanges(d, &"WAL mid-file bitflip #{idx} (no index.snap)")
 
   # 2. Mid-WAL bitflip with INVALID `index.snap` + stale `index.snap.tmp.999` present on disk
@@ -1245,7 +1245,7 @@ proc runSuiteDMidFileCorruptionRefusal() =
     copyDir(masterDir, d)
     flipByteAt(d / IndexSnapshotFileName, 12'i64)
     writeFile(d / "index.snap.tmp.999", "stale_tmp_snapshot_bytes")
-    flipByteAt(d / HandlesWalFileName, walOffsets[2] + 10'i64)
+    flipByteAt(d / walSegmentFileName(1), walOffsets[2] + 10'i64)
     assertRefusesWithZeroDiskChanges(d, "WAL mid-file bitflip with invalid index.snap + tmp")
     doAssert fileExists(d / IndexSnapshotFileName) and fileExists(d / "index.snap.tmp.999")
 
@@ -1288,19 +1288,19 @@ proc runSuiteDMidFileCorruptionRefusal() =
     let dShortWal = baseDir / "c5_pack_cross_seg_short_wal"
     copyDir(masterDir, dShortWal)
     removeFile(dShortWal / IndexSnapshotFileName)
-    truncateFileExact(dShortWal / HandlesWalFileName, walOffsets[2])
+    truncateFileExact(dShortWal / walSegmentFileName(1), walOffsets[2])
     flipByteAt(packSegmentPath(dShortWal, 1'u32), seg1Rec2Off + 40'i64)
     assertRefusesWithZeroDiskChanges(dShortWal, "Seg 1 tail record bitflip followed by valid Seg 2 (short WAL)")
 
     let dWipedSeg1 = baseDir / "c5_pack_wiped_seg1"
     copyDir(masterDir, dWipedSeg1)
     removeFile(dWipedSeg1 / IndexSnapshotFileName)
-    truncateFileExact(dWipedSeg1 / HandlesWalFileName, walOffsets[1])
+    truncateFileExact(dWipedSeg1 / walSegmentFileName(1), walOffsets[1])
     truncateFileExact(packSegmentPath(dWipedSeg1, 1'u32), 0'i64)
     assertRefusesWithZeroDiskChanges(dWipedSeg1, "Wiped 0-byte Seg 1 before populated Seg 2")
 
   # 6. Missing `handles.wal` or missing `cells.slab` in non-empty store refuses WITHOUT O_CREAT recreating it
-  for missingName in [HandlesWalFileName, CellsSlabFileName]:
+  for missingName in [walSegmentFileName(1), CellsSlabFileName]:
     let d = baseDir / (&"c6_missing_{missingName}")
     copyDir(masterDir, d)
     removeFile(d / IndexSnapshotFileName)
@@ -1366,8 +1366,8 @@ proc runSuiteDMidFileCorruptionRefusal() =
     let dTail = baseDir / "c7_genuine_tail_tear_control"
     copyDir(masterDir, dTail)
     removeFile(dTail / IndexSnapshotFileName)
-    let walSz = getFileSize(dTail / HandlesWalFileName)
-    truncateFileExact(dTail / HandlesWalFileName, walSz - 9'i64)
+    let walSz = getFileSize(dTail / walSegmentFileName(1))
+    truncateFileExact(dTail / walSegmentFileName(1), walSz - 9'i64)
     var rec = openRoCaosDiskStore(dTail, maxSegmentBytes = 4096'i64)
     doAssert rec.lastRecovery.hadTruncation
     rec.verifyDiskStoreClosure()

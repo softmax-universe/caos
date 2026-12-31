@@ -1,0 +1,8 @@
+[package]
+name = "rocaos-packet"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rocaos-sys = { path = "../rocaos-sys" }
+rocaos = { path = "../rocaos" }

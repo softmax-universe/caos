@@ -35,6 +35,8 @@ pub enum RocaosError {
     Io(String),
     /// Stored bytes are damaged.
     Corruption(String),
+    /// Another writer holds the store's `rocaos.lock`.
+    Locked(String),
 }
 
 impl fmt::Display for RocaosError {
@@ -46,6 +48,7 @@ impl fmt::Display for RocaosError {
             Self::CasConflict => f.write_str("compare-and-swap conflict"),
             Self::Io(m) => write!(f, "I/O error: {m}"),
             Self::Corruption(m) => write!(f, "corruption: {m}"),
+            Self::Locked(m) => write!(f, "store locked: {m}"),
         }
     }
 }

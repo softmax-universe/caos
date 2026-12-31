@@ -1,5 +1,5 @@
 ## RoCAOS Production `ext4` Append-Only Disk Engine (`pack_delta.<seg>.slab`, `cells.slab`,
-## `handles.wal`, `index.snap`), Zero-Move Segment GC & Sparse Evacuation, `O(tail)` Snapshot
+## `handles.<seq>.wal`, `index.snap`), Zero-Move Segment GC & Sparse Evacuation, `O(tail)` Snapshot
 ## Startup, Full `256-Bit` Git Object Support (`blob`, `tree`, `commit`, `160000` Gitlinks),
 ## Strict Ordered `fsync` Crash-Closure Recovery, and Loopback UDP Transport (`Nim 2.2.6`).
 ##
@@ -13,10 +13,12 @@
 ##      `compactSparseSegments` evacuates sparse sealed segments with strict crash ordering:
 ##      `fsync(activeSeg) -> write+fsync(walEvacuatePackSegment) -> unlink(oldSeg) + fsyncDir`.
 ##   2. `cells.slab`: Append-only `64-byte` `RoCaosCell` stream (`4,096-byte` page-aligned on
-##      checkpoint/epoch flush, readable via `std/memfiles` `mmap` or `pread`).
-##   3. `handles.wal`: Append-only `RWL1` transactional journal with 128-bit SHA-256 tags.
+##      checkpoint/epoch flush, readable via `std/memfiles` `mmap` or `pread`). Cell indices are
+##      stable; dead blocks are dropped by a sparse rewrite after a checkpoint.
+##   3. `handles.<seq>.wal`: Rolling `RWL1` transactional journal with 128-bit SHA-256 tags, under
+##      one writer (`rocaos.lock`); see `docs/ROLLING_WAL_AND_LOCKING.md`.
 ##   4. `index.snap`: Atomic `RIS1` startup index snapshot with 128-bit SHA-256 trailer chained
-##      to `handles.wal`, enabling `< 20 ms` `O(tail)` cold startup with automatic fallback to
+##      to the WAL, enabling `< 20 ms` `O(tail)` cold startup with automatic fallback to
 ##      byte-`0` full cold replay on any corruption or active-tail mismatch.
 
 import std/[algorithm, memfiles, nativesockets, net, os, posix, sequtils, sets, strutils, tables]
@@ -35,7 +37,13 @@ const
 
   PackSlabFileName*       = "pack_delta.000001.slab"
   CellsSlabFileName*      = "cells.slab"
-  HandlesWalFileName*     = "handles.wal"
+  HandlesWalFileName*     = "handles.wal" ## Legacy single-file WAL, replayed as segment `0`
+  WriterLockFileName*     = "rocaos.lock"
+  CellsSlabTmpPrefix      = "cells.slab.tmp."
+
+  DefaultMaxWalSegmentBytes* = 64'i64 * 1024 * 1024
+  MinMaxWalSegmentBytes*     = 4096'i64
+  CellReclaimMinBytes        = 64'i64 * 1024 ## Smallest dead space worth a `cells.slab` rewrite
   IndexSnapshotFileName*  = "index.snap"
   IndexSnapshotTmpPrefix  = "index.snap.tmp."
 
@@ -47,6 +55,8 @@ const
   IndexSnapshotVersionRecipes = 4'u32    ## Physical record table plus tree-recipe id set
   IndexSnapshotVersionFramed = 3'u32     ## Adds the physical record table (compressed/delta records)
   IndexSnapshotVersionWorkspaces = 5'u32 ## Adds pinned mount snapshots & LtHash1024 workspaces
+  IndexSnapshotVersionSegmentedWal = 6'u32
+    ## Records the covered WAL segment; carries every section above. The only version written.
 
   PackKindFullBase*      = 0'u8 ## Full Git blob (`gokBlob`)
   PackKindRefDelta*      = 1'u8 ## Standard Git `REF_DELTA` blob (`gokBlob`)
@@ -93,6 +103,9 @@ func fullKindOf*(kind: uint8): uint8 {.inline.} =
   if kind == PackKindRefDelta: PackKindFullBase else: kind and 0x1F'u8
 
 type
+  RoCaosLockedError* = object of IOError
+    ## Another writer holds `<dir>/rocaos.lock`. Nothing on disk was touched.
+
   RoCaosCorruptionError* = object of IOError
     ## Raised when mid-file on-disk corruption (or missing committed slab files) is detected
     ## ahead of valid trailing frames/records; startup refuses with zero on-disk mutations.
@@ -122,6 +135,7 @@ type
     walWorkspaceUnmount    = 19'u8
     walWorkspaceMoveMount  = 20'u8
     walWorkspaceBatchApply = 21'u8
+    walSegmentHeader       = 22'u8 ## First frame of a rolled segment; chains it to its predecessor
 
   WalPutSubKind = enum
     wpskApplyCellCommit = 0'u8
@@ -219,7 +233,15 @@ type
 
     packEndOffset*: uint64
     cellsEndCount*: uint64
-    walEndOffset*: uint64
+    walEndOffset*: uint64 ## End of the active WAL segment, pending frames included
+
+    maxWalSegmentBytes*: int64
+    walSegId*: uint32 ## Active WAL segment; `0` is the legacy `handles.wal`
+    walFirstSegId*: uint32 ## Oldest WAL segment on disk
+    walSegBytes: uint64 ## Bytes written to the active WAL segment
+    walHistoryPruned*: bool ## Older segments are gone: `index.snap` holds the only copy of the prefix
+    lockFd: cint
+    lockOwnerPid: int
 
     pendingCellsBytes: seq[byte]
     pendingWalBytes: seq[byte]
@@ -471,6 +493,73 @@ proc activeSegmentIds*(ds: RoCaosDiskStore): seq[uint32] =
     if not seg.unlinked:
       result.add(segId)
   result.sort()
+
+func walSegmentFileName*(segId: uint32): string =
+  if segId == 0'u32: HandlesWalFileName
+  else: "handles." & align($segId, 6, '0') & ".wal"
+
+func walSegmentPath*(dir: string, segId: uint32): string =
+  dir / walSegmentFileName(segId)
+
+func parseWalSegmentIdFromFileName*(fname: string, outSegId: var uint32): bool =
+  ## Matches `"handles.wal"` (segment `0`) and `"handles.<seq>.wal"` with `seq >= 1`.
+  if fname == HandlesWalFileName:
+    outSegId = 0'u32
+    return true
+  if fname.len < 18 or fname.len > 22 or not fname.startsWith("handles.") or
+     not fname.endsWith(".wal"):
+    return false
+  var acc = 0'u64
+  for i in 8 ..< fname.len - 4:
+    if fname[i] notin {'0' .. '9'}:
+      return false
+    acc = acc * 10'u64 + uint64(ord(fname[i]) - ord('0'))
+  if acc == 0'u64 or acc > uint64(high(uint32)) or walSegmentFileName(uint32(acc)) != fname:
+    return false
+  outSegId = uint32(acc)
+  true
+
+# ---------------------------------------------------------------------------
+# 1B. Multi-Process Writer Exclusion (`<dir>/rocaos.lock`)
+# ---------------------------------------------------------------------------
+
+proc c_flock(fd, operation: cint): cint {.importc: "flock", header: "<sys/file.h>".}
+var
+  LOCK_EX {.importc, header: "<sys/file.h>".}: cint
+  LOCK_NB {.importc, header: "<sys/file.h>".}: cint
+  LOCK_UN {.importc, header: "<sys/file.h>".}: cint
+  O_CLOEXEC_FLAG {.importc: "O_CLOEXEC", header: "<fcntl.h>".}: cint
+
+proc acquireWriterLock(dir: string): tuple[fd: cint, created: bool] =
+  ## Non-blocking exclusive `flock`. It belongs to the open file description, so a second
+  ## writer in the same process conflicts exactly like one in another process.
+  let path = dir / WriterLockFileName
+  while true:
+    var created = false
+    var fd = posix.open(path.cstring, O_RDWR or O_CLOEXEC_FLAG)
+    if fd < 0 and errno == ENOENT:
+      fd = posix.open(path.cstring, O_RDWR or O_CREAT or O_EXCL or O_CLOEXEC_FLAG, 0o644)
+      if fd < 0 and errno == EEXIST:
+        continue
+      created = true
+    if fd < 0:
+      raiseOSError(osLastError(), "Failed to open writer lock " & path)
+    if c_flock(fd, LOCK_EX or LOCK_NB) != 0:
+      let err = osLastError()
+      discard posix.close(fd)
+      if int32(err) == EWOULDBLOCK:
+        raise newException(RoCaosLockedError,
+          "RoCAOS store is locked by another writer: " & path)
+      if int32(err) == EINTR:
+        continue
+      raiseOSError(err, "flock failed on " & path)
+    # A failed open may have removed the file between our `open` and `flock`.
+    var held, named: Stat
+    if posix.fstat(fd, held) != 0 or posix.stat(path.cstring, named) != 0 or
+       held.st_ino != named.st_ino or held.st_dev != named.st_dev:
+      discard posix.close(fd)
+      continue
+    return (fd, created)
 
 # ---------------------------------------------------------------------------
 # 2. Linux `statfs` `ext4` Verification & Physical `st_blocks * 512` Inspector
@@ -930,6 +1019,8 @@ proc attachLazyLoaders(ds: RoCaosDiskStore) =
 # ---------------------------------------------------------------------------
 
 proc flushDirtyTouchesToWal(ds: RoCaosDiskStore)
+proc writePendingWalFrames(ds: RoCaosDiskStore)
+proc rollWalSegment(ds: RoCaosDiskStore)
 
 proc raiseDiskInvariant(msg: string) {.noinline.} =
   raise newException(IOError, msg)
@@ -973,10 +1064,7 @@ proc syncOrdered*(ds: RoCaosDiskStore) =
     inc ds.fsyncCountCells
 
   if ds.pendingWalBytes.len > 0:
-    writeAllFd(ds.walFd, ds.pendingWalBytes)
-    ds.pendingWalBytes.setLen(0)
-    fsyncChecked(ds.walFd)
-    inc ds.fsyncCountWal
+    ds.writePendingWalFrames()
 
 proc totalFsyncCalls*(ds: RoCaosDiskStore): int {.inline.} =
   ds.fsyncCountPack + ds.fsyncCountCells + ds.fsyncCountWal + ds.fsyncCountSnap
@@ -1345,38 +1433,11 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
   result = newSeqOfCap[byte](4096 + st.gitObjects256.len * 128)
   for ch in IndexSnapshotMagic:
     result.add(byte(ord(ch)))
-  var hasSha1 = false
-  for oid in st.gitObjects256.keys:
-    if isSha1Key(oid):
-      hasSha1 = true
-      break
-  for name in st.gitRefs256.keys:
-    if name.startsWith(Sha1RefPrefix):
-      hasSha1 = true
-      break
-  var hasFramed = false
-  for oid, meta in ds.packObjectLocs:
-    # Sections 3 and 4 can only name the plain record of a pack-backed object. Anything else
-    # (compressed or delta framed, a cell-backed blob that also has a record, a full record of
-    # a delta blob, the record of a refused write) needs the physical record table.
-    if isFramedKind(meta.rpkKind) or oid notin st.gitObjects256 or
-       st.gitObjects256[oid].lifecycle == olcReclaimed or ## retained delta base
-       (oid in st.packBlobs and
-        (st.packBlobs[oid].storedInCellSlabs or
-         (st.packBlobs[oid].kind == pskGitDelta) != (meta.rpkKind == PackKindRefDelta))):
-      hasFramed = true
-      break
   var recipeIds: seq[Digest256]
   for oid, grec in st.gitObjects256:
     if grec.isTreeRecipe and grec.lifecycle != olcReclaimed: recipeIds.add(oid)
   recipeIds.sort(proc(a, b: Digest256): int = cmp(oidHex(a), oidHex(b)))
-  let hasRecipes = recipeIds.len > 0
-  let hasWorkspaces = st.workspaces.len > 0
-  result.putU32BE(if hasWorkspaces: IndexSnapshotVersionWorkspaces
-                  elif hasRecipes: IndexSnapshotVersionRecipes
-                  elif hasFramed: IndexSnapshotVersionFramed
-                  elif hasSha1: IndexSnapshotVersionSha1
-                  else: IndexSnapshotVersion)
+  result.putU32BE(IndexSnapshotVersionSegmentedWal)
   result.putU64BE(ds.walEndOffset)
   result.putU64BE(ds.cellsEndCount)
   result.putI64BE(ds.maxSegmentBytes)
@@ -1384,6 +1445,7 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
   result.putI32BE(int32(ds.segmentsUnlinkedTotal))
   for b in lastWalTag16:
     result.add(b)
+  result.putU32BE(ds.walSegId)
 
   # Store configuration & statistics
   result.add(uint8(ord(st.ringKind)))
@@ -1630,7 +1692,7 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
       result.putString16(item.path)
 
   # Section 9 (version >= 3): physical record table, including retained delta bases
-  if hasFramed or hasRecipes or hasWorkspaces:
+  block:
     result.putU32BE(uint32(ds.packObjectLocs.len))
     for oid, meta in ds.packObjectLocs:
       result.putBytes32(oid)
@@ -1643,7 +1705,7 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
 
   # Section 10 (version >= 4): recipe entries as step deltas, every base before the recipes built on it.
   # Lifecycle fields are in section 4, which lists no entries for a recipe.
-  if hasRecipes or hasWorkspaces:
+  block:
     result.putU32BE(uint32(recipeIds.len))
     var written = initHashSet[Digest256]()
     for first in recipeIds:
@@ -1670,7 +1732,7 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
         written.incl(oid)
 
   # Section 11 (version >= 5): topologically ordered pinned mount snapshots + LtHash1024 workspaces
-  if hasWorkspaces:
+  block:
     proc putWorkspaceEntries(dst: var seq[byte], wsSt: LtWorkspaceState) =
       var lpaths: seq[string]
       for lp in wsSt.leaves.keys: lpaths.add(lp)
@@ -1753,6 +1815,85 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
   for b in snapTag:
     result.add(b)
 
+proc pruneSupersededWalSegments(ds: RoCaosDiskStore) =
+  ## Only after a durable `index.snap` covering `walSegId`: unlinks every older segment.
+  var removed = false
+  for segId in ds.walFirstSegId ..< ds.walSegId:
+    if unlinkIdempotent(walSegmentPath(ds.dir, segId)):
+      removed = true
+  ds.walFirstSegId = ds.walSegId
+  if removed:
+    fsyncDirectory(ds.dir)
+    ds.walHistoryPruned = true
+
+proc reclaimDeadCells(ds: RoCaosDiskStore) =
+  ## Rewrites `cells.slab` as a sparse file holding only the 4 KiB blocks of live cell spans.
+  ## Cell indices do not move, so WAL records, `index.snap` and open readers stay valid (a
+  ## reader keeps the old file through its descriptor).
+  ##
+  ## Only right after `writeIndexSnapshot`, and only once WAL history has been pruned: a
+  ## byte-`0` replay needs every cell ever written, the snapshot needs the live ones.
+  if not ds.walHistoryPruned or ds.pendingCellsBytes.len > 0:
+    return
+  const Block = int64(PageBytes)
+  let st = ds.store
+  var blocks: HashSet[int64]
+  proc keep(startIdx: uint64, count: uint16) =
+    if count > 0'u16:
+      let first = int64(startIdx) * CellBytes div Block
+      let last = (int64(startIdx + uint64(count)) * CellBytes - 1) div Block
+      for b in first .. last: blocks.incl(b)
+  for span in ds.canonicalCellSpans.values:
+    keep(span.startIdx, span.count)
+  for c, orec in st.objects.mpairs:
+    if orec.lifecycle == olcReclaimed:
+      orec.hasDiskCellSpan = false ## its cells may be dropped; a new life gets a new span
+    elif orec.hasDiskCellSpan:
+      keep(orec.diskCellStartIdx, orec.diskCellCount)
+
+  var info: Stat
+  if posix.fstat(ds.cellsFd, info) != 0:
+    raiseOSError(osLastError(), "posix.fstat failed on cells.slab")
+  let dead = int64(info.st_blocks) * 512 - int64(blocks.len) * Block
+  if dead < max(CellReclaimMinBytes, int64(blocks.len) * Block):
+    return ## amortizes the rewrite over at least as many dead bytes as live ones
+
+  let size = int64(info.st_size)
+  inc ds.snapshotWriteSeq
+  let tmpPath = ds.dir / (CellsSlabTmpPrefix & $getCurrentProcessId() & "." & $ds.snapshotWriteSeq)
+  let fd = posix.open(tmpPath.cstring, O_RDWR or O_CREAT or O_TRUNC, 0o644)
+  if fd < 0:
+    raiseOSError(osLastError(), "Failed to create " & tmpPath)
+  try:
+    ftruncateChecked(fd, size)
+    var ordered = toSeq(blocks.items)
+    ordered.sort()
+    for b in ordered:
+      let off = b * Block
+      let want = int(min(Block, size - off))
+      if want <= 0: continue
+      let data = preadExactFd(ds.cellsFd, off, want)
+      checkDiskInvariant(data.len == want, "Short read while compacting cells.slab")
+      var done = 0
+      while done < want:
+        let rc = posix.pwrite(fd, unsafeAddr data[done], want - done, Off(off + done))
+        if rc < 0:
+          if errno == EINTR: continue
+          raiseOSError(osLastError(), "posix.pwrite failed on " & tmpPath)
+        done += rc
+    fsyncChecked(fd)
+    inc ds.fsyncCountCells
+    if c_rename_atomic(tmpPath.cstring, ds.cellsPath.cstring) != 0:
+      raiseOSError(osLastError(), "Atomic rename to cells.slab failed")
+  except CatchableError:
+    discard posix.close(fd)
+    discard unlinkIdempotent(tmpPath)
+    raise
+  discard posix.close(ds.cellsFd)
+  ds.cellsFd = fd
+  discard seekEndChecked(fd)
+  fsyncDirectory(ds.dir)
+
 proc writeIndexSnapshot*(ds: RoCaosDiskStore) =
   ## Persists an atomic `RIS1` startup index snapshot (`index.snap`) after `ds.syncOrdered()`:
   ## writes `index.snap.tmp.<pid>.<seq>` -> `fsync` -> `close` -> `rename` -> `fsyncDirectory`.
@@ -1760,6 +1901,10 @@ proc writeIndexSnapshot*(ds: RoCaosDiskStore) =
   ds.store.pruneUnreachablePinnedMountSnapshots()
   ds.flushDirtyTouchesToWal()
   ds.syncOrdered()
+  if ds.walSegId == 0'u32:
+    # Move off the legacy single-file WAL so that this snapshot can supersede it.
+    ds.rollWalSegment()
+    ds.walEndOffset = ds.walSegBytes
 
   var lastWalTag16: array[16, byte]
   if ds.walEndOffset >= uint64(RecordTagBytes):
@@ -1787,6 +1932,8 @@ proc writeIndexSnapshot*(ds: RoCaosDiskStore) =
     raiseOSError(osLastError(), "Atomic rename to index.snap failed")
   fsyncDirectory(ds.dir)
   ds.walFramesSinceSnapshot = 0
+  ds.pruneSupersededWalSegments()
+  ds.reclaimDeadCells()
 
 type
   WalSegmentPreScan = object
@@ -1798,7 +1945,19 @@ type
     stoppedEarly: bool
     hasCellCommits: bool
 
+  WalChunk = object
+    ## The part of one WAL segment that lies in the replay buffer.
+    segId: uint32
+    fileStart: int64
+    bufStart: int
+    size: int64 ## Size of the segment file
+
+  WalFiles = object
+    fds: Table[uint32, cint]
+    sizes: Table[uint32, int64]
+
   ParsedIndexSnapshot = object
+    snapWalSegId: uint32
     snapWalOffset: uint64
     snapCellsCount: uint64
     maxSegmentBytes: int64
@@ -1886,6 +2045,9 @@ proc preScanWalSegments(walSlice: openArray[byte]): WalSegmentPreScan =
     var tagPos = wOff + WalHeaderBytes + bodyLen
     if not readBytesFixed[16](walSlice, tagPos, gotTag) or gotTag != expectedTag:
       break
+    if walSlice[wOff + WalHeaderBytes] == uint8(ord(walSegmentHeader)):
+      wOff += recTotal ## written around a rollover: its watermarks commit nothing
+      continue
     var hdrBodyPos = wOff + WalHeaderBytes + 4
     var reqActiveSegId: uint32
     var reqPackEnd, reqCellsEnd: uint64
@@ -1947,11 +2109,80 @@ proc verifyCommittedSegmentsPresentOnDisk(scan: WalSegmentPreScan,
         "Missing committed pack segment " & packSegmentFileName(1'u32)
       )
 
-proc tryDecodeAndValidateIndexSnapshot(dir: string, walFd: cint,
-                                       origWalBytes, origCellsBytes: int64,
+proc validWalFrameLen(buf: openArray[byte], at: int): int =
+  ## Length of the tag-valid `RWL1` frame at `at`, or `0`.
+  if at + WalMinRecordBytes > buf.len or buf[at] != byte(ord('R')) or
+     buf[at + 1] != byte(ord('W')) or buf[at + 2] != byte(ord('L')) or buf[at + 3] != byte(ord('1')):
+    return 0
+  var pos = at + 4
+  var bodyLen: uint32
+  if not readU32BE(buf, pos, bodyLen) or int(bodyLen) < WalCommonBodyHeaderBytes or
+     int64(bodyLen) > MaxSlabPayloadBytes:
+    return 0
+  let total = WalHeaderBytes + int(bodyLen) + RecordTagBytes
+  if at + total > buf.len:
+    return 0
+  let tag = computeTag16(buf.toOpenArray(at, at + total - RecordTagBytes - 1))
+  for i in 0 ..< RecordTagBytes:
+    if buf[at + total - RecordTagBytes + i] != tag[i]:
+      return 0
+  total
+
+proc readWalChunks(wal: WalFiles, fromSegId: uint32, fromOff: int64,
+                   buf: var seq[byte], chunks: var seq[WalChunk]) =
+  ## Concatenates the segments from `(fromSegId, fromOff)` on, refusing a gap in the sequence
+  ## or a segment whose header does not match the predecessor on disk.
+  buf = @[]
+  chunks = @[]
+  var ids: seq[uint32]
+  for id in wal.sizes.keys:
+    if id >= fromSegId: ids.add(id)
+  ids.sort()
+  for k, id in ids:
+    if k > 0:
+      checkNoDiskCorruption(id == ids[k - 1] + 1'u32,
+        "Missing WAL segment " & walSegmentFileName(ids[k - 1] + 1'u32))
+    let start = if id == fromSegId: fromOff else: 0'i64
+    let size = wal.sizes[id]
+    let at = buf.len
+    chunks.add(WalChunk(segId: id, fileStart: start, bufStart: at, size: size))
+    if size > start:
+      buf.add(preadExactFd(wal.fds[id], start, int(size - start)))
+    if k == 0:
+      continue
+    let frameLen = validWalFrameLen(buf, at)
+    if frameLen == 0:
+      continue ## torn or damaged: replay decides which
+    let body = at + WalHeaderBytes + WalCommonBodyHeaderBytes
+    let prevId = id - 1'u32
+    let prevSize = wal.sizes[prevId]
+    var pos = body
+    var namedId: uint32
+    var namedLen: uint64
+    var ok = buf[at + WalHeaderBytes] == uint8(ord(walSegmentHeader)) and
+             frameLen == WalMinRecordBytes + 4 + 8 + RecordTagBytes and
+             readU32BE(buf, pos, namedId) and readU64BE(buf, pos, namedLen) and
+             namedId == prevId and namedLen == uint64(prevSize)
+    if ok and prevSize >= int64(RecordTagBytes):
+      let tail = preadExactFd(wal.fds[prevId], prevSize - RecordTagBytes, RecordTagBytes)
+      ok = tail.len == RecordTagBytes
+      for i in 0 ..< tail.len:
+        ok = ok and tail[i] == buf[pos + i]
+    checkNoDiskCorruption(ok,
+      "WAL segment " & walSegmentFileName(id) & " does not continue " & walSegmentFileName(prevId))
+
+proc startsWithSegmentHeader(wal: WalFiles, segId: uint32): bool =
+  if wal.sizes.getOrDefault(segId) < int64(WalMinRecordBytes):
+    return false
+  let head = preadExactFd(wal.fds[segId], 0, WalHeaderBytes + 1)
+  head.len == WalHeaderBytes + 1 and head[WalHeaderBytes] == uint8(ord(walSegmentHeader))
+
+proc tryDecodeAndValidateIndexSnapshot(dir: string, wal: WalFiles,
+                                       origCellsBytes: int64,
                                        diskSegSizes: Table[uint32, int64],
                                        outSnap: var ParsedIndexSnapshot,
                                        outTailWalBuf: var seq[byte],
+                                       outTailChunks: var seq[WalChunk],
                                        outTailScan: var WalSegmentPreScan): bool =
   let snapPath = dir / IndexSnapshotFileName
   let sfd = posix.open(snapPath.cstring, O_RDONLY)
@@ -1980,7 +2211,8 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, walFd: cint,
   var ver: uint32
   if not readU32BE(buf, pos, ver) or
      ver notin [IndexSnapshotVersion, IndexSnapshotVersionSha1, IndexSnapshotVersionFramed,
-                IndexSnapshotVersionRecipes, IndexSnapshotVersionWorkspaces]:
+                IndexSnapshotVersionRecipes, IndexSnapshotVersionWorkspaces,
+                IndexSnapshotVersionSegmentedWal]:
     return false
   if not readU64BE(buf, pos, outSnap.snapWalOffset): return false
   if not readU64BE(buf, pos, outSnap.snapCellsCount): return false
@@ -1991,30 +2223,33 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, walFd: cint,
   if not readI32BE(buf, pos, unlinkedTotI32) or unlinkedTotI32 < 0: return false
   outSnap.segmentsUnlinkedTotal = int(unlinkedTotI32)
   if not readBytesFixed[16](buf, pos, outSnap.lastWalTag16): return false
+  outSnap.snapWalSegId = 0'u32 ## `v1`..`v5` describe the legacy `handles.wal`
+  if ver >= IndexSnapshotVersionSegmentedWal and not readU32BE(buf, pos, outSnap.snapWalSegId):
+    return false
 
   # Cross-verify WAL & cells.slab watermarks before deserializing tables!
-  if outSnap.snapWalOffset > uint64(origWalBytes):
-    return false
   if outSnap.snapCellsCount > uint64(origCellsBytes div int64(CellBytes)):
     return false
-  if outSnap.snapWalOffset > 0'u64:
-    if walFd < 0 or outSnap.snapWalOffset < uint64(WalMinRecordBytes):
+  let covSeg = outSnap.snapWalSegId
+  if covSeg in wal.sizes:
+    if outSnap.snapWalOffset > uint64(wal.sizes[covSeg]):
       return false
-    let diskTag = preadExactFd(walFd, int64(outSnap.snapWalOffset) - int64(RecordTagBytes), RecordTagBytes)
-    if diskTag.len != RecordTagBytes:
-      return false
-    for i in 0 ..< RecordTagBytes:
-      if diskTag[i] != outSnap.lastWalTag16[i]:
+    if outSnap.snapWalOffset > 0'u64:
+      if outSnap.snapWalOffset < uint64(WalMinRecordBytes):
         return false
+      let diskTag = preadExactFd(wal.fds[covSeg],
+        int64(outSnap.snapWalOffset) - int64(RecordTagBytes), RecordTagBytes)
+      if diskTag.len != RecordTagBytes:
+        return false
+      for i in 0 ..< RecordTagBytes:
+        if diskTag[i] != outSnap.lastWalTag16[i]:
+          return false
+  elif outSnap.snapWalOffset > 0'u64 or ver >= IndexSnapshotVersionSegmentedWal:
+    return false
 
   # Pre-scan post-snapshot WAL tail (`O(tail)`) so any post-snapshot unlinks or newly sealed
   # segments are accounted for before verifying on-disk segment files (`design/caos-store-and-gc.md:83`).
-  let tailWalLen = int(origWalBytes - int64(outSnap.snapWalOffset))
-  if tailWalLen > 0 and walFd < 0:
-    return false
-  outTailWalBuf =
-    if tailWalLen > 0: preadExactFd(walFd, int64(outSnap.snapWalOffset), tailWalLen)
-    else: @[]
+  readWalChunks(wal, covSeg, int64(outSnap.snapWalOffset), outTailWalBuf, outTailChunks)
   outTailScan = preScanWalSegments(outTailWalBuf)
   verifyCommittedSegmentsPresentOnDisk(outTailScan, diskSegSizes, checkSeg1 = false)
 
@@ -2669,7 +2904,8 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, walFd: cint,
       st.pinnedMountSnapshots[sid] = snapState
 
     var wsCount: uint32
-    if not readU32BE(snapSlice, pos, wsCount) or wsCount == 0'u32 or
+    if not readU32BE(snapSlice, pos, wsCount) or
+       (wsCount == 0'u32 and ver == IndexSnapshotVersionWorkspaces) or
        not hasRemainingRecords(uint64(wsCount), 2212, pos, payloadEnd):
       return false
     for _ in 0'u32 ..< wsCount:
@@ -3036,7 +3272,8 @@ proc openRoCaosDiskStore*(dir: string,
                           ringKind: RingModulusKind = rmkCunningham65521,
                           syncEveryCommit: bool = true,
                           maxSegmentBytes: int64 = DefaultMaxSegmentBytes,
-                          snapshotEveryWalFrames: int = 0): RoCaosDiskStore =
+                          snapshotEveryWalFrames: int = 0,
+                          maxWalSegmentBytes: int64 = DefaultMaxWalSegmentBytes): RoCaosDiskStore =
   ## Opens (or creates) a rolling-segment `RoCaosDiskStore` in `dir`:
   ##   - Fast path (`index.snap` present & valid): restores in-memory index directly from `RIS1`
   ##     snapshot without reading or re-hashing historical slab bytes, scanning & replaying ONLY
@@ -3048,6 +3285,16 @@ proc openRoCaosDiskStore*(dir: string,
   if not dirExists(dir):
     createDir(dir)
 
+  # Before anything is read or changed. Released by `close`, or here when the open fails.
+  let lock = acquireWriterLock(dir)
+  var openSucceeded = false
+  defer:
+    if not openSucceeded:
+      if lock.created: ## a refused open leaves the directory as it found it
+        discard posix.unlink((dir / WriterLockFileName).cstring)
+      discard c_flock(lock.fd, LOCK_UN)
+      discard posix.close(lock.fd)
+
   # Discover existing `pack_delta.<seg>.slab` and stale `index.snap.tmp.*` files WITHOUT mutating
   # anything on disk prior to Phase 4 (so mid-file corruption refusal leaves 0 unlinks / 0 truncates).
   var staleTmpPaths: seq[string]
@@ -3055,7 +3302,7 @@ proc openRoCaosDiskStore*(dir: string,
   for kind, childPath in walkDir(dir):
     if kind == pcFile:
       let fname = extractFilename(childPath)
-      if fname.startsWith(IndexSnapshotTmpPrefix):
+      if fname.startsWith(IndexSnapshotTmpPrefix) or fname.startsWith(CellsSlabTmpPrefix):
         staleTmpPaths.add(childPath)
       else:
         var sid: uint32
@@ -3063,33 +3310,35 @@ proc openRoCaosDiskStore*(dir: string,
           diskSegSizes[sid] = getFileSize(childPath)
 
   let cellsPath = dir / CellsSlabFileName
-  let walPath   = dir / HandlesWalFileName
   let snapPath  = dir / IndexSnapshotFileName
 
   let createFlags = O_RDWR or O_CREAT
   var cellsFd = openExistingRdWrOrMinusOne(cellsPath)
-  var walFd: cint = -1
-  try:
-    walFd = openExistingRdWrOrMinusOne(walPath)
-  except CatchableError:
-    if cellsFd >= 0: discard posix.close(cellsFd)
-    raise
-
+  var wal: WalFiles
   var openSegFds = initTable[uint32, cint]()
-  var openSucceeded = false
   defer:
     if not openSucceeded:
       for _, sfd in openSegFds:
         if sfd >= 0: discard posix.close(sfd)
-      if walFd >= 0: discard posix.close(walFd)
+      for _, wfd in wal.fds:
+        discard posix.close(wfd)
       if cellsFd >= 0: discard posix.close(cellsFd)
 
+  var origWalBytes = 0'i64
+  for kind, childPath in walkDir(dir):
+    var id: uint32
+    if kind == pcFile and parseWalSegmentIdFromFileName(extractFilename(childPath), id):
+      let wfd = openExistingRdWrOrMinusOne(childPath)
+      if wfd >= 0:
+        wal.fds[id] = wfd
+        wal.sizes[id] = fdSizeChecked(wfd)
+        origWalBytes += wal.sizes[id]
+
   let origCellsBytes = if cellsFd >= 0: fdSizeChecked(cellsFd) else: 0'i64
-  let origWalBytes   = if walFd >= 0: fdSizeChecked(walFd) else: 0'i64
   let hadSnapOnEntry = fileExists(snapPath)
 
-  if walFd < 0 and (hadSnapOnEntry or origCellsBytes > 0'i64 or diskSegSizes.len > 0):
-    raiseDiskCorruption("Missing handles.wal in non-empty RoCAOS store: " & walPath)
+  if wal.fds.len == 0 and (hadSnapOnEntry or origCellsBytes > 0'i64 or diskSegSizes.len > 0):
+    raiseDiskCorruption("Missing handles.wal segments in non-empty RoCAOS store: " & dir)
   if cellsFd < 0 and (hadSnapOnEntry or origWalBytes > 0'i64 or diskSegSizes.len > 0):
     raiseDiskCorruption("Missing cells.slab in non-empty RoCAOS store: " & cellsPath)
 
@@ -3098,11 +3347,12 @@ proc openRoCaosDiskStore*(dir: string,
   var unlinkInvalidSnapInPhase4 = false
   var parsedSnap: ParsedIndexSnapshot
   var walBuf: seq[byte]
+  var walChunks: seq[WalChunk]
   var activeWalScan: WalSegmentPreScan
 
   if hadSnapOnEntry:
-    if tryDecodeAndValidateIndexSnapshot(dir, walFd, origWalBytes, origCellsBytes,
-                                         diskSegSizes, parsedSnap, walBuf, activeWalScan):
+    if tryDecodeAndValidateIndexSnapshot(dir, wal, origCellsBytes, diskSegSizes, parsedSnap,
+                                         walBuf, walChunks, activeWalScan):
       usedSnapshot = true
       report.usedIndexSnapshot = true
 
@@ -3110,9 +3360,20 @@ proc openRoCaosDiskStore*(dir: string,
     # Cold byte-0 open or snapshot fallback: read full `handles.wal`, check mid-WAL corruption,
     # and verify that EVERY WAL-committed non-unlinked sealed segment is present on disk BEFORE
     # unlinking `index.snap` or running any Phase 4 truncation (`design/caos-store-and-gc.md:83`).
-    walBuf =
-      if origWalBytes > 0'i64 and walFd >= 0: readEntireFd(walFd)
-      else: @[]
+    # Byte-`0` replay needs the whole history: the legacy `handles.wal`, or a segment `1` that
+    # never had a predecessor. Once older segments are pruned only `index.snap` holds them.
+    var firstId = high(uint32)
+    for id in wal.sizes.keys: firstId = min(firstId, id)
+    if wal.sizes.len > 0:
+      checkNoDiskCorruption(
+        firstId == 0'u32 or (firstId == 1'u32 and not startsWithSegmentHeader(wal, 1'u32)),
+        "Older WAL segments were pruned behind index.snap, which is missing or damaged: " & dir)
+      readWalChunks(wal, firstId, 0, walBuf, walChunks)
+      if hadSnapOnEntry and validWalFrameLen(walBuf, 0) == 0:
+        var hasData = origCellsBytes > 0'i64
+        for size in diskSegSizes.values: hasData = hasData or size > 0'i64
+        checkNoDiskCorruption(not hasData,
+          "index.snap is damaged and no leading WAL frame survives to rebuild from: " & dir)
     activeWalScan = preScanWalSegments(walBuf)
     verifyCommittedSegmentsPresentOnDisk(activeWalScan, diskSegSizes, checkSeg1 = true)
     if hadSnapOnEntry:
@@ -3136,10 +3397,11 @@ proc openRoCaosDiskStore*(dir: string,
   new(result)
   result.dir = dir
   result.cellsPath = cellsPath
-  result.walPath = walPath
   result.snapPath = snapPath
   result.cellsFd = cellsFd
-  result.walFd = walFd
+  result.walFd = -1
+  result.lockFd = -1
+  result.maxWalSegmentBytes = max(MinMaxWalSegmentBytes, maxWalSegmentBytes)
   result.isOpen = true
   result.syncEveryCommit = syncEveryCommit
   result.snapshotEveryWalFrames = max(0, snapshotEveryWalFrames)
@@ -3409,6 +3671,10 @@ proc openRoCaosDiskStore*(dir: string,
     if rkByte > uint8(ord(high(RingModulusKind))): break
     let recRingKind = RingModulusKind(rkByte)
 
+    if op == walSegmentHeader: ## verified by `readWalChunks`; changes no state
+      wOff += recTotal
+      continue
+
     var recGraceU16: uint16
     if not readU16BE(walBuf, pos, recGraceU16) or recGraceU16 == 0'u16: break
 
@@ -3449,6 +3715,8 @@ proc openRoCaosDiskStore*(dir: string,
 
     var replayOk = false
     case op
+    of walSegmentHeader:
+      discard # skipped above
     of walRollPackSegment:
       var sealedSegId, newSegId: uint32
       var sealedBytes: uint64
@@ -4299,7 +4567,6 @@ proc openRoCaosDiskStore*(dir: string,
       $activeWalScan.maxCommittedSegId & " > replayed seg " & $committedActiveSegId & ")"
     )
 
-  let validWalBytes = int64(startWalOffset) + int64(wOff)
   # Count intact WAL frames past `wOff` rolled back due to missing/corrupted slab dependencies
   var scanOff = wOff
   while scanOff + WalMinRecordBytes <= walBuf.len:
@@ -4368,11 +4635,14 @@ proc openRoCaosDiskStore*(dir: string,
       raiseOSError(osLastError(), "Failed to create " & cellsPath)
     result.cellsFd = cellsFd
     dirMutated = true
-  if walFd < 0:
-    walFd = posix.open(walPath.cstring, createFlags, 0o644)
-    if walFd < 0:
-      raiseOSError(osLastError(), "Failed to create " & walPath)
-    result.walFd = walFd
+  if wal.fds.len == 0:
+    let path = walSegmentPath(dir, 1'u32)
+    let wfd = posix.open(path.cstring, createFlags, 0o644)
+    if wfd < 0:
+      raiseOSError(osLastError(), "Failed to create " & path)
+    wal.fds[1'u32] = wfd
+    wal.sizes[1'u32] = 0'i64
+    walChunks = @[WalChunk(segId: 1'u32)]
     dirMutated = true
   if (not usedSnapshot) and diskSegSizes.len == 0 and origWalBytes == 0'i64 and origCellsBytes == 0'i64 and
      (1'u32 notin openSegFds):
@@ -4389,11 +4659,30 @@ proc openRoCaosDiskStore*(dir: string,
       segments[1'u32] = s1
     dirMutated = true
 
-  if origWalBytes != validWalBytes:
-    ftruncateChecked(walFd, validWalBytes)
-    fsyncChecked(walFd)
-    report.walBytesTruncated = origWalBytes - validWalBytes
+  # The segment holding the last replayed frame stays active; anything after it is rolled back
+  # (newest first, so that a second power cut leaves a gapless prefix).
+  var last = 0
+  for k in 1 ..< walChunks.len:
+    if walChunks[k].bufStart < wOff: last = k
+  for k in countdown(walChunks.high, last + 1):
+    if unlinkIdempotent(walSegmentPath(dir, walChunks[k].segId)):
+      dirMutated = true
+      if walChunks[k].size > 0:
+        report.walBytesTruncated += walChunks[k].size
+        report.hadTruncation = true
+  if last < walChunks.high:
+    fsyncDirectory(dir)
+  let activeWalId = walChunks[last].segId
+  let activeWalBytes = walChunks[last].fileStart + int64(wOff - walChunks[last].bufStart)
+  if activeWalBytes != walChunks[last].size:
+    ftruncateChecked(wal.fds[activeWalId], activeWalBytes)
+    fsyncChecked(wal.fds[activeWalId])
+    report.walBytesTruncated += walChunks[last].size - activeWalBytes
     report.hadTruncation = true
+  # Finish a reclamation that a power cut interrupted after `index.snap` was committed.
+  for id in wal.sizes.keys:
+    if id < walChunks[0].segId and unlinkIdempotent(walSegmentPath(dir, id)):
+      dirMutated = true
 
   if origCellsBytes != targetCellsBytes:
     ftruncateChecked(cellsFd, targetCellsBytes)
@@ -4447,7 +4736,7 @@ proc openRoCaosDiskStore*(dir: string,
     fsyncDirectory(dir)
 
   discard seekEndChecked(cellsFd)
-  discard seekEndChecked(walFd)
+  discard seekEndChecked(wal.fds[activeWalId])
 
   checkDiskInvariant(committedActiveSegId in segments, "Missing active pack segment entry")
   let activeFd = segments[committedActiveSegId].fd
@@ -4460,7 +4749,13 @@ proc openRoCaosDiskStore*(dir: string,
   result.store = memStore
   result.packEndOffset = committedActivePackOffset
   result.cellsEndCount = committedCellsCount
-  result.walEndOffset = uint64(validWalBytes)
+  result.walSegId = activeWalId
+  result.walFirstSegId = walChunks[0].segId
+  result.walSegBytes = uint64(activeWalBytes)
+  result.walEndOffset = uint64(activeWalBytes)
+  result.walPath = walSegmentPath(dir, activeWalId)
+  result.walHistoryPruned = walChunks[0].segId > 1'u32 or
+    (walChunks[0].segId == 1'u32 and startsWithSegmentHeader(wal, 1'u32))
   result.packBlobLocs = move(packBlobLocs)
   result.canonicalCellSpans = move(canonicalCellSpans)
   result.coordPathMap = move(coordPathMap)
@@ -4469,6 +4764,11 @@ proc openRoCaosDiskStore*(dir: string,
 
   if cleanSnapshot: ## otherwise the full closure was audited before Phase 4
     result.verifyCleanSnapshotFastClosure()
+  result.walFd = wal.fds[activeWalId]
+  for id, wfd in wal.fds:
+    if id != activeWalId: discard posix.close(wfd)
+  result.lockFd = lock.fd
+  result.lockOwnerPid = getCurrentProcessId()
   openSucceeded = true
 
 proc close*(ds: RoCaosDiskStore, writeSnapshot: bool = false) =
@@ -4490,6 +4790,12 @@ proc close*(ds: RoCaosDiskStore, writeSnapshot: bool = false) =
       if ds.cellsFd >= 0:
         discard posix.close(ds.cellsFd)
         ds.cellsFd = -1
+      if ds.lockFd >= 0:
+        # A forked child shares the lock: only its owner may drop it early.
+        if ds.lockOwnerPid == getCurrentProcessId():
+          discard c_flock(ds.lockFd, LOCK_UN)
+        discard posix.close(ds.lockFd)
+        ds.lockFd = -1
       ds.clearDeltaBaseCache()
       # The loaders capture `ds`: drop the cycle so ARC builds free the store.
       ds.store.packPayloadLoader = nil
@@ -4514,6 +4820,64 @@ proc queueWalFrame(ds: RoCaosDiskStore, op: WalOpKind, opPayload: openArray[byte
   for b in frame: ds.pendingWalBytes.add(b)
   ds.walEndOffset += uint64(frame.len)
   inc ds.walFramesSinceSnapshot
+
+proc rollWalSegment(ds: RoCaosDiskStore) =
+  ## Seals the active WAL segment and starts the next one with a header frame that names the
+  ## sealed segment's length and last tag, so a lost or shortened predecessor is detected.
+  fsyncChecked(ds.walFd)
+  var body: seq[byte]
+  body.putU32BE(ds.walSegId)
+  body.putU64BE(ds.walSegBytes)
+  var tag: array[16, byte]
+  if ds.walSegBytes >= uint64(RecordTagBytes):
+    let got = preadExactFd(ds.walFd, int64(ds.walSegBytes) - RecordTagBytes, RecordTagBytes)
+    checkDiskInvariant(got.len == RecordTagBytes, "Short read of WAL tail tag")
+    for i in 0 ..< RecordTagBytes: tag[i] = got[i]
+  for b in tag: body.add(b)
+  let header = encodeWalRecordFrame(
+    walSegmentHeader, ds.store.ringKind, ds.store.graceEpochs, ds.activeSegId,
+    ds.packEndOffset, ds.cellsEndCount, body)
+
+  let newId = ds.walSegId + 1'u32
+  let path = walSegmentPath(ds.dir, newId)
+  let fd = posix.open(path.cstring, O_RDWR or O_CREAT or O_TRUNC, 0o644)
+  if fd < 0:
+    raiseOSError(osLastError(), "Failed to create WAL segment " & path)
+  try:
+    writeAllFd(fd, header)
+    fsyncChecked(fd)
+  except CatchableError:
+    discard posix.close(fd)
+    raise
+  fsyncDirectory(ds.dir)
+  discard posix.close(ds.walFd)
+  ds.walFd = fd
+  ds.walPath = path
+  ds.walSegId = newId
+  ds.walSegBytes = uint64(header.len)
+
+proc writePendingWalFrames(ds: RoCaosDiskStore) =
+  ## Appends the queued frames, rolling on frame boundaries, and `fsync`s them. The legacy
+  ## `handles.wal` is never appended to.
+  proc appendRun(count: int) =
+    if count > 0:
+      writeAllFd(ds.walFd, ds.pendingWalBytes.toOpenArray(0, count - 1))
+      ds.walSegBytes += uint64(count)
+      ds.pendingWalBytes = ds.pendingWalBytes[count .. ^1]
+  var pos = 0
+  while pos < ds.pendingWalBytes.len:
+    var lenPos = pos + 4
+    var bodyLen: uint32
+    checkDiskInvariant(readU32BE(ds.pendingWalBytes, lenPos, bodyLen), "Bad queued WAL frame")
+    if ds.walSegId == 0'u32 or ds.walSegBytes + uint64(pos) >= uint64(ds.maxWalSegmentBytes):
+      appendRun(pos)
+      pos = 0
+      ds.rollWalSegment()
+    pos += WalHeaderBytes + int(bodyLen) + RecordTagBytes
+  appendRun(pos)
+  fsyncChecked(ds.walFd)
+  inc ds.fsyncCountWal
+  ds.walEndOffset = ds.walSegBytes
 
 proc flushDirtyTouchesToWal(ds: RoCaosDiskStore) =
   if ds.dirtyTouchedInEpoch.len == 0:

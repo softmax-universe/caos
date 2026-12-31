@@ -1,6 +1,9 @@
 ## Historical tree-free rotary checkpoints, exact dual-hash Git bytes, GC and crash recovery.
 import std/[algorithm, os, osproc, posix, tables]
 import ../src/[rocaos_crypto, rocaos_cell, rocaos_store, rocaos_disk]
+{.push warning[UnusedImport]: off.}
+import ./test_rocaos_rolling_wal # Wave 2.1 suite, runs on import
+{.pop.}
 
 proc bytes(s: string): seq[byte] =
   for ch in s: result.add(byte(ord(ch)))
@@ -221,13 +224,13 @@ proc runFaults(base: string) =
   let r = d.publishTreeCheckpoint([GitTreeLeaf(path: "a/b", mode: "100644", oid: blob.oid256)])
   doAssert r.ok
   d.close()
-  let wal = readFile(dir / HandlesWalFileName)
+  let wal = readFile(dir / walSegmentFileName(1))
   let last = wal[int(start)..^1]
   let copy = base / "cut"
   # Every byte cut of the new operation: no partial publication may appear, no leaf lost.
   for cut in 0 ..< last.len:
     copyStore(dir, copy)
-    writeFile(copy / HandlesWalFileName, wal[0 ..< int(start)] & last[0 ..< cut])
+    writeFile(copy / walSegmentFileName(1), wal[0 ..< int(start)] & last[0 ..< cut])
     let opened = openRoCaosDiskStore(copy)
     doAssert opened.probeGitObject256(r.root) == gosMissing
     doAssert opened.headGitObject256(blob.oid256, countTouch = false)
@@ -245,9 +248,9 @@ proc runFaults(base: string) =
       x.close()
       # Invalidate snapshot to demand byte-0 verification.
       writeFile(copy / IndexSnapshotFileName, "RIS1 invalid")
-    var bad = readFile(copy / HandlesWalFileName)
+    var bad = readFile(copy / walSegmentFileName(1))
     bad[int(start)+100] = char(ord(bad[int(start)+100]) xor 1)
-    writeFile(copy / HandlesWalFileName, bad)
+    writeFile(copy / walSegmentFileName(1), bad)
     let before = diskImage(copy)
     var refused = false
     try:
@@ -261,7 +264,7 @@ proc runFaults(base: string) =
   bad[int(start)+100] = bad[int(start)+100] xor 1
   let tag = sha256Digest(bad.toOpenArray(int(start), bad.len-17))
   for i in 0..<16: bad[bad.len-16+i] = tag[i]
-  writeFile(copy / HandlesWalFileName, text(bad))
+  writeFile(copy / walSegmentFileName(1), text(bad))
   let before = diskImage(copy)
   var refused = false
   try:

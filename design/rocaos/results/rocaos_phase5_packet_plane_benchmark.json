@@ -1,0 +1,77 @@
+{
+  "benchmark": "caos_phase5_deictic_cornet_packet_plane_vs_http_loopback_loose_store",
+  "date": "2026-12-30",
+  "environment": {
+    "os": "Linux x86_64",
+    "filesystem": "ext4 (statfs 0xef53, 4096 B blocks, st_blocks * 512 physical bytes)",
+    "cpu_cap": "OMP_NUM_THREADS=2, RUST_TEST_THREADS=2, cargo --jobs 2",
+    "nim_compiler": "Nim 2.2.6 -d:release --mm:atomicArc --threads:on -d:useMalloc",
+    "git_verifier": "/usr/bin/git --object-format=sha1 index-pack --strict && git fsck --full"
+  },
+  "workload": {
+    "workspace_layout": "32 files across depth-4 hierarchy (16 x ~24 KiB Rust source files + 16 x ~380 B TOML config files)",
+    "online_edit_steps": 64,
+    "offline_roaming_edit_steps": 12,
+    "edit_mix": "75% localized source patches on 24 KiB files (uvDeltaPut REF_DELTA), 25% config updates (uvPut multi-cell)",
+    "adversarial_probes": {
+      "stale_epoch_zombie_packets": 10,
+      "unauthorized_cinv_vault_probes": 16
+    }
+  },
+  "packet_frame_geometry": {
+    "formula": "64 + 64 * K bytes (1 <= K <= 19, zero dummy padding)",
+    "deictic_spindle_header_bytes": 24,
+    "fermat_65537_cornet_ticket_bytes": 40,
+    "rotary_p83_cell_bytes": 64,
+    "max_cells_per_datagram": 19,
+    "ipv6_min_mtu_ceiling_bytes": 1280,
+    "measured_max_datagram_bytes": 1280,
+    "ipv6_fragmentation_events": 0
+  },
+  "arms": {
+    "http_loopback_loose_store": {
+      "transport": "HTTP/1.1 /object POST & HEAD over 127.0.0.1 loopback",
+      "storage": "zlib-1 loose Git SHA-1 objects (temp write + fsync + rename + dir fsync)",
+      "step_wire_bytes_64_edits": 2244672,
+      "step_rtts_64_edits": 368,
+      "step_sync_wall_ms_per_op_fsync": 2233.25,
+      "roaming_wake_rtts_12_edits": 79,
+      "roaming_wake_wire_bytes_12_edits": 418682,
+      "roaming_wake_wall_ms": 183.36,
+      "caosd_ext4_physical_bytes": 2732032,
+      "caosd_ext4_apparent_bytes": 294578,
+      "caosd_ext4_inodes": 667,
+      "final_root_git_tree_sha1": "2bc823a98f7cbc9de7734975d3cca7862329254b"
+    },
+    "phase5_deictic_cornet_rocaos_packet_plane": {
+      "transport": "64 + 64*K (<= 1,280 B) rotary packets over [::1] IPv6 UDP & caos-iroh ALPN CAOSROCAOSP5",
+      "storage": "RoCAOS rolling slabs + LtHash1024 workspace + uvDeltaPut + boundary Pack v2 export",
+      "step_wire_bytes_64_edits": 27648,
+      "step_datagrams_64_edits": 64,
+      "step_sync_wall_ms_per_op_fsync": 1432.81,
+      "step_sync_wall_ms_checkpoint_batched_fsync": 382.02,
+      "roaming_wake_rtts_12_edits": 2,
+      "roaming_wake_wire_bytes_12_edits": 11712,
+      "roaming_wake_wall_ms": 205.88,
+      "caosd_ext4_physical_bytes": 307200,
+      "caosd_ext4_apparent_bytes": 288922,
+      "caosd_ext4_inodes": 4,
+      "rotary_ipv6_rehome_ns_per_cell_release": 272.1,
+      "rotary_ipv6_rehome_ns_per_cell_unopt_test": 744.9,
+      "stale_zombie_slab_mutations": 0,
+      "unauthorized_cinv_secret_leaks": 0,
+      "boundary_pack_v2_bytes": 732281,
+      "final_root_git_tree_sha1": "2bc823a98f7cbc9de7734975d3cca7862329254b",
+      "git_index_pack_strict_and_fsck_full": "PASS"
+    }
+  },
+  "ratios": {
+    "online_wire_traffic_reduction_x": 81.19,
+    "roaming_wire_traffic_reduction_x": 35.75,
+    "roaming_rtt_reduction_x": 39.5,
+    "per_op_durable_sync_speedup_x": 1.56,
+    "checkpoint_batched_durable_sync_speedup_x": 5.85,
+    "ext4_physical_disk_reduction_x": 8.89,
+    "ext4_inode_reduction_x": 166.75
+  }
+}

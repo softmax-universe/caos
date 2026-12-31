@@ -526,7 +526,7 @@ proc testWalTearsRis1V5AndCorruptionRefusal(workRoot: string) =
 
   # Simulate power-cut torn trailing WAL frame (append partial RWL1 bytes) -> clean tail rollback
   block:
-    let walPath = dir / "handles.wal"
+    let walPath = dir / "handles.000001.wal"
     var walRaw = strToBytes(readFile(walPath))
     let cleanLen = walRaw.len
     for b in [byte('R'), byte('W'), byte('L'), byte('1'), 0'u8, 0'u8, 0'u8, 40'u8, 16'u8, 0'u8]:
@@ -584,7 +584,7 @@ proc testWalTearsRis1V5AndCorruptionRefusal(workRoot: string) =
     ds.close(writeSnapshot = false)
 
   block:
-    let walPath = corruptDir / "handles.wal"
+    let walPath = corruptDir / "handles.000001.wal"
     var walRaw = strToBytes(readFile(walPath))
     # Flip 1 byte in `expectedFinalStepId` inside the tag-valid `walWorkspaceBatchApply` payload and re-sign RWL1 tag!
     let stepFieldPos = batchFrameOff + 8 + 24 + (2 + 6) + 1 + (2 + 4)

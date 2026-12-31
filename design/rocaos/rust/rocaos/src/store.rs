@@ -30,11 +30,18 @@ pub struct OpenOptions {
     pub max_segment_bytes: u64,
     /// `fsync` on every write. Without it, call [`Store::sync`].
     pub sync_every_commit: bool,
+    /// WAL segment cap; `0` is the 64 MiB default, smaller values are raised to 4 KiB.
+    pub max_wal_segment_bytes: u64,
 }
 
 impl Default for OpenOptions {
     fn default() -> Self {
-        Self { grace_epochs: 2, max_segment_bytes: 0, sync_every_commit: true }
+        Self {
+            grace_epochs: 2,
+            max_segment_bytes: 0,
+            sync_every_commit: true,
+            max_wal_segment_bytes: 0,
+        }
     }
 }
 
@@ -53,7 +60,10 @@ impl OpenOptions {
         };
         check(rc, last_error)?;
         let raw = NonNull::new(raw).ok_or_else(|| RocaosError::Io("no store handle".into()))?;
-        Ok(Store { raw: Mutex::new(Raw(raw)) })
+        let store = Store { raw: Mutex::new(Raw(raw)) };
+        let wal_cap = i64::try_from(self.max_wal_segment_bytes).unwrap_or(i64::MAX);
+        store.call(|s| unsafe { sys::rocaos_set_max_wal_segment_bytes(s, wal_cap) })?;
+        Ok(store)
     }
 }
 
@@ -416,6 +426,66 @@ impl Store {
             removed_count: removed as u32,
         })
     }
+
+    /// Applies a `gitformat-pack(5)` `COPY`/`INSERT` delta against a live stored `base_oid` blob,
+    /// persisting the resulting blob into the rolling delta slab and returning its Git blob OID.
+    pub fn apply_delta_put<I: ObjectId>(&self, base_oid: &I, delta: &[u8]) -> Result<I> {
+        let base = hex_cstring(base_oid)?;
+        let mut hex = [0 as c_char; 65];
+        self.call(|s| unsafe {
+            sys::rocaos_apply_delta_put(
+                s,
+                I::ABI.sha1,
+                base.as_ptr(),
+                delta.as_ptr(),
+                delta.len(),
+                hex.as_mut_ptr(),
+            )
+        })?;
+        parse_hex(&hex)
+    }
+
+    /// Exports the reachable closure from `roots` as a canonical Git `.pack` v2 binary
+    /// verifiable by `/usr/bin/git index-pack --strict` and `git fsck --full`.
+    pub fn export_pack_v2<I: ObjectId>(&self, roots: &[I]) -> Result<Vec<u8>> {
+        let hexes: Vec<CString> = roots.iter().map(hex_cstring).collect::<Result<_>>()?;
+        let ptrs: Vec<*const c_char> = hexes.iter().map(|h| h.as_ptr()).collect();
+        let raw = self.lock();
+        let (mut out, mut len) = (ptr::null_mut(), 0);
+        let rc = unsafe {
+            sys::rocaos_export_pack_v2(
+                raw.0.as_ptr(),
+                I::ABI.sha1,
+                ptrs.as_ptr(),
+                ptrs.len(),
+                &mut out,
+                &mut len,
+            )
+        };
+        check(rc, last_error)?;
+        let bytes = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+        unsafe { sys::rocaos_free_buffer(out.cast()) };
+        Ok(bytes)
+    }
+}
+
+/// Computes `gitformat-pack(5)` `COPY`/`INSERT` delta bytecode transforming `base` -> `target`.
+pub fn create_git_delta(base: &[u8], target: &[u8]) -> Result<Vec<u8>> {
+    let (mut out, mut len) = (ptr::null_mut(), 0);
+    let rc = unsafe {
+        sys::rocaos_create_git_delta(
+            base.as_ptr(),
+            base.len(),
+            target.as_ptr(),
+            target.len(),
+            &mut out,
+            &mut len,
+        )
+    };
+    check(rc, last_error)?;
+    let bytes = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+    unsafe { sys::rocaos_free_buffer(out.cast()) };
+    Ok(bytes)
 }
 
 impl Drop for Raw {
@@ -523,6 +593,7 @@ fn check(rc: i32, message: impl FnOnce() -> String) -> Result<i32> {
         sys::ROCAOS_ERR_CLOSURE => RocaosError::Closure(message()),
         sys::ROCAOS_ERR_CAS_CONFLICT => RocaosError::CasConflict,
         sys::ROCAOS_ERR_CORRUPTION => RocaosError::Corruption(message()),
+        sys::ROCAOS_ERR_LOCKED => RocaosError::Locked(message()),
         _ => RocaosError::Io(message()),
     })
 }
@@ -546,4 +617,59 @@ fn hex_cstring<I: ObjectId>(id: &I) -> Result<CString> {
 fn parse_hex<I: ObjectId>(buf: &[c_char; 65]) -> Result<I> {
     let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
     String::from_utf8_lossy(&bytes).parse()
+}
+
+#[cfg(test)]
+mod writer_lock_and_wal_tests {
+    use super::*;
+    use std::{fs, path::PathBuf};
+
+    struct TmpDir(PathBuf);
+
+    impl TmpDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("rocaos-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn second_writer_is_locked_until_the_first_closes() {
+        let tmp = TmpDir::new("lock");
+        let first = Store::open(&tmp.0).unwrap();
+        let id: Sha256Oid = first.post(ObjectKind::Blob, b"one writer").unwrap();
+        let reader = first.reader().unwrap();
+        assert!(matches!(Store::open(&tmp.0), Err(RocaosError::Locked(_))));
+        assert_eq!(reader.get(&id).unwrap().body(), b"one writer");
+        first.close(false).unwrap();
+        Store::open(&tmp.0).unwrap();
+    }
+
+    #[test]
+    fn wal_rolls_and_a_snapshot_reclaims_it() {
+        let tmp = TmpDir::new("wal");
+        let options = OpenOptions { max_wal_segment_bytes: 4096, ..Default::default() };
+        let store = options.open(&tmp.0).unwrap();
+        for i in 0..200u32 {
+            let _: Sha256Oid = store.post(ObjectKind::Blob, format!("blob {i}").as_bytes()).unwrap();
+        }
+        let segments = || {
+            fs::read_dir(&tmp.0)
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".wal"))
+                .count()
+        };
+        assert!(segments() >= 3);
+        store.close(true).unwrap();
+        assert_eq!(segments(), 1);
+        fs::write(tmp.0.join("index.snap"), b"damaged").unwrap();
+        assert!(matches!(Store::open(&tmp.0), Err(RocaosError::Corruption(_))));
+    }
 }

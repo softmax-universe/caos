@@ -44,7 +44,8 @@
     "p15_dangling_cuts_without_release": 1,
     "p16_writer_sequences": 1555,
     "p16_byte_flips_detected": 183,
-    "p16_zeroed_live_cells_undetected": 2,
+    "p16_zeroed_live_cells_detected": 2,
+    "p16_unreferenced_zero_cells_accepted": 2,
     "p17_transfers": 86040,
     "p17_ref_updates": 6912,
     "p17_partial_ref_vectors_at_crash_cuts": 756

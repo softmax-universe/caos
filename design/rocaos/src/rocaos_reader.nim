@@ -51,11 +51,13 @@ type
     packLocs: Table[Digest256, PackRecordMeta]
     cellBlobs: Table[Digest256, CellBlob]
     segFds: Table[uint32, cint]
+    ridxFds: Table[uint32, cint] ## Sealed segments' `.ridx`, for `scrub`
     cellsFd: cint
     dir: string
     extents: seq[tuple[segId: uint32, bytes: uint64, sealed: bool]] ## Ascending, for `scrub`
     cellsEnd: uint64
     cellExpect: Table[uint64, CanonicalC32]
+    cellRefs: seq[CellRef]
 
   RecordLoc = tuple[found: bool, segId: uint32, offset: uint64, recBytes: int, kind: uint8]
 
@@ -74,6 +76,9 @@ proc close*(r: RoCaosSnapshotReader) =
   for fd in r.segFds.values:
     discard posix.close(fd)
   r.segFds.clear()
+  for fd in r.ridxFds.values:
+    discard posix.close(fd)
+  r.ridxFds.clear()
   if r.cellsFd >= 0:
     discard posix.close(r.cellsFd)
     r.cellsFd = -1
@@ -95,11 +100,19 @@ proc openSnapshotReader*(ds: RoCaosDiskStore): RoCaosSnapshotReader =
       if not seg.unlinked and seg.fd >= 0:
         result.segFds[segId] = dupFd(seg.fd)
         result.extents.add((segId, seg.committedBytes, segId != ds.activeSegId))
+        if segId != ds.activeSegId:
+          # Opened now, so that a later compaction cannot take the file from `scrub`.
+          let ridx = openPinned(ridxPath(ds.dir, segId))
+          if ridx >= 0: result.ridxFds[segId] = ridx
     result.extents.sort(proc(a, b: auto): int = cmp(a.segId, b.segId))
     result.dir = ds.dir
     result.cellsEnd = ds.cellsEndCount
     for c, span in ds.canonicalCellSpans:
       result.cellExpect[span.startIdx] = c
+      result.cellRefs.add((span.startIdx, uint64(span.count)))
+    for c, orec in ds.store.objects: # the other spans `index.snap` and compaction keep
+      if orec.lifecycle != olcReclaimed and orec.hasDiskCellSpan and c notin ds.canonicalCellSpans:
+        result.cellRefs.add((orec.diskCellStartIdx, uint64(orec.diskCellCount)))
 
     for oid in view.overlay:
       ds.packObjectLocs.withValue(oid, meta):
@@ -152,10 +165,10 @@ proc scrub*(r: RoCaosSnapshotReader): ScrubReport =
   ## Verifies every byte that was committed when `r` was opened (`rocaos_scrub.nim`). Like the
   ## reads, it takes no lock and runs while the writer goes on.
   var src = ScrubSource(dir: r.dir, cellsFd: r.cellsFd, cellsEnd: r.cellsEnd,
-                        cellExpect: r.cellExpect)
+                        cellExpect: r.cellExpect, cellRefs: r.cellRefs)
   for e in r.extents:
     src.segments.add(ScrubSegment(segId: e.segId, fd: r.segFds[e.segId], extent: e.bytes,
-                                  sealed: e.sealed))
+                                  sealed: e.sealed, ridxFd: r.ridxFds.getOrDefault(e.segId, -1)))
   runScrub(src, result)
 
 proc findSealed(r: RoCaosSnapshotReader, oid: Digest256,

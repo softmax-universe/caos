@@ -4371,8 +4371,9 @@ def _p16_cell(payload: bytes) -> bytes:
     return body + hashlib.sha256(body).digest()[:2]
 
 
-def _p16_scrub(views: list[tuple[str, bytearray, int]]) -> bool:
-    """True if every byte range below each watermark passes its check."""
+def _p16_scrub(views: list[tuple[str, bytearray, int]], refs: set[int]) -> bool:
+    """True if every byte range below each watermark passes its check. `refs`: offsets of the
+    cells something live points at."""
     for name, data, extent in views:
         if len(data) < extent:
             return False
@@ -4380,8 +4381,11 @@ def _p16_scrub(views: list[tuple[str, bytearray, int]]) -> bool:
         while at < extent:
             if name.startswith("cells"):
                 cell, at = bytes(data[at : at + 8]), at + 8
-                if cell != bytes(8) and cell != _p16_cell(cell[1:6]):
-                    return False  # as `scrubCells`: an all-zero cell is taken for padding
+                if cell == bytes(8):
+                    if at - 8 in refs:
+                        return False  # as `scrubCells`: zeros are padding only if unreferenced
+                elif cell != _p16_cell(cell[1:6]):
+                    return False
             else:
                 if at + 6 > extent:
                     return False
@@ -4431,36 +4435,39 @@ def _p16_model() -> dict[str, int]:
                 apply(fs, ops[code // len(ops) ** n % len(ops)], 10 + n)
             assert [bytes(v[:e]) for _, v, e in pinned] == image, "pinned bytes changed"
             assert [bytes(clone[k]) for k, _, _ in pinned] == image, "clone changed"
-            assert _p16_scrub(pinned)
+            assert _p16_scrub(pinned, set(range(0, len(image[1]), 8)))
             sequences += 1
 
     pinned = [(k, v, len(v)) for k, v in base.items()]
     flips = 0
+    refs = set(range(0, len(base["cells"]), 8))  # every cell of the prefix is live
     for name, data, extent in list(pinned):
         for at in range(extent):
             for mask in (0x01, 0x80, 0xFF):
                 data[at] ^= mask
                 image = [bytes(v) for v in base.values()]
-                assert not _p16_scrub(pinned), f"undetected flip in {name} at {at}"
+                assert not _p16_scrub(pinned, refs), f"undetected flip in {name} at {at}"
                 assert image == [bytes(v) for v in base.values()], "scrub wrote"
                 data[at] ^= mask
                 flips += 1
         data += b"\xff\xff"  # a torn append past the watermark is not judged
-        assert _p16_scrub(pinned)
+        assert _p16_scrub(pinned, refs)
         del data[extent:]
-    # The engine's gap: a whole live cell zeroed reads as padding.
-    undetected = 0
+    # A whole cell zeroed: a finding where it is referenced, padding where it is not.
+    detected = padding = 0
     cells = base["cells"]
     for at in range(0, len(cells), 8):
         saved = bytes(cells[at : at + 8])
         cells[at : at + 8] = bytes(8)
-        undetected += _p16_scrub(pinned)
+        detected += not _p16_scrub(pinned, refs)
+        padding += _p16_scrub(pinned, refs - {at})
         cells[at : at + 8] = saved
-    assert undetected == len(cells) // 8
+    assert detected == padding == len(cells) // 8
     return {
         "p16_writer_sequences": sequences,
         "p16_byte_flips_detected": flips,
-        "p16_zeroed_live_cells_undetected": undetected,
+        "p16_zeroed_live_cells_detected": detected,
+        "p16_unreferenced_zero_cells_accepted": padding,
     }
 
 

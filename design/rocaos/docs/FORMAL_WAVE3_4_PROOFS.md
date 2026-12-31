@@ -57,26 +57,34 @@ the model finds a dangling cold reference.
 | `thm-snap-scrub-detects` | An altered, covered byte gives a finding, and the scrub writes nothing | a covering check fails on the alteration, a failed check is reported, the scrub writes nothing |
 
 `thm-snap-scrub-detects` is close to its guards. It is **not** a proof that every interior
-mutation is found, and the engine does not find every one:
+mutation is found, and the engine does not find every one.
 
-- **A live cell overwritten with zeros is not reported.** `scrubCells` takes an all-zero cell for
-  padding before it compares the cell with the name in the index, and skips a multi-cell group
-  with a zero member. Both `scrub_dir` and a reader scrub returned no finding when each cell of a
-  live 7-cell span was zeroed in turn. The finite model has the same rule and records it.
+Wave 5.2 found one gap here: `scrubCells` took any all-zero cell for padding and skipped a
+multi-cell group with a zero member, so zeroing a live cell went unreported. Wave 5.3 closed it.
+A zero cell is now accepted only where nothing points; a cell of a live span is reported as
+`cell_invalid` at its own offset. The guard of the theorem ("a covering check fails on the
+alteration") holds for those cells, which the finite model checks and
+`tests/test_rocaos_scrub_backup.nim` checks on the engine for a 1-cell span and each cell of a
+7-cell span. Remaining gaps:
+
+- A zeroed seal or conflict marker is reported only by `scrub_dir`, and only while a WAL frame
+  after the last `index.snap` names it. Nothing else points at these cells, and compaction may
+  drop them.
 - Seal and conflict markers and external-reference heads cannot prove themselves
   ([`ONLINE_SCRUB_AND_HOT_BACKUP.md`](ONLINE_SCRUB_AND_HOT_BACKUP.md)).
 - That a digest changes when its input changes is assumed.
 
 Further limits:
 
-- A reader scrub reads slabs and cells through pinned descriptors, but opens each `.ridx` by
-  path. After a concurrent compaction that file is gone and is not checked.
+- A reader scrub reads slabs, `.ridx` files and cells through descriptors pinned when the reader
+  was opened, so compaction cannot take a file from it.
 - `scrub_dir` pins no descriptors when it takes its watermarks: a segment reclaimed before it is
   opened is skipped. The first theorem is about bytes read through a pinned descriptor.
 - A hard link shares the inode, so media damage to a sealed file damages source and backup.
 
 Finite model: all sequences of up to 4 writer operations (1,555) after a fixed prefix, comparing
-pinned and cloned bytes; then three XOR masks on every byte below the watermarks, each found.
+pinned and cloned bytes; then three XOR masks on every byte below the watermarks, each found,
+and every cell zeroed in turn: found when referenced, accepted when not.
 The model's writer operations follow the guards by construction, so the comparison checks only
 the model's consistency.
 

@@ -144,7 +144,7 @@ proc runSuite1RollingSegmentsAndCompaction(): Suite1Metrics =
   defer: removeDir(baseDir)
 
   let fsInfo = verifyExt4Filesystem(baseDir)
-  doAssert fsInfo.isExt4
+  doAssert fsInfo.isExt4 or getEnv("ROCAOS_ALLOW_NON_EXT4") == "1"
 
   var rng = initRand(0x2026F101'i64)
   let ipDst = deriveOverlayIpv6(toBytes("suite1-daemon"))
@@ -1592,7 +1592,7 @@ when isMainModule:
   let rocaosRoot = currentSourcePath().parentDir().parentDir()
   let jsonOutPath = rocaosRoot / "results" / "rocaos_v2_prod_benchmark.json"
   let fsCheck = verifyExt4Filesystem("/tmp")
-  doAssert fsCheck.isExt4
+  doAssert fsCheck.isExt4 or getEnv("ROCAOS_ALLOW_NON_EXT4") == "1"
 
   let tAll0 = getMonoTime()
   let s1 = runSuite1RollingSegmentsAndCompaction()

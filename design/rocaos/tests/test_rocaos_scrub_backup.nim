@@ -62,10 +62,174 @@ proc scrubLoop(job: Churn) {.thread.} =
       if not scrubDir(job.r.storeDir).ok: atomicInc(job.failures[])
       atomicInc(job.scrubs[])
 
+proc zeroCell(path: string, idx: uint64): array[64, byte] =
+  ## In place (same inode); returns what was there.
+  let fd = posix.open(path.cstring, O_RDWR)
+  doAssert fd >= 0, path
+  var zero: array[64, byte]
+  doAssert posix.pread(fd, addr result[0], 64, Off(idx * 64)) == 64
+  doAssert posix.pwrite(fd, addr zero[0], 64, Off(idx * 64)) == 64
+  discard posix.close(fd)
+
+proc restoreCell(path: string, idx: uint64, cell: array[64, byte]) =
+  var cell = cell
+  let fd = posix.open(path.cstring, O_RDWR)
+  doAssert fd >= 0, path
+  doAssert posix.pwrite(fd, addr cell[0], 64, Off(idx * 64)) == 64
+  discard posix.close(fd)
+
+proc expectZeroedFound(dir: string, r: RoCaosSnapshotReader, idx: uint64) =
+  ## Zeroes one live cell: both scrubs name exactly it and write nothing.
+  let path = dir / "cells.slab"
+  let saved = zeroCell(path, idx)
+  doAssert saved != default(array[64, byte]), "cell " & $idx & " was zero already"
+  let damaged = fingerprint(dir)
+  for rep in [r.scrub(), scrubDir(dir)]:
+    doAssert rep.findings == @[ScrubFinding(segId: 0, offset: idx * 64, kind: sfCellInvalid)],
+      "cell " & $idx & ": " & $rep.findings
+  doAssert fingerprint(dir) == damaged, "scrub changed the store"
+  restoreCell(path, idx, saved)
+
+proc spanOfLen(ds: RoCaosDiskStore, n: uint16): uint64 =
+  for span in ds.canonicalCellSpans.values:
+    if span.count == n: return span.startIdx
+  doAssert false, "no live span of " & $n & " cells"
+
+proc isZeroOnDisk(cells: string, idx: int): bool =
+  for i in idx * 64 ..< (idx + 1) * 64:
+    if cells[i] != '\0': return false
+  true
+
+proc zeroedCells(root: string) =
+  ## All-zero cells: damage where something live points, padding everywhere else.
+  let dir = root / "zeroed"
+  proc reopen(): RoCaosDiskStore =
+    ## Small WAL segments, so that a snapshot prunes history and may compact `cells.slab`.
+    openRoCaosDiskStore(dir, graceEpochs = 1, maxSegmentBytes = 4096, maxWalSegmentBytes = 4096)
+  var ds = reopen()
+  doAssert ds.registerHandle("h", mrArgTreeCurry, 7'u32) != nil
+  proc put(ds: RoCaosDiskStore, path, body: string, tag: byte, tick: uint64) =
+    doAssert ds.putBulkOrGitDelta("h", path, bytes(body), [tag, 1'u8, 1, 1, 1],
+                                  default(OverlayIPv6), hlcTick = tick).ok
+  ds.put("one", "x", 1, 1)
+  ds.put("seven", repeat("cell payload ", 20), 2, 2)
+  let (one, seven) = (ds.spanOfLen(1), ds.spanOfLen(7))
+
+  proc checkAll(ds: RoCaosDiskStore) =
+    let r = openSnapshotReader(ds)
+    doAssert r.scrub().ok and scrubDir(dir).ok
+    expectZeroedFound(dir, r, one)
+    for k in 0'u64 ..< 7: expectZeroedFound(dir, r, seven + k)
+    doAssert r.scrub().ok and scrubDir(dir).ok
+    r.close()
+
+  checkAll(ds) # named by the WAL alone
+  ds.writeIndexSnapshot()
+  checkAll(ds) # named by `index.snap`
+  ds.close()
+  ds = reopen()
+  checkAll(ds) # after a restart from it
+
+  # A span and a seal cell written after the snapshot: only the WAL names them.
+  ds.put("later", repeat("after snapshot ", 20), 3, 3)
+  let sealAt = ds.cellsEndCount
+  discard ds.sealHandle("h")
+  ds.syncOrdered()
+  var tail = 0'u64
+  for span in ds.canonicalCellSpans.values: tail = max(tail, span.startIdx + span.count - 1)
+  block:
+    let r = openSnapshotReader(ds)
+    expectZeroedFound(dir, r, tail)
+    r.close()
+    let saved = zeroCell(dir / "cells.slab", sealAt)
+    doAssert saved != default(array[64, byte])
+    scrubDir(dir).expectAt(sfCellInvalid, 0, sealAt * 64)
+    restoreCell(dir / "cells.slab", sealAt, saved)
+
+  # Page padding is unreferenced and zero.
+  doAssert isZeroOnDisk(readFile(dir / "cells.slab"), int(sealAt) + 1)
+
+  # Dead spans dropped by compaction become holes, and stay valid.
+  for i in 0 ..< 600:
+    ds.put("churn", repeat("dead " & $i & " ", 40), 4, uint64(10 + i))
+  ds.writeIndexSnapshot()
+  ds.advanceEpoch()
+  discard ds.sweepGcStage1Tombstone()
+  ds.advanceEpoch()
+  ds.advanceEpoch()
+  doAssert ds.sweepGcStage2Reclaim() > 0
+  let before = readFile(dir / "cells.slab")
+  let held = openSnapshotReader(ds) # keeps the file that compaction replaces
+  for _ in 0 ..< 2:
+    ds.put("churn", "roll the WAL", 4, 9000)
+    ds.writeIndexSnapshot()
+  let after = readFile(dir / "cells.slab")
+  var dropped = 0
+  for i in 0 ..< before.len div 64:
+    if not isZeroOnDisk(before, i) and isZeroOnDisk(after, i): inc dropped
+  doAssert dropped >= 64, "compaction dropped nothing"
+  for rep in [held.scrub(), scrubDir(dir)]:
+    doAssert rep.ok, $rep.findings
+  held.close()
+  checkAll(ds) # the live spans next to the holes are still covered
+  ds.close()
+
+proc compactionDuringScrub(root: string) =
+  ## A reader verifies the `.ridx` images it was opened with, also once they are unlinked.
+  let dir = root / "pinned"
+  var ds = openStore(dir)
+  var base: seq[byte]
+  var head: Digest256
+  for i in 0 ..< 60: base.add(bytes("line " & $i & "\n"))
+  for i in 0 ..< 60: discard ds.commit(i, head, base)
+  ds.writeIndexSnapshot()
+
+  let r = openSnapshotReader(ds)
+  let first = r.scrub()
+  doAssert first.ok and first.ridxChecked >= 3, $(first.ridxChecked, first.findings)
+  # Second names for the index files, to damage them after the store has unlinked them.
+  var links: seq[tuple[segId: uint32, path: string]]
+  for segId in ds.activeSegmentIds():
+    if segId == ds.activeSegId: continue
+    let link = root / ("ridx" & $segId)
+    createHardlink(ridxPath(dir, segId), link)
+    links.add((segId, link))
+
+  var stop, scrubs, failures = 0
+  var thread: Thread[Churn]
+  createThread(thread, proc(job: Churn) {.thread.} =
+    {.cast(gcsafe).}:
+      while atomicLoadN(job.stop, ATOMIC_RELAXED) == 0:
+        let rep = job.r.scrub()
+        if not rep.ok or rep.ridxChecked != rep.segmentsChecked - 1: atomicInc(job.failures[])
+        atomicInc(job.scrubs[])
+  , (r, addr stop, addr scrubs, addr failures))
+  while atomicLoadN(addr scrubs, ATOMIC_RELAXED) == 0: sleep(1)
+  doAssert ds.compactSparseSegments(1.0).segmentsCompacted >= links.len
+  let seen = atomicLoadN(addr scrubs, ATOMIC_RELAXED)
+  while atomicLoadN(addr scrubs, ATOMIC_RELAXED) < seen + 2: sleep(1)
+  atomicStoreN(addr stop, 1, ATOMIC_RELAXED)
+  joinThread(thread)
+  doAssert failures == 0, $(scrubs, failures)
+
+  for (segId, link) in links:
+    doAssert not fileExists(ridxPath(dir, segId))
+    let size = int(getFileSize(link))
+    flip(link, size - 1)
+    r.scrub().expectAt(sfRidxChecksum, segId, uint64(size - 32))
+    flip(link, size - 1)
+  let last = r.scrub()
+  doAssert last.ok and last.ridxChecked == first.ridxChecked
+  r.close()
+  ds.close()
+
 proc run() =
   let root = "/tmp/rocaos_scrub_backup_" & $getCurrentProcessId()
   removeDir(root)
   defer: removeDir(root)
+  createDir(root)
+  zeroedCells(root)
+  compactionDuringScrub(root)
   let dir = root / "store"
   var ds = openStore(dir)
 

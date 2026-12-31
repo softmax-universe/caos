@@ -8,7 +8,8 @@
 | `rocaos_scrub_dir`, `rocaos::scrub_dir`, `rocaos scrub <store> [--json]` | the directory only | yes, any process; also on a store that refuses to open |
 
 Both `pread` what was committed when the scrub started and never write. The first uses the
-reader's descriptors and watermarks. The second takes the watermarks from the intact WAL frames
+reader's descriptors (slabs, `.ridx` files and `cells.slab`, all opened with the reader) and
+watermarks, so a concurrent compaction takes nothing from it. The second takes the watermarks from the intact WAL frames
 and `index.snap`; it does not call `open`, which would recover (truncate, rebuild `.ridx`).
 `Store::scrub_online` holds the store lock only to open the reader (one `fsync` of pending bytes).
 
@@ -20,6 +21,9 @@ What is checked:
 - every sealed `.ridx`: header, SHA-256 trailer, and each entry against its record;
 - every non-zero 64-byte cell, multi-cell commits as a whole, and the first cell of each span
   against the name the index gives it;
+- every all-zero cell that the index points at (in directory mode, the `index.snap` spans and
+  the cells named by WAL frames after it): it is reported as `cell_invalid`. Other zero cells are
+  padding, or blocks that compaction turned into holes;
 - in directory mode also WAL frames followed by valid ones, and the `index.snap` checksum.
 
 A finding is `(seg_id, offset, oid_hex, failure_kind)`; at most 4096 are collected.
@@ -45,6 +49,8 @@ Limits:
   Their alphabet and structure are checked, and a span's name where the index has it (in
   directory mode, spans up to the last `index.snap`). A flip that leaves them well formed in
   those cases is not found.
+- A zeroed seal or conflict marker is only found by `scrub_dir`, while a WAL frame after the
+  last `index.snap` names it.
 - A missing `.ridx` is not damage: open rebuilds it.
 - The tail of the newest WAL file is not judged: a writer may be in the middle of it. Older
   WAL files are complete, so their tails are.

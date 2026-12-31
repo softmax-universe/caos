@@ -51,7 +51,7 @@ A reader takes:
    only, live, tombstoned), newest segment first;
 2. a copy of the **overlay**: records of the active segment, and objects that can be read through
    cells or a tree recipe;
-3. a `dup` of each slab descriptor, and one touch flag byte per sealed entry (zeroed memory).
+3. a `dup` of each slab descriptor, a descriptor on each sealed `.ridx` (for `scrub`), and one touch flag byte per sealed entry (zeroed memory).
 
 State bits are never changed once shared. A GC sweep builds new ones (one pass over the sealed
 entries, as part of the sweep). A revival makes the next reader open do that pass once.

@@ -50,6 +50,9 @@ type
     fd*: cint
     extent*: uint64 ## Committed bytes to verify
     sealed*: bool
+    ridxFd*: cint ## Pinned `.ridx` of a sealed segment, `-1` when it has none
+
+  CellRef* = tuple[start, count: uint64] ## Cell indices the index or the WAL points at
 
   ScrubSource* = object
     dir*: string
@@ -57,6 +60,7 @@ type
     cellsFd*: cint
     cellsEnd*: uint64 ## Committed cells
     cellExpect*: Table[uint64, CanonicalC32] ## First cell of a span -> its canonical name
+    cellRefs*: seq[CellRef] ## A zero-filled cell is padding only outside all of these
 
   RecInfo = object
     oid, base: Digest256
@@ -144,15 +148,11 @@ type Slabs = object
   damaged: HashSet[tuple[segId: uint32, offset: uint64]]
   damagedOids: HashSet[Digest256]
 
-proc ridxImage(dir: string, segId: uint32): tuple[present: bool, data: seq[byte]] =
-  let fd = posix.open(ridxPath(dir, segId).cstring, O_RDONLY)
-  if fd < 0:
-    if errno == ENOENT: return
-    raiseOSError(osLastError(), "scrub cannot open " & ridxPath(dir, segId))
-  try:
-    result = (true, readAt(fd, 0, int(fileSize(fd))))
-  finally:
-    discard posix.close(fd)
+proc openPinned*(path: string): cint =
+  ## Read-only descriptor, or `-1` when there is no such file.
+  result = posix.open(path.cstring, O_RDONLY or O_CLOEXEC)
+  if result < 0 and errno != ENOENT:
+    raiseOSError(osLastError(), "scrub cannot open " & path)
 
 proc scrubSegment(src: ScrubSource, seg: ScrubSegment, slabs: var Slabs, rep: var ScrubReport) =
   let size = fileSize(seg.fd)
@@ -161,7 +161,7 @@ proc scrubSegment(src: ScrubSource, seg: ScrubSegment, slabs: var Slabs, rep: va
   slabs.fds[seg.segId] = seg.fd
 
   var ridx: tuple[present: bool, data: seq[byte]]
-  if seg.sealed: ridx = ridxImage(src.dir, seg.segId)
+  if seg.ridxFd >= 0: ridx = (true, readAt(seg.ridxFd, 0, int(fileSize(seg.ridxFd))))
   # The `.ridx` supplies the id of a record whose own header is damaged.
   var named = initTable[uint64, Digest256]()
   var count = 0
@@ -335,12 +335,22 @@ proc scrubCells(src: ScrubSource, rep: var ScrubReport) =
   var cells = CellFile(fd: src.cellsFd, count: min(src.cellsEnd, onDisk))
   if onDisk < src.cellsEnd:
     rep.add(sfCellsTruncated, 0, onDisk * uint64(CellBytes))
+  var referenced = newSeq[uint64](int((cells.count + 63) div 64)) ## One bit per cell
+  for (start, count) in src.cellRefs:
+    if start >= cells.count: continue
+    for k in start ..< start + min(count, cells.count - start):
+      referenced[int(k shr 6)] = referenced[int(k shr 6)] or (1'u64 shl (k and 63))
   var i = 0'u64
   while i < cells.count:
     let head = cells.cell(i)
     let at = i * uint64(CellBytes)
     inc i
-    if isZeroPadCell(head): continue ## padding, or a block dropped by compaction
+    if isZeroPadCell(head):
+      # Padding or a block dropped by compaction, unless something still points here.
+      let k = i - 1
+      if (referenced[int(k shr 6)] and (1'u64 shl (k and 63))) != 0:
+        rep.add(sfCellInvalid, 0, at)
+      continue
     let info = inspectCell(head)
     if not info.validAlphabet or not info.integrityOk:
       rep.add(sfCellInvalid, 0, at)
@@ -358,7 +368,7 @@ proc scrubCells(src: ScrubSource, rep: var ScrubReport) =
     for k in 0'u64 ..< m:
       group.add(cells.cell(i + k))
       holed = holed or isZeroPadCell(group[^1])
-    if holed: continue ## a dead span partly dropped by compaction
+    if holed: continue ## a dead span partly dropped by compaction, or reported cell by cell
     let scan = scanAndUnpackCells(group)
     if scan.commits.len != 1 or not scan.commits[0].commitVerified or
        scan.commits[0].rawCells.len != group.len:
@@ -375,18 +385,44 @@ proc runScrub*(src: ScrubSource, rep: var ScrubReport) =
 # A source taken from the files alone, next to a live or crashed writer
 # ---------------------------------------------------------------------------
 
-proc scrubSnapshot(dir: string, expect: var Table[uint64, CanonicalC32], cellsEnd: var uint64,
-                   activeSeg: var uint32, sealedBytes: var Table[uint32, uint64],
-                   rep: var ScrubReport) =
-  ## Checks the `index.snap` trailer and takes its watermarks, sealed lengths and cell names
+type
+  SnapMarks = object
+    present, sound: bool
+    walSeg: int       ## The snapshot covers the WAL up to `(walSeg, walOffset)`
+    walOffset: uint64
+    activeSeg: uint32
+    cellsEnd: uint64
+
+  WalRef = tuple[wal: int, at: uint64, span: CellRef] ## Cells named by the frame at `(wal, at)`
+
+proc openSnapshotAndCells(dir: string): tuple[snapFd, cellsFd: cint] =
+  ## A pair that belongs together. The writer replaces `cells.slab` only after `index.snap`, so
+  ## if the snapshot's name still leads to the file opened before `cells.slab` was, the cells
+  ## have not been compacted past what that snapshot keeps.
+  let snap = dir / "index.snap"
+  for attempt in 0 ..< 1000:
+    result.snapFd = openPinned(snap)
+    result.cellsFd = openPinned(dir / "cells.slab")
+    var held, named: Stat
+    let exists = posix.stat(snap.cstring, named) == 0
+    if result.snapFd < 0:
+      if not exists: return
+    elif exists and posix.fstat(result.snapFd, held) == 0 and held.st_dev == named.st_dev and
+         held.st_ino == named.st_ino:
+      return
+    if result.snapFd >= 0: discard posix.close(result.snapFd)
+    if result.cellsFd >= 0: discard posix.close(result.cellsFd)
+    sleep(1)
+  raise newException(IOError, "scrub: index.snap is replaced faster than it can be opened: " & dir)
+
+proc scrubSnapshot(fd: cint, expect: var Table[uint64, CanonicalC32], refs: var seq[CellRef],
+                   sealedBytes: var Table[uint32, uint64],
+                   rep: var ScrubReport): SnapMarks =
+  ## Checks the `index.snap` trailer and takes its watermarks, sealed lengths and cell spans
   ## (layout: `rocaos_disk_snapshot.nim`). It is replaced atomically, never edited.
-  let fd = posix.open((dir / "index.snap").cstring, O_RDONLY)
   if fd < 0: return
-  var b: seq[byte]
-  try:
-    b = readAt(fd, 0, int(fileSize(fd)))
-  finally:
-    discard posix.close(fd)
+  result.present = true
+  let b = readAt(fd, 0, int(fileSize(fd)))
   let body = b.len - RecordTagBytes
   var sound = b.len >= 64 and b[0] == byte('R') and b[1] == byte('I') and b[2] == byte('S') and
               b[3] == byte('1')
@@ -405,13 +441,14 @@ proc scrubSnapshot(dir: string, expect: var Table[uint64, CanonicalC32], cellsEn
   template skip(n: int) =
     if n < 0 or pos + n > body: return
     pos += n
+  result.sound = true
   let version = take(4)
+  result.walOffset = take(8)
+  result.cellsEnd = take(8)
   skip(8)
-  cellsEnd = max(cellsEnd, take(8))
-  skip(8)
-  activeSeg = max(activeSeg, uint32(take(4)))
+  result.activeSeg = uint32(take(4))
   skip(4 + 16)
-  if version >= 6: skip(4)
+  if version >= 6: result.walSeg = int(take(4))
   if version >= 7: skip(4)
   skip(1 + 4 + 4 + 18 * 8)
   let segments = take(4)
@@ -432,9 +469,11 @@ proc scrubSnapshot(dir: string, expect: var Table[uint64, CanonicalC32], cellsEn
     skip(3 * 4 + 32)
     if take(1) != 0:
       let start = take(8)
-      skip(2)
+      let count = take(2)
       if take(1) != 0: skip(32)
-      if lifecycle != uint64(ord(olcReclaimed)): expect[start] = c
+      if lifecycle != uint64(ord(olcReclaimed)):
+        expect[start] = c
+        refs.add((start, count))
     else:
       let raw = take(2)
       skip(int(raw) * CellBytes)
@@ -463,15 +502,53 @@ proc walSeq(name: string): int =
   try: parseInt(name[8 ..< name.len - 4])
   except ValueError: -1
 
+proc walCellRefs(b: openArray[byte], at, len, wal: int, refs: var seq[WalRef]) =
+  ## Cells a `walPutEntry` or `walSealHandle` frame will read at replay
+  ## (layouts: `rocaos_disk.nim`).
+  let op = b[at + WalHeaderBytes]
+  var pos = at + WalHeaderBytes + 24 # past the common body header
+  let stop = at + len - RecordTagBytes
+  template take(n: int): uint64 =
+    if pos + n > stop: return
+    pos += n
+    be(b, pos - n, n)
+  template skip(n: int) =
+    let by = n ## `n` may read, so evaluate it once
+    if pos + by > stop: return
+    pos += by
+  template name(start, count: uint64) =
+    refs.add((wal, uint64(at), (start, count)))
+  if op == uint8(ord(walPutEntry)):
+    let sub = take(1)
+    if sub > 1: return ## a curry mount has no cells
+    for _ in 0 ..< 2: skip(int(take(2))) # handle id, path
+    if sub == 0:
+      let start = take(8)
+      let count = take(2)
+      skip(8)
+      let flags = take(1)
+      name(start, count + uint64(ord((flags and 0x10) != 0))) # and the conflict cell
+    else:
+      skip(4 + 8)
+      name(take(8), 1'u64)
+  elif op == uint8(ord(walSealHandle)):
+    skip(int(take(2)))
+    name(take(8), 1'u64)
+
 proc walWatermarks(dir: string, activeSeg: var uint32, packEnd, cellsEnd: var uint64,
-                   sealedBytes: var Table[uint32, uint64], rep: var ScrubReport): int =
-  ## Highest extents any intact frame commits; returns the number of WAL files read.
+                   sealedBytes: var Table[uint32, uint64], refs: var seq[WalRef],
+                   pruned: var bool, rep: var ScrubReport): int =
+  ## Highest extents any intact frame commits, and the cells the frames name; returns the
+  ## number of WAL files read.
   var names: seq[tuple[seq: int, path: string]]
   for kind, path in walkDir(dir):
     let n = walSeq(extractFilename(path))
     if kind == pcFile and n >= 0: names.add((n, path))
   var newest = 0
-  for (n, _) in names: newest = max(newest, n)
+  var oldest = high(int)
+  for (n, _) in names:
+    newest = max(newest, n)
+    oldest = min(oldest, n)
   for (n, path) in names:
     let fd = posix.open(path.cstring, O_RDONLY)
     if fd < 0: continue ## pruned behind a snapshot
@@ -498,8 +575,10 @@ proc walWatermarks(dir: string, activeSeg: var uint32, packEnd, cellsEnd: var ui
         continue
       let bodyAt = at + WalHeaderBytes
       if b[bodyAt] == uint8(ord(walSegmentHeader)):
+        if at == 0 and n == oldest: pruned = true ## it names a predecessor that is gone
         at += len ## written around a rollover: its watermarks commit nothing
         continue
+      walCellRefs(b, at, len, n, refs)
       let seg = uint32(be(b, bodyAt + 4, 4))
       let pack = be(b, bodyAt + 8, 8)
       cellsEnd = max(cellsEnd, be(b, bodyAt + 16, 8))
@@ -523,17 +602,34 @@ proc scrubDir*(dir: string): ScrubReport =
   var packEnd, cellsEnd = 0'u64
   var sealedBytes: Table[uint32, uint64]
   var wals = 0
+  var pruned = false
+  var walRefs: seq[WalRef]
   for attempt in 0 ..< 100: ## a rollover can hide every WAL file from one listing
-    wals = walWatermarks(dir, activeSeg, packEnd, cellsEnd, sealedBytes, result)
+    wals = walWatermarks(dir, activeSeg, packEnd, cellsEnd, sealedBytes, walRefs, pruned, result)
     if wals > 0: break
     sleep(1)
   if wals == 0:
     raise newException(IOError, "not a RoCAOS store (no handles.*.wal): " & dir)
-  var snapActive = 0'u32
-  scrubSnapshot(dir, src.cellExpect, cellsEnd, snapActive, sealedBytes, result)
-  if snapActive > activeSeg:
-    activeSeg = snapActive
+  let (snapFd, cellsFd) = openSnapshotAndCells(dir)
+  var snap: SnapMarks
+  try:
+    snap = scrubSnapshot(snapFd, src.cellExpect, src.cellRefs, sealedBytes, result)
+  except CatchableError:
+    if cellsFd >= 0: discard posix.close(cellsFd)
+    raise
+  finally:
+    if snapFd >= 0: discard posix.close(snapFd)
+  cellsEnd = max(cellsEnd, snap.cellsEnd)
+  if snap.activeSeg > activeSeg:
+    activeSeg = snap.activeSeg
     packEnd = 0
+  # Frames the snapshot covers may name cells that compaction has dropped since. With a damaged
+  # snapshot its position is unknown, and compaction is ruled out only for a whole WAL history.
+  if not snap.present or snap.sound or not pruned:
+    for r in walRefs:
+      if not snap.sound or r.wal > snap.walSeg or (r.wal == snap.walSeg and r.at >= snap.walOffset):
+        src.cellRefs.add(r.span)
+  src.cellsFd = cellsFd
 
   var ids: seq[uint32]
   var indexed: seq[uint32]
@@ -557,18 +653,21 @@ proc scrubDir*(dir: string): ScrubReport =
       let extent =
         if id == activeSeg: packEnd
         else: max(fileSize(fd), sealedBytes.getOrDefault(id))
-      src.segments.add(ScrubSegment(segId: id, fd: fd, extent: extent, sealed: id < activeSeg))
+      src.segments.add(ScrubSegment(segId: id, fd: fd, extent: extent, sealed: id < activeSeg,
+                                    ridxFd: -1))
+      if id < activeSeg: src.segments[^1].ridxFd = openPinned(ridxPath(dir, id))
     # The `.ridx` is removed before its slab, so one without a slab is damage.
     for id in indexed:
       if not fileExists(packSegmentPath(dir, id)) and fileExists(ridxPath(dir, id)):
         result.add(sfSlabMissing, id, 0)
     if cellsEnd > 0:
-      src.cellsFd = posix.open((dir / "cells.slab").cstring, O_RDONLY)
       if src.cellsFd < 0:
         result.add(sfCellsTruncated, 0, 0)
       else:
         src.cellsEnd = cellsEnd
     runScrub(src, result)
   finally:
-    for seg in src.segments: discard posix.close(seg.fd)
+    for seg in src.segments:
+      discard posix.close(seg.fd)
+      if seg.ridxFd >= 0: discard posix.close(seg.ridxFd)
     if src.cellsFd >= 0: discard posix.close(src.cellsFd)

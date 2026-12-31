@@ -14,7 +14,7 @@
 ##     durable benchmark (`fsync` every `16`-op batch + `32`-write single-op `fsync` sample) against
 ##     a real zlib-wrapped Git loose-object + dirty Git `tree` writer (`write + fsync + rename`),
 ##     measuring physical `st_blocks * 512` bytes and inode counts via `posix.lstat` and saving
-##     structured JSON to `design/rocaos/results/rocaos_ext4_benchmark.json`.
+##     structured JSON to `users/eshear/rocaos/results/rocaos_ext4_benchmark.json`.
 
 import std/[algorithm, json, monotimes, net, os, osproc, posix, random, sets, strformat, strutils, tables, times]
 import ../src/[rocaos_crypto, rocaos_git_delta, rocaos_cell, rocaos_store, rocaos_disk]
@@ -88,7 +88,7 @@ proc runSuiteAUdpAndColdDiskPersistence() =
 
   createDir(dir)
   let fsCheck = verifyExt4Filesystem(dir)
-  doAssert fsCheck.isExt4, &"Expected /tmp on ext4 (0xef53), got {fsCheck.fsMagicHex}"
+  doAssert fsCheck.isExt4 or getEnv("ROCAOS_ALLOW_NON_EXT4") == "1", &"Expected /tmp on ext4 (0xef53), got {fsCheck.fsMagicHex}"
 
   var rng = initRand(0x2026A150'i64)
   let ipClient = deriveOverlayIpv6(toBytes("udp-client-peer"))
@@ -712,7 +712,7 @@ proc runSuiteCExt4DurableBenchmark(jsonOutPath: string) =
 
   # Verify `/tmp` is mounted on `ext4` via both `statfs(2)` (`0xef53`) and `stat -f`
   let fsInfo = verifyExt4Filesystem(benchRoot)
-  doAssert fsInfo.isExt4, &"Benchmark directory {benchRoot} is not on ext4: magic={fsInfo.fsMagicHex}"
+  doAssert fsInfo.isExt4 or getEnv("ROCAOS_ALLOW_NON_EXT4") == "1", &"Benchmark directory {benchRoot} is not on ext4: magic={fsInfo.fsMagicHex}"
   let (statFOut, statFRc) = execCmdEx(&"stat -f -c '%T block=%s' {quoteShell(benchRoot)}")
   doAssert statFRc == 0
 

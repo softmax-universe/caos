@@ -3,6 +3,7 @@
 mod admin;
 mod archive;
 mod backup;
+mod inspect;
 mod migrate;
 mod objects;
 mod push_udp;
@@ -39,6 +40,10 @@ const USAGE: &str = "usage: rocaos <command> [options] <store_dir> ...
   backup <src_store> <dst_dir> [--json]             point-in-time clone, then verified
   archive <store> <ref_or_oid|--workspace <ws>> <out.tar|out.tar.gz|->
         [--format tar|tar.gz] [--prefix <dir/>]     reproducible tarball, no checkout
+  log <store> [<ref_or_oid>] [-n <limit>] [--json]
+  ls-tree <store> <ref_or_oid|--workspace <ws>> [<subpath>] [-r] [--json]
+  diff <store> <base|--base-workspace <ws>> <head|--head-workspace <ws>> [--stat] [--json]
+        [<path_prefix>]                             unified patch, no checkout
   export-pack <store> <out.pack|-> <root_oid>...
   import-pack <store> <in.pack|->
   import-git <git_repo_dir> <store> [--verify] [--json]
@@ -71,7 +76,7 @@ Every command accepts --sha1 / --sha256; ids tell their namespace by length (40 
 Exit codes: 0 ok, 1 not found, 2 usage, 3 corruption, 4 CAS conflict, 5 I/O, 6 missing closure.";
 
 /// Flags that take a value.
-const VALUED: [&str; 23] = [
+const VALUED: [&str; 26] = [
     "-t",
     "--grace-epochs",
     "--segment-mb",
@@ -95,6 +100,9 @@ const VALUED: [&str; 23] = [
     "--max-cycles",
     "--format",
     "--prefix",
+    "-n",
+    "--base-workspace",
+    "--head-workspace",
 ];
 
 pub struct Args {
@@ -220,17 +228,7 @@ pub fn line(text: impl std::fmt::Display) -> Result<()> {
     emit(format!("{text}\n").as_bytes())
 }
 
-pub fn json_string(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' | '\\' => out.extend(['\\', c]),
-            c if c < ' ' => out += &format!("\\u{:04x}", c as u32),
-            c => out.push(c),
-        }
-    }
-    out + "\""
-}
+pub use rocaos_cli::json::quote as json_string;
 
 fn run(args: &Args) -> Result<()> {
     let command = args.positional.first().map(String::as_str);
@@ -246,6 +244,9 @@ fn run(args: &Args) -> Result<()> {
         Some("cat-file") => objects::cat_file(args),
         Some("refs") => objects::refs(args),
         Some("archive") => archive::run(args),
+        Some("log") => inspect::log(args),
+        Some("ls-tree") => inspect::ls_tree(args),
+        Some("diff") => inspect::diff(args),
         Some("export-pack") => objects::export_pack(args),
         Some("import-pack") => objects::import_pack(args),
         Some("import-git") => migrate::import_git(args),

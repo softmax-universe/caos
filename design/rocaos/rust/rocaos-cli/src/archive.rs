@@ -64,12 +64,22 @@ pub fn check_prefix(prefix: &str) -> Result<String> {
 /// The object `name` stands for: a full object id, `HEAD`, a ref, a tag or a branch. Without
 /// `algo`, SHA-1 refs are tried before SHA-256 ones.
 pub fn resolve<H: Host>(repo: &Repo<H>, name: &str, algo: Option<Algo>) -> Result<Oid> {
+    resolve_with(name, algo, |a| repo.head_ref(a), |a, full| repo.get_ref(a, full))
+}
+
+/// [`resolve`] over any source of refs: `head` names the branch of `HEAD`, `get` reads a ref.
+pub fn resolve_with(
+    name: &str,
+    algo: Option<Algo>,
+    head: impl Fn(Algo) -> Result<Option<String>>,
+    get: impl Fn(Algo, &str) -> Result<Option<Oid>>,
+) -> Result<Oid> {
     if matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Oid::parse(&name.to_ascii_lowercase());
     }
     for algo in Algo::ALL.into_iter().filter(|a| algo.is_none_or(|w| w == *a)) {
         let candidates = if name == "HEAD" {
-            repo.head_ref(algo)?.into_iter().collect()
+            head(algo)?.into_iter().collect()
         } else {
             vec![
                 name.to_string(),
@@ -79,7 +89,7 @@ pub fn resolve<H: Host>(repo: &Repo<H>, name: &str, algo: Option<Algo>) -> Resul
             ]
         };
         for full in candidates.iter().filter(|n| check_ref_name(n).is_ok()) {
-            if let Some(oid) = repo.get_ref(algo, full)? {
+            if let Some(oid) = get(algo, full)? {
                 return Ok(oid);
             }
         }

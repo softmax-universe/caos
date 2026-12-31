@@ -3,6 +3,7 @@ mod admin;
 mod archive;
 mod git_http;
 mod http;
+mod inspect;
 mod udp;
 pub use udp::{parse_leases, secret_from_hex, Lease};
 
@@ -38,6 +39,9 @@ struct View {
     snapshot: Snapshot,
     refs: Vec<(String, Oid)>,
     head: Option<String>,
+    /// The SHA-256 refs and `HEAD`, which Git over HTTP does not serve.
+    refs256: Vec<(String, Oid)>,
+    head256: Option<String>,
 }
 struct Daemon {
     repo: Mutex<Hosted>,
@@ -51,6 +55,8 @@ impl Daemon {
             snapshot: repo.snapshot()?,
             refs: repo.refs(Algo::Sha1)?,
             head: repo.head_ref(Algo::Sha1)?,
+            refs256: repo.refs(Algo::Sha256)?,
+            head256: repo.head_ref(Algo::Sha256)?,
         }))
     }
     fn view(&self) -> Result<Arc<View>> {
@@ -160,6 +166,9 @@ fn handle(d: &Daemon, r: Request) -> Result<Response> {
         ("GET", "/stats") => stats(d),
         (_, p) if p == "/metrics" || p.starts_with("/admin/") => admin::handle(d, &r),
         ("GET" | "HEAD", "/archive") => archive::handle(d, &r.query),
+        ("GET" | "HEAD", "/log") => inspect::log(d, &r.query),
+        ("GET" | "HEAD", "/tree") => inspect::tree(d, &r.query),
+        ("GET" | "HEAD", "/diff") => inspect::diff(d, &r.query),
         ("POST", "/sync") => Ok(Response::new(
             200,
             "application/octet-stream",

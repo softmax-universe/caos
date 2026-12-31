@@ -2,6 +2,8 @@
 
 pub mod archive;
 pub mod codec;
+pub mod diff;
+pub mod inspect;
 pub mod json;
 pub mod object;
 pub mod pack;

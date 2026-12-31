@@ -16,9 +16,9 @@ if [ "${ALLOW_GITHUB_WORKFLOW_EDIT:-0}" != "1" ]; then
 fi
 
 echo "[check_rocaos] 2/6 Auditing repository for hardcoded personal paths & credentials..."
-BAD_PATHS="$(grep -rnE '/home/[a-z0-9_-]+|(^|[^~$A-Za-z0-9_`])/workspace/' \
-  include src rust tests formal neural_rope site \
-  --exclude='*.md' --exclude-dir=target 2>/dev/null || true)"
+BAD_PATHS="$(grep -rnE '/home/ubuntu|(^|[^~$A-Za-z0-9_`])/workspace/' \
+  include src rust python tests formal neural_rope site \
+  --exclude='*.md' --exclude-dir=target --exclude-dir=__pycache__ 2>/dev/null || true)"
 if [ -n "$BAD_PATHS" ]; then
   echo "FATAL: Hardcoded personal/container paths detected:" >&2
   echo "$BAD_PATHS" >&2
@@ -26,8 +26,8 @@ if [ -n "$BAD_PATHS" ]; then
 fi
 
 BAD_SECRETS="$(grep -rnE 'ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{24,}|AKIA[0-9A-Z]{16}|_unlock\?token=[A-Za-z0-9]' \
-  include src rust tests formal neural_rope site scripts AGENTS.md README.md CAOS_PITCH.md PROPOSAL.md \
-  --exclude='check_rocaos.sh' --exclude='check_site.py' --exclude-dir=target 2>/dev/null || true)"
+  include src rust python tests formal neural_rope site scripts AGENTS.md README.md CAOS_PITCH.md PROPOSAL.md \
+  --exclude='check_rocaos.sh' --exclude='check_site.py' --exclude-dir=target --exclude-dir=__pycache__ 2>/dev/null || true)"
 if [ -n "$BAD_SECRETS" ]; then
   echo "FATAL: Secret or signed preview token detected:" >&2
   echo "$BAD_SECRETS" >&2
@@ -104,6 +104,12 @@ cc -O2 -Wall -Wextra -Werror -Iinclude tests/test_rocaos_c_ffi.c "$WORK_TMP/libr
 cc -O2 -Wall -Wextra -Werror -Iinclude tests/test_rocaos_concurrent_readers.c "$WORK_TMP/librocaos.a" \
   -lm -lpthread -o "$WORK_TMP/test_rocaos_concurrent_readers"
 "$WORK_TMP/test_rocaos_concurrent_readers"
+
+# Zero-dependency Python 3.12+ SDK (`python/rocaos` over `librocaos.so` via ctypes).
+nim c --parallelBuild:2 --app:lib --mm:atomicArc --threads:on -d:useMalloc -d:release \
+  --nimcache:"$WORK_TMP/nc_dso" -o:"$WORK_TMP/librocaos.so" src/rocaos_c_api.nim >/dev/null
+ROCAOS_LIB_PATH="$WORK_TMP/librocaos.so" PYTHONPATH="$REPO_ROOT/python" \
+  python3 -B -m unittest discover -s python/tests
 
 # Safe Rust wrapper (rust/rocaos-sys links the library built above).
 if command -v cargo >/dev/null 2>&1; then

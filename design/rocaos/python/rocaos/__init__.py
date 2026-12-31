@@ -1,0 +1,51 @@
+"""RoCAOS for Python 3.12+: a standard-library-only SDK over ``librocaos.so``."""
+
+from ._ffi import (
+    RocaosCasConflictError,
+    RocaosCorruptionError,
+    RocaosError,
+    RocaosInvalidArgError,
+    RocaosIoError,
+    RocaosLockedError,
+    RocaosMissingDepError,
+    RocaosNotFoundError,
+)
+from .store import (
+    BackupStats,
+    CommitHorizon,
+    CompactionStats,
+    GitObject,
+    HeadStatus,
+    Reader,
+    ReconcileResult,
+    RecoveryInfo,
+    ScrubFinding,
+    ScrubReport,
+    Store,
+    Workspace,
+    scrub_dir,
+)
+
+__all__ = [
+    "BackupStats",
+    "CommitHorizon",
+    "CompactionStats",
+    "GitObject",
+    "HeadStatus",
+    "Reader",
+    "ReconcileResult",
+    "RecoveryInfo",
+    "RocaosCasConflictError",
+    "RocaosCorruptionError",
+    "RocaosError",
+    "RocaosInvalidArgError",
+    "RocaosIoError",
+    "RocaosLockedError",
+    "RocaosMissingDepError",
+    "RocaosNotFoundError",
+    "ScrubFinding",
+    "ScrubReport",
+    "Store",
+    "Workspace",
+    "scrub_dir",
+]

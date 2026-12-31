@@ -2,7 +2,7 @@
 //! bodies, `Expect: 100-continue`, gzip request bodies and keep-alive.
 
 use std::{
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
     net::TcpStream,
     time::Duration,
 };
@@ -33,11 +33,20 @@ pub struct Response {
     pub status: u16,
     pub content_type: &'static str,
     pub body: Vec<u8>,
+    /// A body produced while it is sent, instead of `body`.
+    pub stream: Option<Stream>,
 }
+
+/// Writes a whole response body. An error cuts the response short.
+pub type Stream = Box<dyn FnOnce(&mut dyn Write) -> rocaos_cli::Result<()>>;
 
 impl Response {
     pub fn new(status: u16, content_type: &'static str, body: impl Into<Vec<u8>>) -> Self {
-        Self { status, content_type, body: body.into() }
+        Self { status, content_type, body: body.into(), stream: None }
+    }
+
+    pub fn streamed(content_type: &'static str, stream: Stream) -> Self {
+        Self { status: 200, content_type, body: Vec::new(), stream: Some(stream) }
     }
 
     pub fn text(status: u16, message: impl std::fmt::Display) -> Self {
@@ -126,18 +135,65 @@ fn read_body(input: &mut impl BufRead, length: Option<usize>) -> Result<Vec<u8>,
     }
 }
 
+/// Frames what is written to it as HTTP chunks.
+struct Chunked<'a>(&'a mut TcpStream);
+
+impl Write for Chunked<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        // An empty chunk would end the body.
+        if !data.is_empty() {
+            write!(self.0, "{:x}\r\n", data.len())?;
+            self.0.write_all(data)?;
+            self.0.write_all(b"\r\n")?;
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// Sends a streamed body, chunked or (for HTTP/1.0) up to the close of the connection. After a
+/// failure the last chunk is missing, so that the client sees a truncated response.
+fn write_stream(out: &mut TcpStream, chunked: bool, stream: Stream) -> io::Result<()> {
+    let failed = |e: rocaos_cli::Error| {
+        eprintln!("rocaos serve: response cut short: {e}");
+        io::Error::other(e.message)
+    };
+    if !chunked {
+        return stream(out).map_err(failed);
+    }
+    let mut body = BufWriter::with_capacity(64 << 10, Chunked(out));
+    let result = stream(&mut body);
+    if let Err(e) = result {
+        // Dropping the buffer must not send more.
+        let _ = body.into_parts();
+        return Err(failed(e));
+    }
+    body.flush()?;
+    drop(body);
+    out.write_all(b"0\r\n\r\n")?;
+    out.flush()
+}
+
 fn write_response(
     out: &mut TcpStream,
     head_only: bool,
     close: bool,
-    response: &Response,
+    http11: bool,
+    response: Response,
 ) -> io::Result<()> {
+    let framing = match &response.stream {
+        None => format!("Content-Length: {}\r\n", response.body.len()),
+        Some(_) if http11 => "Transfer-Encoding: chunked\r\n".into(),
+        Some(_) => String::new(),
+    };
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{framing}Cache-Control: no-cache\r\n",
         response.status,
         reason(response.status),
         response.content_type,
-        response.body.len()
     );
     if response.status == 401 {
         head += "WWW-Authenticate: Basic realm=\"rocaos\"\r\n";
@@ -148,7 +204,10 @@ fn write_response(
     head += "\r\n";
     out.write_all(head.as_bytes())?;
     if !head_only {
-        out.write_all(&response.body)?;
+        match response.stream {
+            Some(stream) => write_stream(out, http11, stream)?,
+            None => out.write_all(&response.body)?,
+        }
     }
     out.flush()
 }
@@ -172,7 +231,8 @@ pub fn connection(
         let (Some(method), Some(target), Some(version)) =
             (words.next(), words.next(), words.next())
         else {
-            return write_response(&mut out, false, true, &Response::text(400, "bad request"));
+            let refusal = Response::text(400, "bad request");
+            return write_response(&mut out, false, true, true, refusal);
         };
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let mut request = Request {
@@ -205,11 +265,12 @@ pub fn connection(
         };
         let expects =
             request.header("expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
-        let close = version != "HTTP/1.1"
+        let http11 = version == "HTTP/1.1";
+        let close = !http11
             || request.header("connection").is_some_and(|c| c.eq_ignore_ascii_case("close"));
 
         if let Some(refusal) = gate(&request) {
-            write_response(&mut out, head_only, true, &refusal)?;
+            write_response(&mut out, head_only, true, true, refusal)?;
             // Take what a client is already sending, so that it can read the answer.
             if !expects && length != Some(0) {
                 out.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -223,7 +284,8 @@ pub fn connection(
         let mut body = match read_body(&mut input, length) {
             Ok(body) => body,
             Err(status) => {
-                return write_response(&mut out, head_only, true, &Response::text(status, "body"))
+                let refusal = Response::text(status, "body");
+                return write_response(&mut out, head_only, true, true, refusal);
             }
         };
         match request.header("content-encoding") {
@@ -232,17 +294,17 @@ pub fn connection(
                 Some(plain) => body = plain,
                 None => {
                     let r = Response::text(400, "bad gzip body");
-                    return write_response(&mut out, head_only, true, &r);
+                    return write_response(&mut out, head_only, true, true, r);
                 }
             },
             Some(_) => {
                 let r = Response::text(415, "unsupported Content-Encoding");
-                return write_response(&mut out, head_only, true, &r);
+                return write_response(&mut out, head_only, true, true, r);
             }
         }
         request.body = body;
         let response = handle(request);
-        write_response(&mut out, head_only, close, &response)?;
+        write_response(&mut out, head_only, close, http11, response)?;
         if close {
             return Ok(());
         }

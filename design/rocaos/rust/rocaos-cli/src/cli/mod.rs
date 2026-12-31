@@ -1,6 +1,7 @@
 //! Argument handling and dispatch.
 
 mod admin;
+mod archive;
 mod backup;
 mod migrate;
 mod objects;
@@ -36,6 +37,8 @@ const USAGE: &str = "usage: rocaos <command> [options] <store_dir> ...
   fsck <store> [--json]
   scrub <store> [--json]                            online, read-only integrity check
   backup <src_store> <dst_dir> [--json]             point-in-time clone, then verified
+  archive <store> <ref_or_oid|--workspace <ws>> <out.tar|out.tar.gz|->
+        [--format tar|tar.gz] [--prefix <dir/>]     reproducible tarball, no checkout
   export-pack <store> <out.pack|-> <root_oid>...
   import-pack <store> <in.pack|->
   import-git <git_repo_dir> <store> [--verify] [--json]
@@ -68,7 +71,7 @@ Every command accepts --sha1 / --sha256; ids tell their namespace by length (40 
 Exit codes: 0 ok, 1 not found, 2 usage, 3 corruption, 4 CAS conflict, 5 I/O, 6 missing closure.";
 
 /// Flags that take a value.
-const VALUED: [&str; 21] = [
+const VALUED: [&str; 23] = [
     "-t",
     "--grace-epochs",
     "--segment-mb",
@@ -90,6 +93,8 @@ const VALUED: [&str; 21] = [
     "--workspace",
     "--poll-ms",
     "--max-cycles",
+    "--format",
+    "--prefix",
 ];
 
 pub struct Args {
@@ -240,6 +245,7 @@ fn run(args: &Args) -> Result<()> {
         Some("hash-object") => objects::hash_object(args),
         Some("cat-file") => objects::cat_file(args),
         Some("refs") => objects::refs(args),
+        Some("archive") => archive::run(args),
         Some("export-pack") => objects::export_pack(args),
         Some("import-pack") => objects::import_pack(args),
         Some("import-git") => migrate::import_git(args),

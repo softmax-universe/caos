@@ -1,5 +1,6 @@
 //! Standalone HTTP and reliable rotary UDP daemon. No process execution in this module.
 mod admin;
+mod archive;
 mod git_http;
 mod http;
 mod udp;
@@ -158,6 +159,7 @@ fn handle(d: &Daemon, r: Request) -> Result<Response> {
         ("GET", "/healthz") => Ok(Response::json("{\"ok\":true}".into())),
         ("GET", "/stats") => stats(d),
         (_, p) if p == "/metrics" || p.starts_with("/admin/") => admin::handle(d, &r),
+        ("GET" | "HEAD", "/archive") => archive::handle(d, &r.query),
         ("POST", "/sync") => Ok(Response::new(
             200,
             "application/octet-stream",

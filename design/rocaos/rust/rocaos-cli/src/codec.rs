@@ -1,4 +1,6 @@
-//! SHA-1 / SHA-256 object ids and RFC 1950/1951 zlib, on `std` alone.
+//! SHA-1 / SHA-256 object ids, RFC 1950/1951 zlib and RFC 1952 gzip, on `std` alone.
+
+use std::io::{self, Write};
 
 /// SHA-1 (no collision detection, as in the store engine).
 pub fn sha1(data: &[u8]) -> [u8; 20] {
@@ -370,21 +372,18 @@ impl Sink {
     }
 }
 
-/// One fixed-Huffman block with greedy single-probe LZ77 matching.
-pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
-    let mut s = Sink { out: vec![0x78, 0x01], acc: 0, n: 0 };
-    s.put(1, 1); // final block
-    s.put(1, 2); // fixed codes
-    let mut head = vec![usize::MAX; 1 << 15];
-    let mut i = 0;
-    while i < data.len() {
+/// The symbols of `data[start..end]` in the fixed code, with greedy single-probe LZ77 matching.
+/// Matches may reach back into `data[..start]`; `head` maps a hash to its last position.
+fn lz77(s: &mut Sink, data: &[u8], start: usize, end: usize, head: &mut [usize]) {
+    let mut i = start;
+    while i < end {
         let (mut len, mut back) = (0, 0);
-        if i + 3 <= data.len() {
+        if i + 3 <= end {
             let key = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], 0]);
             let slot = (key.wrapping_mul(0x9E37_79B1) >> 17) as usize;
             let prev = std::mem::replace(&mut head[slot], i);
-            if prev != usize::MAX && i - prev <= 32768 {
-                let max = (data.len() - i).min(258);
+            if prev != usize::MAX && i - prev <= WINDOW {
+                let max = (end - i).min(258);
                 len = (0..max).take_while(|&k| data[prev + k] == data[i + k]).count();
                 back = i - prev;
             }
@@ -402,10 +401,126 @@ pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
         s.put((back - DIST_BASE[d] as usize) as u32, DIST_EXTRA[d].into());
         i += len;
     }
+}
+
+/// The furthest a match may reach back.
+const WINDOW: usize = 32768;
+const HASH_SLOTS: usize = 1 << 15;
+
+/// One fixed-Huffman block.
+pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    let mut s = Sink { out: vec![0x78, 0x01], acc: 0, n: 0 };
+    s.put(1, 1); // final block
+    s.put(1, 2); // fixed codes
+    lz77(&mut s, data, 0, data.len(), &mut vec![usize::MAX; HASH_SLOTS]);
     s.symbol(256);
     s.put(0, 7); // flush to a byte boundary
     s.out.extend_from_slice(&adler32(data).to_be_bytes());
     s.out
+}
+
+/// Input bytes of one deflate block of a [`GzipWriter`]; a stored block holds at most 65535.
+const BLOCK: usize = 32768;
+
+/// A streaming RFC 1952 gzip member in bounded memory. The header carries no name and no time,
+/// so equal input gives equal output. Without [`GzipWriter::finish`] the member is truncated.
+pub struct GzipWriter<W: Write> {
+    out: W,
+    sink: Sink,
+    /// Up to [`WINDOW`] bytes of history, then the bytes not yet compressed from `start`.
+    buf: Vec<u8>,
+    start: usize,
+    head: Vec<usize>,
+    crc_table: [u32; 256],
+    crc: u32,
+    len: u32,
+}
+
+impl<W: Write> GzipWriter<W> {
+    pub fn new(out: W) -> Self {
+        let crc_table = std::array::from_fn(|i| {
+            (0..8).fold(i as u32, |c, _| (c >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(c & 1)))
+        });
+        Self {
+            out,
+            sink: Sink { out: vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff], acc: 0, n: 0 },
+            buf: Vec::new(),
+            start: 0,
+            head: vec![usize::MAX; HASH_SLOTS],
+            crc_table,
+            crc: !0,
+            len: 0,
+        }
+    }
+
+    /// Compresses the next `size` pending bytes as one block and writes it out.
+    fn block(&mut self, size: usize) -> io::Result<()> {
+        let (start, end) = (self.start, self.start + size);
+        let s = &mut self.sink;
+        let mark = (s.out.len(), s.acc, s.n);
+        s.put(0, 1); // not the final block
+        s.put(1, 2); // fixed codes
+        lz77(s, &self.buf, start, end, &mut self.head);
+        s.symbol(256);
+        // Incompressible data grows in the fixed code: store it instead.
+        if s.out.len() - mark.0 > size + 5 {
+            s.out.truncate(mark.0);
+            (s.acc, s.n) = (mark.1, mark.2);
+            s.put(0, 3); // not final, stored
+            s.put(0, (8 - s.n) % 8);
+            s.put(size as u32, 16);
+            s.put(!(size as u32) & 0xffff, 16);
+            s.out.extend_from_slice(&self.buf[start..end]);
+        }
+        self.out.write_all(&s.out)?;
+        s.out.clear();
+        self.start = end;
+        if let Some(drop) = end.checked_sub(WINDOW).filter(|&d| d > 0) {
+            self.buf.drain(..drop);
+            self.start -= drop;
+            for p in &mut self.head {
+                *p = if *p == usize::MAX { *p } else { p.checked_sub(drop).unwrap_or(usize::MAX) };
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the rest and the trailer.
+    pub fn finish(mut self) -> io::Result<W> {
+        let rest = self.buf.len() - self.start;
+        if rest > 0 {
+            self.block(rest)?;
+        }
+        self.sink.put(1, 1); // an empty final block
+        self.sink.put(1, 2);
+        self.sink.symbol(256);
+        self.sink.put(0, 7);
+        self.sink.out.extend_from_slice(&(!self.crc).to_le_bytes());
+        self.sink.out.extend_from_slice(&self.len.to_le_bytes());
+        self.out.write_all(&self.sink.out)?;
+        self.out.flush()?;
+        Ok(self.out)
+    }
+}
+
+impl<W: Write> Write for GzipWriter<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let taken = data.len().min(BLOCK);
+        for &b in &data[..taken] {
+            self.crc = (self.crc >> 8) ^ self.crc_table[usize::from(self.crc as u8 ^ b)];
+        }
+        self.len = self.len.wrapping_add(taken as u32);
+        self.buf.extend_from_slice(&data[..taken]);
+        while self.buf.len() - self.start >= BLOCK {
+            self.block(BLOCK)?;
+        }
+        Ok(taken)
+    }
+
+    /// Flushes what has been compressed; a partial block stays buffered.
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
 }
 
 #[cfg(test)]
@@ -432,6 +547,29 @@ mod tests {
         assert_eq!(gzip_decompress(gz, 100).as_deref(), Some(&plain[..]));
         assert_eq!(gzip_decompress(gz, plain.len() - 1), None);
         assert_eq!(gzip_decompress(&gz[..gz.len() - 1], 100), None);
+    }
+
+    #[test]
+    fn gzip_streams_round_trip() {
+        let mut x = 1u32;
+        let noise: Vec<u8> = (0..200_000)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (x >> 16) as u8
+            })
+            .collect();
+        let text = b"abcdefgh, the same line again\n".repeat(9000);
+        for data in [vec![], b"a".to_vec(), vec![0; BLOCK], text, noise] {
+            let gzip = |step: usize| {
+                let mut w = GzipWriter::new(Vec::new());
+                data.chunks(step).for_each(|c| w.write_all(c).unwrap());
+                w.finish().unwrap()
+            };
+            let z = gzip(70_001);
+            assert_eq!(z, gzip(511), "output depends on how the input was split");
+            assert!(z.len() <= data.len() + data.len() / 1000 + 64);
+            assert_eq!(gzip_decompress(&z, data.len()), Some(data));
+        }
     }
 
     #[test]

@@ -33,7 +33,11 @@ impl Sandbox {
     }
 
     fn run(&self, program: &str, cwd: &str, args: &[&str]) -> Output {
-        let program = if program == "git" { "/usr/bin/git" } else { program };
+        let program = if program == "git" && std::path::Path::new("/usr/bin/git").is_file() {
+            "/usr/bin/git"
+        } else {
+            program
+        };
         let mut c = Command::new(program);
         c.args(args)
             .current_dir(self.path(cwd))

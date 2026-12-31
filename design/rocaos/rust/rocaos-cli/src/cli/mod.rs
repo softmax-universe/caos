@@ -3,6 +3,7 @@
 mod admin;
 mod archive;
 mod backup;
+mod grep;
 mod inspect;
 mod migrate;
 mod objects;
@@ -44,6 +45,10 @@ const USAGE: &str = "usage: rocaos <command> [options] <store_dir> ...
   ls-tree <store> <ref_or_oid|--workspace <ws>> [<subpath>] [-r] [--json]
   diff <store> <base|--base-workspace <ws>> <head|--head-workspace <ws>> [--stat] [--json]
         [<path_prefix>]                             unified patch, no checkout
+  grep <store> <pattern> [<ref_or_oid>|--workspace <ws>] [-i|--ignore-case]
+        [-F|--fixed-strings] [-n|--line-number] [-C|--context <lines>] [-a|--text]
+        [--max-count <n>] [<path_prefix>] [--json]  search code, no checkout; a pattern
+                                                    starting with - goes after --
   export-pack <store> <out.pack|-> <root_oid>...
   import-pack <store> <in.pack|->
   import-git <git_repo_dir> <store> [--verify] [--json]
@@ -76,7 +81,7 @@ Every command accepts --sha1 / --sha256; ids tell their namespace by length (40 
 Exit codes: 0 ok, 1 not found, 2 usage, 3 corruption, 4 CAS conflict, 5 I/O, 6 missing closure.";
 
 /// Flags that take a value.
-const VALUED: [&str; 26] = [
+const VALUED: [&str; 29] = [
     "-t",
     "--grace-epochs",
     "--segment-mb",
@@ -103,6 +108,9 @@ const VALUED: [&str; 26] = [
     "-n",
     "--base-workspace",
     "--head-workspace",
+    "-C",
+    "--context",
+    "--max-count",
 ];
 
 pub struct Args {
@@ -116,12 +124,19 @@ impl Args {
         let mut args = Args { positional: Vec::new(), flags: Vec::new() };
         let mut raw = raw.peekable();
         while let Some(a) = raw.next() {
+            if a == "--" {
+                args.positional.extend(raw);
+                break;
+            }
             if a.len() < 2 || !a.starts_with('-') {
                 args.positional.push(a);
                 continue;
             }
             let cat = args.positional.first().is_some_and(|c| c == "cat-file");
-            let value = if VALUED.contains(&a.as_str()) && !(a == "-t" && cat) {
+            // `-n` is a switch for `grep` and takes a value for `log`.
+            let grep = args.positional.first().is_some_and(|c| c == "grep");
+            let switch = (a == "-t" && cat) || (a == "-n" && grep);
+            let value = if VALUED.contains(&a.as_str()) && !switch {
                 raw.next().ok_or_else(|| Error::usage(format!("{a} needs a value")))?
             } else {
                 String::new()
@@ -247,6 +262,7 @@ fn run(args: &Args) -> Result<()> {
         Some("log") => inspect::log(args),
         Some("ls-tree") => inspect::ls_tree(args),
         Some("diff") => inspect::diff(args),
+        Some("grep") => grep::run(args),
         Some("export-pack") => objects::export_pack(args),
         Some("import-pack") => objects::import_pack(args),
         Some("import-git") => migrate::import_git(args),
@@ -277,7 +293,10 @@ pub fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("rocaos: {e}");
+            // `grep` without a match only has its exit code, as `git grep`.
+            if !e.message.is_empty() {
+                eprintln!("rocaos: {e}");
+            }
             ExitCode::from(e.code)
         }
     }

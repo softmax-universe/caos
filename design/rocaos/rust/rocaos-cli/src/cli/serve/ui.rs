@@ -1,5 +1,5 @@
-//! The self-hosted web explorer: `/`, `/ui/tree`, `/ui/blob`, `/ui/log` and `/ui/diff`. Pages
-//! are rendered here, load nothing from elsewhere and run no script; see
+//! The self-hosted web explorer: `/`, `/ui/tree`, `/ui/blob`, `/ui/log`, `/ui/diff` and
+//! `/ui/search`. Pages are rendered here, load nothing from elsewhere and run no script; see
 //! `docs/ROCAOS_WEB_EXPLORER.md`.
 //!
 //! Everything a repository holds is untrusted: it reaches a page only through [`escape`] and a
@@ -17,6 +17,9 @@ use super::{
 
 const CSP: &str =
     "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'";
+/// The policy of `/ui/search`, which shows no images.
+const SEARCH_CSP: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'";
 const HTML: &str = "text/html; charset=utf-8";
 const COOKIE: &str = "rocaos_session";
 /// Cap of a login form: it is read before its sender is known.
@@ -26,7 +29,7 @@ const MAX_LOGIN: u64 = 8 << 10;
 /// prefix keeps its Smart-HTTP routes and their authentication.
 pub fn serves(path: &str) -> bool {
     matches!(path, "/" | "/ui" | "/ui/" | "/ui/tree" | "/ui/blob" | "/ui/log" | "/ui/diff")
-        || path == "/ui/login"
+        || matches!(path, "/ui/login" | "/ui/search")
 }
 
 // ---- authentication ----
@@ -57,8 +60,8 @@ impl Sessions {
         })
     }
 
-    /// Refuses a request before its body is read. The cookie only reads: pages and the
-    /// archives they link to. Everything else needs the `Authorization` header, as ever.
+    /// Refuses a request before its body is read. The cookie only reads: pages, the archives
+    /// they link to and `/grep`. Everything else needs the `Authorization` header, as ever.
     pub fn gate(&self, r: &Request) -> Option<Response> {
         let reading = matches!(r.method.as_str(), "GET" | "HEAD");
         if r.path == "/ui/login" {
@@ -71,7 +74,7 @@ impl Sessions {
         if r.path == "/healthz" || authorized(r, &self.token) {
             return None;
         }
-        if reading && (serves(&r.path) || r.path == "/archive") && self.has_session(r) {
+        if reading && (serves(&r.path) || matches!(r.path.as_str(), "/archive" | "/grep")) && self.has_session(r) {
             return None;
         }
         if reading && serves(&r.path) {
@@ -79,7 +82,7 @@ impl Sessions {
                 "" => r.path.clone(),
                 q => format!("{}?{q}", r.path),
             };
-            return Some(login_page(401, &next, ""));
+            return Some(policy(&r.path, login_page(401, &next, "")));
         }
         Some(Response::text(401, "authentication required"))
     }
@@ -198,6 +201,18 @@ fn secured(mut response: Response) -> Response {
     response
 }
 
+/// Puts the policy of the route on a page.
+fn policy(path: &str, mut response: Response) -> Response {
+    if path == "/ui/search" {
+        for (name, value) in &mut response.headers {
+            if *name == "Content-Security-Policy" {
+                *value = SEARCH_CSP.to_string();
+            }
+        }
+    }
+    response
+}
+
 const STYLE: &str = "body{font:14px/1.45 system-ui,sans-serif;margin:0;color:#1f2328}\
 header{background:#24292f;color:#fff;padding:.6em 1.2em}header a{color:#fff;font-weight:600}\
 main{padding:0 1.2em 2em;max-width:80em;overflow-x:auto}a{color:#0969da;text-decoration:none}\
@@ -211,7 +226,8 @@ overflow-wrap:anywhere}pre.box{background:#f6f8fa;border:1px solid #d8dee4;paddi
 .patch{border:1px solid #d8dee4;margin:1em 0}.patch span{display:block;white-space:pre-wrap;\
 overflow-wrap:anywhere;padding:0 .6em}.add{background:#dafbe1}.del{background:#ffebe9}\
 .hunk{background:#ddf4ff;color:#57606a}.meta{background:#f6f8fa;font-weight:600}\
-.plus{color:#1a7f37}.bad{color:#cf222e}";
+.plus{color:#1a7f37}.bad{color:#cf222e}header form{display:inline;margin-left:2em}\
+mark{background:#fff8c5;color:inherit;outline:1px solid #d4a72c}";
 
 /// A whole page; `body` is HTML.
 fn page(status: u16, title: &str, body: &str) -> Response {
@@ -219,7 +235,10 @@ fn page(status: u16, title: &str, body: &str) -> Response {
         "<!doctype html>\n<html lang=en><head><meta charset=utf-8>\
          <meta name=viewport content=\"width=device-width,initial-scale=1\">\
          <title>{} · rocaos</title><style>{STYLE}</style></head>\
-         <body><header><a href=\"/\">rocaos</a></header><main>{body}</main></body></html>\n",
+         <body><header><a href=\"/\">rocaos</a>\
+         <form method=\"GET\" action=\"/ui/search\">\
+         <input type=search name=q placeholder=\"Search code\" aria-label=\"Search code\" required> \
+         <button>Search</button></form></header><main>{body}</main></body></html>\n",
         escape(title)
     );
     secured(Response::new(status, HTML, html))
@@ -260,9 +279,10 @@ pub fn handle(d: &Daemon, r: &Request) -> Response {
         "/ui/blob" => browse::blob(d, &q),
         "/ui/log" => history::log(d, &q),
         "/ui/diff" => history::diff(d, &q),
+        "/ui/search" => search::page(d, &q),
         _ => dashboard::page(d, r.header("host")),
     });
-    answer.unwrap_or_else(|e: Error| {
+    let response = answer.unwrap_or_else(|e: Error| {
         let status = match e.code {
             1 => 404,
             2 => 400,
@@ -272,9 +292,11 @@ pub fn handle(d: &Daemon, r: &Request) -> Response {
         };
         page(status, "Error", &format!("<h1>Error {status}</h1><p class=bad>{}</p>",
             escape(&e.message)))
-    })
+    });
+    policy(&r.path, response)
 }
 
 mod browse;
 mod dashboard;
 mod history;
+mod search;

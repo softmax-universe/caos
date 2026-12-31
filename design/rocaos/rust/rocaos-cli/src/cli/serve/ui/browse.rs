@@ -94,10 +94,11 @@ impl Source {
                 show(part)
             );
         }
-        out.push_str("</h2>");
+        let _ = write!(out, "</h2><p><a href=\"/ui/search?{at}\">Search</a>");
         if at.starts_with("ref=") {
-            let _ = write!(out, "<p><a href=\"/ui/log?{at}\">History</a></p>");
+            let _ = write!(out, " · <a href=\"/ui/log?{at}\">History</a>");
         }
+        out.push_str("</p>");
         out
     }
 }

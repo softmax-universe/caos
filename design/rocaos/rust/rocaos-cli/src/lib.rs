@@ -3,10 +3,12 @@
 pub mod archive;
 pub mod codec;
 pub mod diff;
+pub mod grep;
 pub mod inspect;
 pub mod json;
 pub mod object;
 pub mod pack;
+pub mod regex;
 pub mod replicate;
 pub mod repo;
 pub mod sync;

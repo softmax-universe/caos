@@ -19,7 +19,11 @@ const ROCAOS: &str = env!("CARGO_BIN_EXE_rocaos");
 const HELPER: &str = env!("CARGO_BIN_EXE_git-remote-rocaos");
 
 fn git_bin() -> &'static str {
-    "/usr/bin/git"
+    if Path::new("/usr/bin/git").is_file() {
+        "/usr/bin/git"
+    } else {
+        "git"
+    }
 }
 
 struct Sandbox(PathBuf);

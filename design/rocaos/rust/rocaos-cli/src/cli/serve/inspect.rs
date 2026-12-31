@@ -16,7 +16,7 @@ use super::{field, form, http::Response, Daemon, View};
 /// Commits of `/log` without a `limit`.
 const LOG_LIMIT: usize = 100;
 
-fn parameters(query: &str, known: &[&str]) -> Result<Vec<(String, String)>> {
+pub(super) fn parameters(query: &str, known: &[&str]) -> Result<Vec<(String, String)>> {
     let fields = form(query)?;
     if let Some((key, _)) = fields.iter().find(|(k, _)| !known.contains(&k.as_str())) {
         return Err(Error::usage(format!("unknown parameter {key:?}")));
@@ -24,7 +24,7 @@ fn parameters(query: &str, known: &[&str]) -> Result<Vec<(String, String)>> {
     Ok(fields)
 }
 
-fn flag(fields: &[(String, String)], key: &str) -> Result<bool> {
+pub(super) fn flag(fields: &[(String, String)], key: &str) -> Result<bool> {
     match field(fields, key) {
         None | Some("0") => Ok(false),
         Some("1") => Ok(true),

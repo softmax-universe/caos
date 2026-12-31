@@ -4,6 +4,7 @@ mod archive;
 mod git_http;
 mod http;
 mod inspect;
+mod search;
 mod udp;
 mod ui;
 pub use udp::{parse_leases, secret_from_hex, Lease};
@@ -177,6 +178,7 @@ fn handle(d: &Daemon, r: Request) -> Result<Response> {
         ("GET" | "HEAD", "/log") => inspect::log(d, &r.query),
         ("GET" | "HEAD", "/tree") => inspect::tree(d, &r.query),
         ("GET" | "HEAD", "/diff") => inspect::diff(d, &r.query),
+        ("GET" | "HEAD", "/grep") => search::handle(d, &r.query),
         ("POST", "/sync") => Ok(Response::new(
             200,
             "application/octet-stream",

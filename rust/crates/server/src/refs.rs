@@ -365,6 +365,7 @@ fn notify() {
 /// The generation is taken BEFORE each read, so a write landing between the
 /// read and the sleep moves it and the sleep returns at once: there is no
 /// window in which a change can be missed until the next recheck.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn wait_for_change(
     git_dir: &str,
     name: &str,
@@ -393,12 +394,137 @@ pub(crate) fn wait_for_change(
     }
 }
 
+pub(crate) fn wait_for_change_config(
+    config: &Config,
+    name: &str,
+    from: &Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let seen = *GENERATION.lock().unwrap_or_else(|e| e.into_inner());
+        let now = read_config(config, name).map_err(|e| e.message().to_string())?;
+        if now != *from {
+            return Ok(now);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(format!(
+                "ref {name} was still {} after {}s",
+                from.text(),
+                timeout.as_secs()
+            ));
+        }
+        let guard = GENERATION.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = CHANGED
+            .wait_timeout_while(guard, left.min(RECHECK), |generation| *generation == seen)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// `GET /ref?name=<ref>` — the ref's value, `<oid>` or `absent`, and a newline.
 pub(crate) fn get_endpoint(config: &Config, query: &str) -> Result<Vec<u8>, HttpError> {
     let name = crate::compute::query_param(query, "name")
         .ok_or_else(|| HttpError::new(400, "GET /ref needs ?name=<ref>"))?;
     validate_name(&name)?;
-    Ok(format!("{}\n", read(&config.git_dir, &name)?.text()).into_bytes())
+    Ok(format!("{}\n", read_config(config, &name)?.text()).into_bytes())
+}
+
+pub(crate) fn read_config(config: &Config, name: &str) -> Result<Value, HttpError> {
+    if let Some(rocaos) = &config.rocaos {
+        return match rocaos.get_ref(name) {
+            Ok(Some(oid)) => Value::parse(&oid).map_err(|e| HttpError::new(500, e)),
+            Ok(None) => Ok(Value::Absent),
+            Err(e) => Err(HttpError::new(500, format!("RoCAOS get_ref {name}: {e}"))),
+        };
+    }
+    read(&config.git_dir, name)
+}
+
+fn set_many_rocaos(
+    rocaos: &crate::packet_plane::RocaosBackend,
+    updates: &[Update],
+) -> Result<(), HttpError> {
+    if updates.is_empty() {
+        return Err(HttpError::new(400, "a ref update needs at least one ref"));
+    }
+    let mut names = std::collections::HashSet::new();
+    for u in updates {
+        if !names.insert(u.name.as_str()) {
+            return Err(HttpError::new(
+                400,
+                format!("ref {} appears twice in one update", u.name),
+            ));
+        }
+        if let Value::Oid(oid) = &u.new {
+            match rocaos.get_raw_object(oid) {
+                Ok(Some((kind, _, _))) if kind == "commit" => {}
+                Ok(Some((kind, _, _))) => {
+                    return Err(HttpError::new(
+                        400,
+                        format!("{oid} is a {kind}: a ref names a commit (`caos put-commit` mints one)"),
+                    ))
+                }
+                Ok(None) => {
+                    return Err(HttpError::new(
+                        400,
+                        format!("{oid} is not in the store: put it before pointing a ref at it"),
+                    ))
+                }
+                Err(e) => return Err(HttpError::new(500, e)),
+            }
+        }
+    }
+    // Pre-verify all expectations before mutating so multi-ref transactions remain atomic.
+    for u in updates {
+        if let Expected::Is(want) = &u.expected {
+            let current = match rocaos.get_ref(&u.name).map_err(|e| HttpError::new(500, e))? {
+                Some(h) => Value::Oid(h),
+                None => Value::Absent,
+            };
+            if current != *want {
+                return Err(conflict(&u.name, &current, want.text()));
+            }
+        }
+    }
+    for u in updates {
+        let exp = match &u.expected {
+            Expected::Any => None,
+            Expected::Is(Value::Absent) => Some(None),
+            Expected::Is(Value::Oid(old)) => Some(Some(old.as_str())),
+        };
+        match &u.new {
+            Value::Absent => {
+                let expected_old = match &u.expected {
+                    Expected::Is(Value::Oid(old)) => Some(old.as_str()),
+                    _ => None,
+                };
+                if let Err(caos_rocaos_packet::rocaos::RocaosError::CasConflict) =
+                    rocaos.delete_ref(&u.name, expected_old)
+                {
+                    let cur = match rocaos.get_ref(&u.name).unwrap_or(None) {
+                        Some(h) => Value::Oid(h),
+                        None => Value::Absent,
+                    };
+                    return Err(conflict(&u.name, &cur, "expected"));
+                }
+            }
+            Value::Oid(oid) => {
+                rocaos.cas_ref(&u.name, oid, exp).map_err(|e| match e {
+                    caos_rocaos_packet::rocaos::RocaosError::CasConflict => {
+                        let cur = match rocaos.get_ref(&u.name).unwrap_or(None) {
+                            Some(h) => Value::Oid(h),
+                            None => Value::Absent,
+                        };
+                        conflict(&u.name, &cur, "expected")
+                    }
+                    other => HttpError::new(500, other.to_string()),
+                })?;
+            }
+        }
+    }
+    notify();
+    Ok(())
 }
 
 /// `POST /ref` with `{"name": <ref>, "value": <oid|absent>, "expected":
@@ -420,7 +546,11 @@ pub(crate) fn set_endpoint(config: &Config, body: &str) -> Result<Vec<u8>, HttpE
             .iter()
             .map(parse_update)
             .collect::<Result<Vec<_>, _>>()?;
-        set_many(&config.git_dir, &updates)?;
+        if let Some(rocaos) = &config.rocaos {
+            set_many_rocaos(rocaos, &updates)?;
+        } else {
+            set_many(&config.git_dir, &updates)?;
+        }
         let mut answer = String::new();
         for update in &updates {
             answer.push_str(&format!("{} {}\n", update.name, update.new.text()));
@@ -428,7 +558,11 @@ pub(crate) fn set_endpoint(config: &Config, body: &str) -> Result<Vec<u8>, HttpE
         return Ok(answer.into_bytes());
     }
     let updates = [parse_update(&json)?];
-    set_many(&config.git_dir, &updates)?;
+    if let Some(rocaos) = &config.rocaos {
+        set_many_rocaos(rocaos, &updates)?;
+    } else {
+        set_many(&config.git_dir, &updates)?;
+    }
     Ok(format!("{}\n", updates[0].new.text()).into_bytes())
 }
 

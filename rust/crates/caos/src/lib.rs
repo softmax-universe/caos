@@ -37,6 +37,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gix::objs::WriteTo;
 
 mod eval;
+pub mod packet_put;
 mod watch;
 pub use eval::cli_eval_path;
 
@@ -2484,6 +2485,10 @@ pub fn put(t: &dyn Transport, src: &str, dst: &str) -> Result<(), String> {
     let cas_real = cas
         .canonicalize()
         .map_err(|e| format!("CAS directory {}: {e}", cas.display()))?;
+
+    if packet_put::try_put_over_packet_plane(&cas, &cas_real, Path::new(src), &target)? {
+        return Ok(());
+    }
 
     let (_, oid) = store(t, Some(&cas_real), Path::new(src))?;
     fetch_and_materialize(t, &target, &oid.to_string())

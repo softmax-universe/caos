@@ -265,6 +265,7 @@ name = "caos"
 version = "0.1.0"
 dependencies = [
  "caos-eval",
+ "caos-rocaos-packet",
  "caos-world",
  "flate2",
  "git-locator",

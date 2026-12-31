@@ -103,6 +103,8 @@ struct RunnerJob {
     /// runner holds for the job's instance. It names the lease to renew and the
     /// queue a resident worker's `caos next` polls.
     tenure: Option<String>,
+    worker_image: Option<String>,
+    packet_plane: Option<serde_json::Value>,
     /// Secrets the server granted this job (design/secrets.md): name → value.
     /// Dropped at `/secret/<name>` for the worker, out of band from its args.
     secrets: Vec<(String, String)>,
@@ -139,6 +141,8 @@ impl RunnerJob {
             nonce,
             token: field("token").map(str::to_string),
             tenure: field("tenure").map(str::to_string),
+            worker_image: field("worker_image").map(str::to_string),
+            packet_plane: v.get("packet_plane").filter(|p| p.is_object()).cloned(),
             secrets,
         })
     }
@@ -605,6 +609,13 @@ impl Runner {
             }
         }
         write_root_file(&cas.join(NONCE_FILE), &job.nonce)?;
+        let pp_file = cas.join(crate::packet_put::PACKET_STATE_FILE);
+        if let Some(pp) = &job.packet_plane {
+            let text = serde_json::to_string(pp).map_err(|e| e.to_string())?;
+            write_root_file(&pp_file, &text)?;
+        } else {
+            let _ = std::fs::remove_file(&pp_file);
+        }
         Ok(cas)
     }
 
@@ -731,6 +742,9 @@ impl Runner {
         };
         if let Some(oid) = out_trace {
             body["out_trace"] = serde_json::Value::String(oid.to_string());
+        }
+        if let Some(img) = &job.worker_image {
+            body["worker_image"] = serde_json::Value::String(img.clone());
         }
         if keep {
             body["keep"] = serde_json::Value::Bool(true);
@@ -1112,7 +1126,10 @@ fn write_secrets(secrets: &[(String, String)]) -> Result<(), String> {
 
 /// Remove `/secret` and everything in it. Succeeds if it's already gone.
 fn remove_secrets() {
-    let _ = std::fs::remove_dir_all(SECRET_DIR);
+    if std::fs::remove_dir_all(SECRET_DIR).is_err() {
+        make_writable_tree(Path::new(SECRET_DIR));
+        wipe_dir_contents(SECRET_DIR);
+    }
 }
 
 /// One follow-up long-poll for more work for our image. `Some(job)` to run it;
@@ -1242,6 +1259,10 @@ fn narrow_reset() {
 fn reap_uid(uid: u32) {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
+        fn geteuid() -> u32;
+    }
+    if unsafe { geteuid() } == uid {
+        return;
     }
     let me = std::process::id() as i32;
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -1339,10 +1360,37 @@ fn read_result(cas: &Path) -> Result<String, String> {
 }
 
 /// Delete the CAS directory and everything in it. Succeeds if it's already gone.
+fn make_writable_tree(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_dir() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for e in entries.flatten() {
+                make_writable_tree(&e.path());
+            }
+        }
+    } else {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
 fn remove_cas(cas: &Path) -> Result<(), String> {
+    make_writable_tree(cas);
     match std::fs::remove_dir_all(cas) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        // Mountpoint inside bwrap (`EBUSY` = 16): wipe all children while keeping the mountpoint.
+        Err(e) if e.raw_os_error() == Some(16) => {
+            if let Some(s) = cas.to_str() {
+                wipe_dir_contents(s);
+            }
+            Ok(())
+        }
         Err(e) => Err(format!("removing {}: {e}", cas.display())),
     }
 }
@@ -1356,11 +1404,16 @@ fn remove_cas(cas: &Path) -> Result<(), String> {
 fn drop_privileges(uid: u32, gid: u32) -> i32 {
     // Resolved against the libc std already links (musl in the image).
     extern "C" {
+        fn geteuid() -> u32;
+        fn getegid() -> u32;
         fn setgroups(size: usize, list: *const u32) -> i32;
         fn setgid(gid: u32) -> i32;
         fn setuid(uid: u32) -> i32;
     }
     unsafe {
+        if geteuid() != 0 && geteuid() == uid && getegid() == gid {
+            return 0;
+        }
         let rc = setgroups(0, std::ptr::null());
         if rc != 0 {
             return rc;

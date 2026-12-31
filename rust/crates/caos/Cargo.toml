@@ -45,3 +45,6 @@ path = "../caos-eval"
 
 [dependencies.git-locator]
 path = "../git-locator"
+
+[dependencies.caos-rocaos-packet]
+path = "../caos-rocaos-packet"

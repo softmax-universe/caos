@@ -559,20 +559,21 @@ impl CornetLeaseLedger {
                 ticket.cage_slot
             )));
         }
-        if ticket.window_gen < entry.window_gen {
+        if entry.window_gen == 2047 && ticket.window_gen == 0 {
+            entry.window_gen = 0;
+            entry.seen_bitmap8 = 0;
+        } else if ticket.window_gen < entry.window_gen {
             self.dropped_replays += 1;
             return Err(PacketError::ReplayCageDuplicate {
                 window_gen: ticket.window_gen,
                 cage_slot: ticket.cage_slot,
             });
-        }
-        if ticket.window_gen > entry.window_gen + 1 {
+        } else if ticket.window_gen > entry.window_gen + 1 {
             return Err(PacketError::SpliceWindowOutOfRange(format!(
                 "window_gen {} jumped past active {} + 1",
                 ticket.window_gen, entry.window_gen
             )));
-        }
-        if ticket.window_gen == entry.window_gen + 1 {
+        } else if ticket.window_gen == entry.window_gen + 1 {
             entry.window_gen = ticket.window_gen;
             entry.seen_bitmap8 = 0;
         }

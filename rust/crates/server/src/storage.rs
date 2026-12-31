@@ -17,6 +17,25 @@ pub(crate) struct TreeEntry {
 /// `GET /object/<hash>` — return the serialized object: git's native
 /// `<type> <size>\0<content>` form (uncompressed).
 pub(crate) fn get_object(config: &Config, hash: &str) -> Result<Vec<u8>, HttpError> {
+    config
+        .metrics
+        .http_object_gets
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(rocaos) = &config.rocaos {
+        let _ = gix::ObjectId::from_hex(hash.as_bytes())
+            .map_err(|err| HttpError::new(400, format!("invalid hash: {err}")))?;
+        return match rocaos.get_raw_object(hash) {
+            Ok(Some((_kind, _body, raw))) => {
+                config
+                    .metrics
+                    .http_object_bytes_out
+                    .fetch_add(raw.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                Ok(raw)
+            }
+            Ok(None) => Err(HttpError::new(404, format!("object not found: {hash}"))),
+            Err(err) => Err(HttpError::new(500, format!("RoCAOS get failed: {err}"))),
+        };
+    }
     let repo = config.repo.to_thread_local();
     let id = gix::ObjectId::from_hex(hash.as_bytes())
         .map_err(|err| HttpError::new(400, format!("invalid hash: {err}")))?;
@@ -25,6 +44,10 @@ pub(crate) fn get_object(config: &Config, hash: &str) -> Result<Vec<u8>, HttpErr
         .map_err(|err| HttpError::new(404, format!("object not found: {err}")))?;
     let mut out = format!("{} {}\0", object.kind, object.data.len()).into_bytes();
     out.extend_from_slice(&object.data);
+    config
+        .metrics
+        .http_object_bytes_out
+        .fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
     Ok(out)
 }
 
@@ -33,6 +56,19 @@ pub(crate) fn get_object(config: &Config, hash: &str) -> Result<Vec<u8>, HttpErr
 /// `caos put` uses it to prune whole subtrees it would otherwise re-send (a
 /// stored tree's descendants are stored too — this repo never GCs).
 pub(crate) fn head_object(config: &Config, hash: &str) -> Result<Vec<u8>, HttpError> {
+    config
+        .metrics
+        .http_object_heads
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(rocaos) = &config.rocaos {
+        let _ = gix::ObjectId::from_hex(hash.as_bytes())
+            .map_err(|err| HttpError::new(400, format!("invalid hash: {err}")))?;
+        return match rocaos.head_object(hash) {
+            Ok(true) => Ok(Vec::new()),
+            Ok(false) => Err(HttpError::new(404, format!("object not found: {hash}"))),
+            Err(err) => Err(HttpError::new(500, format!("RoCAOS head failed: {err}"))),
+        };
+    }
     let repo = config.repo.to_thread_local();
     let id = gix::ObjectId::from_hex(hash.as_bytes())
         .map_err(|err| HttpError::new(400, format!("invalid hash: {err}")))?;
@@ -44,6 +80,38 @@ pub(crate) fn head_object(config: &Config, hash: &str) -> Result<Vec<u8>, HttpEr
 /// `POST /object/` — store a serialized object (`<type> <size>\0<content>`) and
 /// return its hash (hex + `\n`). The type and size come from the body's header.
 pub(crate) fn post_object(config: &Config, body: &[u8]) -> Result<Vec<u8>, HttpError> {
+    config
+        .metrics
+        .http_object_posts
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    config
+        .metrics
+        .http_object_bytes_in
+        .fetch_add(body.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    if let Some(rocaos) = &config.rocaos {
+        let (kind, content) = parse_posted_object(body)?;
+        match kind {
+            gix::object::Kind::Blob => {}
+            gix::object::Kind::Tree => {
+                let _ = gix::objs::TreeRef::from_bytes(content, gix::hash::Kind::Sha1)
+                    .map_err(|err| HttpError::new(400, format!("invalid tree: {err}")))?;
+            }
+            gix::object::Kind::Commit => {
+                let _ = gix::objs::CommitRef::from_bytes(content, gix::hash::Kind::Sha1)
+                    .map_err(|err| HttpError::new(400, format!("invalid commit: {err}")))?;
+            }
+            other => {
+                return Err(HttpError::new(
+                    400,
+                    format!("unsupported object type: {other} (expected blob, tree, or commit)"),
+                ))
+            }
+        }
+        let id = rocaos
+            .post_raw_object(body)
+            .map_err(|(code, msg)| HttpError::new(code, msg))?;
+        return Ok(format!("{id}\n").into_bytes());
+    }
     let repo = config.repo.to_thread_local();
     let (kind, content) = parse_posted_object(body)?;
     let id = match kind {
@@ -262,6 +330,9 @@ fn parse_posted_object(body: &[u8]) -> Result<(gix::object::Kind, &[u8]), HttpEr
 /// shape matches what a client would POST, so the hashes — and therefore the
 /// cache keys — are identical no matter who builds the request.
 pub(crate) fn store_git_blob(config: &Config, content: &[u8]) -> Result<gix::ObjectId, String> {
+    if let Some(rocaos) = &config.rocaos {
+        return rocaos.post_typed(caos_rocaos_packet::rocaos::ObjectKind::Blob, content);
+    }
     write(config, gix::object::Kind::Blob, content).map_err(|e| format!("writing blob: {e}"))
 }
 
@@ -272,6 +343,14 @@ pub(crate) fn store_git_tree(
     mut entries: Vec<gix::objs::tree::Entry>,
 ) -> Result<gix::ObjectId, String> {
     entries.sort();
+    if let Some(rocaos) = &config.rocaos {
+        let tree = gix::objs::Tree { entries };
+        use gix::objs::WriteTo;
+        let mut data = Vec::new();
+        tree.write_to(&mut data)
+            .map_err(|e| format!("encoding tree: {e}"))?;
+        return rocaos.post_typed(caos_rocaos_packet::rocaos::ObjectKind::Tree, &data);
+    }
     let repo = config.repo.to_thread_local();
     for entry in &entries {
         if !entry.mode.is_commit() {
@@ -324,6 +403,13 @@ pub(crate) fn fetch_blob(config: &Config, hash: &str) -> Result<Vec<u8>, String>
 /// Read a git object from the in-process object database, returning its
 /// `(type, content)`.
 pub(crate) fn fetch_object(config: &Config, hash: &str) -> Result<(String, Vec<u8>), String> {
+    if let Some(rocaos) = &config.rocaos {
+        return match rocaos.get_raw_object(hash) {
+            Ok(Some((kind, body, _raw))) => Ok((kind, body)),
+            Ok(None) => Err(format!("object {hash} not found in RoCAOS slabs")),
+            Err(e) => Err(format!("RoCAOS fetch_object {hash}: {e}")),
+        };
+    }
     let repo = config.repo.to_thread_local();
     let id = gix::ObjectId::from_hex(hash.as_bytes())
         .map_err(|e| format!("invalid hash {hash}: {e}"))?;

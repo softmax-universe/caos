@@ -368,11 +368,10 @@ struct Job {
     key: Option<String>,
     /// The tenure whose owner this job was handed to, once it has been.
     tenure: Option<String>,
-    /// An eviction has already been issued for this job while it waited. It
-    /// stops two idle owners from both leaving for one job: the first leaves
-    /// slowly (SIGTERM, then a grace period), and the job is still pending
-    /// when the second parks.
+    /// An eviction has already been issued for this job while it waited.
     kicked: bool,
+    cornet_grant_id: Option<u64>,
+    packet_plane: Option<serde_json::Value>,
 }
 
 /// The runner that owns one key: the only one that is ever handed a job for it.
@@ -628,17 +627,48 @@ fn payload(job: &Job) -> String {
                 .collect(),
         );
     }
+    if valid_native_image(&job.image_ref) {
+        body["worker_image"] = serde_json::Value::String(job.image_ref.clone());
+    }
+    if let Some(pp) = &job.packet_plane {
+        body["packet_plane"] = pp.clone();
+    }
     body.to_string()
 }
 
 /// What a request says about itself rather than about the work: neither is in
 /// the ArgTree or the cache key.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct RequestMeta {
     /// The request comes from a prober, so its times are kept apart.
     pub(crate) probe: bool,
     /// Scheduling priority, already in range ([`clamp_priority`]).
     pub(crate) priority: i32,
+    /// Phase 5 `Cornet` grant id + packet-plane lease JSON for this job.
+    pub(crate) packet_plane: Option<(u64, serde_json::Value)>,
+}
+
+pub(crate) fn cancel_by_arg_tree(arg_tree: &str) -> Vec<u64> {
+    let mut st = lock();
+    let ids: Vec<u64> = st
+        .jobs
+        .iter()
+        .filter(|(_, j)| j.arg_tree == arg_tree)
+        .map(|(&id, _)| id)
+        .collect();
+    let mut grants = Vec::new();
+    for id in ids {
+        if st.jobs.contains_key(&id) {
+            let job = remove_job(&mut st, id);
+            if let Some(g) = job.cornet_grant_id {
+                grants.push(g);
+            }
+            let _ = job
+                .events
+                .send(DispatchEvent::Outcome(Outcome::Failed("cancelled".to_string())));
+        }
+    }
+    grants
 }
 
 /// A deduped request joined the run of `arg_tree`: every live job for it takes
@@ -696,6 +726,8 @@ pub(crate) fn dispatch(
                 key,
                 tenure: None,
                 kicked: false,
+                cornet_grant_id: request.packet_plane.as_ref().map(|(g, _)| *g),
+                packet_plane: request.packet_plane.map(|(_, pp)| pp),
             },
         );
         offer_job(&mut st, id);
@@ -1892,6 +1924,8 @@ mod tests {
                 events,
                 tenure: None,
                 kicked: false,
+                cornet_grant_id: None,
+                packet_plane: None,
             },
         );
         offer_job(st, id);

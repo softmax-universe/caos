@@ -104,8 +104,8 @@ const DEFAULT_REGISTRY_PUSH_URL: &str = "http://caos-registry:5000";
 /// `CAOS_REGISTRY_PULL_HOST`.
 const DEFAULT_REGISTRY_PULL_HOST: &str = "localhost:5000";
 
-/// Redis (host:port) used to cache results. Override with `CAOS_REDIS_ADDR`.
-const DEFAULT_REDIS_ADDR: &str = "caos-redis:6379";
+/// Redis (host:port) used to cache results, or `"memory"` for in-process standalone operation.
+const DEFAULT_REDIS_ADDR: &str = "memory";
 
 /// Runtime configuration, read once from the environment at startup. Cloning
 /// is cheap and lets admitted sub-runs outlive the request thread that launched
@@ -153,6 +153,11 @@ struct Config {
     /// The git object database, served directly (storage is now in-process).
     /// Thread-safe: each request thread takes a local handle via `to_thread_local`.
     repo: gix::ThreadSafeRepository,
+    /// `RoCAOS` rolling-slab + Phase 5 `1,280 B` IPv6 rotary packet-plane backend
+    /// (`CAOS_STORAGE_BACKEND=rocaos`, default `rocaos`; `None` when `CAOS_STORAGE_BACKEND=loose`).
+    rocaos: Option<Arc<packet_plane::RocaosBackend>>,
+    /// Live HTTP `/object` + Phase 5 UDP + disk telemetry (`GET /metrics/rocaos`).
+    metrics: Arc<packet_plane::StorageMetrics>,
 }
 
 /// The stack limit (`RLIMIT_STACK`, soft) this process runs with, and so
@@ -323,6 +328,33 @@ fn main() {
         std::process::exit(1);
     });
 
+    let metrics = Arc::new(packet_plane::StorageMetrics::default());
+    let storage_backend = env_or("CAOS_STORAGE_BACKEND", "rocaos");
+    let rocaos = match storage_backend.as_str() {
+        "loose" => None,
+        "rocaos" => {
+            let udp_bind = std::env::var("CAOS_PACKET_PLANE_UDP").ok();
+            let backend = packet_plane::RocaosBackend::open(
+                std::path::Path::new(&git_dir),
+                udp_bind.as_deref(),
+                Arc::clone(&metrics),
+            )
+            .unwrap_or_else(|err| {
+                eprintln!("fatal: {err}");
+                std::process::exit(1);
+            });
+            eprintln!(
+                "caos-server: RoCAOS rolling-slab storage active at {}/rocaos-slabs (Phase 5 UDP: {:?})",
+                git_dir, backend.udp_addr
+            );
+            Some(backend)
+        }
+        other => {
+            eprintln!("fatal: unknown CAOS_STORAGE_BACKEND={other:?} (expected 'rocaos' or 'loose')");
+            std::process::exit(1);
+        }
+    };
+
     // Shared read-only across handler threads (one per request, see below).
     let config = Arc::new(Config {
         registry_push_url: env_or("CAOS_REGISTRY_PUSH_URL", DEFAULT_REGISTRY_PUSH_URL),
@@ -334,6 +366,8 @@ fn main() {
         git_dir,
         secrets_git,
         repo,
+        rocaos,
+        metrics,
     });
 
     let server = match Server::http(addr.as_str()) {
@@ -955,6 +989,28 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
         // when the starter did not say (a dev or test stack), so a caller can
         // tell "not told" from "empty".
         Method::Get if path == "/version" => Ok(server_rev().into_bytes()),
+        Method::Get if path == "/metrics/rocaos" => Ok(packet_plane::metrics_endpoint(config)),
+        Method::Post if path.starts_with("/cancel/") => {
+            let secrets = secret_context(config, request)?;
+            compute::cancel_ticket_endpoint(config, path.trim_start_matches("/cancel/"), &secrets)
+        }
+        Method::Post if path == "/rocaos/export-pack" => {
+            let Some(rocaos) = &config.rocaos else {
+                return Err(HttpError::new(400, "CAOS_STORAGE_BACKEND is not rocaos"));
+            };
+            let mut body = String::new();
+            request.as_reader().read_to_string(&mut body)?;
+            let roots: Vec<String> = body
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect();
+            let bytes = rocaos
+                .export_roots_pack_to_git_dir(&roots, std::path::Path::new(&config.git_dir))
+                .map_err(|e| HttpError::new(500, e))?;
+            Ok(format!("{bytes}\n").into_bytes())
+        }
         Method::Get if path == "/resolve-image" => compute::resolve_image_endpoint(config, &query),
         Method::Get if path == "/secrets/tool-tree" => {
             let secrets = secret_context(config, request)?;

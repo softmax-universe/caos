@@ -1052,7 +1052,14 @@ fn run_dispatch_inner(
         // cache key — and the container runner drops them at `/secret/<name>`.
         // Read from `arg_entries` before dispatch takes ownership of it.
         let granted = crate::secrets::grant(config, secrets, &arg_entries);
-        crate::runner::dispatch(
+        let packet_plane = match &config.rocaos {
+            Some(rocaos) => rocaos
+                .mint_job_lease(arg_entries.get("workspace").map(String::as_str))
+                .map_err(|e| fail(HttpError::new(500, e)))?,
+            None => None,
+        };
+        register_active_arg_tree(arg_tree);
+        let dispatched = crate::runner::dispatch(
             arg_tree,
             arg_entries,
             &image_ref,
@@ -1060,6 +1067,7 @@ fn run_dispatch_inner(
             crate::runner::RequestMeta {
                 probe: secrets.probe(),
                 priority: secrets.priority(),
+                packet_plane,
             },
             |sub_request| start_sub_run(config, sub_request, &child_stack, secrets),
             |note| match note {
@@ -1068,8 +1076,9 @@ fn run_dispatch_inner(
                     crate::status::out_trace(config, arg_tree, &oid)
                 }
             },
-        )
-        .map_err(fail)?
+        );
+        unregister_active_arg_tree(arg_tree);
+        dispatched.map_err(fail)?
     };
 
     if result_hash(&result).is_empty() {
@@ -2000,8 +2009,8 @@ fn resolve_promise(
                 }
             },
         };
-        let waited = crate::refs::wait_for_change(
-            &config.git_dir,
+        let waited = crate::refs::wait_for_change_config(
+            config,
             name,
             &from,
             Duration::from_secs(seconds),
@@ -2554,6 +2563,11 @@ fn pin_result(config: &Config, arg_tree: &str, result: &str) -> Result<(), HttpE
         ));
     }
     let refname = format!("refs/caos/res/{arg_tree}");
+    if let Some(rocaos) = &config.rocaos {
+        return rocaos
+            .cas_ref(&refname, hash, None)
+            .map_err(|e| HttpError::new(500, format!("RoCAOS pin_result {refname}: {e}")));
+    }
     pin_result_in(&config.git_dir, &refname, hash)
 }
 
@@ -3235,8 +3249,36 @@ fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
+#[derive(Default)]
+struct MemoryCache {
+    kv: HashMap<String, (String, Option<Instant>)>,
+    lists: HashMap<String, Vec<String>>,
+    hashes: HashMap<String, HashMap<String, String>>,
+    zsets: HashMap<String, HashMap<String, u64>>,
+}
+
+fn memory_cache() -> &'static Mutex<MemoryCache> {
+    static MEM: OnceLock<Mutex<MemoryCache>> = OnceLock::new();
+    MEM.get_or_init(|| Mutex::new(MemoryCache::default()))
+}
+
+fn is_memory_cache(addr: &str) -> bool {
+    let t = addr.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("memory")
+}
+
 /// `GET key` from Redis, returning the value or None if the key is absent.
 fn cache_get(addr: &str, key: &str) -> Result<Option<String>, String> {
+    if is_memory_cache(addr) {
+        let mut mem = memory_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((val, exp)) = mem.kv.get(key) {
+            if exp.is_none_or(|until| Instant::now() < until) {
+                return Ok(Some(val.clone()));
+            }
+        }
+        mem.kv.remove(key);
+        return Ok(None);
+    }
     let mut stream = redis_connect(addr)?;
     stream
         .write_all(&resp_command(&["GET", key]))
@@ -3246,6 +3288,11 @@ fn cache_get(addr: &str, key: &str) -> Result<Option<String>, String> {
 
 /// `SET key value` in Redis.
 fn cache_set(addr: &str, key: &str, value: &str) -> Result<(), String> {
+    if is_memory_cache(addr) {
+        let mut mem = memory_cache().lock().unwrap_or_else(|e| e.into_inner());
+        mem.kv.insert(key.to_string(), (value.to_string(), None));
+        return Ok(());
+    }
     let mut stream = redis_connect(addr)?;
     stream
         .write_all(&resp_command(&["SET", key, value]))
@@ -3255,6 +3302,14 @@ fn cache_set(addr: &str, key: &str, value: &str) -> Result<(), String> {
 
 /// `SET key value EX secs` in Redis: a value that expires unless set again.
 fn cache_set_ex(addr: &str, key: &str, value: &str, secs: u64) -> Result<(), String> {
+    if is_memory_cache(addr) {
+        let mut mem = memory_cache().lock().unwrap_or_else(|e| e.into_inner());
+        mem.kv.insert(
+            key.to_string(),
+            (value.to_string(), Some(Instant::now() + Duration::from_secs(secs))),
+        );
+        return Ok(());
+    }
     let mut stream = redis_connect(addr)?;
     let secs = secs.to_string();
     stream
@@ -3264,14 +3319,15 @@ fn cache_set_ex(addr: &str, key: &str, value: &str, secs: u64) -> Result<(), Str
 }
 
 /// `RPUSH key value` — append one element to a Redis list.
-///
-/// The trace record ([`crate::status`]) is a list rather than a rewritten blob
-/// precisely so this is an APPEND: a read-modify-write of a growing JSON value
-/// would be check-then-act across the threads a map fans out onto, and would
-/// re-serialize the whole record once per child. Redis serializes concurrent
-/// pushes to one key itself, so the map's threads need no coordination — and
-/// since every event carries its own timestamp, list order is not load-bearing.
 pub(crate) fn list_append(addr: &str, key: &str, value: &str) -> Result<(), String> {
+    if is_memory_cache(addr) {
+        let mut mem = memory_cache().lock().unwrap_or_else(|e| e.into_inner());
+        mem.lists
+            .entry(key.to_string())
+            .or_default()
+            .push(value.to_string());
+        return Ok(());
+    }
     let mut stream = redis_connect(addr)?;
     stream
         .write_all(&resp_command(&["RPUSH", key, value]))
@@ -3280,10 +3336,16 @@ pub(crate) fn list_append(addr: &str, key: &str, value: &str) -> Result<(), Stri
 }
 
 /// `RPUSH key value` for every pair, over one connection: one write, then
-/// every reply. Indexing a tree appends thousands, and a connection each would
-/// cost more than the walk.
+/// every reply.
 pub(crate) fn list_append_many(addr: &str, pairs: &[(String, String)]) -> Result<(), String> {
     if pairs.is_empty() {
+        return Ok(());
+    }
+    if is_memory_cache(addr) {
+        let mut mem = memory_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for (k, v) in pairs {
+            mem.lists.entry(k.clone()).or_default().push(v.clone());
+        }
         return Ok(());
     }
     let mut stream = redis_connect(addr)?;
@@ -3301,6 +3363,14 @@ pub(crate) fn list_append_many(addr: &str, pairs: &[(String, String)]) -> Result
 
 /// `HVALS key` — every value of a hash, in no particular order.
 pub(crate) fn hash_values(addr: &str, key: &str) -> Result<Vec<String>, String> {
+    if is_memory_cache(addr) {
+        let mem = memory_cache().lock().unwrap_or_else(|e| e.into_inner());
+        return Ok(mem
+            .hashes
+            .get(key)
+            .map(|h| h.values().cloned().collect())
+            .unwrap_or_default());
+    }
     let mut stream = redis_connect(addr)?;
     stream
         .write_all(&resp_command(&["HVALS", key]))
@@ -3311,6 +3381,10 @@ pub(crate) fn hash_values(addr: &str, key: &str) -> Result<Vec<String>, String> 
 /// `HGET key field` — one field of a hash, or None when the key or the field
 /// is absent.
 pub(crate) fn hash_get(addr: &str, key: &str, field: &str) -> Result<Option<String>, String> {
+    if is_memory_cache(addr) {
+        let mem = memory_cache().lock().unwrap_or_else(|e| e.into_inner());
+        return Ok(mem.hashes.get(key).and_then(|h| h.get(field)).cloned());
+    }
     let mut stream = redis_connect(addr)?;
     stream
         .write_all(&resp_command(&["HGET", key, field]))
@@ -3320,6 +3394,14 @@ pub(crate) fn hash_get(addr: &str, key: &str, field: &str) -> Result<Option<Stri
 
 /// `HSET key field value` — set one field of a hash, creating the hash.
 pub(crate) fn hash_set(addr: &str, key: &str, field: &str, value: &str) -> Result<(), String> {
+    if is_memory_cache(addr) {
+        let mut mem = memory_cache().lock().unwrap_or_else(|e| e.into_inner());
+        mem.hashes
+            .entry(key.to_string())
+            .or_default()
+            .insert(field.to_string(), value.to_string());
+        return Ok(());
+    }
     let mut stream = redis_connect(addr)?;
     stream
         .write_all(&resp_command(&["HSET", key, field, value]))
@@ -3329,6 +3411,10 @@ pub(crate) fn hash_set(addr: &str, key: &str, field: &str, value: &str) -> Resul
 
 /// `LRANGE key 0 -1` — the whole list, in insertion order.
 pub(crate) fn list_read(addr: &str, key: &str) -> Result<Vec<String>, String> {
+    if is_memory_cache(addr) {
+        let mem = memory_cache().lock().unwrap_or_else(|e| e.into_inner());
+        return Ok(mem.lists.get(key).cloned().unwrap_or_default());
+    }
     let mut stream = redis_connect(addr)?;
     stream
         .write_all(&resp_command(&["LRANGE", key, "0", "-1"]))
@@ -3336,9 +3422,6 @@ pub(crate) fn list_read(addr: &str, key: &str) -> Result<Vec<String>, String> {
     read_array_reply(&mut BufReader::new(stream))
 }
 
-/// `ZADD key score member…`, then `ZREMRANGEBYSCORE key 0 (expire_below`: mark
-/// each member as seen at `score` and forget the ones last seen before
-/// `expire_below`.
 pub(crate) fn sorted_set_touch(
     addr: &str,
     key: &str,
@@ -3346,6 +3429,15 @@ pub(crate) fn sorted_set_touch(
     members: &[String],
     expire_below: u64,
 ) -> Result<(), String> {
+    if is_memory_cache(addr) {
+        let mut mem = memory_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let set = mem.zsets.entry(key.to_string()).or_default();
+        for m in members {
+            set.insert(m.clone(), score);
+        }
+        set.retain(|_, &mut s| s >= expire_below);
+        return Ok(());
+    }
     let score = score.to_string();
     let mut add = vec!["ZADD", key];
     for member in members {
@@ -3368,6 +3460,15 @@ pub(crate) fn sorted_set_touch(
 
 /// `ZCOUNT key min +inf`: the members scored `min` or later.
 pub(crate) fn sorted_set_count(addr: &str, key: &str, min: u64) -> Result<i64, String> {
+    if is_memory_cache(addr) {
+        let mem = memory_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let n = mem
+            .zsets
+            .get(key)
+            .map(|s| s.values().filter(|&&v| v >= min).count() as i64)
+            .unwrap_or(0);
+        return Ok(n);
+    }
     let mut stream = redis_connect(addr)?;
     stream
         .write_all(&resp_command(&["ZCOUNT", key, &min.to_string(), "+inf"]))
@@ -3807,11 +3908,117 @@ impl Drop for TicketGuard {
             .take()
             .unwrap_or_else(|| "failed 500 the evaluation panicked".to_string());
         let key = ticket_key(&self.config, &self.ticket);
-        if let Err(e) = cache_set(&self.config.redis_addr, &key, &state) {
-            eprintln!("ticket {}: cannot record {state:?}: {e}", self.ticket);
+        // Do not overwrite an explicit cancellation (`failed 499 cancelled`).
+        let already_cancelled = cache_get(&self.config.redis_addr, &key)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.starts_with("failed 499 "));
+        if !already_cancelled {
+            if let Err(e) = cache_set(&self.config.redis_addr, &key, &state) {
+                eprintln!("ticket {}: cannot record {state:?}: {e}", self.ticket);
+            }
         }
         live_tickets().lock().unwrap().remove(&self.ticket);
     }
+}
+
+std::thread_local! {
+    static CURRENT_TICKET: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn ticket_readers() -> &'static Mutex<HashMap<String, Vec<String>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ticket_arg_trees() -> &'static Mutex<HashMap<String, Vec<String>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_ticket_readers(ticket: &str, readers: &[String]) {
+    ticket_readers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(ticket.to_string(), readers.to_vec());
+}
+
+fn register_active_arg_tree(arg_tree: &str) {
+    CURRENT_TICKET.with(|cell| {
+        if let Some(t) = cell.borrow().as_ref() {
+            ticket_arg_trees()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(t.clone())
+                .or_default()
+                .push(arg_tree.to_string());
+        }
+    });
+}
+
+fn unregister_active_arg_tree(arg_tree: &str) {
+    CURRENT_TICKET.with(|cell| {
+        if let Some(t) = cell.borrow().as_ref() {
+            if let Some(list) = ticket_arg_trees()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(t)
+            {
+                list.retain(|a| a != arg_tree);
+            }
+        }
+    });
+}
+
+pub(crate) fn cancel_ticket_endpoint(
+    config: &Config,
+    ticket: &str,
+    secrets: &crate::secrets::Context,
+) -> Result<Vec<u8>, HttpError> {
+    if ticket.len() != 40 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(HttpError::new(400, format!("invalid ticket: {ticket:?}")));
+    }
+    let key = ticket_key(config, ticket);
+    let Some(state) = cache_get(&config.redis_addr, &key)
+        .map_err(|e| HttpError::new(500, format!("reading ticket {ticket}: {e}")))?
+    else {
+        return Ok(b"unknown\n".to_vec());
+    };
+    if let Some(expected_readers) = ticket_readers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(ticket)
+        .cloned()
+    {
+        if !expected_readers.is_empty() {
+            let caller = secrets.reader_digests();
+            if !expected_readers.iter().any(|r| caller.contains(r)) {
+                return Err(HttpError::new(
+                    403,
+                    "caller does not hold the SecretReaderKey that started this ticket",
+                ));
+            }
+        }
+    }
+    if pending_owner(&state).is_none() {
+        return Ok(b"ended\n".to_vec());
+    }
+    let _ = cache_set(&config.redis_addr, &key, "failed 499 cancelled");
+    live_tickets().lock().unwrap().remove(ticket);
+    let trees = ticket_arg_trees()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(ticket)
+        .unwrap_or_default();
+    for tree in trees {
+        let grants = crate::runner::cancel_by_arg_tree(&tree);
+        if let Some(rocaos) = &config.rocaos {
+            for g in grants {
+                rocaos.expire_lease(g);
+            }
+        }
+    }
+    Ok(b"cancelled\n".to_vec())
 }
 
 /// `POST /start/<verb>` — begin an evaluation and return its ticket at once.
@@ -3838,6 +4045,7 @@ fn begin_expression(
 ) -> Result<String, HttpError> {
     let expression = parse_expression(verb, params)?;
     let ticket = ticket_of(config, &expression, secrets)?;
+    record_ticket_readers(&ticket, secrets.reader_digests());
     let secrets = secrets.clone();
     let label = trace_label(verb, expression.args.iter().map(String::as_str));
     start_work(config, &ticket, label, move |config, ticket| {
@@ -3859,6 +4067,7 @@ pub(crate) fn start_bundle(
 ) -> Result<Vec<u8>, HttpError> {
     let json = parse_bundle_body(body)?;
     let ticket = bundle_ticket(config, &json, secrets)?;
+    record_ticket_readers(&ticket, secrets.reader_digests());
     let (secrets, token) = (secrets.clone(), token.map(str::to_string));
     // A locator is mostly its URL and a 40-character rev, which fill a label
     // before it reaches the one part that says what runs: the `dir=`.
@@ -4038,6 +4247,7 @@ fn start_work(
         .name(format!("ticket-{ticket}"))
         .stack_size(EVAL_STACK_BYTES)
         .spawn(move || {
+            CURRENT_TICKET.with(|c| *c.borrow_mut() = Some(guard.ticket.clone()));
             crate::status::requested(&guard.config, &guard.ticket);
             crate::status::started(&guard.config, &guard.ticket);
             crate::status::named(&guard.config, &guard.ticket, &label);
@@ -4800,6 +5010,8 @@ mod receipt_tests {
             secrets_git: dir.to_str().unwrap().into(),
             blacklist: dir.join("blacklist").to_str().unwrap().into(),
             repo: repo.into_sync(),
+            rocaos: None,
+            metrics: std::sync::Arc::default(),
         };
         let answer = run_with(&config, &format!("req={arg_tree}"), |actual| {
             assert_eq!(actual, arg_tree);

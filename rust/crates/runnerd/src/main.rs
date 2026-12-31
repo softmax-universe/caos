@@ -173,10 +173,21 @@ struct Config {
     /// `CAOS_WORKER_UID=0` declares its root grant. Unset here means no worker
     /// can be granted it at all, whatever the image claims.
     socket: Option<String>,
-    /// Memo for `image_grants`: image ref -> what it declared. Refs are
-    /// content-addressed, so a cached answer cannot go stale, and the same
-    /// handful of images run over and over.
+    /// Memo for `image_grants`: image ref -> what it declared.
     grants: Mutex<HashMap<String, ImageGrants>>,
+    /// Optional native executable advertisement (`CAOS_RUNNER_WORKER_IMAGE`, e.g. `native@sha256:...`).
+    worker_image: Option<String>,
+    /// Optional zero-Docker `bwrap` sandbox config (`CAOS_SANDBOX=bwrap`).
+    bwrap: Option<BwrapConfig>,
+}
+
+struct BwrapConfig {
+    bwrap_bin: String,
+    merged_bin_dir: std::path::PathBuf,
+    worker_bin: std::path::PathBuf,
+    scratch_root: std::path::PathBuf,
+    euid: u32,
+    egid: u32,
 }
 
 /// What an image asks for in its own config env. Both are read from the IMAGE,
@@ -338,6 +349,17 @@ fn main() {
     install_termination_handlers();
     let required = required_args(&env_or("CAOS_RUNNER_REQUIRE", ""));
     let volumes = grants_volumes(&required);
+    let worker_image = std::env::var("CAOS_RUNNER_WORKER_IMAGE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let bwrap = if env_or("CAOS_SANDBOX", "docker") == "bwrap" {
+        Some(init_bwrap_config().unwrap_or_else(|err| {
+            eprintln!("fatal: initializing bwrap sandbox: {err}");
+            std::process::exit(1);
+        }))
+    } else {
+        None
+    };
     let config = Arc::new(Config {
         server_url: as_address(&env_or("CAOS_SERVER_URL", "http://caos-server")),
         worker_redis_addr: std::env::var("CAOS_WORKER_REDIS_ADDR")
@@ -360,15 +382,17 @@ fn main() {
             .filter(|s| !s.is_empty()),
         required,
         volumes,
+        worker_image,
+        bwrap,
     });
     // The required set is part of this line because it is what decides which
     // jobs this process can ever see, and `stack/serve` greps this line to know
     // runnerd is up.
     eprintln!(
-        "caos-runnerd: {} slots, server {}, network {}, requiring {:?}, {}",
+        "caos-runnerd: {} slots, server {}, sandbox {}, requiring {:?}, {}",
         config.slots,
         config.server_url,
-        config.network,
+        if config.bwrap.is_some() { "bwrap" } else { "docker" },
         config.required,
         if config.volumes {
             "granting persistent volumes (the nix runner)"
@@ -376,7 +400,9 @@ fn main() {
             "granting no persistent volumes"
         }
     );
-    reap_leftovers(&config);
+    if config.bwrap.is_none() {
+        reap_leftovers(&config);
+    }
     let mut threads = Vec::new();
     for slot in 1..config.slots {
         let config = Arc::clone(&config);
@@ -552,11 +578,14 @@ fn grants_volumes(required: &std::collections::BTreeMap<String, String>) -> bool
 
 /// One long-poll. `Some(job)` to run; `None` on idle/evicted.
 fn poll(config: &Config) -> Result<Option<Job>, String> {
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "required": config.required,
         "lineage": [],
         "ttl_ms": POLL_TTL.as_millis() as u64,
     });
+    if let Some(img) = &config.worker_image {
+        body["worker_image"] = serde_json::Value::String(img.clone());
+    }
     let url = format!("{}/runner/poll", config.server_url.trim_end_matches('/'));
     let mut req = minreq::post(&url)
         .with_header("content-type", "application/json")
@@ -607,6 +636,10 @@ fn poll(config: &Config) -> Result<Option<Job>, String> {
 /// engine answers from an event, not a poll — and delete the container
 /// ourselves afterwards.
 fn run_container(config: &Config, slot: u32, job: &Job) {
+    if let Some(bwrap) = &config.bwrap {
+        run_bwrap_container(config, bwrap, slot, job);
+        return;
+    }
     eprintln!(
         "runnerd slot {slot}: arg_tree {} -> container ({})",
         job.arg_tree, job.image_ref
@@ -844,9 +877,12 @@ fn post_failure(config: &Config, job: &Job, error: &str, log: &str) -> Result<()
         .rev()
         .collect::<Vec<_>>()
         .join("\n");
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "req": job.arg_tree, "nonce": job.nonce, "ok": false, "error": error, "log": tail,
     });
+    if let Some(img) = &config.worker_image {
+        body["worker_image"] = serde_json::Value::String(img.clone());
+    }
     let url = format!("{}/runner/result", config.server_url.trim_end_matches('/'));
     let mut req = minreq::post(&url)
         .with_header("content-type", "application/json")
@@ -862,6 +898,180 @@ fn post_failure(config: &Config, job: &Job, error: &str, log: &str) -> Result<()
             "result post failed ({code}): {}",
             resp.as_str().unwrap_or("")
         )),
+    }
+}
+
+fn init_bwrap_config() -> Result<BwrapConfig, String> {
+    extern "C" {
+        fn geteuid() -> u32;
+        fn getegid() -> u32;
+    }
+    let bwrap_bin = env_or("CAOS_BWRAP_BIN", "/usr/bin/bwrap");
+    let caos_bin = std::path::PathBuf::from(
+        std::env::var("CAOS_BWRAP_CAOS_BIN")
+            .map_err(|_| "CAOS_SANDBOX=bwrap requires CAOS_BWRAP_CAOS_BIN=/path/to/caos")?,
+    )
+    .canonicalize()
+    .map_err(|e| format!("CAOS_BWRAP_CAOS_BIN: {e}"))?;
+    let worker_bin = std::path::PathBuf::from(
+        std::env::var("CAOS_BWRAP_WORKER_BIN")
+            .map_err(|_| "CAOS_SANDBOX=bwrap requires CAOS_BWRAP_WORKER_BIN=/path/to/worker")?,
+    )
+    .canonicalize()
+    .map_err(|e| format!("CAOS_BWRAP_WORKER_BIN: {e}"))?;
+    let scratch_root = match std::env::var("CAOS_BWRAP_SCRATCH") {
+        Ok(v) if !v.is_empty() => std::path::PathBuf::from(v),
+        _ => std::env::temp_dir().join("caos-bwrap-scratch"),
+    };
+    std::fs::create_dir_all(&scratch_root)
+        .map_err(|e| format!("creating {}: {e}", scratch_root.display()))?;
+    let merged_bin_dir = scratch_root.join(format!("merged-bin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&merged_bin_dir);
+    std::fs::create_dir_all(&merged_bin_dir)
+        .map_err(|e| format!("creating {}: {e}", merged_bin_dir.display()))?;
+    for entry in std::fs::read_dir("/usr/bin").map_err(|e| format!("reading /usr/bin: {e}"))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if name.to_str() == Some("caos") {
+            continue;
+        }
+        let target = std::path::Path::new("/usr/bin").join(&name);
+        let link = merged_bin_dir.join(&name);
+        let _ = std::os::unix::fs::symlink(target, link);
+    }
+    std::fs::copy(&caos_bin, merged_bin_dir.join("caos"))
+        .map_err(|e| format!("installing caos into merged-bin: {e}"))?;
+    let (euid, egid) = unsafe { (geteuid(), getegid()) };
+    Ok(BwrapConfig {
+        bwrap_bin,
+        merged_bin_dir,
+        worker_bin,
+        scratch_root,
+        euid,
+        egid,
+    })
+}
+
+fn run_bwrap_container(config: &Config, bwrap: &BwrapConfig, slot: u32, job: &Job) {
+    use std::os::unix::fs::PermissionsExt;
+    eprintln!(
+        "runnerd slot {slot}: arg_tree {} -> bwrap ({})",
+        job.arg_tree, job.image_ref
+    );
+    let job_dir = bwrap
+        .scratch_root
+        .join(format!("job-{}-{}", slot, job.nonce));
+    let _ = std::fs::remove_dir_all(&job_dir);
+    let cas_dir = job_dir.join("cas");
+    let secret_dir = job_dir.join("secret");
+    let run_dir = job_dir.join("run_caos");
+    for d in [&cas_dir, &secret_dir, &run_dir] {
+        if let Err(e) = std::fs::create_dir_all(d) {
+            let msg = format!("creating bwrap scratch {}: {e}", d.display());
+            let _ = post_failure(config, job, &msg, "");
+            return;
+        }
+    }
+
+    let mut command = Command::new(&bwrap.bwrap_bin);
+    command
+        .args(["--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent"])
+        .args(["--proc", "/proc", "--dev", "/dev"])
+        .args(["--ro-bind", "/usr", "/usr"])
+        .arg("--ro-bind")
+        .arg(&bwrap.merged_bin_dir)
+        .arg("/bin")
+        .args(["--symlink", "usr/sbin", "/sbin"])
+        .args(["--symlink", "usr/lib", "/lib"])
+        .args(["--symlink", "usr/lib64", "/lib64"])
+        .args(["--ro-bind", "/etc", "/etc"])
+        .arg("--ro-bind")
+        .arg(&bwrap.worker_bin)
+        .arg("/worker")
+        .arg("--bind")
+        .arg(&cas_dir)
+        .arg("/cas")
+        .arg("--bind")
+        .arg(&secret_dir)
+        .arg("/secret")
+        .arg("--bind")
+        .arg(&run_dir)
+        .arg("/run/caos")
+        .args(["--tmpfs", "/tmp", "--tmpfs", "/var/tmp", "--tmpfs", "/dev/shm"])
+        .args(["--setenv", "CAOS_SERVER_URL", &config.server_url])
+        .args(["--setenv", "CAOS_WORKER_UID", &bwrap.euid.to_string()])
+        .args(["--setenv", "CAOS_WORKER_GID", &bwrap.egid.to_string()])
+        .args(["--setenv", "CAOS_RUNNER_TTL_MS", "20"])
+        .args(["--setenv", "PATH", "/bin:/usr/local/bin:/usr/bin"])
+        .args(["--", CAOS_BIN, "runner", JOB_FROM_STDIN]);
+    if let Some(addr) = &config.worker_redis_addr {
+        command.args(["--setenv", "CAOS_WORKER_REDIS_ADDR", addr]);
+    }
+
+    let out = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            let mut stdin = child.stdin.take().expect("stdin is piped");
+            let payload = job.payload.clone();
+            let writer = std::thread::spawn(move || stdin.write_all(payload.as_bytes()));
+            let out = child.wait_with_output();
+            if let Ok(Err(e)) = writer.join() {
+                eprintln!("runnerd slot {slot}: writing job to bwrap stdin: {e}");
+            }
+            out
+        });
+
+    // Restore write bits on read-only CAS placeholders before removing scratch dir.
+    if let Ok(entries) = std::fs::read_dir(&cas_dir) {
+        let _ = std::fs::set_permissions(&cas_dir, std::fs::Permissions::from_mode(0o700));
+        for e in entries.flatten() {
+            chmod_recursive_writable(&e.path());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&job_dir);
+
+    let failure = match out {
+        Ok(out) => {
+            eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            if out.status.success() {
+                None
+            } else {
+                Some((
+                    format!("bwrap worker exited with {}", out.status),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                ))
+            }
+        }
+        Err(e) => Some((format!("running {}: {e}", bwrap.bwrap_bin), String::new())),
+    };
+    if let Some((error, log)) = failure {
+        eprintln!("runnerd slot {slot}: arg_tree {}: {error}", job.arg_tree);
+        if let Err(e) = post_failure(config, job, &error, &log) {
+            eprintln!("runnerd slot {slot}: reporting failure: {e}");
+        }
+    }
+}
+
+fn chmod_recursive_writable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_dir() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for e in entries.flatten() {
+                chmod_recursive_writable(&e.path());
+            }
+        }
+    } else {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
 }
 

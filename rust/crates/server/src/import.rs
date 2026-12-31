@@ -118,6 +118,7 @@ pub(crate) fn endpoint(
             repo: gix::open(&incoming.path)
                 .map_err(|_| failure("could not open staged import"))?
                 .into_sync(),
+            rocaos: None,
             ..config.clone()
         };
         // Each received object is exploded into a loose object as it is

@@ -357,6 +357,20 @@ pub enum IngestOutcome {
         step_id: Sha256Oid,
     },
     CinvVaultUnboxed(Vec<u8>),
+    ChunkBuffered {
+        chunk_idx: u32,
+        total_chunks: u32,
+    },
+    RawObjectStored {
+        oid_hex: String,
+    },
+    WorkspaceCheckpointed {
+        workspace_id: String,
+        root_tree_hex: String,
+    },
+    TreeMounted {
+        tree_oid_hex: String,
+    },
 }
 
 /// Server-side (`caosd`) Phase 5 Packet Plane endpoint backed by `rocaos::Store`,
@@ -367,6 +381,7 @@ pub struct PacketPlaneServer {
     pub vaults: CinvVaultTable,
     pub server_horo: HoroCoordFd00,
     rib1_reassembly: std::collections::HashMap<(u64, u16), Vec<Option<Vec<u8>>>>,
+    curry_reassembly: std::collections::HashMap<(u64, u16), (u8, Vec<Option<Vec<u8>>>)>,
     grant_workspaces: std::collections::HashMap<u64, (String, bool)>,
     pub slab_mutations_applied: u64,
 }
@@ -379,6 +394,7 @@ impl PacketPlaneServer {
             vaults: CinvVaultTable::new(vault_seed),
             server_horo,
             rib1_reassembly: std::collections::HashMap::new(),
+            curry_reassembly: std::collections::HashMap::new(),
             grant_workspaces: std::collections::HashMap::new(),
             slab_mutations_applied: 0,
         }
@@ -660,6 +676,165 @@ impl PacketPlaneServer {
                         path,
                         step_id,
                     })
+                }
+                Verb::Curry => {
+                    // Chunked rotary continuation: `[xfer_id: u16, chunk_idx: u32, total_chunks: u32, inner_op: u8, chunk...]`
+                    if commit.payload.len() < 11 {
+                        return Err(PacketError::MalformedHeader("uvCurry chunk too short".into()));
+                    }
+                    let xfer_id = u16::from_be_bytes([commit.payload[0], commit.payload[1]]);
+                    let chunk_idx = u32::from_be_bytes([
+                        commit.payload[2],
+                        commit.payload[3],
+                        commit.payload[4],
+                        commit.payload[5],
+                    ]);
+                    let total_chunks = u32::from_be_bytes([
+                        commit.payload[6],
+                        commit.payload[7],
+                        commit.payload[8],
+                        commit.payload[9],
+                    ]);
+                    let inner_op = commit.payload[10];
+                    if total_chunks == 0
+                        || total_chunks > 262_144
+                        || chunk_idx >= total_chunks
+                    {
+                        return Err(PacketError::MalformedHeader("invalid uvCurry chunk header".into()));
+                    }
+                    let entry = self
+                        .curry_reassembly
+                        .entry((dgram.ticket.grant_id, xfer_id))
+                        .or_insert_with(|| (inner_op, vec![None; total_chunks as usize]));
+                    if entry.0 != inner_op || entry.1.len() != (total_chunks as usize) {
+                        return Err(PacketError::MalformedHeader("uvCurry metadata mismatch".into()));
+                    }
+                    entry.1[chunk_idx as usize] = Some(commit.payload[11..].to_vec());
+                    if entry.1.iter().all(|s| s.is_some()) {
+                        let (op, chunks) = self
+                            .curry_reassembly
+                            .remove(&(dgram.ticket.grant_id, xfer_id))
+                            .unwrap();
+                        let full: Vec<u8> = chunks.into_iter().flatten().flatten().collect();
+                        match op {
+                            0 => {
+                                // Full Put frame: `[mode_code, path_len, path, body...]`
+                                if full.len() < 2 {
+                                    return Err(PacketError::MalformedHeader("chunked Put too short".into()));
+                                }
+                                let mode = decode_mode_code(full[0])?;
+                                let path_len = full[1] as usize;
+                                if path_len == 0 || full.len() < 2 + path_len {
+                                    return Err(PacketError::MalformedHeader("chunked Put path invalid".into()));
+                                }
+                                let path = std::str::from_utf8(&full[2..2 + path_len])
+                                    .map_err(|_| PacketError::MalformedHeader("non-UTF8 path".into()))?
+                                    .to_string();
+                                let body = &full[2 + path_len..];
+                                let blob_hex = if sha1 {
+                                    let oid: Sha1Oid = self.store.post(ObjectKind::Blob, body)?;
+                                    self.store.workspace_put_leaf(&workspace_id, &path, mode, &oid)?;
+                                    oid.to_string()
+                                } else {
+                                    let oid: Sha256Oid = self.store.post(ObjectKind::Blob, body)?;
+                                    self.store.workspace_put_leaf(&workspace_id, &path, mode, &oid)?;
+                                    oid.to_string()
+                                };
+                                self.slab_mutations_applied += 1;
+                                let step_id = self.store.workspace_step_id(&workspace_id)?;
+                                Ok(IngestOutcome::PutApplied {
+                                    workspace_id,
+                                    path,
+                                    blob_oid_hex: blob_hex,
+                                    step_id,
+                                })
+                            }
+                            1 => {
+                                // Full DeltaPut frame: `[32-byte wide_base, mode_code, path_len, path, delta...]`
+                                if full.len() < 36 {
+                                    return Err(PacketError::MalformedHeader("chunked DeltaPut too short".into()));
+                                }
+                                let base_wide = &full[0..32];
+                                let mode = decode_mode_code(full[32])?;
+                                let path_len = full[33] as usize;
+                                if path_len == 0 || full.len() < 34 + path_len + 2 {
+                                    return Err(PacketError::MalformedHeader("chunked DeltaPut path invalid".into()));
+                                }
+                                let path = std::str::from_utf8(&full[34..34 + path_len])
+                                    .map_err(|_| PacketError::MalformedHeader("non-UTF8 path".into()))?
+                                    .to_string();
+                                let delta = &full[34 + path_len..];
+                                let blob_hex = if sha1 {
+                                    let mut b20 = [0u8; 20];
+                                    b20.copy_from_slice(&base_wide[0..20]);
+                                    let base_oid = Sha1Oid(b20);
+                                    let new_oid = self.store.apply_delta_put(&base_oid, delta)?;
+                                    self.store.workspace_put_leaf(&workspace_id, &path, mode, &new_oid)?;
+                                    new_oid.to_string()
+                                } else {
+                                    let mut b32 = [0u8; 32];
+                                    b32.copy_from_slice(base_wide);
+                                    let base_oid = Sha256Oid(b32);
+                                    let new_oid = self.store.apply_delta_put(&base_oid, delta)?;
+                                    self.store.workspace_put_leaf(&workspace_id, &path, mode, &new_oid)?;
+                                    new_oid.to_string()
+                                };
+                                self.slab_mutations_applied += 1;
+                                let step_id = self.store.workspace_step_id(&workspace_id)?;
+                                Ok(IngestOutcome::DeltaApplied {
+                                    workspace_id,
+                                    path,
+                                    blob_oid_hex: blob_hex,
+                                    step_id,
+                                })
+                            }
+                            2 => {
+                                // Standalone raw Git object `<type> <size>\0<content>`
+                                let oid_hex = if sha1 {
+                                    self.store.post_raw::<Sha1Oid>(&full)?.to_string()
+                                } else {
+                                    self.store.post_raw::<Sha256Oid>(&full)?.to_string()
+                                };
+                                self.slab_mutations_applied += 1;
+                                Ok(IngestOutcome::RawObjectStored { oid_hex })
+                            }
+                            other => Err(PacketError::MalformedHeader(format!(
+                                "unknown uvCurry inner_op {other}"
+                            ))),
+                        }
+                    } else {
+                        Ok(IngestOutcome::ChunkBuffered {
+                            chunk_idx,
+                            total_chunks,
+                        })
+                    }
+                }
+                Verb::Seal => {
+                    let root_tree_hex = if sha1 {
+                        self.store
+                            .workspace_checkpoint_tree::<Sha1Oid>(&workspace_id)?
+                            .to_string()
+                    } else {
+                        self.store
+                            .workspace_checkpoint_tree::<Sha256Oid>(&workspace_id)?
+                            .to_string()
+                    };
+                    self.slab_mutations_applied += 1;
+                    Ok(IngestOutcome::WorkspaceCheckpointed {
+                        workspace_id,
+                        root_tree_hex,
+                    })
+                }
+                Verb::Mount => {
+                    let tree_oid_hex = if sha1 {
+                        let oid: Sha1Oid = self.store.post(ObjectKind::Tree, &commit.payload)?;
+                        oid.to_string()
+                    } else {
+                        let oid: Sha256Oid = self.store.post(ObjectKind::Tree, &commit.payload)?;
+                        oid.to_string()
+                    };
+                    self.slab_mutations_applied += 1;
+                    Ok(IngestOutcome::TreeMounted { tree_oid_hex })
                 }
                 other => Err(PacketError::MalformedHeader(format!(
                     "unsupported DataCells verb {other:?}"
@@ -997,5 +1172,174 @@ impl PacketPlaneRunner {
             vault_id16,
             cinv_token48,
         )
+    }
+
+    pub fn cursor(&self) -> (u16, u8, u8, u16) {
+        (
+            self.window_gen,
+            self.cage_slot,
+            self.cage_bitmap8,
+            self.next_rib1_xfer,
+        )
+    }
+
+    pub fn set_cursor(&mut self, window_gen: u16, cage_slot: u8, cage_bitmap8: u8, next_xfer: u16) {
+        self.window_gen = window_gen;
+        self.cage_slot = cage_slot;
+        self.cage_bitmap8 = cage_bitmap8;
+        self.next_rib1_xfer = next_xfer;
+    }
+
+    pub fn build_delete_datagram(&mut self, path: &str, arg_path: &[u8; 5]) -> Result<Phase5Datagram> {
+        let p = path.as_bytes();
+        if p.is_empty() || p.len() > 255 {
+            return Err(PacketError::MalformedHeader("invalid delete path len".into()));
+        }
+        let mut frame = Vec::with_capacity(1 + p.len());
+        frame.push(p.len() as u8);
+        frame.extend_from_slice(p);
+        let ip = self.current_ipv6();
+        let cells = encode_commit_cells(Verb::Delete, 0, &frame, &ip, arg_path, 0, false)?;
+        self.wrap_cells(PacketKind::DataCells, cells, CornetState::Leased, false, true, 0, 0)
+    }
+
+    /// Streams an arbitrary-length frame (`inner_op = 0` Put, `1` DeltaPut, `2` Raw Git Object)
+    /// across `1..=N` unfragmented `64 + 64*K <= 1,280 B` rotary datagrams.
+    pub fn build_curry_chunk_datagrams(
+        &mut self,
+        inner_op: u8,
+        full_payload: &[u8],
+        arg_path: &[u8; 5],
+    ) -> Result<Vec<Phase5Datagram>> {
+        const MAX_CHUNK: usize = 800; // 11 B header + 800 B = 811 B <= 864 B rotary commit limit
+        let chunks: Vec<&[u8]> = if full_payload.is_empty() {
+            vec![&[][..]]
+        } else {
+            full_payload.chunks(MAX_CHUNK).collect()
+        };
+        let total = chunks.len() as u32;
+        let xfer_id = self.next_rib1_xfer;
+        self.next_rib1_xfer = self.next_rib1_xfer.wrapping_add(1);
+        let ip = self.current_ipv6();
+        let mut out = Vec::with_capacity(chunks.len());
+        for (idx, ch) in chunks.iter().enumerate() {
+            let mut body = Vec::with_capacity(11 + ch.len());
+            body.extend_from_slice(&xfer_id.to_be_bytes());
+            body.extend_from_slice(&(idx as u32).to_be_bytes());
+            body.extend_from_slice(&total.to_be_bytes());
+            body.push(inner_op);
+            body.extend_from_slice(ch);
+            let cells = encode_commit_cells(Verb::Curry, 0, &body, &ip, arg_path, 0, false)?;
+            out.push(self.wrap_cells(
+                PacketKind::DataCells,
+                cells,
+                CornetState::Leased,
+                false,
+                true,
+                0,
+                0,
+            )?);
+        }
+        Ok(out)
+    }
+
+    pub fn build_put_or_chunked_datagrams(
+        &mut self,
+        path: &str,
+        mode: &str,
+        body: &[u8],
+        arg_path: &[u8; 5],
+    ) -> Result<Vec<Phase5Datagram>> {
+        let p = path.as_bytes();
+        if p.is_empty() || p.len() > 255 {
+            return Err(PacketError::MalformedHeader("invalid path len".into()));
+        }
+        if 2 + p.len() + body.len() <= 800 {
+            Ok(vec![self.build_put_datagram(path, mode, body, arg_path, false, true)?])
+        } else {
+            let mut frame = Vec::with_capacity(2 + p.len() + body.len());
+            frame.push(encode_mode_code(mode)?);
+            frame.push(p.len() as u8);
+            frame.extend_from_slice(p);
+            frame.extend_from_slice(body);
+            self.build_curry_chunk_datagrams(0, &frame, arg_path)
+        }
+    }
+
+    pub fn build_delta_put_or_chunked_sha1_datagrams(
+        &mut self,
+        path: &str,
+        mode: &str,
+        base_oid: &Sha1Oid,
+        base_bytes: &[u8],
+        target_bytes: &[u8],
+        arg_path: &[u8; 5],
+    ) -> Result<Vec<Phase5Datagram>> {
+        let delta = create_git_delta(base_bytes, target_bytes)?;
+        let p = path.as_bytes();
+        if p.is_empty() || p.len() > 255 {
+            return Err(PacketError::MalformedHeader("invalid path len".into()));
+        }
+        if 34 + p.len() + delta.len() <= 800 {
+            let mut meta_and_delta = Vec::with_capacity(2 + p.len() + delta.len());
+            meta_and_delta.push(encode_mode_code(mode)?);
+            meta_and_delta.push(p.len() as u8);
+            meta_and_delta.extend_from_slice(p);
+            meta_and_delta.extend_from_slice(&delta);
+            let wide_base = widen_sha1_to_32(&base_oid.0);
+            let ip = self.current_ipv6();
+            let cells = encode_delta_put_cells(0, &wide_base, &meta_and_delta, &ip, arg_path, 0)?;
+            Ok(vec![self.wrap_cells(
+                PacketKind::DataCells,
+                cells,
+                CornetState::Leased,
+                false,
+                true,
+                0,
+                0,
+            )?])
+        } else {
+            let mut full = Vec::with_capacity(34 + p.len() + delta.len());
+            full.extend_from_slice(&widen_sha1_to_32(&base_oid.0));
+            full.push(encode_mode_code(mode)?);
+            full.push(p.len() as u8);
+            full.extend_from_slice(p);
+            full.extend_from_slice(&delta);
+            self.build_curry_chunk_datagrams(1, &full, arg_path)
+        }
+    }
+
+    pub fn build_seal_checkpoint_datagram(&mut self) -> Result<Phase5Datagram> {
+        let ip = self.current_ipv6();
+        let cells = encode_commit_cells(Verb::Seal, 0, b"checkpoint", &ip, &[0; 5], 0, false)?;
+        self.wrap_cells(
+            PacketKind::DataCells,
+            cells,
+            CornetState::Leased,
+            false,
+            true,
+            0,
+            0,
+        )
+    }
+
+    pub fn build_mount_tree_datagram(&mut self, tree_bytes: &[u8]) -> Result<Vec<Phase5Datagram>> {
+        if !tree_bytes.is_empty() && tree_bytes.len() <= 800 {
+            let ip = self.current_ipv6();
+            let cells = encode_commit_cells(Verb::Mount, 0, tree_bytes, &ip, &[0; 5], 0, false)?;
+            Ok(vec![self.wrap_cells(
+                PacketKind::DataCells,
+                cells,
+                CornetState::Leased,
+                false,
+                true,
+                0,
+                0,
+            )?])
+        } else {
+            let mut raw = format!("tree {}\0", tree_bytes.len()).into_bytes();
+            raw.extend_from_slice(tree_bytes);
+            self.build_curry_chunk_datagrams(2, &raw, &[0; 5])
+        }
     }
 }

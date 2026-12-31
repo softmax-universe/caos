@@ -92,6 +92,8 @@ impl Fixture {
             secrets_git: dir.display().to_string(),
             blacklist: dir.join("blacklist").display().to_string(),
             repo: repo.into_sync(),
+            rocaos: None,
+            metrics: Arc::default(),
         };
         let base = store_git_blob(&config, SENTINEL.as_bytes()).unwrap();
         let unique = store_git_blob(&config, dir.to_str().unwrap().as_bytes()).unwrap();

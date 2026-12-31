@@ -119,13 +119,19 @@ pub(crate) fn resolve_root(
         ));
     }
     let tree = fetch_tree(config, &url, &rev, token)?;
-    crate::run_required_git(&[
-        "--git-dir",
-        &config.git_dir,
-        "update-ref",
-        &format!("{TREE_REF_PREFIX}{rev}"),
-        &tree.to_string(),
-    ])?;
+    if let Some(rocaos) = &config.rocaos {
+        rocaos
+            .cas_ref(&format!("{TREE_REF_PREFIX}{rev}"), &tree.to_string(), None)
+            .map_err(|e| format!("pinning locator tree in RoCAOS: {e}"))?;
+    } else {
+        crate::run_required_git(&[
+            "--git-dir",
+            &config.git_dir,
+            "update-ref",
+            &format!("{TREE_REF_PREFIX}{rev}"),
+            &tree.to_string(),
+        ])?;
+    }
     Ok(tree)
 }
 
@@ -133,6 +139,24 @@ pub(crate) fn resolve_root(
 /// `rev-parse`, so a ref pointing straight at a tree and a stored commit read
 /// the same way.
 fn stored_tree(config: &Config, rev: &str) -> Option<gix::ObjectId> {
+    if let Some(rocaos) = &config.rocaos {
+        if let Ok(Some(tree_hex)) = rocaos.get_ref(&format!("{TREE_REF_PREFIX}{rev}")) {
+            if let Ok(oid) = gix::ObjectId::from_hex(tree_hex.as_bytes()) {
+                return Some(oid);
+            }
+        }
+        if let Ok(Some((kind, body, _))) = rocaos.get_raw_object(rev) {
+            if kind == "tree" {
+                if let Ok(oid) = gix::ObjectId::from_hex(rev.as_bytes()) {
+                    return Some(oid);
+                }
+            } else if kind == "commit" {
+                if let Ok(c) = gix::objs::CommitRef::from_bytes(&body, gix::hash::Kind::Sha1) {
+                    return Some(c.tree());
+                }
+            }
+        }
+    }
     for name in [format!("{TREE_REF_PREFIX}{rev}"), rev.to_string()] {
         let output = git(&config.git_dir)
             .args([
@@ -245,6 +269,43 @@ fn fetch_tree(
     }
     // Then into the store as loose objects, children first (`mod loose`): the
     // store is never packed. The check repository holds exactly the pack.
+    if let Some(rocaos) = &config.rocaos {
+        let mut blobs = Vec::new();
+        let mut trees = Vec::new();
+        let mut read = git(&check);
+        read.args(["cat-file", "--batch", "--batch-all-objects"]);
+        crate::loose::read_objects(read, None, |_, kind, data| {
+            match kind {
+                gix::object::Kind::Blob => blobs.push(data),
+                gix::object::Kind::Tree => trees.push(data),
+                _ => {}
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("reading locator objects for RoCAOS: {e}"))?;
+        for b in &blobs {
+            rocaos.post_typed(caos_rocaos_packet::rocaos::ObjectKind::Blob, b)?;
+        }
+        // Publish bottom-up so RoCAOS P2 closure passes on nested subtrees.
+        let mut remaining = trees;
+        while !remaining.is_empty() {
+            let before = remaining.len();
+            let mut next = Vec::new();
+            for t in remaining {
+                if rocaos
+                    .post_typed(caos_rocaos_packet::rocaos::ObjectKind::Tree, &t)
+                    .is_err()
+                {
+                    next.push(t);
+                }
+            }
+            if next.len() == before {
+                return Err("locator tree closure incomplete when publishing to RoCAOS".into());
+            }
+            remaining = next;
+        }
+        return Ok(oid);
+    }
     let mut loose = crate::loose::Staging::new(staging.path.join("loose"))
         .map_err(|e| format!("staging the locator tree: {e}"))?;
     let mut read = git(&check);

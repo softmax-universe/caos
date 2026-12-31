@@ -260,6 +260,8 @@ mod tests {
             secrets_git: dir.display().to_string(),
             blacklist: path.display().to_string(),
             repo: gix::init_bare(dir.join("git")).unwrap().into_sync(),
+            rocaos: None,
+            metrics: std::sync::Arc::default(),
         };
         let worker = "1".repeat(40);
         let entries = BTreeMap::from([("worker1".to_string(), worker.clone())]);

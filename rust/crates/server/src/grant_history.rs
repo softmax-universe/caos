@@ -165,11 +165,15 @@ pub(crate) fn tool_tree_endpoint(
         }
     };
     if secrets.is_empty() {
-        git(
-            git_dir,
-            &["update-ref", &memo, tree.as_deref().unwrap_or(absent)],
-        )
-        .map_err(|e| HttpError::new(500, e))?;
+        if let Some(rocaos) = &config.rocaos {
+            let _ = rocaos.cas_ref(&memo, tree.as_deref().unwrap_or(absent), None);
+        } else {
+            git(
+                git_dir,
+                &["update-ref", &memo, tree.as_deref().unwrap_or(absent)],
+            )
+            .map_err(|e| HttpError::new(500, e))?;
+        }
     }
     Ok(answer(tree.as_deref()))
 }

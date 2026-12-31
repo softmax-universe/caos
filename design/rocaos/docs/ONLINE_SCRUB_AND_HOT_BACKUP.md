@@ -46,7 +46,8 @@ Limits:
   directory mode, spans up to the last `index.snap`). A flip that leaves them well formed in
   those cases is not found.
 - A missing `.ridx` is not damage: open rebuilds it.
-- The tail of the newest WAL file is not judged: a writer may be in the middle of it.
+- The tail of the newest WAL file is not judged: a writer may be in the middle of it. Older
+  WAL files are complete, so their tails are.
 - Memory is linear in the number of records.
 
 ## Hot backup

@@ -287,8 +287,9 @@ type
     ridxSealed: Table[uint32, SealedSegment]
     ridxStamp: array[3, int]
     ridxHold: bool
+    damagedSlabs: HashSet[uint32] ## Sealed segments open found damaged; never re-indexed
     cold: ColdTier
-    snapColdSegs: HashSet[uint32] ## Segments whose keys the `index.snap` on disk omits
+    snapColdSegs: HashSet[uint32] ## Segments that replay over the `index.snap` on disk may read
     pinnedHot: HashSet[uint32] ## Segments about to be unlinked
     ridxFilesWritten, ridxFilesRejected: int
 
@@ -815,6 +816,27 @@ include ./rocaos_disk_audit
 
 include ./rocaos_disk_cold
 
+proc noteSnapshotSegments(ds: RoCaosDiskStore) =
+  ## For the `index.snap` that describes the current tables: the segments that replay over it
+  ## may read. Those holding keys it omits, and, for the omitted trees and commits (whose edges
+  ## are parsed from their records), those holding the records their delta chains go through.
+  ds.snapColdSegs.clear()
+  if ds.cold == nil: return
+  for s in ds.cold.segs:
+    for i in 0 ..< s.file.len:
+      if s.mask[i] == 0: continue
+      ds.snapColdSegs.incl(s.segId)
+      if (s.mask[i] and (1'u8 shl ColdGit)) == 0: continue
+      let e = s.file.entry(i)
+      if coldKindOf(e.kind) == gokBlob or not isDeltaKind(e.kind): continue
+      var base = e.baseKey
+      for _ in 0 .. MaxGitDeltaChainDepth:
+        if base notin ds.packObjectLocs: break
+        let meta = ds.packObjectLocs[base]
+        ds.snapColdSegs.incl(meta.segId)
+        if not isDeltaKind(meta.rpkKind): break
+        base = meta.baseOid
+
 include ./rocaos_disk_sealed
 
 include ./rocaos_disk_snapshot
@@ -1293,11 +1315,6 @@ proc openRoCaosDiskStore*(dir: string,
     canonicalCellSpans = move(parsedSnap.canonicalCellSpans)
     coordPathMap = move(parsedSnap.coordPathMap)
     result.cold = parsedSnap.cold
-    for s in result.cold.segs:
-      for m in s.mask:
-        if m != 0:
-          result.snapColdSegs.incl(s.segId)
-          break
     result.maxSegmentBytes = parsedSnap.maxSegmentBytes
     result.segmentsUnlinkedTotal = parsedSnap.segmentsUnlinkedTotal
     startWalOffset = parsedSnap.snapWalOffset
@@ -1311,6 +1328,7 @@ proc openRoCaosDiskStore*(dir: string,
     result.segments = segments
     result.cellsEndCount = uint64(origCellsBytes div int64(CellBytes))
     result.attachLazyLoaders()
+    result.noteSnapshotSegments()
   else:
     memStore = newRoCaosStore(graceEpochs = graceEpochs, ringKind = ringKind)
     segments = initTable[uint32, PackSegmentInfo]()
@@ -1584,6 +1602,16 @@ proc openRoCaosDiskStore*(dir: string,
     if usedSnapshot and result.segments.len == 0:
       result.segments = segments
 
+    # Replay reads slab records lazily (tree and commit edges, delta bases), also ones appended
+    # after the snapshot: everything this frame commits has to be readable.
+    if op != walRollPackSegment and reqActiveSegId in segments and
+       reqPackEnd > segments[reqActiveSegId].queuedEndOffset:
+      segments[reqActiveSegId].committedBytes = reqPackEnd
+      segments[reqActiveSegId].queuedEndOffset = reqPackEnd
+      if reqActiveSegId in result.segments:
+        result.segments[reqActiveSegId].committedBytes = reqPackEnd
+        result.segments[reqActiveSegId].queuedEndOffset = reqPackEnd
+
     var replayOk = false
     case op
     of walSegmentHeader:
@@ -1769,6 +1797,13 @@ proc openRoCaosDiskStore*(dir: string,
                 var slice = newSeq[RoCaosCell](int(cellCount))
                 for k in 0 ..< int(cellCount):
                   slice[k] = getReplayCell(cellStartIdx + uint64(k))
+                # The frame is authenticated and its cells were durable before it: a cell that
+                # does not decode is damage, never a torn write (`canonicalC` asserts on it).
+                for k, c in slice:
+                  let info = inspectCell(c)
+                  if not info.validAlphabet or not info.integrityOk:
+                    raiseDiskCorruption("Corrupt cell " & $(cellStartIdx + uint64(k)) &
+                                        " under a committed WAL frame")
                 if hasRotHead:
                   let origC = canonicalC(slice[0])
                   let rotInfo = inspectCell(rotatedHead)

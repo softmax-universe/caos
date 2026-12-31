@@ -323,7 +323,7 @@ proc verifyDiskStoreClosure*(ds: RoCaosDiskStore) =
     for mPrefix, mVal in wsSt.mounts:
       checkDiskInvariant(
         isValidCanonicalGitPath(mPrefix) and mVal.childStepId in st.pinnedMountSnapshots and
-        st.pinnedMountSnapshots[mVal.childStepId].sha1Namespace == wsSt.sha1Namespace,
+        st.pinnedMountSnapshots[mVal.childStepId].namespaceFits(wsSt.sha1Namespace),
         "Workspace " & label & " mount '" & mPrefix & "' references missing/mismatched snapshot"
       )
 

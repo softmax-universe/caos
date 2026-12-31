@@ -517,13 +517,7 @@ proc writeIndexSnapshot*(ds: RoCaosDiskStore) =
     raiseOSError(osLastError(), "Atomic rename to index.snap failed")
   fsyncDirectory(ds.dir)
   ds.walFramesSinceSnapshot = 0
-  ds.snapColdSegs.clear()
-  if ds.cold != nil:
-    for s in ds.cold.segs:
-      for m in s.mask:
-        if m != 0:
-          ds.snapColdSegs.incl(s.segId)
-          break
+  ds.noteSnapshotSegments()
   ds.pruneSupersededWalSegments()
   ds.reclaimDeadCells()
 
@@ -1472,7 +1466,7 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, wal: WalFiles,
            (chint.len > 0 and not isValidWorkspaceId(chint)) or
            not canPlaceMountAt(wsSt, mpref, allowReplaceSameMount = false) or
            csid notin st.pinnedMountSnapshots or
-           st.pinnedMountSnapshots[csid].sha1Namespace != sha1Ns:
+           not st.pinnedMountSnapshots[csid].namespaceFits(sha1Ns):
           return false
         wsSt.mounts[mpref] = (childStepId: csid, childHintId: chint)
         wsSt.addAncestorDirCounts(mpref)

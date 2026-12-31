@@ -91,6 +91,32 @@ proc ridxBuild(ds: RoCaosDiskStore, segId: uint32): bool =
   inc ds.ridxFilesWritten
   true
 
+proc slabRecordsIntact(ds: RoCaosDiskStore, segId: uint32): bool =
+  ## Every committed record of a sealed slab is framed and carries its own tag.
+  let committed = ds.segments[segId].committedBytes
+  var map: MemFile
+  try:
+    map = memfiles.open(packSegmentPath(ds.dir, segId), fmRead)
+  except OSError:
+    return committed == 0'u64
+  defer: map.close()
+  if uint64(map.size) < committed: return false
+  let data = cast[ptr UncheckedArray[byte]](map.mem)
+  var at = 0'u64
+  while at < committed:
+    if at + uint64(PackMinRecordBytes) > committed: return false
+    let head = int(at)
+    let total = uint64(PackMinRecordBytes) +
+      uint64(readPackLen(data.toOpenArray(head, head + PackHeaderBytes - 1), 9))
+    if at + total > committed: return false
+    var kind: uint8
+    var payload: seq[byte]
+    if not verifyPackRecordBytes(data.toOpenArray(head, head + int(total) - 1),
+                                 default(Digest256), kind, payload):
+      return false
+    at += total
+  true
+
 proc ridxSealPending(ds: RoCaosDiskStore) =
   ## Indexes the segments sealed since the last call. Not during a compaction, whose copied
   ## records get their new location only after the WAL commit.
@@ -100,6 +126,7 @@ proc ridxSealPending(ds: RoCaosDiskStore) =
   var ids = toSeq(ds.unsealedOids.keys)
   ids.sort()
   for segId in ids:
+    if segId in ds.damagedSlabs: continue
     if segId notin ds.segments or ds.segments[segId].unlinked or
        ds.ridxBuild(segId):
       ds.unsealedOids.del(segId)
@@ -163,6 +190,14 @@ proc ridxAttach(ds: RoCaosDiskStore) =
     if sound:
       ds.ridxSealed[segId] = ds.sealedSegment(segId, file)
       if cold != nil: cold.file = file
+    elif cold == nil and not ds.slabRecordsIntact(segId):
+      # An index rebuilt from damaged headers would name the wrong records and replace the
+      # evidence of which ones were there. Keep what is on disk and write nothing; reads of
+      # the damaged record fail their tag. (A cold segment's headers are vouched for by the
+      # checksum in `index.snap`.)
+      ds.damagedSlabs.incl(segId)
+      if file == nil and fileExists(path): inc ds.ridxFilesRejected
+      ds.unsealedOids[segId] = bySeg.getOrDefault(segId)
     else:
       if file == nil and fileExists(path): inc ds.ridxFilesRejected
       if not ds.ridxBuild(segId):

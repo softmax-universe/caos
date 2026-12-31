@@ -35,7 +35,9 @@ rebuilt byte for byte.
 - At open, each file is checked. A segment with cold keys (below) is proved by the 64-bit
   checksum that the SHA-256-authenticated `index.snap` records for it; any other by its own
   SHA-256 and a comparison with its slab's headers. A missing, damaged or outdated file is
-  **rebuilt** from the slab. Nothing is written when open refuses a store.
+  **rebuilt** from the slab. Nothing is written when open refuses a store. A slab whose records
+  do not all verify their tags is not re-indexed: the file on disk stays and those records are
+  served from the writer's memory.
 - A file that cannot be written (for example on a full disk) leaves its segment's records in the
   writer's memory; a later rollover, snapshot or reader open retries.
 - Damaged *slab* bytes are still found by the record tag and object hash on read

@@ -34,7 +34,7 @@ proc sweepGcStage1Tombstone*(ds: RoCaosDiskStore): int =
 
 proc releaseColdSegment(ds: RoCaosDiskStore, segId: uint32) =
   ## Before the WAL frame that unlinks `segId`: a crash after it must not leave an
-  ## `index.snap` whose keys are only in that segment's index.
+  ## `index.snap` whose replay needs that segment (`noteSnapshotSegments`).
   ds.pinnedHot.incl(segId)
   ds.thawSegment(segId)
   if segId in ds.snapColdSegs:

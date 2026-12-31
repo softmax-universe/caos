@@ -3110,6 +3110,12 @@ proc computeMountedSubtreeDepth(store: RoCaosStore, state: LtWorkspaceState,
     maxSub = max(maxSub, 1 + subD)
   maxSub
 
+func namespaceFits*(snap: LtWorkspaceState, sha1: bool): bool =
+  ## Whether a pinned snapshot may be mounted under a parent of this hash namespace. Every entry
+  ## binds its namespace into the step id, except that an empty snapshot has none: the SHA-1 and
+  ## SHA-256 empty workspaces share one id and one `pinnedMountSnapshots` row.
+  snap.sha1Namespace == sha1 or (snap.leaves.len == 0 and snap.mounts.len == 0)
+
 proc checkSnapshotMountClosureAndDepth*(store: RoCaosStore, state: LtWorkspaceState,
                                         outDepth: var int, outErr: var string,
                                         extraPinned: Table[Digest256, LtWorkspaceState] =
@@ -3150,7 +3156,7 @@ proc validateMountedSnapshotP2Closure*(store: RoCaosStore, rootSnap: LtWorkspace
   var stack: seq[LtWorkspaceState] = @[rootSnap]
   while stack.len > 0:
     let st = stack.pop()
-    if st.sha1Namespace != expectedSha1:
+    if not st.namespaceFits(expectedSha1):
       outErr = "P2 closure violation: mounted snapshot hash namespace mismatch"
       return false
     for path, leaf in st.leaves:
@@ -3742,7 +3748,7 @@ proc walkSplicedWorkspaceState(store: RoCaosStore, st: LtWorkspaceState,
   if depth > MaxMountDepth:
     outErr = "Mounted sub-handle depth exceeds MaxMountDepth (" & $MaxMountDepth & ")"
     return wosInvalidArg
-  if st.sha1Namespace != expectedSha1:
+  if not st.namespaceFits(expectedSha1):
     outErr = "Mounted snapshot hash namespace mismatch"
     return wosCorruption
   for path, leaf in st.leaves:

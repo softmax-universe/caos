@@ -470,6 +470,8 @@ proc walWatermarks(dir: string, activeSeg: var uint32, packEnd, cellsEnd: var ui
   for kind, path in walkDir(dir):
     let n = walSeq(extractFilename(path))
     if kind == pcFile and n >= 0: names.add((n, path))
+  var newest = 0
+  for (n, _) in names: newest = max(newest, n)
   for (n, path) in names:
     let fd = posix.open(path.cstring, O_RDONLY)
     if fd < 0: continue ## pruned behind a snapshot
@@ -483,10 +485,14 @@ proc walWatermarks(dir: string, activeSeg: var uint32, packEnd, cellsEnd: var ui
     while at < b.len:
       let len = frameLen(b, at)
       if len == 0:
-        # Damage if a valid frame follows; otherwise a tail that is still being written.
+        # Damage if a valid frame follows, or in any file but the newest (a WAL file is
+        # complete and durable before its successor exists). Otherwise a tail that is still
+        # being written.
         var next = at + 1
         while next + WalMinRecordBytes <= b.len and frameLen(b, next) == 0: inc next
-        if next + WalMinRecordBytes > b.len: break
+        if next + WalMinRecordBytes > b.len:
+          if n < newest: rep.add(sfWalFrame, uint32(n), uint64(at))
+          break
         rep.add(sfWalFrame, uint32(n), uint64(at))
         at = next
         continue

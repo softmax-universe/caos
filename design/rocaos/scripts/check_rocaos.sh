@@ -111,6 +111,14 @@ nim c --parallelBuild:2 --app:lib --mm:atomicArc --threads:on -d:useMalloc -d:re
 ROCAOS_LIB_PATH="$WORK_TMP/librocaos.so" PYTHONPATH="$REPO_ROOT/python" \
   python3 -B -m unittest discover -s python/tests
 
+# Multi-seed power-cut, bit-flip and concurrent-reader soak (docs/POWERCUT_SOAK_VERIFICATION.md;
+# ROCAOS_SOAK_STEPS / ROCAOS_SOAK_SEEDS for longer runs), then one case per defect it found.
+for suite in powercut_soak soak_regressions; do
+  nim c --parallelBuild:2 --threads:on --mm:atomicArc -d:useMalloc -d:release --assertions:on \
+    --nimcache:"$WORK_TMP/nc_$suite" -o:"$WORK_TMP/test_$suite" "tests/test_rocaos_$suite.nim" >/dev/null
+  ROCAOS_LIB_PATH="$WORK_TMP/librocaos.so" "$WORK_TMP/test_$suite"
+done
+
 # Safe Rust wrapper (rust/rocaos-sys links the library built above).
 if command -v cargo >/dev/null 2>&1; then
   ROCAOS_LIB_DIR="$WORK_TMP" CARGO_TARGET_DIR="$WORK_TMP/cargo" RUST_TEST_THREADS=2 \

@@ -1316,7 +1316,7 @@ proc runSuite5StaticCAbiFfi(rocaosRootDir: string): FfiSuiteMetrics =
   for line in nmOut.splitLines:
     if line.len > 0:
       exported.add(line.splitWhitespace()[^1])
-  doAssert exported.len == 51 and exported.allIt(it.startsWith("rocaos_")), "Unexpected exports: " & $exported
+  doAssert exported.len == 53 and exported.allIt(it.startsWith("rocaos_")), "Unexpected exports: " & $exported
   let soBin = soDir / "test_rocaos_c_ffi_so"
   let (soLinkOut, soLinkRc) = execCmdEx(
     &"gcc -O2 -Wall -Wextra -Werror -I{quoteShell(incDir)} {quoteShell(cTestSrc)} {quoteShell(soPath)} " &
@@ -1337,7 +1337,8 @@ proc runSuite6ObjectCompression() =
   removeDir(base)
   createDir(base)
   defer: removeDir(base)
-  for sha1 in [false, true]:
+  for sha1It in [false, true]:
+    let sha1 = sha1It
     let dir = base / (if sha1: "sha1" else: "sha256")
     var ds = openRoCaosDiskStore(dir, maxSegmentBytes = 8192)
     var rng = initRand(0x6863)

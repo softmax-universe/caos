@@ -56,7 +56,10 @@ const
   IndexSnapshotVersionFramed = 3'u32     ## Adds the physical record table (compressed/delta records)
   IndexSnapshotVersionWorkspaces = 5'u32 ## Adds pinned mount snapshots & LtHash1024 workspaces
   IndexSnapshotVersionSegmentedWal = 6'u32
-    ## Records the covered WAL segment; carries every section above. The only version written.
+    ## Records the covered WAL segment; carries every section above. Written unless a commit
+    ## horizon was ever set, so such stores stay readable by earlier builds.
+  IndexSnapshotVersionHorizon = 7'u32
+    ## `v6` plus `commitHorizonDepth` after the WAL segment id; history may be shallow.
 
   PackKindFullBase*      = 0'u8 ## Full Git blob (`gokBlob`)
   PackKindRefDelta*      = 1'u8 ## Standard Git `REF_DELTA` blob (`gokBlob`)
@@ -136,6 +139,7 @@ type
     walWorkspaceMoveMount  = 20'u8
     walWorkspaceBatchApply = 21'u8
     walSegmentHeader       = 22'u8 ## First frame of a rolled segment; chains it to its predecessor
+    walSetCommitHorizon    = 23'u8
 
   WalPutSubKind = enum
     wpskApplyCellCommit = 0'u8
@@ -1224,6 +1228,9 @@ proc verifyDiskStoreClosure*(ds: RoCaosDiskStore) =
           "Commit targets missing or non-tree root"
         )
         for p in grec.commitParents:
+          if st.historyShallow and
+             (p notin st.gitObjects256 or st.gitObjects256[p].lifecycle == olcReclaimed):
+            continue ## shallow boundary
           checkDiskInvariant(
             p in st.gitObjects256 and
             st.gitObjects256[p].lifecycle != olcReclaimed and
@@ -1437,7 +1444,8 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
   for oid, grec in st.gitObjects256:
     if grec.isTreeRecipe and grec.lifecycle != olcReclaimed: recipeIds.add(oid)
   recipeIds.sort(proc(a, b: Digest256): int = cmp(oidHex(a), oidHex(b)))
-  result.putU32BE(IndexSnapshotVersionSegmentedWal)
+  result.putU32BE(if st.historyShallow: IndexSnapshotVersionHorizon
+                  else: IndexSnapshotVersionSegmentedWal)
   result.putU64BE(ds.walEndOffset)
   result.putU64BE(ds.cellsEndCount)
   result.putI64BE(ds.maxSegmentBytes)
@@ -1446,6 +1454,8 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
   for b in lastWalTag16:
     result.add(b)
   result.putU32BE(ds.walSegId)
+  if st.historyShallow:
+    result.putI32BE(int32(st.commitHorizonDepth))
 
   # Store configuration & statistics
   result.add(uint8(ord(st.ringKind)))
@@ -2212,7 +2222,7 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, wal: WalFiles,
   if not readU32BE(buf, pos, ver) or
      ver notin [IndexSnapshotVersion, IndexSnapshotVersionSha1, IndexSnapshotVersionFramed,
                 IndexSnapshotVersionRecipes, IndexSnapshotVersionWorkspaces,
-                IndexSnapshotVersionSegmentedWal]:
+                IndexSnapshotVersionSegmentedWal, IndexSnapshotVersionHorizon]:
     return false
   if not readU64BE(buf, pos, outSnap.snapWalOffset): return false
   if not readU64BE(buf, pos, outSnap.snapCellsCount): return false
@@ -2225,6 +2235,10 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, wal: WalFiles,
   if not readBytesFixed[16](buf, pos, outSnap.lastWalTag16): return false
   outSnap.snapWalSegId = 0'u32 ## `v1`..`v5` describe the legacy `handles.wal`
   if ver >= IndexSnapshotVersionSegmentedWal and not readU32BE(buf, pos, outSnap.snapWalSegId):
+    return false
+  var horizonI32 = 0'i32
+  if ver >= IndexSnapshotVersionHorizon and
+     (not readI32BE(buf, pos, horizonI32) or horizonI32 < 0):
     return false
 
   # Cross-verify WAL & cells.slab watermarks before deserializing tables!
@@ -2262,6 +2276,8 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, wal: WalFiles,
 
   var st = newRoCaosStore(graceEpochs = int(graceI32), ringKind = RingModulusKind(rkByte))
   st.currentEpoch = int(epochI32)
+  st.commitHorizonDepth = int(horizonI32)
+  st.historyShallow = ver >= IndexSnapshotVersionHorizon
 
   var statVals: array[18, int64]
   for i in 0 ..< 18:
@@ -2949,7 +2965,8 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, wal: WalFiles,
 
   for oid in outSnap.packObjectLocs.keys:
     if (oid in st.gitObjects256 and st.gitObjects256[oid].lifecycle == olcReclaimed) or
-       (oid in st.packBlobs and st.packBlobs[oid].lifecycle == olcReclaimed):
+       (oid in st.packBlobs and st.packBlobs[oid].lifecycle == olcReclaimed) or
+       (oid notin st.gitObjects256 and oid notin st.packBlobs):
       st.ghostBases.incl(oid)
 
   if pos != payloadEnd:
@@ -4370,6 +4387,12 @@ proc openRoCaosDiskStore*(dir: string,
           discard memStore.reviveGitObjectClosure(root)
           replayOk = true
 
+    of walSetCommitHorizon:
+      var depthI32: int32
+      if readI32BE(walBuf, pos, depthI32) and depthI32 >= 0 and pos == bodyEnd:
+        memStore.setCommitHorizon(int(depthI32))
+        replayOk = true
+
     of walPinGitRef256:
       var refName: string
       var targetOid: Digest256
@@ -4377,7 +4400,7 @@ proc openRoCaosDiskStore*(dir: string,
          readBytesFixed[32](walBuf, pos, targetOid) and pos == bodyEnd:
         if targetOid in memStore.gitObjects256 and
            memStore.gitObjects256[targetOid].lifecycle != olcReclaimed:
-          discard memStore.reviveGitObjectClosure(targetOid)
+          discard memStore.reviveGitObjectClosure(targetOid, memStore.refParentBudget(refName))
           memStore.gitRefs256[refName] = targetOid
           replayOk = true
 
@@ -5423,6 +5446,19 @@ proc advanceEpoch*(ds: RoCaosDiskStore, alignPageOnEpoch: bool = true) =
   ds.queueWalFrame(walAdvanceEpoch, empty)
   ds.maybeAutoSync()
 
+proc setCommitHorizon*(ds: RoCaosDiskStore, maxParentDepth: int) =
+  ## `<= 0` is unlimited. Takes effect at the next GC; logged in the WAL and kept in `index.snap`.
+  doAssert ds.isOpen
+  let depth = clamp(maxParentDepth, 0, int(high(int32)))
+  if depth == ds.store.commitHorizonDepth:
+    return
+  ds.flushDirtyTouchesToWal()
+  ds.store.setCommitHorizon(depth)
+  var body: seq[byte]
+  body.putI32BE(int32(depth))
+  ds.queueWalFrame(walSetCommitHorizon, body)
+  ds.maybeAutoSync()
+
 proc sweepGcStage1Tombstone*(ds: RoCaosDiskStore): int =
   doAssert ds.isOpen
   ds.flushDirtyTouchesToWal()
@@ -5655,12 +5691,16 @@ proc postGitObjectKeyed(ds: RoCaosDiskStore,
   var commitTree: Digest256
   var commitParents: seq[Digest256]
   var verr: string
-  if not ds.store.validateGitObjectClosureP2(kind, content, treeEntries, commitTree, commitParents, verr,
-                                             sha1 = sha1):
-    return (false, default(Digest256), "", verr)
-
   let (oid256, _) = gitObjectKey(gitKindString(kind), content, sha1)
   let hex64 = oidHex(oid256)
+
+  # A stored shallow boundary commit may be posted again although its parent is gone.
+  let storedShallow = kind == gokCommit and ds.store.historyShallow and
+    oid256 in ds.store.gitObjects256 and ds.store.gitObjects256[oid256].lifecycle != olcReclaimed
+  if not storedShallow and
+     not ds.store.validateGitObjectClosureP2(kind, content, treeEntries, commitTree, commitParents,
+                                             verr, sha1 = sha1):
+    return (false, default(Digest256), "", verr)
 
   # Check if already present and non-reclaimed (e.g., inline `<= 28 B` cell blob or tombstoned object!)
   if oid256 in ds.store.gitObjects256 and ds.store.gitObjects256[oid256].lifecycle != olcReclaimed:
@@ -6009,7 +6049,7 @@ proc pinGitRefKeyed(ds: RoCaosDiskStore, refName: string, targetOid256: Digest25
       if refName notin ds.store.gitRefs256 or ds.store.gitRefs256[refName] != expectedOldOid256:
         return false
 
-  discard ds.store.reviveGitObjectClosure(targetOid256)
+  discard ds.store.reviveGitObjectClosure(targetOid256, ds.store.refParentBudget(refName))
   ds.store.gitRefs256[refName] = targetOid256
 
   var body: seq[byte]

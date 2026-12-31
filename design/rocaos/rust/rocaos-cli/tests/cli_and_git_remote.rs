@@ -490,3 +490,41 @@ fn git_sha256_and_concurrent_pushes() {
     drop(held);
     t.rocaos(&["fsck", "store"]);
 }
+
+#[test]
+fn horizon_gc_keeps_fsck_clone_and_export_working() {
+    let t = Sandbox::new("horizon");
+    t.rocaos(&["init", "s", "--grace-epochs", "1"]);
+    t.new_repo("src", "sha1");
+    let url = t.url("s");
+    t.git("src", &["remote", "add", "origin", &url]);
+    let commits: Vec<String> =
+        (0..10).map(|i| t.commit("src", "f", &numbers(i + 1), &format!("c{i}"))).collect();
+    t.git("src", &["tag", "-a", "-m", "old", "v1", &commits[1]]);
+    t.git("src", &["push", "-q", "origin", "main", "v1"]);
+
+    assert!(t.rocaos(&["gc", "s", "--horizon", "3"]).starts_with("horizon: 3 parent commits"));
+    t.rocaos(&["gc", "s", "--advance-epoch"]);
+    t.rocaos(&["gc", "s"]);
+    assert!(t.rocaos(&["stats", "s"]).contains("commit_horizon: 3"));
+    assert!(t.rocaos(&["fsck", "s"]).ends_with("2 shallow boundary commits"));
+    t.rocaos_fails(1, &["cat-file", "-p", "s", &commits[5]]);
+    t.rocaos(&["cat-file", "-p", "s", &commits[6]]);
+    t.rocaos(&["cat-file", "-p", "s", &commits[1]]);
+
+    // The boundaries are `HEAD~3` and the tagged commit.
+    t.git("", &["clone", "-q", &url, "copy"]);
+    t.git("copy", &["fsck", "--full"]);
+    assert_eq!(t.git("copy", &["rev-parse", "HEAD"]), commits[9]);
+    assert_eq!(t.git("copy", &["rev-list", "--count", "HEAD"]), "4");
+    let next = t.commit("copy", "f", "next\n", "next");
+    t.git("copy", &["push", "-q", "origin", "main"]);
+    assert_eq!(t.rocaos(&["refs", "get", "s", "refs/heads/main"]), next);
+
+    t.rocaos(&["export-pack", "s", "out.pack", &next]);
+    assert_eq!(fs::read_to_string(t.path("out.pack.shallow")).unwrap().lines().count(), 1);
+    t.git("", &["init", "-q", "--bare", "packed"]);
+    fs::copy(t.path("out.pack.shallow"), t.path("packed/shallow")).unwrap();
+    let pack = fs::read(t.path("out.pack")).unwrap();
+    t.ok("git", "packed", &["index-pack", "--strict", "--stdin"], &pack);
+}

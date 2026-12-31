@@ -1,7 +1,9 @@
 //! The local repository, through `git` subprocesses (they inherit `GIT_DIR`).
 
 use std::{
+    collections::{BTreeSet, HashSet},
     io::{BufRead, BufReader, Read, Write},
+    os::unix::process::CommandExt,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
 
@@ -18,6 +20,11 @@ fn git_bin() -> &'static str {
     }
 }
 
+/// Replaces this process by git; returns only the error if that fails.
+pub fn exec(args: &[&str]) -> Error {
+    Error::io(format!("cannot run git: {}", Command::new(git_bin()).args(args).exec()))
+}
+
 /// Runs git to completion; `None` if it exits unsuccessfully.
 pub fn output(args: &[&str]) -> Result<Option<String>> {
     let out = Command::new(git_bin()).args(args).stderr(Stdio::null()).output()?;
@@ -30,6 +37,33 @@ pub fn object_format() -> Result<Algo> {
         Some("sha256") => Algo::Sha256,
         _ => Algo::Sha1,
     })
+}
+
+/// Adds commits to `.git/shallow`, under git's own lock file.
+pub fn add_shallow(commits: &HashSet<Oid>) -> Result<()> {
+    if commits.is_empty() {
+        return Ok(());
+    }
+    let path = output(&["rev-parse", "--git-path", "shallow"])?
+        .ok_or_else(|| Error::io("cannot locate the shallow file"))?;
+    let path = std::path::absolute(path)?;
+    let lock = path.with_extension("lock");
+    let mut file = std::fs::File::options().write(true).create_new(true).open(&lock)?;
+    let mut lines: BTreeSet<String> = match std::fs::read_to_string(&path) {
+        Ok(text) => text.lines().map(str::to_string).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+        Err(e) => {
+            let _ = std::fs::remove_file(&lock);
+            return Err(e.into());
+        }
+    };
+    lines.extend(commits.iter().map(Oid::to_string));
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    let written = file.write_all(text.as_bytes()).and_then(|()| std::fs::rename(&lock, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&lock);
+    }
+    Ok(written?)
 }
 
 /// A long-running `git cat-file`.

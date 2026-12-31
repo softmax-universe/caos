@@ -17,6 +17,7 @@
 
 #include <assert.h>
 #include <dirent.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -738,6 +739,100 @@ static void test_writer_lock_and_rolling_wal(const char* base) {
     assert(store_fingerprint(dir) == before);
 }
 
+/* Wave 2.4: horizon GC on a `commit -> parent` chain while `rocaos_reader_t*` threads read. */
+#define HZ_STEPS 60
+#define HZ_DEPTH 4
+
+typedef struct {
+    const rocaos_reader_t* reader;
+    char oids[HZ_DEPTH + 1][65];
+} hz_reader_arg;
+
+static void* hz_read_loop(void* p) {
+    hz_reader_arg* a = (hz_reader_arg*)p;
+    for (int round = 0; round < 200; ++round) {
+        for (int i = 0; i <= HZ_DEPTH; ++i) {
+            uint8_t* obj = NULL;
+            size_t len = 0;
+            int32_t kind = -1;
+            assert(rocaos_reader_get_object_sha256(a->reader, a->oids[i], &obj, &len, &kind) == ROCAOS_OK);
+            assert(kind == ROCAOS_OBJ_COMMIT && len > 0);
+            rocaos_free_buffer(obj);
+        }
+    }
+    return NULL;
+}
+
+static void test_commit_horizon(const char* base) {
+    char dir[320];
+    snprintf(dir, sizeof(dir), "%s_horizon", base);
+    rocaos_store_t* store = NULL;
+    assert(rocaos_open(dir, 1, 4096, 0, &store) == ROCAOS_OK);
+    int32_t depth = -1, shallow = -1;
+    assert(rocaos_set_commit_horizon(NULL, 1) == ROCAOS_ERR_INVALID_ARG);
+    assert(rocaos_get_commit_horizon(store, &depth, &shallow) == ROCAOS_OK && depth == 0 && shallow == 0);
+    assert(rocaos_set_commit_horizon(store, -3) == ROCAOS_OK);
+    assert(rocaos_get_commit_horizon(store, &depth, &shallow) == ROCAOS_OK && depth == 0 && shallow == 0);
+    assert(rocaos_set_commit_horizon(store, HZ_DEPTH) == ROCAOS_OK);
+
+    size_t raw_len = 0;
+    uint8_t* raw = frame_git_object("tree", (const uint8_t*)"", 0, &raw_len);
+    char tree[65];
+    assert(rocaos_post_object_sha256(store, raw, raw_len, tree) == ROCAOS_OK);
+    free(raw);
+
+    static char commits[HZ_STEPS][65];
+    pthread_t threads[2];
+    hz_reader_arg arg;
+    rocaos_reader_t* reader = NULL;
+    for (int i = 0; i < HZ_STEPS; ++i) {
+        char text[512], parent[80] = "";
+        if (i > 0) snprintf(parent, sizeof(parent), "parent %s\n", commits[i - 1]);
+        int len = snprintf(text, sizeof(text),
+            "tree %s\n%sauthor A <a@b> 1735000000 +0000\ncommitter A <a@b> 1735000000 +0000\n\nstep %d\n",
+            tree, parent, i);
+        raw = frame_git_object("commit", (const uint8_t*)text, (size_t)len, &raw_len);
+        assert(rocaos_post_object_sha256(store, raw, raw_len, commits[i]) == ROCAOS_OK);
+        free(raw);
+        assert(rocaos_cas_ref_sha256(store, "refs/heads/main", commits[i], NULL) == ROCAOS_OK);
+        int32_t n = 0;
+        assert(rocaos_advance_epoch(store) == ROCAOS_OK);
+        assert(rocaos_gc_stage1(store, &n) == ROCAOS_OK);
+        assert(rocaos_gc_stage2(store, &n) == ROCAOS_OK);
+        if (i == HZ_STEPS / 2) {
+            assert(rocaos_reader_open(store, &reader) == ROCAOS_OK);
+            arg.reader = reader;
+            for (int k = 0; k <= HZ_DEPTH; ++k) strcpy(arg.oids[k], commits[i - k]);
+            for (int t = 0; t < 2; ++t) assert(pthread_create(&threads[t], NULL, hz_read_loop, &arg) == 0);
+        }
+        if (i % 16 == 15) {
+            assert(rocaos_compact_segments(store, 0.6, NULL) == ROCAOS_OK);
+            assert(rocaos_write_snapshot(store) == ROCAOS_OK);
+        }
+    }
+    for (int t = 0; t < 2; ++t) assert(pthread_join(threads[t], NULL) == 0);
+    rocaos_reader_close(reader);
+
+    assert(rocaos_close(store, 1) == ROCAOS_OK);
+    assert(rocaos_open(dir, 1, 4096, 1, &store) == ROCAOS_OK);
+    assert(rocaos_get_commit_horizon(store, &depth, &shallow) == ROCAOS_OK);
+    assert(depth == HZ_DEPTH && shallow == 1);
+    for (int i = 0; i < HZ_STEPS; ++i) {
+        /* The last dropped step is still inside its grace window (tombstoned); older ones are gone. */
+        int32_t want = i >= HZ_STEPS - 1 - HZ_DEPTH ? ROCAOS_HEAD_LIVE
+                     : i == HZ_STEPS - 2 - HZ_DEPTH ? ROCAOS_HEAD_TOMBSTONED
+                     : ROCAOS_HEAD_MISSING;
+        assert(rocaos_head_object_sha256(store, commits[i], 0) == want);
+    }
+    const char* roots[1] = { commits[HZ_STEPS - 1] };
+    uint8_t* pack = NULL;
+    size_t pack_len = 0;
+    assert(rocaos_export_pack_v2(store, 0, roots, 1, &pack, &pack_len) == ROCAOS_OK);
+    assert(pack_len > 32 && memcmp(pack, "PACK", 4) == 0);
+    rocaos_free_buffer(pack);
+    assert(rocaos_close(store, 0) == ROCAOS_OK);
+}
+
 int main(int argc, char** argv) {
     char dir_buf[256];
     if (argc >= 2) {
@@ -1247,7 +1342,8 @@ int main(int argc, char** argv) {
     }
 
     test_writer_lock_and_rolling_wal(dir_buf);
+    test_commit_horizon(dir_buf);
 
-    printf("  -> C FFI test_rocaos_c_ffi PASS (51-fn ABI: writer flock, rolling WAL, SHA-1/SHA-256, LtHash1024 workspaces/mounts/IBLT, Phase 5 rotary cells/deltas/Pack v2, rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 v6 index.snap reopen, ROCAOS_ERR_CORRUPTION zero-mutation refusal).\n");
+    printf("  -> C FFI test_rocaos_c_ffi PASS (53-fn ABI: writer flock, rolling WAL, SHA-1/SHA-256, LtHash1024 workspaces/mounts/IBLT, Phase 5 rotary cells/deltas/Pack v2, rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 v6 index.snap reopen, commit horizon GC under reader threads, ROCAOS_ERR_CORRUPTION zero-mutation refusal).\n");
     return 0;
 }

@@ -6,7 +6,7 @@
 ## format (`OBJ_BLOB` + `OBJ_OFS_DELTA` / `OBJ_REF_DELTA`) under CAOS's own immutable append-only
 ## slab and two-stage grace-window GC rules (never running `git gc` or rewriting live packs).
 
-import std/[algorithm, sets, strutils, tables]
+import std/[algorithm, deques, sets, strutils, tables]
 import ./rocaos_crypto
 import ./rocaos_cell
 import ./rocaos_git_delta
@@ -223,6 +223,11 @@ type
     currentEpoch*: int
     graceEpochs*: int
     ringKind*: RingModulusKind
+    commitHorizonDepth*: int
+      ## `0` = unlimited history. `>= 1`: GC keeps at most this many parent edges behind each
+      ## `refs/heads/*` / `refs/cogora/*` tip (`docs/HORIZON_COMMIT_GC.md`).
+    historyShallow*: bool
+      ## A horizon was set at some time: a commit's parent may be gone (a shallow boundary).
     objects*: Table[CanonicalC32, CanonicalObjectRecord]
     packBlobs*: Table[Digest256, PackBlobRecord]
     gitObjects256*: Table[Digest256, GitObject256Record]
@@ -1636,21 +1641,56 @@ proc reviveSingleBlobAndBaseChain(store: RoCaosStore, blobOid: Digest256) =
     else:
       break
 
-proc reviveGitObjectClosure*(store: RoCaosStore, rootOid: Digest256): bool =
+type CommitRefClass* = enum
+  crcBounded ## `refs/heads/*`, `refs/cogora/*`: history up to the horizon
+  crcExact   ## `refs/tags/*`, `refs/rocaos/*`: the target commit and its tree only
+  crcFull    ## Any other ref keeps its whole history
+
+func commitRefClass*(refName: string): CommitRefClass =
+  var name = refName
+  if name.startsWith(Sha1RefPrefix):
+    name = name[Sha1RefPrefix.len .. ^1]
+  if name.startsWith("refs/heads/") or name.startsWith("refs/cogora/"): crcBounded
+  elif name.startsWith("refs/tags/") or name.startsWith("refs/rocaos/"): crcExact
+  else: crcFull
+
+func refParentBudget*(store: RoCaosStore, refName: string): int =
+  ## Parent edges a pin of `refName` may revive (`high(int)` = all).
+  if store.commitHorizonDepth <= 0: return high(int)
+  case commitRefClass(refName)
+  of crcBounded: store.commitHorizonDepth
+  of crcExact: 0
+  of crcFull: high(int)
+
+func followsParent*(store: RoCaosStore, parent: Digest256): bool =
+  ## Whether an export of a commit includes `parent`. In a shallow store a parent that was
+  ## reclaimed, or tombstoned beyond the horizon, is a boundary.
+  not store.historyShallow or
+    (parent in store.gitObjects256 and store.gitObjects256[parent].lifecycle == olcLive)
+
+proc reviveGitObjectClosure*(store: RoCaosStore, rootOid: Digest256,
+                             parentBudget: int = -1): bool =
   ## Transitively revives `rootOid` and any `olcTombstoned` descendants/parents/gitlinks/delta-bases
   ## back to `olcLive` (`P5` tombstone revival preserving `P2` write-barrier closure).
   if rootOid notin store.gitObjects256:
     return false
   if store.gitObjects256[rootOid].lifecycle == olcReclaimed:
     return false
-  var stack = @[rootOid]
-  var visited = initHashSet[Digest256]()
+  # Breadth first, remembering how many parent edges are left: with a horizon, a revival must
+  # not bring back history beyond it (every ref update would otherwise restart its grace window).
+  let budget =
+    if parentBudget >= 0: parentBudget
+    elif store.commitHorizonDepth > 0: store.commitHorizonDepth
+    else: high(int)
+  let gitlinkBudget = if store.commitHorizonDepth > 0: 0 else: high(int)
+  var queue = [(oid: rootOid, budget: budget)].toDeque
+  var visited = initTable[Digest256, int]()
   var revivedAny = false
-  while stack.len > 0:
-    let oid = stack.pop()
-    if oid in visited or oid notin store.gitObjects256:
+  while queue.len > 0:
+    let (oid, left) = queue.popFirst()
+    if visited.getOrDefault(oid, -1) >= left or oid notin store.gitObjects256:
       continue
-    visited.incl(oid)
+    visited[oid] = left
     var grec = store.gitObjects256[oid]
     if grec.lifecycle == olcReclaimed:
       continue
@@ -1672,14 +1712,24 @@ proc reviveGitObjectClosure*(store: RoCaosStore, rootOid: Digest256): bool =
         for te in grec.treeEntries:
           if te.childOid in store.gitObjects256 and
              store.gitObjects256[te.childOid].lifecycle != olcReclaimed:
-            stack.add(te.childOid)
+            queue.addLast((te.childOid, (if te.mode == "160000": gitlinkBudget else: 0)))
       of gokCommit:
-        stack.add(grec.commitTreeOid)
-        for p in grec.commitParents:
-          stack.add(p)
+        queue.addLast((grec.commitTreeOid, 0))
+        if left > 0:
+          for p in grec.commitParents:
+            queue.addLast((p, (if left == high(int): left else: left - 1)))
       of gokBlob:
         discard
   revivedAny
+
+proc setCommitHorizon*(store: RoCaosStore, maxParentDepth: int) =
+  ## Sets the horizon and revives history that the new one reaches again: a commit within it
+  ## must be readable, not only protected.
+  store.commitHorizonDepth = max(0, maxParentDepth)
+  if store.commitHorizonDepth > 0:
+    store.historyShallow = true
+  for refName, target in store.gitRefs256:
+    discard store.reviveGitObjectClosure(target, store.refParentBudget(refName))
 
 proc validateParsedGitGraphClosureP2*(store: RoCaosStore, kind: GitObjectKind,
                                       treeEntries: openArray[GitTreeEntry],
@@ -1867,8 +1917,10 @@ proc registerDirectGitObject256*(store: RoCaosStore,
         discard store.reviveGitObjectClosure(te.childOid)
   of gokCommit:
     discard store.reviveGitObjectClosure(commitTreeOid)
+    let parentBudget =
+      if store.commitHorizonDepth > 0: store.commitHorizonDepth - 1 else: -1
     for p in commitParents:
-      discard store.reviveGitObjectClosure(p)
+      discard store.reviveGitObjectClosure(p, parentBudget)
   of gokBlob:
     discard
 
@@ -1949,8 +2001,10 @@ proc registerGhostHistoricalGitPostForUnlinkedSeg*(store: RoCaosStore,
         discard store.reviveGitObjectClosure(te.childOid)
   of gokCommit:
     discard store.reviveGitObjectClosure(commitTreeOid)
+    let parentBudget =
+      if store.commitHorizonDepth > 0: store.commitHorizonDepth - 1 else: -1
     for p in commitParents:
-      discard store.reviveGitObjectClosure(p)
+      discard store.reviveGitObjectClosure(p, parentBudget)
   of gokBlob:
     discard
 
@@ -2234,8 +2288,43 @@ proc pruneUnreachablePinnedMountSnapshots*(store: RoCaosStore) =
 proc collectReachableGitClosure(store: RoCaosStore): tuple[
     gitOids: HashSet[Digest256], carrierCells: HashSet[CanonicalC32]] =
   var stack: seq[Digest256]
-  for _, targetOid in store.gitRefs256:
-    stack.add(targetOid)
+  let horizon = store.commitHorizonDepth
+  if horizon <= 0:
+    for _, targetOid in store.gitRefs256:
+      stack.add(targetOid)
+  else:
+    # History is decided here, once: the closure loop below then follows no parent edge.
+    proc liveParents(oid: Digest256): seq[Digest256] =
+      if oid in store.gitObjects256:
+        let grec = store.gitObjects256[oid]
+        if grec.kind == gokCommit and grec.lifecycle != olcReclaimed:
+          return grec.commitParents
+    var bounded, full: seq[Digest256]
+    for refName, targetOid in store.gitRefs256:
+      case commitRefClass(refName)
+      of crcBounded: bounded.add(targetOid)
+      of crcExact: stack.add(targetOid)
+      of crcFull: full.add(targetOid)
+    var seen = initHashSet[Digest256]()
+    while full.len > 0:
+      let oid = full.pop()
+      if oid notin seen:
+        seen.incl(oid)
+        stack.add(oid)
+        full.add(liveParents(oid))
+    var level = bounded
+    var near = initHashSet[Digest256]()
+    for depth in 0 .. horizon:
+      var next: seq[Digest256]
+      for oid in level:
+        if oid notin near:
+          near.incl(oid)
+          stack.add(oid)
+          if depth < horizon:
+            next.add(liveParents(oid))
+      if next.len == 0:
+        break
+      level = next
   for _, h in store.handles:
     for _, ent in h.entries:
       if ent.hasGitBlob:
@@ -2278,8 +2367,9 @@ proc collectReachableGitClosure(store: RoCaosStore): tuple[
             stack.add(te.childOid)
       of gokCommit:
         stack.add(grec.commitTreeOid)
-        for p in grec.commitParents:
-          stack.add(p)
+        if horizon <= 0:
+          for p in grec.commitParents:
+            stack.add(p)
 
 proc sweepGcStage1Tombstone*(store: RoCaosStore): int =
   ## Stage 1 of two-stage EpochBand GC: walks `handles` AND `gitRefs256` (`commit -> tree + parents
@@ -2376,9 +2466,12 @@ proc sweepGcStage2Reclaim*(store: RoCaosStore): int =
       of gokCommit:
         if grec.commitTreeOid notin protectedGit:
           protectStack.add(grec.commitTreeOid)
-        for p in grec.commitParents:
-          if p notin protectedGit:
-            protectStack.add(p)
+        # With a horizon, history within it is already in `reachableGit`. Protecting parents
+        # from here would let each newly dropped commit keep the whole chain behind it.
+        if store.commitHorizonDepth <= 0:
+          for p in grec.commitParents:
+            if p notin protectedGit:
+              protectStack.add(p)
 
   # Reclaim expired non-blob Git objects (`tree`, `commit`) first
   var gitKeys: seq[Digest256]
@@ -2444,6 +2537,17 @@ proc sweepGcStage2Reclaim*(store: RoCaosStore): int =
       dec store.stats.tombstonedObjects
       inc store.stats.reclaimedObjects
       inc result
+
+  if store.commitHorizonDepth > 0:
+    # Bounded disk: forget reclaimed ids, or the index grows with every step ever taken.
+    var gone: seq[Digest256]
+    for k, grec in store.gitObjects256:
+      if grec.lifecycle == olcReclaimed: gone.add(k)
+    for k in gone: store.gitObjects256.del(k)
+    gone.setLen(0)
+    for k, brec in store.packBlobs:
+      if brec.lifecycle == olcReclaimed: gone.add(k)
+    for k in gone: store.packBlobs.del(k)
 
   store.pruneUnreachablePinnedMountSnapshots()
 
@@ -2638,7 +2742,8 @@ proc gitClosurePackInputs(store: RoCaosStore,
       ))
       stack.add(grec.commitTreeOid)
       for p in grec.commitParents:
-        stack.add(p)
+        if store.followsParent(p):
+          stack.add(p)
   packInputs
 
 proc exportGitObjectsClosureAsPackV2*(store: RoCaosStore,

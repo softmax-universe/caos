@@ -88,6 +88,8 @@ extern "C" {
     pub fn rocaos_delete_ref_sha1(store: *mut rocaos_store_t, ref_name: *const c_char, expected_old_hex40: *const c_char) -> i32;
     pub fn rocaos_get_ref_sha1(store: *mut rocaos_store_t, ref_name: *const c_char, out_hex40: *mut c_char) -> i32;
     pub fn rocaos_checkpoint_tree(store: *mut rocaos_store_t, sha1: i32, leaves: *const rocaos_tree_leaf_t, leaf_count: usize, out_hex: *mut c_char) -> i32;
+    pub fn rocaos_set_commit_horizon(store: *mut rocaos_store_t, max_parent_depth: i32) -> i32;
+    pub fn rocaos_get_commit_horizon(store: *mut rocaos_store_t, out_depth: *mut i32, out_shallow: *mut i32) -> i32;
     pub fn rocaos_advance_epoch(store: *mut rocaos_store_t) -> i32;
     pub fn rocaos_gc_stage1(store: *mut rocaos_store_t, out_tombstoned: *mut i32) -> i32;
     pub fn rocaos_gc_stage2(store: *mut rocaos_store_t, out_reclaimed: *mut i32) -> i32;

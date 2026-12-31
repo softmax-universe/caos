@@ -205,7 +205,49 @@ pub fn zlib_decompress(data: &[u8], size: usize) -> Option<(Vec<u8>, usize)> {
     if header % 31 != 0 || data[0] & 0x0f != 8 || data[1] & 0x20 != 0 {
         return None;
     }
-    let mut bits = Bits { data, pos: 2, acc: 0, n: 0 };
+    let (out, end) = inflate(data, 2, size)?;
+    let sum = data.get(end..end + 4)?;
+    (out.len() == size && u32::from_be_bytes(sum.try_into().ok()?) == adler32(&out))
+        .then_some((out, end + 4))
+}
+
+/// Inflates and checks one RFC 1952 gzip member of at most `max` bytes.
+pub fn gzip_decompress(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    let h = data.get(..10)?;
+    if h[..3] != [0x1f, 0x8b, 8] || h[3] & 0xe0 != 0 {
+        return None;
+    }
+    let flags = h[3];
+    let mut pos = 10;
+    if flags & 4 != 0 {
+        pos += 2 + usize::from(u16::from_le_bytes([*data.get(pos)?, *data.get(pos + 1)?]));
+    }
+    for flag in [8, 16] {
+        if flags & flag != 0 {
+            pos += data.get(pos..)?.iter().position(|&b| b == 0)? + 1;
+        }
+    }
+    pos += if flags & 2 != 0 { 2 } else { 0 };
+    let size = u32::from_le_bytes(data.get(data.len().checked_sub(4)?..)?.try_into().ok()?) as usize;
+    if size > max {
+        return None;
+    }
+    let (out, end) = inflate(data, pos, size)?;
+    let trailer = data.get(end..end + 8)?;
+    let mut crc = !0u32;
+    for &byte in &out {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    (out.len() == size && end + 8 == data.len()
+        && !crc == u32::from_le_bytes(trailer[..4].try_into().ok()?)).then_some(out)
+}
+
+/// Inflates the deflate stream at `data[pos..]`; returns the output and where the stream ends.
+fn inflate(data: &[u8], pos: usize, size: usize) -> Option<(Vec<u8>, usize)> {
+    let mut bits = Bits { data, pos, acc: 0, n: 0 };
     let mut out = Vec::with_capacity(size.min(1 << 20));
     loop {
         let last = bits.get(1)? == 1;
@@ -239,9 +281,7 @@ pub fn zlib_decompress(data: &[u8], size: usize) -> Option<(Vec<u8>, usize)> {
             break;
         }
     }
-    let sum = data.get(bits.pos..bits.pos + 4)?;
-    (out.len() == size && u32::from_be_bytes(sum.try_into().ok()?) == adler32(&out))
-        .then_some((out, bits.pos + 4))
+    Some((out, bits.pos))
 }
 
 fn dynamic_codes(bits: &mut Bits) -> Option<(Huffman, Huffman)> {
@@ -383,6 +423,15 @@ mod tests {
             hex(&sha256(b"blob 6\0hello\n")),
             "2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4"
         );
+    }
+
+    #[test]
+    fn gzip_members() {
+        let gz = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\x48\xcd\xc9\xc9\x57\xc8\x40\x27\xb9\x00\x00\x88\x59\x0b\x18\x00\x00\x00";
+        let plain = b"hello hello hello hello\n";
+        assert_eq!(gzip_decompress(gz, 100).as_deref(), Some(&plain[..]));
+        assert_eq!(gzip_decompress(gz, plain.len() - 1), None);
+        assert_eq!(gzip_decompress(&gz[..gz.len() - 1], 100), None);
     }
 
     #[test]

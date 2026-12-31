@@ -207,6 +207,16 @@ int32_t rocaos_checkpoint_tree(rocaos_store_t* store, int32_t sha1,
                                char* out_hex);
 
 /* Advances store GC epoch (`cells.slab` page-aligned). */
+/* Commit-history horizon (docs/HORIZON_COMMIT_GC.md). `max_parent_depth <= 0` (default) keeps
+ * unlimited history. `>= 1`: GC keeps at most that many parent edges behind each `refs/heads/...`
+ * and `refs/cogora/...` tip; `refs/tags/...` and `refs/rocaos/...` keep their exact target commit
+ * and tree; other refs keep full history. Older commits become ordinary garbage, and the oldest
+ * kept commit is a shallow boundary whose parent is gone. Persisted across reopen. */
+int32_t rocaos_set_commit_horizon(rocaos_store_t* store, int32_t max_parent_depth);
+/* `*out_depth` is the current horizon (0 = unlimited); `*out_shallow` is 1 if a horizon was ever
+ * set, so parents may be missing. Either pointer may be NULL. */
+int32_t rocaos_get_commit_horizon(rocaos_store_t* store, int32_t* out_depth, int32_t* out_shallow);
+
 int32_t rocaos_advance_epoch(rocaos_store_t* store);
 
 /* Runs Stage-1 tombstoning (`Live -> Tombstoned` across handles & `gitRefs256`, walking

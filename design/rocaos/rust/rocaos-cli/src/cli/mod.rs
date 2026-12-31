@@ -2,6 +2,8 @@
 
 mod admin;
 mod objects;
+mod push_udp;
+mod serve;
 mod workspace;
 
 use std::{
@@ -22,7 +24,7 @@ const USAGE: &str = "usage: rocaos <command> [options] <store_dir> ...
   refs cas <store> <name> <new_oid> [<old_oid>]     old \"\" or zeros: create only
   refs delete <store> <name> [<old_oid>]
   refs head <store> [<branch_ref>]
-  gc <store> [--advance-epoch] [--stage1] [--stage2] [--compact <max_live_ratio>]
+  gc <store> [--advance-epoch] [--stage1] [--stage2] [--horizon <depth>] [--compact <max_live_ratio>]
   compact <store> [<max_live_ratio>]
   stats <store> [--json]
   fsck <store> [--json]
@@ -39,18 +41,29 @@ const USAGE: &str = "usage: rocaos <command> [options] <store_dir> ...
   workspace checkpoint <store> <ws> [--ref <name>]
   workspace iblt-encode <store> <ws> <buckets> [<out_file>]
   workspace iblt-reconcile <store> <ws> <sketch_file|-> [--apply]
+  workspace push-udp <store> <ws> <udp_addr> --grant <id> --epoch <e> --secret-hex <64hex>
+  serve <store> --http <addr:port> [--udp <addr:port> --lease-file <json>]
+        [--bearer-token-file <path>]
 
 Every command accepts --sha1 / --sha256; ids tell their namespace by length (40 or 64 hex).
 Exit codes: 0 ok, 1 not found, 2 usage, 3 corruption, 4 CAS conflict, 5 I/O, 6 missing closure.";
 
 /// Flags that take a value.
-const VALUED: [&str; 6] = [
+const VALUED: [&str; 14] = [
     "-t",
     "--grace-epochs",
     "--segment-mb",
     "--compact",
+    "--horizon",
     "--max-live-ratio",
     "--ref",
+    "--http",
+    "--udp",
+    "--lease-file",
+    "--bearer-token-file",
+    "--grant",
+    "--epoch",
+    "--secret-hex",
 ];
 
 pub struct Args {
@@ -183,6 +196,10 @@ fn run(args: &Args) -> Result<()> {
         Some("refs") => objects::refs(args),
         Some("export-pack") => objects::export_pack(args),
         Some("import-pack") => objects::import_pack(args),
+        Some("serve") => serve::run(args),
+        Some("workspace") if args.positional.get(1).is_some_and(|c| c == "push-udp") => {
+            push_udp::run(args)
+        }
         Some("workspace") => workspace::run(args),
         _ => Err(Error::usage(USAGE)),
     }

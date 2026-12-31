@@ -7,7 +7,7 @@
 | `rocaos.lock` | Empty; carries the writer's `flock`. Never delete it while a store is open. |
 | `handles.<seq>.wal` | WAL segments, `seq >= 1`, six digits or more. The highest one is active. |
 | `handles.wal` | Legacy single-file WAL, treated as segment `0`. Read, never appended to. |
-| `index.snap` | `RIS1` v6 snapshot (v1..v5 are still read). |
+| `index.snap` | `RIS1` v6 snapshot, v7 once a [commit horizon](HORIZON_COMMIT_GC.md) was set (v1..v5 are still read). |
 | `cells.slab` | 64-byte cells at stable indices; sparse after compaction. |
 
 ## One writer

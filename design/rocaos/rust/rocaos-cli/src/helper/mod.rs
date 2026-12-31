@@ -12,8 +12,24 @@ use rocaos_cli::{
     object::{self, Algo, Kind, Oid},
     pack,
     repo::{self, Objects, Repo, Snapshot},
-    Error, Result, EXIT_CONFLICT,
+    Error, Result, EXIT_CONFLICT, EXIT_NOT_FOUND,
 };
+
+/// `rocaos://host:port[/prefix]` names a `rocaos serve`; the HTTP URL to reach it, if so.
+fn server_url(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("rocaos://")?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = host_port.rsplit_once(':')?;
+    let local = host.is_empty() || host.starts_with('.');
+    (!local && port.parse::<u16>().is_ok()).then(|| format!("http://{rest}"))
+}
+
+/// Hands the whole helper conversation to Git's own HTTP helper, which negotiates with the
+/// server and asks the usual credential helpers. Returns only if that cannot be started.
+fn serve_remote(remote: &str, url: &str) -> Result<()> {
+    Err(git::exec(&["remote-http", remote, url]))
+}
 
 /// `rocaos:///abs/path`, `rocaos://./rel/path`, or the bare path of `rocaos::<path>`.
 fn store_dir(url: &str) -> Result<PathBuf> {
@@ -91,7 +107,7 @@ fn fetch(dir: &Path, wants: &[Oid], out: &mut impl Write) -> Result<()> {
     let snapshot = Snapshot::open(dir)?;
     let mut local = git::CatFile::new(false)?;
     let mut objects = Vec::new();
-    repo::walk(&snapshot, wants, |oid| local.has(oid), |_, kind, body| {
+    let boundary = repo::walk(&snapshot, wants, |oid| local.has(oid), |_, kind, body| {
         objects.push((kind, body));
         Ok(())
     })?;
@@ -100,6 +116,8 @@ fn fetch(dir: &Path, wants: &[Oid], out: &mut impl Write) -> Result<()> {
             writeln!(out, "lock {keep}")?;
         }
     }
+    // Commits whose parents the store pruned: record them, or git reports missing objects.
+    git::add_shallow(&boundary)?;
     writeln!(out)?;
     Ok(())
 }
@@ -115,7 +133,10 @@ fn is_ancestor(repo: &Repo, old: Oid, new: Oid) -> Result<bool> {
         if !seen.insert(oid) {
             continue;
         }
-        let (kind, body) = repo.get(&oid)?;
+        let (kind, body) = match repo.get(&oid) {
+            Err(e) if repo.shallow() && e.code == EXIT_NOT_FOUND => continue,
+            found => found?,
+        };
         if kind == Kind::Commit {
             stack.extend(object::parents(oid.algo(), &body)?);
         }
@@ -237,7 +258,10 @@ pub fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let result = match args.get(1).or_else(|| args.first()) {
-        Some(url) => store_dir(url).and_then(|dir| serve(&dir)),
+        Some(url) => match server_url(url) {
+            Some(http) => serve_remote(args.first().map_or("origin", String::as_str), &http),
+            None => store_dir(url).and_then(|dir| serve(&dir)),
+        },
         None => Err(Error::usage("usage: git-remote-rocaos <remote> <url> (run by git)")),
     };
     match result {

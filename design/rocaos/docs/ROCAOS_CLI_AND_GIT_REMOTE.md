@@ -34,7 +34,8 @@ git push --force-with-lease origin main
 - Non-fast-forward branch updates and moving an existing tag need `--force`.
 - `HEAD` is `main` or `master`, else the branch checked out at the first push. Change it with
   `rocaos refs head <store> refs/heads/<name>`.
-- Shallow and partial clone are not supported.
+- Shallow (`--depth`) and partial clone are not supported. Cloning a store with a commit horizon
+  gives a shallow repository ([HORIZON_COMMIT_GC.md](HORIZON_COMMIT_GC.md)).
 
 ## Commands
 
@@ -54,6 +55,7 @@ rocaos refs delete store refs/heads/new
 rocaos gc store                                  # stage1 and stage2
 rocaos gc store --advance-epoch                  # only what is named
 rocaos gc store --stage2 --compact 0.5
+rocaos gc store --horizon 8                      # bound branch history (0: unlimited)
 rocaos compact store 0.5
 rocaos stats store --json
 rocaos fsck store                                # exit 3 if damaged

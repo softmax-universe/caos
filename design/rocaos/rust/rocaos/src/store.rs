@@ -193,6 +193,21 @@ impl Store {
         self.call(|s| unsafe { sys::rocaos_write_snapshot(s) }).map(drop)
     }
 
+    /// Bounds the commit history that GC keeps behind `refs/heads/*` and `refs/cogora/*` to
+    /// `max_parent_depth` parent edges; `0` is unlimited. Persisted in the store.
+    pub fn set_commit_horizon(&self, max_parent_depth: u32) -> Result<()> {
+        let depth = i32::try_from(max_parent_depth).unwrap_or(i32::MAX);
+        self.call(|s| unsafe { sys::rocaos_set_commit_horizon(s, depth) }).map(drop)
+    }
+
+    /// The horizon (`0` = unlimited) and whether history may be shallow, which is so once any
+    /// horizon was set.
+    pub fn commit_horizon(&self) -> Result<(u32, bool)> {
+        let (mut depth, mut shallow) = (0, 0);
+        self.call(|s| unsafe { sys::rocaos_get_commit_horizon(s, &mut depth, &mut shallow) })?;
+        Ok((depth as u32, shallow != 0))
+    }
+
     pub fn advance_epoch(&self) -> Result<()> {
         self.call(|s| unsafe { sys::rocaos_advance_epoch(s) }).map(drop)
     }

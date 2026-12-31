@@ -26,7 +26,7 @@ pub fn init(args: &Args) -> Result<()> {
 }
 
 pub fn gc(args: &Args) -> Result<()> {
-    args.allow(&["--advance-epoch", "--stage1", "--stage2", "--compact"])?;
+    args.allow(&["--advance-epoch", "--stage1", "--stage2", "--compact", "--horizon"])?;
     let [dir] = args.exactly(1)?;
     let ratio: Option<f64> = args.value("--compact")?;
     if ratio.is_some_and(|r| !(0.0..=1.0).contains(&r)) {
@@ -34,7 +34,15 @@ pub fn gc(args: &Args) -> Result<()> {
     }
     // Without a selection both stages run.
     let all = !["--advance-epoch", "--stage1", "--stage2", "--compact"].iter().any(|f| args.has(f));
+    let horizon: Option<u32> = args.value("--horizon")?;
     let mut repo = Repo::open(path(dir))?;
+    if let Some(depth) = horizon {
+        repo.store().set_commit_horizon(depth)?;
+        line(match depth {
+            0 => "horizon: unlimited".to_string(),
+            _ => format!("horizon: {depth} parent commits"),
+        })?;
+    }
     if args.has("--advance-epoch") {
         repo.store().advance_epoch()?;
         line("advanced epoch")?;
@@ -128,6 +136,7 @@ pub fn stats(args: &Args) -> Result<()> {
         ("apparent_bytes", usage.apparent.to_string()),
         ("inodes", usage.inodes.to_string()),
         ("index_snapshot", repo.dir().join("index.snap").exists().to_string()),
+        ("commit_horizon", repo.store().commit_horizon()?.0.to_string()),
         ("sha1_refs", sha1_refs.to_string()),
         ("sha256_refs", sha256_refs.to_string()),
         ("had_truncation", info.had_truncation.to_string()),
@@ -150,7 +159,7 @@ pub fn fsck(args: &Args) -> Result<()> {
     args.allow(&["--json"])?;
     let [dir] = args.exactly(1)?;
     let repo = Repo::open(path(dir))?;
-    let (mut refs, mut objects) = (0, 0u64);
+    let (mut refs, mut objects, mut shallow) = (0, 0u64, 0);
     for algo in Algo::ALL {
         if args.algo_flag().is_some_and(|a| a != algo) {
             continue;
@@ -158,15 +167,20 @@ pub fn fsck(args: &Args) -> Result<()> {
         let named = repo.refs(algo)?;
         refs += named.len();
         let roots: Vec<Oid> = named.into_iter().map(|(_, oid)| oid).collect();
-        repo::walk(&repo, &roots, |_| Ok(false), |_, _, _| {
+        shallow += repo::walk(&repo, &roots, |_| Ok(false), |_, _, _| {
             objects += 1;
             Ok(())
         })
         // A ref whose closure cannot be read is damage, whatever the cause.
-        .map_err(|e| Error::new(EXIT_CORRUPTION, format!("fsck failed: {e}")))?;
+        .map_err(|e| Error::new(EXIT_CORRUPTION, format!("fsck failed: {e}")))?
+        .len();
     }
     if args.has("--json") {
-        line(format!("{{\"ok\":true,\"refs\":{refs},\"objects\":{objects}}}"))
+        line(format!(
+            "{{\"ok\":true,\"refs\":{refs},\"objects\":{objects},\"shallow\":{shallow}}}"
+        ))
+    } else if shallow > 0 {
+        line(format!("ok: {refs} refs, {objects} objects, {shallow} shallow boundary commits"))
     } else {
         line(format!("ok: {refs} refs, {objects} objects"))
     }

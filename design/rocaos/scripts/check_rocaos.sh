@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Canonical verification gate for softmax-universe/rocaos & Vulcan lane emmett/rocaos.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+export OMP_NUM_THREADS=2
+
+echo "[check_rocaos] 1/6 Checking .github/ directory absence / immutability..."
+if [ "${ALLOW_GITHUB_WORKFLOW_EDIT:-0}" != "1" ]; then
+  if [ -d .github ] && [ -n "$(find .github -type f 2>/dev/null)" ]; then
+    echo "FATAL: .github/ workflows/files are not used on this repository" >&2
+    exit 1
+  fi
+fi
+
+echo "[check_rocaos] 2/6 Auditing repository for hardcoded personal paths & credentials..."
+BAD_PATHS="$(grep -rnE '/home/ubuntu|(^|[^~$A-Za-z0-9_`])/workspace/' \
+  include src rust tests formal neural_rope site \
+  --exclude='*.md' --exclude-dir=target 2>/dev/null || true)"
+if [ -n "$BAD_PATHS" ]; then
+  echo "FATAL: Hardcoded personal/container paths detected:" >&2
+  echo "$BAD_PATHS" >&2
+  exit 1
+fi
+
+BAD_SECRETS="$(grep -rnE 'ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{24,}|AKIA[0-9A-Z]{16}|_unlock\?token=[A-Za-z0-9]' \
+  include src rust tests formal neural_rope site scripts AGENTS.md README.md CAOS_PITCH.md PROPOSAL.md \
+  --exclude='check_rocaos.sh' --exclude='check_site.py' --exclude-dir=target 2>/dev/null || true)"
+if [ -n "$BAD_SECRETS" ]; then
+  echo "FATAL: Secret or signed preview token detected:" >&2
+  echo "$BAD_SECRETS" >&2
+  exit 1
+fi
+
+echo "[check_rocaos] 3/6 Validating JSON artifacts..."
+python3 -B - <<'PY'
+import json
+from pathlib import Path
+
+for pattern in ("results/*.json", "formal/*.json", "neural_rope/results/*.json", "site/data/*.json"):
+    for p in sorted(Path(".").glob(pattern)):
+        json.loads(p.read_text(encoding="utf-8"))
+print("[check_rocaos] JSON parse check passed.")
+PY
+
+echo "[check_rocaos] 4/6 Verifying zero-axiom Metamath theorems & finite models..."
+python3 -B formal/build_and_verify_rocaos_mm.py --verify-only
+
+echo "[check_rocaos] 5/6 Verifying Softmax project web page (site/)..."
+python3 -B scripts/check_site.py
+
+echo "[check_rocaos] 6/6 Running Nim 2.2.6 + librocaos.a C FFI + Git fsck test suites..."
+export PATH="/tmp/rocaos-nim/nim-2.2.6/bin:${HOME}/.nimble/bin:${PATH}"
+
+if ! command -v nim >/dev/null 2>&1; then
+  if [ "${REQUIRE_NIM:-0}" = "1" ]; then
+    echo "FATAL: nim compiler not available and REQUIRE_NIM=1" >&2
+    exit 1
+  fi
+  echo "[check_rocaos] WARNING: nim unavailable in offline container; warm local verification enforces REQUIRE_NIM=1."
+  exit 0
+fi
+
+WORK_TMP="$(mktemp -d /tmp/rocaos_check.XXXXXX)"
+trap 'rm -rf "$WORK_TMP"' EXIT
+
+nim c -r --parallelBuild:2 --threads:off -d:release --assertions:on \
+  --nimcache:"$WORK_TMP/nc_deflate" -o:"$WORK_TMP/test_rocaos_deflate" tests/test_rocaos_deflate.nim >/dev/null
+
+nim c --parallelBuild:2 --threads:off -d:release --assertions:on \
+  --nimcache:"$WORK_TMP/nc_core" -o:"$WORK_TMP/test_rocaos" tests/test_rocaos.nim >/dev/null
+"$WORK_TMP/test_rocaos"
+
+nim c --parallelBuild:2 --threads:off -d:release --assertions:on \
+  --nimcache:"$WORK_TMP/nc_crash" -o:"$WORK_TMP/test_rocaos_disk_crash" tests/test_rocaos_disk_crash.nim >/dev/null
+"$WORK_TMP/test_rocaos_disk_crash"
+
+nim c --parallelBuild:2 --threads:off -d:release --assertions:on \
+  --nimcache:"$WORK_TMP/nc_v2" -o:"$WORK_TMP/test_rocaos_v2_prod" tests/test_rocaos_v2_prod.nim >/dev/null
+"$WORK_TMP/test_rocaos_v2_prod"
+
+# Deterministic history, LtHash1024/mounts/IBLT, and mixed accounting regressions (no benchmark artifact writes).
+for suite in history mixed_fuzz reader; do
+  nim c -r --parallelBuild:2 --threads:off -d:release --assertions:on \
+    --nimcache:"$WORK_TMP/nc_$suite" -o:"$WORK_TMP/test_$suite" "tests/test_rocaos_$suite.nim" >/dev/null
+done
+
+nim c --parallelBuild:2 --threads:off -d:release --assertions:on \
+  --nimcache:"$WORK_TMP/nc_lthash_mounts" -o:"$WORK_TMP/test_rocaos_lthash_mounts" tests/test_rocaos_lthash_mounts.nim >/dev/null
+"$WORK_TMP/test_rocaos_lthash_mounts"
+
+# Horizon-bounded commit GC (500-step chain, reader threads, `git index-pack --strict`).
+nim c -r --parallelBuild:2 --threads:on --mm:atomicArc -d:useMalloc -d:release --assertions:on \
+  --nimcache:"$WORK_TMP/nc_horizon" -o:"$WORK_TMP/test_rocaos_horizon_gc" tests/test_rocaos_horizon_gc.nim >/dev/null
+
+nim c --parallelBuild:2 --app:staticLib --noMain --mm:atomicArc --threads:on -d:useMalloc -d:release --passC:-fPIC \
+  --nimcache:"$WORK_TMP/nc_ffi" -o:"$WORK_TMP/librocaos.a" src/rocaos_c_api.nim >/dev/null
+cc -O2 -Wall -Wextra -Werror -Iinclude tests/test_rocaos_c_ffi.c "$WORK_TMP/librocaos.a" -lm -lpthread -o "$WORK_TMP/test_rocaos_c_ffi"
+"$WORK_TMP/test_rocaos_c_ffi"
+
+# Concurrent snapshot readers (never more than two active threads).
+cc -O2 -Wall -Wextra -Werror -Iinclude tests/test_rocaos_concurrent_readers.c "$WORK_TMP/librocaos.a" \
+  -lm -lpthread -o "$WORK_TMP/test_rocaos_concurrent_readers"
+"$WORK_TMP/test_rocaos_concurrent_readers"
+
+# Safe Rust wrapper (rust/rocaos-sys links the library built above).
+if command -v cargo >/dev/null 2>&1; then
+  ROCAOS_LIB_DIR="$WORK_TMP" CARGO_TARGET_DIR="$WORK_TMP/cargo" RUST_TEST_THREADS=2 \
+    cargo test --manifest-path rust/Cargo.toml --jobs 2
+else
+  echo "[check_rocaos] cargo not on PATH: skipping rust/ tests."
+fi
+
+# 4-way replay + index.snap scaling smoke. Needs ext4; a sandbox on another filesystem sets
+# ROCAOS_ALLOW_NON_EXT4=1, and the report records the filesystem it really ran on.
+BENCH_FLAGS=(--smoke --work-dir "$WORK_TMP/replay" --out "$WORK_TMP/replay_smoke.json")
+if [ "${ROCAOS_ALLOW_NON_EXT4:-0}" = "1" ]; then
+  BENCH_FLAGS+=(--allow-non-ext4)
+fi
+nim c --parallelBuild:2 --threads:off -d:release --assertions:on \
+  --nimcache:"$WORK_TMP/nc_replay" -o:"$WORK_TMP/bench_caos_replay" src/bench_caos_replay.nim >/dev/null
+"$WORK_TMP/bench_caos_replay" "${BENCH_FLAGS[@]}" >/dev/null
+echo "[check_rocaos] 4-way replay + index.snap scaling smoke passed."
+
+echo "[check_rocaos] ALL CHECKS PASSED."

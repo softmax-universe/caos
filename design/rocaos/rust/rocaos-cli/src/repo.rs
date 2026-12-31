@@ -18,6 +18,8 @@ use rocaos::{
     Sha256Oid, Store,
 };
 
+use rocaos_packet::ReliableServerEndpoint;
+
 use crate::{
     object::{self, Algo, Kind, Oid},
     Error, Result, EXIT_CLOSURE, EXIT_CONFLICT,
@@ -133,6 +135,8 @@ impl Catalog {
 pub trait Objects {
     /// The verified kind and content of a live object.
     fn get(&self, oid: &Oid) -> Result<(Kind, Vec<u8>)>;
+    /// Whether commit parents may be gone (the store has had a commit horizon).
+    fn shallow(&self) -> bool;
 }
 
 fn read_stored<R>(source: &R, oid: &Oid) -> Result<(Kind, Vec<u8>)>
@@ -165,13 +169,18 @@ where
 pub struct Snapshot {
     reader: Arc<Reader>,
     catalogs: [Catalog; 2],
+    shallow: bool,
 }
 
 impl Snapshot {
     pub fn open(dir: &Path) -> Result<Snapshot> {
-        let repo = Repo::open(dir)?;
-        let reader = repo.store.reader()?;
-        Ok(Snapshot { reader, catalogs: repo.catalogs.clone() })
+        Repo::open(dir)?.snapshot()
+    }
+
+    /// Live, tombstoned or missing, as of the snapshot.
+    pub fn head(&self, oid: &Oid) -> Result<HeadStatus> {
+        let stored = self.catalogs[oid.algo() as usize].tags.get(&oid.to_string()).unwrap_or(oid);
+        Ok(typed!(stored, id => self.reader.head(id))?)
     }
 }
 
@@ -179,39 +188,72 @@ impl Objects for Snapshot {
     fn get(&self, oid: &Oid) -> Result<(Kind, Vec<u8>)> {
         read_object(&*self.reader, &self.catalogs[oid.algo() as usize], oid)
     }
+
+    fn shallow(&self) -> bool {
+        self.shallow
+    }
 }
 
 /// Visits everything reachable from `roots`, each object once. `skip` prunes a subgraph.
-/// A referenced object that cannot be read is an error.
+/// A referenced object that cannot be read is an error, except a commit parent in a shallow
+/// store: returns the commits at that boundary.
 pub fn walk(
     objects: &impl Objects,
     roots: &[Oid],
     mut skip: impl FnMut(&Oid) -> Result<bool>,
     mut visit: impl FnMut(Oid, Kind, Vec<u8>) -> Result<()>,
-) -> Result<()> {
+) -> Result<HashSet<Oid>> {
+    /// How an object was reached.
+    enum Via {
+        Root,
+        Link,
+        Parent(Oid),
+    }
+    let shallow = objects.shallow();
     let mut seen = HashSet::new();
-    let mut stack: Vec<(Oid, bool)> = roots.iter().map(|&o| (o, true)).collect();
-    while let Some((oid, is_root)) = stack.pop() {
-        if !seen.insert(oid) || skip(&oid)? {
+    let mut pruned = HashSet::new();
+    let mut boundary = HashSet::new();
+    let mut stack: Vec<(Oid, Via)> = roots.iter().map(|&o| (o, Via::Root)).collect();
+    while let Some((oid, via)) = stack.pop() {
+        if pruned.contains(&oid) {
+            // Through anything but a parent edge (a tag, say) it is read again and fails.
+            if let Via::Parent(child) = via {
+                boundary.insert(child);
+                continue;
+            }
+        } else if !seen.insert(oid) || skip(&oid)? {
             continue;
         }
-        let (kind, body) = objects.get(&oid).map_err(|e| {
-            if !is_root && e.code == crate::EXIT_NOT_FOUND {
-                Error::corruption(format!("referenced object {oid} is missing"))
-            } else {
-                e
+        let (kind, body) = match (objects.get(&oid), via) {
+            (Ok(found), _) => found,
+            (Err(e), Via::Parent(child)) if shallow && e.code == crate::EXIT_NOT_FOUND => {
+                pruned.insert(oid);
+                boundary.insert(child);
+                continue;
             }
-        })?;
+            (Err(e), Via::Root) => return Err(e),
+            (Err(e), _) if e.code == crate::EXIT_NOT_FOUND => {
+                return Err(Error::corruption(format!("referenced object {oid} is missing")))
+            }
+            (Err(e), _) => return Err(e),
+        };
         if object::hash(oid.algo(), kind, &body) != oid {
             return Err(Error::corruption(format!("object {oid} does not match its id")));
         }
-        stack.extend(object::references(oid.algo(), kind, &body)?.into_iter().map(|o| (o, false)));
+        let parents = if kind == Kind::Commit {
+            object::parents(oid.algo(), &body)?
+        } else {
+            Vec::new()
+        };
+        stack.extend(object::references(oid.algo(), kind, &body)?.into_iter().map(|o| {
+            (o, if parents.contains(&o) { Via::Parent(oid) } else { Via::Link })
+        }));
         visit(oid, kind, body)?;
     }
-    Ok(())
+    Ok(boundary)
 }
 
-fn check_ref_name(name: &str) -> Result<()> {
+pub fn check_ref_name(name: &str) -> Result<()> {
     let bad = !name.starts_with("refs/")
         || name.starts_with("refs/rocaos/")
         || name.len() > 1000
@@ -220,6 +262,8 @@ fn check_ref_name(name: &str) -> Result<()> {
         || name.ends_with(".lock")
         || name.contains("..")
         || name.contains("//")
+        || name.contains("@{")
+        || name.split('/').any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
         || name.bytes().any(|b| b <= b' ' || b == 0x7f || b"~^:?*[\\".contains(&b));
     if bad {
         return Err(Error::usage(format!("invalid ref name {name:?} (expected refs/...)")));
@@ -227,14 +271,32 @@ fn check_ref_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whatever owns the engine handle of a [`Repo`]: the store itself, or (in `rocaos serve`) the
+/// packet endpoint, which has to own it to apply datagrams.
+pub trait Host {
+    fn store(&self) -> &Store;
+}
+
+impl Host for Store {
+    fn store(&self) -> &Store {
+        self
+    }
+}
+
+impl Host for ReliableServerEndpoint {
+    fn store(&self) -> &Store {
+        &self.server.store
+    }
+}
+
 /// The writer of a store directory; other `rocaos` processes wait while one exists.
-pub struct Repo {
+pub struct Repo<H: Host = Store> {
     dir: PathBuf,
-    store: Store,
+    host: H,
     catalogs: [Catalog; 2],
     unsynced: usize,
-    // Declared after `store`, so that the lock outlives it.
-    _lock: File,
+    // Declared after `host`, so that the lock outlives the store.
+    _lock: Option<File>,
 }
 
 impl Repo {
@@ -258,31 +320,73 @@ impl Repo {
     }
 
     pub fn open_or_create(dir: &Path) -> Result<Repo> {
-        fs::create_dir_all(dir)?;
-        let lock = File::options().create(true).truncate(false).write(true).open(dir.join(LOCK_FILE))?;
-        lock.lock()?;
-        let config = Config::load(dir);
-        let store = OpenOptions {
-            grace_epochs: config.grace_epochs,
-            max_segment_bytes: config.segment_mb << 20,
-            sync_every_commit: false,
-            ..OpenOptions::default()
+        let (lock, store) = lock_and_open(dir)?;
+        Repo::load(dir, store, Some(lock))
+    }
+
+    /// Flushes and closes, optionally writing `index.snap` for a fast reopen.
+    pub fn close(mut self, write_snapshot: bool) -> Result<()> {
+        self.flush()?;
+        self.host.close(write_snapshot)?;
+        Ok(())
+    }
+}
+
+/// Takes the CLI lock and then the store.
+fn lock_and_open(dir: &Path) -> Result<(File, Store)> {
+    fs::create_dir_all(dir)?;
+    let lock = File::options().create(true).truncate(false).write(true).open(dir.join(LOCK_FILE))?;
+    lock.lock()?;
+    let config = Config::load(dir);
+    let store = OpenOptions {
+        grace_epochs: config.grace_epochs,
+        max_segment_bytes: config.segment_mb << 20,
+        sync_every_commit: false,
+        ..OpenOptions::default()
+    }
+    .open(dir)?;
+    Ok((lock, store))
+}
+
+impl<H: Host> Repo<H> {
+    /// Opens an existing store for a long-running owner. The CLI lock is released again, so
+    /// that other commands fail with "store locked" instead of waiting for the daemon.
+    pub fn open_hosted(dir: &Path, host: impl FnOnce(Store) -> H) -> Result<Repo<H>> {
+        if !is_store(dir) {
+            return Err(Error::not_found(format!("not a RoCAOS store: {}", dir.display())));
         }
-        .open(dir)?;
+        let (_lock, store) = lock_and_open(dir)?;
+        Repo::load(dir, host(store), None)
+    }
+
+    fn load(dir: &Path, host: H, lock: Option<File>) -> Result<Repo<H>> {
         let mut repo = Repo {
             dir: dir.to_path_buf(),
-            store,
+            host,
             catalogs: Default::default(),
             unsynced: 0,
             _lock: lock,
         };
         for algo in Algo::ALL {
             if let Some(blob) = repo.raw_ref(algo, CATALOG_REF)? {
-                let (_, body) = read_stored(&repo.store, &blob)?;
+                let (_, body) = read_stored(repo.store(), &blob)?;
                 repo.catalogs[algo as usize] = Catalog::parse(&body)?;
             }
         }
         Ok(repo)
+    }
+
+    pub fn host(&mut self) -> &mut H {
+        &mut self.host
+    }
+
+    /// A lock-free view of the objects as they are now.
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        Ok(Snapshot {
+            reader: self.store().reader()?,
+            catalogs: self.catalogs.clone(),
+            shallow: self.store().commit_horizon()?.1,
+        })
     }
 
     pub fn dir(&self) -> &Path {
@@ -290,33 +394,26 @@ impl Repo {
     }
 
     pub fn store(&self) -> &Store {
-        &self.store
+        self.host.store()
     }
 
     /// Makes everything written so far durable.
     pub fn flush(&mut self) -> Result<()> {
-        self.store.sync()?;
+        self.store().sync()?;
         self.unsynced = 0;
-        Ok(())
-    }
-
-    /// Flushes and closes, optionally writing `index.snap` for a fast reopen.
-    pub fn close(mut self, write_snapshot: bool) -> Result<()> {
-        self.flush()?;
-        self.store.close(write_snapshot)?;
         Ok(())
     }
 
     /// Whether `oid` is live. A live object has its whole closure.
     pub fn contains(&self, oid: &Oid) -> Result<bool> {
         let stored = self.catalogs[oid.algo() as usize].tags.get(&oid.to_string()).unwrap_or(oid);
-        Ok(typed!(stored, id => self.store.peek(id))? == HeadStatus::Live)
+        Ok(typed!(stored, id => self.store().peek(id))? == HeadStatus::Live)
     }
 
     fn post(&mut self, algo: Algo, raw: &[u8]) -> Result<Oid> {
         let oid = match algo {
-            Algo::Sha1 => Oid::Sha1(self.store.post_raw(raw)?),
-            Algo::Sha256 => Oid::Sha256(self.store.post_raw(raw)?),
+            Algo::Sha1 => Oid::Sha1(self.store().post_raw(raw)?),
+            Algo::Sha256 => Oid::Sha256(self.store().post_raw(raw)?),
         };
         self.unsynced += raw.len();
         if self.unsynced >= SYNC_BYTES {
@@ -362,11 +459,15 @@ impl Repo {
         }
         let mut stack: Vec<Step> = roots.iter().map(|&o| Step::Visit(o)).collect();
         let mut stored = 0;
+        let mut visiting = HashSet::new();
         while let Some(step) = stack.pop() {
             match step {
                 Step::Visit(oid) => {
                     if self.contains(&oid)? {
                         continue;
+                    }
+                    if !visiting.insert(oid) {
+                        return Err(Error::corruption("cyclic object dependencies"));
                     }
                     let (kind, body) = source(&oid)?;
                     if object::hash(oid.algo(), kind, &body) != oid {
@@ -377,6 +478,7 @@ impl Repo {
                     stack.extend(deps.into_iter().map(Step::Visit));
                 }
                 Step::Store(oid, kind, body) => {
+                    visiting.remove(&oid);
                     if self.contains(&oid)? {
                         continue;
                     }
@@ -394,21 +496,21 @@ impl Repo {
 
     fn raw_ref(&self, algo: Algo, name: &str) -> Result<Option<Oid>> {
         Ok(match algo {
-            Algo::Sha1 => self.store.get_ref::<Sha1Oid>(name)?.map(Oid::Sha1),
-            Algo::Sha256 => self.store.get_ref::<Sha256Oid>(name)?.map(Oid::Sha256),
+            Algo::Sha1 => self.store().get_ref::<Sha1Oid>(name)?.map(Oid::Sha1),
+            Algo::Sha256 => self.store().get_ref::<Sha256Oid>(name)?.map(Oid::Sha256),
         })
     }
 
     fn pin(&mut self, name: &str, target: &Oid) -> Result<()> {
-        typed!(target, id => self.store.cas_ref(name, id, Expect::Any))?;
+        typed!(target, id => self.store().cas_ref(name, id, Expect::Any))?;
         self.flush()
     }
 
     fn unpin(&mut self, algo: Algo, name: &str) -> Result<()> {
         if self.raw_ref(algo, name)?.is_some() {
             match algo {
-                Algo::Sha1 => self.store.delete_ref::<Sha1Oid>(name, None)?,
-                Algo::Sha256 => self.store.delete_ref::<Sha256Oid>(name, None)?,
+                Algo::Sha1 => self.store().delete_ref::<Sha1Oid>(name, None)?,
+                Algo::Sha256 => self.store().delete_ref::<Sha256Oid>(name, None)?,
             }
         }
         self.flush()
@@ -518,12 +620,12 @@ impl Repo {
             }
         }
         for (other, stored) in &self.catalogs[algo as usize].tags {
-            let body = read_stored(&self.store, stored)?.1;
+            let body = read_stored(self.store(), stored)?.1;
             if *other != oid.to_string() && object::references(algo, Kind::Tag, &body)?[0] == oid {
                 return Ok(());
             }
         }
-        let target = object::references(algo, Kind::Tag, &read_stored(&self.store, &blob)?.1)?[0];
+        let target = object::references(algo, Kind::Tag, &read_stored(self.store(), &blob)?.1)?[0];
         self.unpin(algo, &format!("{TAG_PIN}{oid}"))?;
         self.unpin(algo, &format!("{PEEL_PIN}{oid}"))?;
         self.catalogs[algo as usize].tags.remove(&oid.to_string());
@@ -532,8 +634,13 @@ impl Repo {
     }
 }
 
-impl Objects for Repo {
+impl<H: Host> Objects for Repo<H> {
     fn get(&self, oid: &Oid) -> Result<(Kind, Vec<u8>)> {
-        read_object(&self.store, &self.catalogs[oid.algo() as usize], oid)
+        read_object(self.store(), &self.catalogs[oid.algo() as usize], oid)
+    }
+
+    fn shallow(&self) -> bool {
+        // An unreadable flag must not turn a missing parent into a boundary.
+        self.store().commit_horizon().is_ok_and(|(_, shallow)| shallow)
     }
 }

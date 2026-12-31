@@ -178,12 +178,19 @@ pub fn export_pack(args: &Args) -> Result<()> {
         tagged |= repo.get(root)?.0 == Kind::Tag;
     }
     // The engine's exporter reuses stored deltas but knows no tags.
-    let data = if tagged {
-        let mut objects = Vec::new();
+    let mut objects = Vec::new();
+    // A shallow store is walked for its boundary, a tagged export for its objects.
+    let boundary = if tagged || repo.shallow() {
         repo::walk(&repo, &roots, |_| Ok(false), |_, kind, body| {
-            objects.push((kind, body));
+            if tagged {
+                objects.push((kind, body));
+            }
             Ok(())
-        })?;
+        })?
+    } else {
+        Default::default()
+    };
+    let data = if tagged {
         pack::write(algo, &objects)
     } else {
         match algo {
@@ -195,7 +202,18 @@ pub fn export_pack(args: &Args) -> Result<()> {
             )?,
         }
     };
-    write_output(out, &data)
+    write_output(out, &data)?;
+    if !boundary.is_empty() {
+        // What `.git/shallow` needs before `git index-pack --strict` accepts the pack.
+        let mut lines: Vec<String> = boundary.iter().map(|oid| format!("{oid}\n")).collect();
+        lines.sort();
+        if out == "-" {
+            eprint!("rocaos: shallow boundary commits:\n{}", lines.concat());
+        } else {
+            write_output(&format!("{out}.shallow"), lines.concat().as_bytes())?;
+        }
+    }
+    Ok(())
 }
 
 fn sha1(oid: &Oid) -> Option<rocaos::Sha1Oid> {

@@ -100,6 +100,15 @@ pub fn info_refs(view: &View, service: &str) -> Result<Response> {
             refs.push((format!("{name}^{{}}"), target));
         }
     }
+    let shallow = if view.snapshot.shallow() {
+        shallow_boundary(view, refs.iter().map(|(_, oid)| *oid))?
+    } else {
+        Vec::new()
+    };
+    // A client that is itself shallow insists on this capability.
+    if upload && !shallow.is_empty() {
+        caps.push_str(" shallow");
+    }
     let mut out = Vec::new();
     pkt(&mut out, format!("# service={service}\n"));
     flush(&mut out);
@@ -110,13 +119,67 @@ pub fn info_refs(view: &View, service: &str) -> Result<Response> {
         let caps = if i == 0 { format!("\0{caps}") } else { String::new() };
         pkt(&mut out, format!("{oid} {name}{caps}\n"));
     }
+    for oid in shallow {
+        pkt(&mut out, format!("shallow {oid}\n"));
+    }
     flush(&mut out);
     Ok(Response::new(200, content_type, out))
 }
 
+/// The commits reachable from `roots` of which a parent was pruned by the commit horizon.
+fn shallow_boundary(view: &View, roots: impl Iterator<Item = Oid>) -> Result<Vec<Oid>> {
+    let mut stack: Vec<Oid> = roots.collect();
+    let mut seen = HashSet::new();
+    let mut boundary = Vec::new();
+    while let Some(oid) = stack.pop() {
+        if !seen.insert(oid) {
+            continue;
+        }
+        let (kind, body) = view.snapshot.get(&oid)?;
+        if kind == Kind::Tag {
+            stack.extend(object::references(Algo::Sha1, kind, &body)?);
+        } else if kind == Kind::Commit {
+            let mut pruned = false;
+            for parent in object::parents(Algo::Sha1, &body)? {
+                if view.snapshot.head(&parent)? == HeadStatus::Live {
+                    stack.push(parent);
+                } else {
+                    pruned = true;
+                }
+            }
+            if pruned {
+                boundary.push(oid);
+            }
+        }
+    }
+    Ok(boundary)
+}
+
+/// The parents of a commit that a walk may follow: all of them, but in a shallow store only
+/// those still there.
+fn parents(view: &View, body: &[u8]) -> Result<Vec<Oid>> {
+    let mut parents = object::parents(Algo::Sha1, body)?;
+    if view.snapshot.shallow() {
+        let mut live = Vec::with_capacity(parents.len());
+        for parent in parents {
+            if view.snapshot.head(&parent)? == HeadStatus::Live {
+                live.push(parent);
+            }
+        }
+        parents = live;
+    }
+    Ok(parents)
+}
+
 /// The objects reachable from `wants` that a client having the closure of `common` lacks.
 /// Exclusion is by ancestry and by the trees at the boundary, so a few old blobs may be resent.
-fn missing_objects(view: &View, wants: &[Oid], common: &[Oid]) -> Result<Vec<(Kind, Vec<u8>)>> {
+/// The client has no parents of the commits in `cut`, its shallow boundary.
+fn missing_objects(
+    view: &View,
+    wants: &[Oid],
+    common: &[Oid],
+    cut: &HashSet<Oid>,
+) -> Result<Vec<(Kind, Vec<u8>)>> {
     let snapshot = &view.snapshot;
     // Commits and tags the client has.
     let mut known = HashSet::new();
@@ -127,9 +190,9 @@ fn missing_objects(view: &View, wants: &[Oid], common: &[Oid]) -> Result<Vec<(Ki
         }
         let (kind, body) = snapshot.get(&oid)?;
         match kind {
-            Kind::Commit => stack.extend(object::parents(Algo::Sha1, &body)?),
+            Kind::Commit if !cut.contains(&oid) => stack.extend(parents(view, &body)?),
             Kind::Tag => stack.extend(object::references(Algo::Sha1, kind, &body)?),
-            Kind::Tree | Kind::Blob => {}
+            Kind::Commit | Kind::Tree | Kind::Blob => {}
         }
     }
     // Where the new history meets the known one.
@@ -146,7 +209,7 @@ fn missing_objects(view: &View, wants: &[Oid], common: &[Oid]) -> Result<Vec<(Ki
         }
         let (kind, body) = snapshot.get(&oid)?;
         match kind {
-            Kind::Commit => stack.extend(object::parents(Algo::Sha1, &body)?),
+            Kind::Commit => stack.extend(parents(view, &body)?),
             Kind::Tag => stack.extend(object::references(Algo::Sha1, kind, &body)?),
             Kind::Tree | Kind::Blob => {}
         }
@@ -185,13 +248,18 @@ fn missing_objects(view: &View, wants: &[Oid], common: &[Oid]) -> Result<Vec<(Ki
 pub fn upload_pack(view: &View, mut data: &[u8]) -> Result<Response> {
     const SERVICE: &str = "git-upload-pack";
     let (mut wants, mut common, mut caps) = (Vec::new(), Vec::new(), String::new());
+    let mut cut = HashSet::new();
     let live = |oid: &Oid| Ok::<_, Error>(view.snapshot.head(oid)? == HeadStatus::Live);
     while !data.is_empty() {
         let Some(line) = next_pkt(&mut data)? else { break };
         let line = text(line)?;
+        if let Some(hex) = line.strip_prefix("shallow ") {
+            cut.insert(sha1_oid(hex)?);
+            continue;
+        }
         let Some(rest) = line.strip_prefix("want ") else {
             let mut out = Vec::new();
-            pkt(&mut out, "ERR upload-pack: shallow and filtered fetches are not supported");
+            pkt(&mut out, "ERR upload-pack: deepening and filtered fetches are not supported");
             return Ok(result(SERVICE, out));
         };
         let (hex, offered) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -244,7 +312,7 @@ pub fn upload_pack(view: &View, mut data: &[u8]) -> Result<Response> {
         Some(oid) => pkt(&mut out, format!("ACK {oid}\n")),
         None => pkt(&mut out, "NAK\n"),
     }
-    let pack = pack::write(Algo::Sha1, &missing_objects(view, &wants, &common)?);
+    let pack = pack::write(Algo::Sha1, &missing_objects(view, &wants, &common, &cut)?);
     if has("side-band-64k") {
         banded(&mut out, &pack);
     } else {
@@ -279,7 +347,12 @@ pub fn receive_pack(daemon: &Daemon, mut data: &[u8]) -> Result<Response> {
             None => (line, ""),
         };
         caps.push_str(offered);
-        let mut words = text(line)?.splitn(3, ' ');
+        let line = text(line)?;
+        // A shallow client names its boundary before the commands.
+        if line.starts_with("shallow ") {
+            continue;
+        }
+        let mut words = line.splitn(3, ' ');
         let (Some(old), Some(new), Some(name)) = (words.next(), words.next(), words.next()) else {
             return Err(Error::usage("bad update command"));
         };

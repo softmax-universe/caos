@@ -5,6 +5,7 @@ mod backup;
 mod migrate;
 mod objects;
 mod push_udp;
+mod remote_admin;
 mod scrub;
 mod serve;
 mod sync;
@@ -53,13 +54,17 @@ const USAGE: &str = "usage: rocaos <command> [options] <store_dir> ...
   workspace iblt-reconcile <store> <ws> <sketch_file|-> [--apply]
   workspace push-udp <store> <ws> <udp_addr> --grant <id> --epoch <e> --secret-hex <64hex>
   serve <store> --http <addr:port> [--udp <addr:port> --lease-file <json>]
-        [--bearer-token-file <path>]
+        [--bearer-token-file <path>] [--backup-root <dir>]
+  remote-admin <http://host:port> <stats|metrics|scrub> [--bearer-token-file <path>] [--json]
+  remote-admin <http://host:port> backup <name> [--bearer-token-file <path>] [--json]
+  remote-admin <http://host:port> gc [--advance-epoch] [--horizon <depth>]
+        [--compact <max_live_ratio>] [--bearer-token-file <path>] [--json]
 
 Every command accepts --sha1 / --sha256; ids tell their namespace by length (40 or 64 hex).
 Exit codes: 0 ok, 1 not found, 2 usage, 3 corruption, 4 CAS conflict, 5 I/O, 6 missing closure.";
 
 /// Flags that take a value.
-const VALUED: [&str; 16] = [
+const VALUED: [&str; 17] = [
     "-t",
     "--grace-epochs",
     "--segment-mb",
@@ -76,6 +81,7 @@ const VALUED: [&str; 16] = [
     "--secret-hex",
     "--handle",
     "--checkpoint-ref",
+    "--backup-root",
 ];
 
 pub struct Args {
@@ -164,6 +170,19 @@ pub fn read_input(name: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// The one line of `--bearer-token-file`, if given.
+pub fn read_token(args: &Args) -> Result<Option<String>> {
+    let token = args
+        .value::<String>("--bearer-token-file")?
+        .map(std::fs::read_to_string)
+        .transpose()?
+        .map(|s| s.trim_end_matches(['\r', '\n']).to_string());
+    if token.as_ref().is_some_and(|s| s.is_empty() || s.contains(['\r', '\n'])) {
+        return Err(Error::usage("token file must hold one nonempty line"));
+    }
+    Ok(token)
+}
+
 pub fn write_output(name: &str, data: &[u8]) -> Result<()> {
     if name == "-" {
         emit(data)
@@ -213,6 +232,7 @@ fn run(args: &Args) -> Result<()> {
         Some("import-git") => migrate::import_git(args),
         Some("export-git") => migrate::export_git(args),
         Some("serve") => serve::run(args),
+        Some("remote-admin") => remote_admin::run(args),
         Some("sync") => sync::run(args),
         Some("workspace") if args.positional.get(1).is_some_and(|c| c == "push-udp") => {
             push_udp::run(args)

@@ -20,7 +20,7 @@ use rocaos_packet::{
 
 use super::super::{
     serve::{parse_leases, Lease},
-    Args,
+    read_token, Args,
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -59,7 +59,6 @@ fn packet(e: PacketError) -> Error {
 
 impl Target {
     pub fn open(url: &str, handle: &str, create: bool, args: &Args) -> Result<Target> {
-        let token = args.value::<String>("--bearer-token-file")?;
         let lease_file = args.value::<String>("--lease-file")?;
         if let Some(address) = url.strip_prefix("udp://") {
             let file = lease_file.ok_or_else(|| Error::usage("udp:// needs --lease-file"))?;
@@ -80,13 +79,7 @@ impl Target {
             return Ok(Target::Udp(Box::new(Udp { socket, lease, nonce, session: None })));
         }
         if let Some(address) = url.strip_prefix("http://") {
-            let token = token
-                .map(fs::read_to_string)
-                .transpose()?
-                .map(|t| t.trim_end_matches(['\r', '\n']).to_string());
-            if token.as_ref().is_some_and(|t| t.is_empty() || t.contains(['\r', '\n'])) {
-                return Err(Error::usage("token file must hold one nonempty line"));
-            }
+            let token = read_token(args)?;
             let address = address.trim_end_matches('/').to_string();
             return Ok(Target::Http { address, token });
         }

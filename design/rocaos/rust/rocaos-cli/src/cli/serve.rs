@@ -1,10 +1,11 @@
 //! Standalone HTTP and reliable rotary UDP daemon. No process execution in this module.
+mod admin;
 mod git_http;
 mod http;
 mod udp;
 pub use udp::{parse_leases, secret_from_hex, Lease};
 
-use super::{path, Args};
+use super::{path, read_token, Args};
 use http::{Request, Response};
 use rocaos::HeadStatus;
 use rocaos_cli::{
@@ -15,7 +16,6 @@ use rocaos_cli::{
 };
 use rocaos_packet::ReliableServerEndpoint;
 use std::{
-    fs,
     io::Write,
     net::TcpListener,
     sync::{
@@ -41,6 +41,7 @@ struct Daemon {
     repo: Mutex<Hosted>,
     current: RwLock<Arc<View>>,
     writes: AtomicU64,
+    admin: admin::State,
 }
 impl Daemon {
     fn capture(repo: &Hosted) -> Result<Arc<View>> {
@@ -155,6 +156,7 @@ fn handle(d: &Daemon, r: Request) -> Result<Response> {
     match (r.method.as_str(), route) {
         ("GET", "/healthz") => Ok(Response::json("{\"ok\":true}".into())),
         ("GET", "/stats") => stats(d),
+        (_, p) if p == "/metrics" || p.starts_with("/admin/") => admin::handle(d, &r),
         ("POST", "/sync") => Ok(Response::new(
             200,
             "application/octet-stream",
@@ -320,21 +322,16 @@ fn authorized(r: &Request, token: &Option<String>) -> bool {
 }
 
 pub fn run(args: &Args) -> Result<()> {
-    args.allow(&["--http", "--udp", "--lease-file", "--bearer-token-file"])?;
+    args.allow(&["--http", "--udp", "--lease-file", "--bearer-token-file", "--backup-root"])?;
     let [dir] = args.exactly(1)?;
     let addr = args.value::<String>("--http")?.ok_or_else(|| Error::usage("--http required"))?;
-    let token = args
-        .value::<String>("--bearer-token-file")?
-        .map(fs::read_to_string)
-        .transpose()?
-        .map(|s| s.trim_end_matches(['\r', '\n']).to_string());
-    if token.as_ref().is_some_and(|s| s.is_empty() || s.contains(['\r', '\n'])) {
-        return Err(Error::usage("token file must hold one nonempty line"));
-    }
+    let token = read_token(args)?;
+    let backup_root = args.value::<String>("--backup-root")?;
+    let admin = admin::State::new(token.is_some(), backup_root.as_deref().map(path))?;
     let listener = TcpListener::bind(&addr)?;
     let (repo, socket) = udp::open(path(dir), args)?;
     let current = RwLock::new(Daemon::capture(&repo)?);
-    let d = Arc::new(Daemon { repo: Mutex::new(repo), current, writes: AtomicU64::new(0) });
+    let d = Arc::new(Daemon { repo: Mutex::new(repo), current, writes: AtomicU64::new(0), admin });
     eprintln!("rocaos serve HTTP {}", listener.local_addr()?);
     if let Some(socket) = socket {
         eprintln!("rocaos serve UDP {}", socket.local_addr()?);
@@ -361,7 +358,12 @@ pub fn run(args: &Args) -> Result<()> {
                 (r.path != "/healthz" && !authorized(r, &token))
                     .then(|| Response::text(401, "authentication required"))
             };
-            let _ = http::connection(stream, gate, |r| handle(&d, r).unwrap_or_else(failure));
+            let _ = http::connection(stream, gate, |r| {
+                let count = d.admin.count(&r);
+                let response = handle(&d, r).unwrap_or_else(failure);
+                count.response(&response);
+                response
+            });
         });
     }
     Ok(())

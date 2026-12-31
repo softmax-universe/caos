@@ -82,6 +82,11 @@ impl State {
         Ok(State { authenticated, backup_root, traffic: Default::default(), last_scrub })
     }
 
+    /// Whether requests need the bearer token.
+    pub fn authenticated(&self) -> bool {
+        self.authenticated
+    }
+
     /// Counts a request that passed authentication.
     pub fn count(&self, r: &Request) -> Count<'_> {
         let git = ["/info/refs", "/git-upload-pack", "/git-receive-pack"];

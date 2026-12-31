@@ -10,6 +10,8 @@ from ._ffi import (
     RocaosMissingDepError,
     RocaosNotFoundError,
 )
+from .gitrepo import GitExportResult, GitImportResult
+from .remote import RemoteClient, RocaosRemoteError
 from .store import (
     BackupStats,
     CommitHorizon,
@@ -25,16 +27,21 @@ from .store import (
     Workspace,
     scrub_dir,
 )
+from .worktree import MaterializeResult, SyncResult
 
 __all__ = [
     "BackupStats",
     "CommitHorizon",
     "CompactionStats",
+    "GitExportResult",
+    "GitImportResult",
     "GitObject",
     "HeadStatus",
+    "MaterializeResult",
     "Reader",
     "ReconcileResult",
     "RecoveryInfo",
+    "RemoteClient",
     "RocaosCasConflictError",
     "RocaosCorruptionError",
     "RocaosError",
@@ -43,9 +50,11 @@ __all__ = [
     "RocaosLockedError",
     "RocaosMissingDepError",
     "RocaosNotFoundError",
+    "RocaosRemoteError",
     "ScrubFinding",
     "ScrubReport",
     "Store",
+    "SyncResult",
     "Workspace",
     "scrub_dir",
 ]

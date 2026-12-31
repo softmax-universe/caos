@@ -6,6 +6,7 @@ mod migrate;
 mod objects;
 mod push_udp;
 mod remote_admin;
+mod replicate;
 mod scrub;
 mod serve;
 mod sync;
@@ -41,6 +42,9 @@ const USAGE: &str = "usage: rocaos <command> [options] <store_dir> ...
   export-git <store> <dest_git_bare_dir> [--verify] [--json]
   sync <push|pull|status> <work_dir> <rocaos:///path|http://h:p|udp://h:p> [--handle <ws>]
        [--checkpoint-ref <ref>] [--lease-file <json>] [--bearer-token-file <path>] [--delete]
+  replicate <src> <dst> [--refs <prefix>] [--delete-missing-refs] [--workspaces]
+        [--workspace <ws>]... [--poll-ms <N> [--max-cycles <K>]] [--verify]
+        [--bearer-token-file <path>] [--json]     src, dst: rocaos:///path or http://h:p
   workspace create <store> <ws>
   workspace put <store> <ws> <path> <mode> <oid>
   workspace rm <store> <ws> <path>
@@ -64,7 +68,7 @@ Every command accepts --sha1 / --sha256; ids tell their namespace by length (40 
 Exit codes: 0 ok, 1 not found, 2 usage, 3 corruption, 4 CAS conflict, 5 I/O, 6 missing closure.";
 
 /// Flags that take a value.
-const VALUED: [&str; 17] = [
+const VALUED: [&str; 21] = [
     "-t",
     "--grace-epochs",
     "--segment-mb",
@@ -82,6 +86,10 @@ const VALUED: [&str; 17] = [
     "--handle",
     "--checkpoint-ref",
     "--backup-root",
+    "--refs",
+    "--workspace",
+    "--poll-ms",
+    "--max-cycles",
 ];
 
 pub struct Args {
@@ -133,6 +141,11 @@ impl Args {
                 v.parse().map_err(|_| Error::usage(format!("invalid value for {flag}: {v:?}")))
             })
             .transpose()
+    }
+
+    /// Every value of a repeatable flag.
+    pub fn values(&self, flag: &str) -> Vec<String> {
+        self.flags.iter().filter(|(f, _)| f == flag).map(|(_, v)| v.clone()).collect()
     }
 
     /// The namespace chosen by flag, if any.
@@ -234,6 +247,7 @@ fn run(args: &Args) -> Result<()> {
         Some("serve") => serve::run(args),
         Some("remote-admin") => remote_admin::run(args),
         Some("sync") => sync::run(args),
+        Some("replicate") => replicate::run(args),
         Some("workspace") if args.positional.get(1).is_some_and(|c| c == "push-udp") => {
             push_udp::run(args)
         }

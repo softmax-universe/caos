@@ -59,15 +59,15 @@ fn bad() -> Error {
     Error::usage("malformed sync message")
 }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     out.extend_from_slice(bytes);
 }
 
-struct Cursor<'a>(&'a [u8]);
+pub(crate) struct Cursor<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Cursor<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if n > self.0.len() {
             return Err(bad());
         }
@@ -75,14 +75,14 @@ impl<'a> Cursor<'a> {
         self.0 = rest;
         Ok(head)
     }
-    fn byte(&mut self) -> Result<u8> {
+    pub(crate) fn byte(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
-    fn bytes(&mut self) -> Result<&'a [u8]> {
+    pub(crate) fn bytes(&mut self) -> Result<&'a [u8]> {
         let n = u32::from_be_bytes(self.take(4)?.try_into().unwrap());
         self.take(n as usize)
     }
-    fn string(&mut self) -> Result<String> {
+    pub(crate) fn string(&mut self) -> Result<String> {
         String::from_utf8(self.bytes()?.to_vec()).map_err(|_| bad())
     }
 }
@@ -268,6 +268,7 @@ pub fn manifest<H: Host>(repo: &Repo<H>, source: &Source) -> Result<Manifest> {
 
 fn apply<H: Host>(repo: &mut Repo<H>, handle: &str, changes: &[Change]) -> Result<Vec<u8>> {
     repo.store().create_workspace::<Sha1Oid>(handle)?;
+    repo.register_workspaces([handle])?;
     // Deletions first: a file may turn into a directory.
     for c in changes.iter().filter(|c| c.file.is_none()) {
         match repo.store().workspace_delete_leaf(handle, &c.path) {

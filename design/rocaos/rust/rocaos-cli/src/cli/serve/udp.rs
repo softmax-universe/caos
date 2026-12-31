@@ -156,6 +156,7 @@ impl Udp {
         self.loaded = text;
         let sync_leases = &mut self.sync.leases;
         daemon.write(|repo| {
+            repo.register_workspaces(leases.iter().map(|l| l.workspace_id.as_str()))?;
             let spent = spent_epochs(repo.dir())?;
             let server = &mut repo.host().server;
             for l in leases {

@@ -26,6 +26,9 @@ use crate::{
 };
 
 const CATALOG_REF: &str = "refs/rocaos/catalog";
+/// Pins the blob listing the workspaces this crate made (the C ABI cannot enumerate them). It is
+/// apart from the catalog, so that earlier builds still read the store.
+const WORKSPACES_REF: &str = "refs/rocaos/workspaces";
 const TAG_PIN: &str = "refs/rocaos/tag/";
 const PEEL_PIN: &str = "refs/rocaos/peel/";
 const LOCK_FILE: &str = "rocaos-cli.lock";
@@ -523,6 +526,41 @@ impl<H: Host> Repo<H> {
             self.catalogs[algo as usize].names.insert(name.into());
         }
         self.save_catalog(algo)
+    }
+
+    /// Workspace ids that may exist: recorded ones and those with a sealed branch.
+    pub fn workspaces(&self) -> Result<BTreeSet<String>> {
+        let mut names = self.recorded_workspaces()?;
+        for (name, _) in self.refs(Algo::Sha1)? {
+            if let Some(id) = name.strip_prefix("refs/heads/workspaces/") {
+                names.insert(id.into());
+            }
+        }
+        Ok(names)
+    }
+
+    fn recorded_workspaces(&self) -> Result<BTreeSet<String>> {
+        let Some(blob) = self.raw_ref(Algo::Sha1, WORKSPACES_REF)? else {
+            return Ok(BTreeSet::new());
+        };
+        let body = read_stored(self.store(), &blob)?.1;
+        Ok(String::from_utf8_lossy(&body).split('\0').filter(|n| !n.is_empty()).map(Into::into).collect())
+    }
+
+    /// Records workspace ids, writing only if one is new.
+    pub fn register_workspaces<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        let mut names = self.recorded_workspaces()?;
+        let mut new = false;
+        for id in ids {
+            new |= !id.contains('\0') && names.insert(id.into());
+        }
+        if !new {
+            return Ok(());
+        }
+        let body: String = names.iter().map(|n| format!("{n}\0")).collect();
+        let blob = self.post(Algo::Sha1, &object::frame(Kind::Blob, body.as_bytes()))?;
+        self.flush()?;
+        self.pin(WORKSPACES_REF, &blob)
     }
 
     fn raw_ref(&self, algo: Algo, name: &str) -> Result<Option<Oid>> {

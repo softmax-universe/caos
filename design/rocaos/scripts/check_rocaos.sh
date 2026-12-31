@@ -16,7 +16,7 @@ if [ "${ALLOW_GITHUB_WORKFLOW_EDIT:-0}" != "1" ]; then
 fi
 
 echo "[check_rocaos] 2/6 Auditing repository for hardcoded personal paths & credentials..."
-BAD_PATHS="$(grep -rnE '/home/ubuntu|(^|[^~$A-Za-z0-9_`])/workspace/' \
+BAD_PATHS="$(grep -rnE '/home/[a-z0-9_-]+|(^|[^~$A-Za-z0-9_`])/workspace/' \
   include src rust python tests formal neural_rope site \
   --exclude='*.md' --exclude-dir=target --exclude-dir=__pycache__ 2>/dev/null || true)"
 if [ -n "$BAD_PATHS" ]; then

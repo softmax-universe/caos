@@ -4,6 +4,7 @@ pub mod codec;
 pub mod json;
 pub mod object;
 pub mod pack;
+pub mod replicate;
 pub mod repo;
 pub mod sync;
 

@@ -15,7 +15,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from enum import IntEnum
 
-from . import _ffi
+from . import _ffi, gitrepo, worktree
 from ._ffi import RocaosCorruptionError, RocaosError, RocaosInvalidArgError
 
 _HEX_LEN = {"sha1": 40, "sha256": 64}
@@ -453,6 +453,36 @@ class Store:
             cells_count=out.cells_count,
         )
 
+    # -- Git repositories and Git-style refs ------------------------------------
+
+    def import_git_repo(self, git_dir: StrPath) -> gitrepo.GitImportResult:
+        """Stores everything reachable from ``refs/*`` of a Git repository (bare, working tree
+        or ``.git``) and sets the same refs. Shallow repositories are refused."""
+        return gitrepo.import_git_repo(self, git_dir)
+
+    def export_git_repo(
+        self, dest_bare_dir: StrPath, *, algo: str | None = None, verify: bool = True
+    ) -> gitrepo.GitExportResult:
+        """Writes a new bare repository of the refs in the ref catalog (see :meth:`set_git_ref`),
+        checked with ``git index-pack --strict`` and, with ``verify``, ``git fsck --full``."""
+        if algo is not None:
+            _check_algo(algo)
+        return gitrepo.export_git_repo(self, dest_bare_dir, algo=algo, verify=verify)
+
+    def git_refs(self, *, algo: str = "sha1") -> dict[str, str]:
+        """The refs of the ref catalog, which the ``rocaos`` CLI shares."""
+        return gitrepo.git_refs(self, algo=_check_algo(algo))
+
+    def set_git_ref(self, name: str, oid: str, expected_old: str | None = None) -> None:
+        """:meth:`cas_ref`, and records ``name`` in the ref catalog so that it is listed and
+        exported."""
+        gitrepo.set_git_ref(self, name, oid, expected_old)
+
+    def subtree(self, oid: str, path: str) -> str:
+        """The id of the directory ``path`` below a tree, commit or tag, for example the tree
+        under a mount prefix of a checkpoint."""
+        return worktree.subtree(self, oid, path)
+
     # -- readers and workspaces ----------------------------------------------
 
     def reader(self) -> Reader:
@@ -709,3 +739,27 @@ class Workspace:
             ctypes.byref(removed),
         )
         return ReconcileResult(added.value, removed.value)
+
+    # -- trees and working directories -----------------------------------------
+
+    def leaves(self) -> dict[str, tuple[str, str]]:
+        """Path to ``(mode, oid)`` of the content, mounts included. Publishes a checkpoint."""
+        with self._store._lock:
+            return worktree.tree_leaves(self._store, self.checkpoint())
+
+    def load_tree(self, oid: str) -> int:
+        """Replaces the content with that of a tree, commit or tag and returns the file count.
+        Takes time linear in the size of both; mount the result to branch it in O(1)."""
+        return worktree.load_tree(self, oid)
+
+    def sync_from_dir(self, path: StrPath, *, ignore_git: bool = True) -> worktree.SyncResult:
+        """Makes the content that of the directory ``path``. With ``ignore_git``, untracked
+        files matched by ``.gitignore`` are left out. ``.git`` is never read."""
+        return worktree.sync_from_dir(self, path, ignore_git=ignore_git)
+
+    def materialize_to_dir(
+        self, path: StrPath, *, delete_extra: bool = False
+    ) -> worktree.MaterializeResult:
+        """Checks the content out into ``path``, replacing each changed file atomically. With
+        ``delete_extra``, also removes what the workspace does not have (ignored files stay)."""
+        return worktree.materialize_to_dir(self, path, delete_extra=delete_extra)

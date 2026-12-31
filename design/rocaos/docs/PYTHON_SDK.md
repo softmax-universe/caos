@@ -48,6 +48,7 @@ sync_every_commit=True)`; a size of 0 is the library default.
 | Trees and packs | `checkpoint_tree`, `export_pack_v2` |
 | Maintenance | `sync`, `write_index_snapshot`, `advance_epoch`, `gc_stage1`, `gc_stage2`, `compact_segments`, `set_commit_horizon`, `get_commit_horizon`, `hot_backup`, `recovery_info` |
 | Scrubbing | `Reader.scrub()` (lock-free snapshot scrub) and `rocaos.scrub_dir(path)` (zero-open directory scrub returning `ScrubReport`) |
+| Git | `import_git_repo`, `export_git_repo`, `git_refs`, `set_git_ref`, `subtree` |
 | Handles | `reader`, `workspace`, `close` |
 
 An object id selects its hash by length (40 or 64 hex characters). Where there is no id to look at
@@ -95,6 +96,93 @@ store.cas_ref("refs/keep/experiment", root)
   `RocaosCasConflictError` means the sketch needs more buckets. The blobs named by added entries
   have to be in the local store already, or `RocaosMissingDepError` is raised.
 
+## Working directories
+
+```python
+ws = store.workspace("trial").create()
+ws.sync_from_dir("work")                              # directory -> workspace
+ws.materialize_to_dir("work", delete_extra=False)     # workspace -> directory
+```
+
+- `.git` is never read, written or deleted. With `ignore_git=True` (default), untracked files that
+  a `.gitignore` matches are left out; a file the workspace already has is synced anyway. With
+  `ignore_git=False` ignored files are taken too (`.git` still is not: a tree cannot contain it).
+  `.git/info/exclude` and global excludes are not read.
+- Executables are `100755`, symlinks `120000`, checked out as `0755`/`0644` whatever the umask.
+  Empty directories are not synced. A `160000` gitlink becomes a directory that is not looked into.
+- `materialize_to_dir` overwrites local changes to the workspace's files, each by temp-file rename;
+  the directory as a whole is not atomic. It never writes through a symlink, and refuses trees
+  with `..`, `.git` or similar names.
+- With `delete_extra=False` nothing is removed, except an unchanged file of an earlier checkout
+  where a directory is now needed; anything else in the way raises `RocaosError`. With
+  `delete_extra=True` other files are removed, but ignored files (unless an earlier sync tracked
+  them) and nested repositories stay.
+- `<dir>/.rocaos-sync/python-index.json` remembers size, times and inode of each file, so that
+  unchanged files are neither read nor rewritten. The results (`SyncResult`, `MaterializeResult`)
+  count what was done, `hashed` included.
+- A change under a mount first replaces that mount by the same files as direct entries, once, in
+  time linear in the mount's size. Other mounts and the mounted workspace are not touched.
+- With `Store.open(..., sync_every_commit=True)` (the default) every changed entry is made durable
+  on its own. For bulk work open with `False` and call `store.sync()`.
+
+`ws.leaves()` lists `{path: (mode, oid)}`, `ws.load_tree(oid)` fills a workspace from a tree, commit
+or tag, and `store.subtree(oid, path)` returns the id of a directory inside one.
+
+## Git repositories
+
+`git` has to be on `PATH`.
+
+```python
+with rocaos.Store.open("trials.rocaos", sync_every_commit=False) as store:
+    imported = store.import_git_repo("project")            # bare, working tree or .git
+    main = imported.refs["refs/heads/main"]
+
+    base = store.workspace("base").create()
+    base.load_tree(main)                                   # once, linear in the file count
+    trial = store.workspace("trial").create().mount("repo", base)   # O(1) per trial
+    trial.materialize_to_dir("work")
+    ...                                                    # the agent edits work/repo
+    trial.sync_from_dir("work")
+
+    tree = store.subtree(trial.checkpoint(), "repo")
+    body = (f"tree {tree}\nparent {main}\nauthor A <a@example.invalid> 0 +0000\n"
+            "committer A <a@example.invalid> 0 +0000\n\ntrial\n").encode()
+    commit = store.post_object(b"commit %d\0" % len(body) + body)
+    store.set_git_ref("refs/heads/trial", commit, "")
+    store.export_git_repo("result.git")                    # new bare repo, git fsck --full
+```
+
+- Import packs everything reachable from `refs/*` (`git pack-objects --all`), checks it with
+  `git index-pack --strict`, stores what is new and sets the refs. Gitlinks are kept; the commits
+  they name are not needed. Refs under `refs/rocaos/` are skipped. A second import updates refs
+  but deletes none.
+- **Shallow sources cannot be imported** (`RocaosMissingDepError`): the store requires all parents
+  of a new commit, with or without a commit horizon.
+- Export writes `shallow` when a commit horizon has pruned parents.
+- The C ABI cannot list refs. Names are kept in the ref catalog of the `rocaos` CLI, so both read
+  each other's stores. `store.git_refs()` lists it and `store.set_git_ref` adds to it; a ref made
+  with `cas_ref` alone is not exported.
+- A store with both SHA-1 and SHA-256 refs needs `export_git_repo(..., algo=...)`.
+- Symbolic refs other than `HEAD`, a detached `HEAD`, configuration, hooks and reflogs are not
+  migrated. The exported pack has no deltas.
+
+## Remote server
+
+```python
+client = rocaos.RemoteClient("http://127.0.0.1:8080", token=token)
+client.health(); client.stats(); client.metrics()
+oid = client.post_object(b"blob 5\0hello"); client.get_object(oid)
+client.cas_ref("refs/heads/main", commit_oid, ""); client.get_ref("refs/heads/main")
+client.scrub(); client.backup("monday"); client.gc(advance_epoch=True, horizon=8)
+client.delete_ref("refs/heads/main")
+```
+
+It needs no native library. See [ROCAOS_SERVE_ADMIN_AND_METRICS.md](ROCAOS_SERVE_ADMIN_AND_METRICS.md)
+for the server. `metrics`, `scrub`, `backup` and `gc` need a token; `backup` takes a path below the
+server's `--backup-root`. Refs over HTTP are SHA-1 only. Redirects are not followed and environment
+proxies are not used. There is no TLS in the server. HTTP errors raise the matching `Rocaos*Error`,
+others `RocaosRemoteError` (with `.status`), and connection failures `RocaosIoError`.
+
 ## Errors
 
 All derive from `RocaosError`; `.code` is the C value and the message is the library's
@@ -120,3 +208,5 @@ The rotary cell and delta functions of the C ABI are not wrapped.
 ```sh
 OMP_NUM_THREADS=2 PYTHONPATH=python python3 -B -m unittest discover -s python/tests -v
 ```
+
+Set `ROCAOS_BIN` to a built `rocaos` CLI to also test `RemoteClient` against `rocaos serve`.

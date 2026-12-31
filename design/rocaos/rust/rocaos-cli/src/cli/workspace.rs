@@ -96,5 +96,10 @@ pub fn run(args: &Args) -> Result<()> {
             ))?;
         }
     }
+    match sub {
+        "create" => repo.register_workspaces([p[1]])?,
+        "merge-3way" => repo.register_workspaces([p[4]])?,
+        _ => {}
+    }
     repo.close(false)
 }

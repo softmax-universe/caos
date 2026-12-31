@@ -10,6 +10,7 @@ use http::{Request, Response};
 use rocaos::HeadStatus;
 use rocaos_cli::{
     object::{self, Algo, Kind, Oid},
+    replicate::{proto::Request as ReplicaRequest, serve as replication},
     repo::{Objects, Repo, Snapshot},
     sync::rpc,
     Error, Result,
@@ -162,6 +163,11 @@ fn handle(d: &Daemon, r: Request) -> Result<Response> {
             "application/octet-stream",
             rpc::encode_reply(sync(d, &r.body)),
         )),
+        ("POST", "/replicate") => Ok(Response::new(
+            200,
+            "application/octet-stream",
+            rpc::encode_reply(replicate(d, &r.body)),
+        )),
         ("GET", "/info/refs") => {
             let f = form(&r.query)?;
             git_http::info_refs(&*d.view()?, field(&f, "service").unwrap_or(""))
@@ -263,6 +269,40 @@ fn sync(d: &Daemon, body: &[u8]) -> Result<Vec<u8>> {
             let mut repo = d.repo.lock().map_err(|_| Error::io("writer lock"))?;
             rpc::handle(&mut repo, &request)
         }
+    }
+}
+
+/// `POST /replicate`: one request of `rocaos replicate`.
+fn replicate(d: &Daemon, body: &[u8]) -> Result<Vec<u8>> {
+    let request = ReplicaRequest::decode(body)?;
+    match &request {
+        // As for `POST /ref`: without a token, branches and tags only.
+        ReplicaRequest::Update { updates, .. }
+            if !d.admin.authenticated()
+                && !updates.iter().all(|u| {
+                    u.name.starts_with("refs/heads/") || u.name.starts_with("refs/tags/")
+                }) =>
+        {
+            Err(Error::usage(
+                "without --bearer-token-file only heads and tags may be written over HTTP",
+            ))
+        }
+        // Objects are read from the published view, so that pushes go on meanwhile. Unsealed
+        // UDP writes are not in it yet: those are read under the writer lock.
+        ReplicaRequest::Plan { .. } | ReplicaRequest::Fetch { .. } => {
+            match replication::read(&d.view()?.snapshot, &request) {
+                Some(Ok(answer)) => Ok(answer),
+                _ => {
+                    let mut repo = d.repo.lock().map_err(|_| Error::io("writer lock"))?;
+                    replication::handle(&mut repo, &request)
+                }
+            }
+        }
+        ReplicaRequest::State { .. } | ReplicaRequest::Missing { .. } => {
+            let mut repo = d.repo.lock().map_err(|_| Error::io("writer lock"))?;
+            replication::handle(&mut repo, &request)
+        }
+        _ => d.write(|repo| replication::handle(repo, &request)),
     }
 }
 

@@ -43,8 +43,17 @@ impl Writer {
     }
 
     pub fn add(&mut self, kind: Kind, body: &[u8]) {
+        self.entry(type_code(kind), &[], body);
+    }
+
+    /// A delta against the object `base`, which the reader has or finds in this pack.
+    pub fn add_ref_delta(&mut self, base: &Oid, delta: &[u8]) {
+        self.entry(REF_DELTA, base.bytes(), delta);
+    }
+
+    fn entry(&mut self, code: u8, base: &[u8], body: &[u8]) {
         let mut size = body.len();
-        let mut byte = (type_code(kind) << 4) | (size & 0x0f) as u8;
+        let mut byte = (code << 4) | (size & 0x0f) as u8;
         size >>= 4;
         while size > 0 {
             self.out.push(byte | 0x80);
@@ -52,6 +61,7 @@ impl Writer {
             size >>= 7;
         }
         self.out.push(byte);
+        self.out.extend_from_slice(base);
         self.out.extend_from_slice(&codec::zlib_compress(body));
         self.count += 1;
     }

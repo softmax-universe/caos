@@ -113,6 +113,10 @@ else
   echo "[check_rocaos] cargo not on PATH: skipping rust/ tests."
 fi
 
+# Sealed-segment `.ridx` indexes: 100k objects, reader threads across GC, damaged files.
+nim c -r --parallelBuild:2 --threads:on --mm:atomicArc -d:useMalloc -d:release --assertions:on \
+  --nimcache:"$WORK_TMP/nc_ridx" -o:"$WORK_TMP/test_rocaos_ridx_scale" tests/test_rocaos_ridx_scale.nim >/dev/null
+
 # 4-way replay + index.snap scaling smoke. Needs ext4; a sandbox on another filesystem sets
 # ROCAOS_ALLOW_NON_EXT4=1, and the report records the filesystem it really ran on.
 BENCH_FLAGS=(--smoke --work-dir "$WORK_TMP/replay" --out "$WORK_TMP/replay_smoke.json")

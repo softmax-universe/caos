@@ -14,7 +14,7 @@
 ##     durable benchmark (`fsync` every `16`-op batch + `32`-write single-op `fsync` sample) against
 ##     a real zlib-wrapped Git loose-object + dirty Git `tree` writer (`write + fsync + rename`),
 ##     measuring physical `st_blocks * 512` bytes and inode counts via `posix.lstat` and saving
-##     structured JSON to `design/rocaos/results/rocaos_ext4_benchmark.json`.
+##     structured JSON to `users/eshear/rocaos/results/rocaos_ext4_benchmark.json`.
 
 import std/[algorithm, json, monotimes, net, os, osproc, posix, random, sets, strformat, strutils, tables, times]
 import ../src/[rocaos_crypto, rocaos_git_delta, rocaos_cell, rocaos_store, rocaos_disk]

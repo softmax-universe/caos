@@ -7,7 +7,7 @@
 ## A `.ridx` holds no information that is not in the writer's index: a missing or damaged one is
 ## rebuilt, never trusted.
 
-import std/[algorithm, memfiles, os, posix, strutils]
+import std/[algorithm, memfiles, os, posix, strutils, tables]
 import ./rocaos_crypto
 
 const
@@ -33,7 +33,11 @@ type
 
   RidxFileObj = object
     map: MemFile
+    image: seq[byte] ## Instead of `map`, for an index built in memory and not written
+    data: ptr UncheckedArray[byte]
+    size: int
     count: int
+    sum: uint64
 
   RidxFile* = ref RidxFileObj ## Unmapped when the last writer or reader drops it
 
@@ -50,7 +54,7 @@ func ridxPath*(dir: string, segId: uint32): string =
 func len*(f: RidxFile): int = f.count
 
 proc bytes(f: RidxFile): ptr UncheckedArray[byte] {.inline.} =
-  cast[ptr UncheckedArray[byte]](f.map.mem)
+  f.data
 
 proc beAt(f: RidxFile, at, n: int): uint64 {.inline.} =
   for i in 0 ..< n:
@@ -81,41 +85,83 @@ proc find*(f: RidxFile, key: Digest256): int =
     else: hi = mid
   -1
 
-proc openRidx*(path: string, segId: uint32): RidxFile =
-  ## `nil` when the file is absent, truncated, damaged or belongs to another segment.
-  var map: MemFile
-  try:
-    map = memfiles.open(path, fmRead)
-  except OSError:
-    return nil
-  let f = RidxFile(map: map)
-  if map.size < KeysAt + TrailerBytes:
-    return nil
+proc key*(f: RidxFile, i: int): Digest256 =
+  doAssert i >= 0 and i < f.count
+  f.digestAt(KeysAt + i * KeyBytes)
+
+func checksum*(f: RidxFile): uint64 = f.sum
+  ## Fast checksum of the whole image. `index.snap` records it, under its own SHA-256.
+
+proc fastSum(data: ptr UncheckedArray[byte], len: int): uint64 =
+  ## Four lanes of bijective steps: a change of any one word changes the result.
+  var h = [0x9E3779B97F4A7C15'u64, 0xC2B2AE3D27D4EB4F'u64,
+           0x165667B19E3779F9'u64, 0x27D4EB2F165667C5'u64]
+  var at = 0
+  while at + 32 <= len:
+    var w: array[4, uint64]
+    copyMem(addr w, addr data[at], 32)
+    for k in 0 .. 3:
+      h[k] = (h[k] xor w[k]) * 0x9FB21C651E98DF25'u64
+      h[k] = h[k] xor (h[k] shr 29)
+    at += 32
+  while at < len:
+    h[0] = (h[0] xor uint64(data[at])) * 0x100000001B3'u64
+    inc at
+  result = uint64(len)
+  for k in 0 .. 3:
+    result = (result xor h[k]) * 0x9FB21C651E98DF25'u64
+
+proc validRidx(f: RidxFile, segId: uint32, checked: bool, want: uint64): bool =
+  ## Sets `count` and `sum`. `checked`: compare `want` instead of the SHA-256 trailer.
+  if f.size < KeysAt + TrailerBytes:
+    return false
   for i in 0 ..< 4:
-    if char(f.bytes[i]) != RidxMagic[i]: return nil
+    if char(f.bytes[i]) != RidxMagic[i]: return false
   if f.beAt(4, 4) != uint64(RidxVersion) or f.beAt(8, 4) != uint64(segId):
-    return nil
+    return false
   let count = int(f.beAt(12, 4))
-  let body = map.size - TrailerBytes
+  let body = f.size - TrailerBytes
   if int64(KeysAt) + int64(count) * (KeyBytes + RecBytes) != int64(body):
-    return nil
-  if sha256Digest(f.bytes.toOpenArray(0, body - 1)) != f.digestAt(body):
-    return nil
+    return false
+  f.sum = fastSum(f.data, f.size)
+  if checked:
+    if f.sum != want: return false
+  elif sha256Digest(f.bytes.toOpenArray(0, body - 1)) != f.digestAt(body):
+    return false
   f.count = count
   # Structure, so that a lookup can never leave the arrays.
   var prev = 0
   for b in 0 .. 255:
     let n = f.fanout(b)
-    if n < prev or n > count: return nil
+    if n < prev or n > count: return false
     for i in prev ..< n:
-      if int(f.bytes[KeysAt + i * KeyBytes]) != b: return nil
+      if int(f.bytes[KeysAt + i * KeyBytes]) != b: return false
       if i > prev and cmpMem(addr f.bytes[KeysAt + (i - 1) * KeyBytes],
                              addr f.bytes[KeysAt + i * KeyBytes], KeyBytes) >= 0:
-        return nil
+        return false
     prev = n
   if prev != count:
+    return false
+  true
+
+proc openRidxImpl(path: string, segId: uint32, checked: bool, want: uint64): RidxFile =
+  var map: MemFile
+  try:
+    map = memfiles.open(path, fmRead)
+  except OSError:
+    return nil
+  let f = RidxFile(map: map, data: cast[ptr UncheckedArray[byte]](map.mem), size: map.size)
+  if not validRidx(f, segId, checked, want):
     return nil
   f
+
+proc openRidx*(path: string, segId: uint32): RidxFile =
+  ## `nil` when the file is absent, truncated, damaged or belongs to another segment.
+  openRidxImpl(path, segId, false, 0)
+
+proc openRidxChecked*(path: string, segId: uint32, want: uint64): RidxFile =
+  ## As `openRidx`, proving the bytes by the checksum an authenticated `index.snap` recorded.
+  openRidxImpl(path, segId, true, want)
 
 func encodeRidx(segId: uint32, entries: openArray[RidxEntry]): seq[byte] =
   ## `entries` must be sorted by key, without duplicates.
@@ -146,10 +192,20 @@ func encodeRidx(segId: uint32, entries: openArray[RidxEntry]): seq[byte] =
 
 proc c_rename(oldname, newname: cstring): cint {.importc: "rename", header: "<stdio.h>".}
 
-proc writeRidx*(dir: string, segId: uint32, entries: var seq[RidxEntry]) =
-  ## Atomic: temporary file, `fsync`, `rename`, directory `fsync`.
+proc sortEntries(entries: var seq[RidxEntry]) =
   entries.sort(proc(a, b: RidxEntry): int =
     cmpMem(unsafeAddr a.key[0], unsafeAddr b.key[0], KeyBytes))
+
+proc memoryRidx*(segId: uint32, entries: var seq[RidxEntry]): RidxFile =
+  sortEntries(entries)
+  let f = RidxFile(image: encodeRidx(segId, entries))
+  f.data = cast[ptr UncheckedArray[byte]](addr f.image[0])
+  f.size = f.image.len
+  if validRidx(f, segId, false, 0): f else: nil
+
+proc writeRidx*(dir: string, segId: uint32, entries: var seq[RidxEntry]) =
+  ## Atomic: temporary file, `fsync`, `rename`, directory `fsync`.
+  sortEntries(entries)
   let img = encodeRidx(segId, entries)
   let path = ridxPath(dir, segId)
   let tmp = dir / (RidxPrefix & align($segId, 6, '0') & RidxTmpSuffix)
@@ -200,5 +256,57 @@ proc newSealedSegment*(segId: uint32, file: RidxFile,
   for i in 0 ..< file.len:
     result.states[i shr 2] = result.states[i shr 2] or (stateOf(file.entry(i)) shl (2 * (i and 3)))
 
+proc newSealedSegment*(segId: uint32, file: RidxFile, states: sink seq[uint8]): SealedSegment =
+  ## `states`: 2 bits per entry, as `state` reads them.
+  doAssert states.len == (file.len + 3) div 4
+  SealedSegment(segId: segId, file: file, states: states)
+
 proc state*(s: SealedSegment, i: int): uint8 {.inline.} =
   (s.states[i shr 2] shr (2 * (i and 3))) and 3'u8
+
+# ---------------------------------------------------------------------------
+# The index of a sealed slab is a function of its record headers
+# ---------------------------------------------------------------------------
+
+proc slabEntries*(path: string, committed: uint64,
+                  outEntries: var seq[RidxEntry]): bool =
+  ## One entry per id in the `RPK1` records of the first `committed` bytes; the last one wins.
+  ## `false` when the headers cannot be walked. Payloads are checked when they are read.
+  const Header = 77   # "RPK1" | kind | u32 rawLen | u32 payloadLen | oid | baseOid
+  const Tag = 16
+  outEntries = @[]
+  if committed == 0'u64: return true
+  var map: MemFile
+  try:
+    map = memfiles.open(path, fmRead)
+  except OSError:
+    return false
+  defer: map.close()
+  if uint64(map.size) < committed: return false
+  let data = cast[ptr UncheckedArray[byte]](map.mem)
+  proc be32(at: int): uint32 =
+    for k in 0 .. 3: result = (result shl 8) or uint32(data[at + k])
+  var at = 0
+  var seen = initTable[Digest256, int]()
+  while uint64(at) < committed:
+    if uint64(at) + uint64(Header + Tag) > committed or data[at] != byte('R') or
+       data[at + 1] != byte('P') or data[at + 2] != byte('K') or data[at + 3] != byte('1'):
+      return false
+    var e = RidxEntry(offset: uint64(at), kind: data[at + 4], rawLen: be32(at + 5))
+    let total = uint64(be32(at + 9)) + uint64(Header + Tag)
+    if uint64(at) + total > committed: return false
+    e.storedLen = uint32(total)
+    copyMem(addr e.key[0], addr data[at + 13], KeyBytes)
+    if e.kind == 1'u8 or (e.kind and 0x20'u8) != 0'u8: ## `REF_DELTA` or delta flag
+      copyMem(addr e.baseKey[0], addr data[at + 45], KeyBytes)
+    seen.withValue(e.key, i):
+      outEntries[i[]] = e
+    do:
+      seen[e.key] = outEntries.len
+      outEntries.add(e)
+    at += int(total)
+  true
+
+proc ridxFromSlab*(path: string, segId: uint32, committed: uint64): RidxFile =
+  var entries: seq[RidxEntry]
+  if slabEntries(path, committed, entries): memoryRidx(segId, entries) else: nil

@@ -61,6 +61,10 @@ const
     ## horizon was ever set, so such stores stay readable by earlier builds.
   IndexSnapshotVersionHorizon = 7'u32
     ## `v6` plus `commitHorizonDepth` after the WAL segment id; history may be shallow.
+  IndexSnapshotColdFlag = 0x80'u8
+    ## On the ring-kind byte of `v6` / `v7`: the record table is followed by a section for the
+    ## objects that are only in sealed `.ridx` indexes (`rocaos_disk_cold.nim`). The header is
+    ## otherwise unchanged, for the scrubber; earlier builds refuse the unknown ring kind.
 
   PackKindFullBase*      = 0'u8 ## Full Git blob (`gokBlob`)
   PackKindRefDelta*      = 1'u8 ## Standard Git `REF_DELTA` blob (`gokBlob`)
@@ -205,6 +209,26 @@ type
     regularFileCount*: int
     directoryCount*: int
 
+  ColdClass = object ## What a cold object's records hold beyond its `.ridx` entry
+    lifecycle: uint8
+    slabEntry: bool
+    chainDepth, blobCreated, blobTombstoned, blobTouched: int32
+    gitCreated, gitTombstoned, gitTouched: int32
+
+  ColdSegment = ref object
+    segId: uint32
+    file: RidxFile
+    mask: seq[uint8]    ## Per entry: which of the four tables hold it here
+    classOf: seq[uint32]
+
+  ColdTier = ref object
+    segs: seq[ColdSegment] ## Ascending segment id
+    classes: seq[ColdClass]
+    classIds: Table[ColdClass, uint32]
+    counts: array[4, int]
+    graph: Table[Digest256, GitObject256Record] ## Bounded cache of parsed trees and commits
+    load: proc(segId: uint32, offset: uint64, oid: Digest256, body: var seq[byte]): bool {.closure.}
+
   DeltaCandidate = tuple[oid: Digest256, len: int, sketch: DeltaSketch]
 
   RoCaosDiskStore* = ref object
@@ -252,8 +276,8 @@ type
     pendingWalBytes: seq[byte]
     dirtyTouchedInEpoch: HashSet[Digest256]
 
-    packObjectLocs*: Table[Digest256, PackRecordMeta]
-    packBlobLocs*: Table[Digest256, PackSlabLoc]
+    packObjectLocs*: TierTable[PackRecordMeta]
+    packBlobLocs*: TierTable[PackSlabLoc]
     canonicalCellSpans*: Table[CanonicalC32, tuple[startIdx: uint64, count: uint16]]
     coordPathMap*: Table[tuple[handleId: string, coords: ArgTreeCoords5], string]
 
@@ -263,6 +287,9 @@ type
     ridxSealed: Table[uint32, SealedSegment]
     ridxStamp: array[3, int]
     ridxHold: bool
+    cold: ColdTier
+    snapColdSegs: HashSet[uint32] ## Segments whose keys the `index.snap` on disk omits
+    pinnedHot: HashSet[uint32] ## Segments about to be unlinked
     ridxFilesWritten, ridxFilesRejected: int
 
     fsyncCountPack*: int
@@ -458,7 +485,7 @@ func putTreeRecipe(dst: var seq[byte], oid, baseOid: Digest256,
     dst.putBytes32(e.childOid)
 
 proc readTreeRecipe(src: openArray[byte], pos: var int, endPos: int,
-                    objects: Table[Digest256, GitObject256Record],
+                    objects: TierTable[GitObject256Record],
                     oid, baseOid: var Digest256, entries: var seq[GitTreeEntry]): bool =
   ## Inverse of `putTreeRecipe`; the result is checked to be the canonical tree named `oid`.
   var removedCnt, changedCnt: uint32
@@ -776,11 +803,17 @@ proc attachLazyLoaders(ds: RoCaosDiskStore) =
         return true
     weakDs.readPackContentWithKind(segId, offset, expectedOid, outKind, outBytes)
 
+  if ds.cold != nil:
+    ds.cold.load = proc(segId: uint32, offset: uint64, oid: Digest256, body: var seq[byte]): bool =
+      weakDs.readPackContent(segId, offset, oid, body)
+
   ds.store.cellSpanLoader = proc(startIdx: uint64, count: uint16,
                                  outCells: var seq[RoCaosCell]): bool =
     weakDs.preadCellSpan(startIdx, count, outCells)
 
 include ./rocaos_disk_audit
+
+include ./rocaos_disk_cold
 
 include ./rocaos_disk_sealed
 
@@ -916,13 +949,13 @@ proc resolveScannedPackObject(rec: DiskPackRecord,
   srOk
 
 proc adjustSegCountersOnReclaim(segments: var Table[uint32, PackSegmentInfo],
-                                packObjectLocs: var Table[Digest256, PackRecordMeta],
-                                packBlobLocs: var Table[Digest256, PackSlabLoc],
+                                packObjectLocs: var TierTable[PackRecordMeta],
+                                packBlobLocs: var TierTable[PackSlabLoc],
                                 memStore: RoCaosStore) =
   ## Drops the records of reclaimed objects, except those a surviving record still deltas against
   ## (transitively): these stay on disk, counted and evacuated like any other record.
-  var dead = initHashSet[Digest256]()
-  for oid in packObjectLocs.keys:
+  var dead = initHashSet[Digest256]() ## A cold object is never reclaimed
+  for oid in packObjectLocs.hot.keys:
     if (oid in memStore.gitObjects256 and memStore.gitObjects256[oid].lifecycle == olcReclaimed) or
        (oid in memStore.packBlobs and memStore.packBlobs[oid].lifecycle == olcReclaimed) or
        (oid notin memStore.gitObjects256 and oid notin memStore.packBlobs):
@@ -952,8 +985,8 @@ proc adjustSegCountersOnReclaim(segments: var Table[uint32, PackSegmentInfo],
     packBlobLocs.del(oid)
 
 proc attachPackRecord(segments: var Table[uint32, PackSegmentInfo],
-                      packObjectLocs: var Table[Digest256, PackRecordMeta],
-                      packBlobLocs: var Table[Digest256, PackSlabLoc],
+                      packObjectLocs: var TierTable[PackRecordMeta],
+                      packBlobLocs: var TierTable[PackSlabLoc],
                       oid: Digest256, meta: PackRecordMeta) =
   ## Makes `meta` the record of `oid`, moving the segment accounting off any older record.
   if oid in packObjectLocs:
@@ -979,7 +1012,7 @@ func deltaSizeBucket(size: int): int =
     n = n shr 1
     inc result
 
-func physicalDeltaDepth(locs: Table[Digest256, PackRecordMeta], oid: Digest256): int =
+proc physicalDeltaDepth(locs: TierTable[PackRecordMeta], oid: Digest256): int =
   ## Delta hops down to a full record, or `-1` if a record on the way is missing.
   var cur = oid
   while cur in locs and result <= MaxGitDeltaChainDepth:
@@ -1238,7 +1271,7 @@ proc openRoCaosDiskStore*(dir: string,
   var memStore: RoCaosStore
   var segments: Table[uint32, PackSegmentInfo]
   template packObjectLocs: untyped = result.packObjectLocs
-  var packBlobLocs: Table[Digest256, PackSlabLoc]
+  var packBlobLocs: TierTable[PackSlabLoc]
   var canonicalCellSpans: Table[CanonicalC32, tuple[startIdx: uint64, count: uint16]]
   var coordPathMap: Table[tuple[handleId: string, coords: ArgTreeCoords5], string]
 
@@ -1259,6 +1292,12 @@ proc openRoCaosDiskStore*(dir: string,
     packBlobLocs = move(parsedSnap.packBlobLocs)
     canonicalCellSpans = move(parsedSnap.canonicalCellSpans)
     coordPathMap = move(parsedSnap.coordPathMap)
+    result.cold = parsedSnap.cold
+    for s in result.cold.segs:
+      for m in s.mask:
+        if m != 0:
+          result.snapColdSegs.incl(s.segId)
+          break
     result.maxSegmentBytes = parsedSnap.maxSegmentBytes
     result.segmentsUnlinkedTotal = parsedSnap.segmentsUnlinkedTotal
     startWalOffset = parsedSnap.snapWalOffset
@@ -1284,10 +1323,12 @@ proc openRoCaosDiskStore*(dir: string,
       sealed: false,
       unlinked: false
     )
-    packObjectLocs = initTable[Digest256, PackRecordMeta]()
-    packBlobLocs = initTable[Digest256, PackSlabLoc]()
+    packObjectLocs = initTierTable[PackRecordMeta]()
+    packBlobLocs = initTierTable[PackSlabLoc]()
     canonicalCellSpans = initTable[CanonicalC32, tuple[startIdx: uint64, count: uint16]]()
     coordPathMap = initTable[tuple[handleId: string, coords: ArgTreeCoords5], string]()
+    result.cold = ColdTier()
+    result.cold.attachColdTier(memStore, packObjectLocs, packBlobLocs)
     result.maxSegmentBytes = clampedMaxSeg
     result.store = memStore
     result.segments = segments
@@ -1536,6 +1577,7 @@ proc openRoCaosDiskStore*(dir: string,
     if not configuredFromWal:
       memStore = newRoCaosStore(graceEpochs = int(recGraceU16), ringKind = recRingKind)
       result.store = memStore
+      result.cold.attachColdTier(memStore, packObjectLocs, packBlobLocs)
       result.attachLazyLoaders()
       configuredFromWal = true
 
@@ -2034,6 +2076,7 @@ proc openRoCaosDiskStore*(dir: string,
     of walGcStage2:
       if pos == bodyEnd:
         discard memStore.sweepGcStage2Reclaim()
+        result.thawPartial()
         adjustSegCountersOnReclaim(segments, packObjectLocs, packBlobLocs, memStore)
         result.segments = segments
         var deadCells: seq[CanonicalC32]
@@ -2142,7 +2185,7 @@ proc openRoCaosDiskStore*(dir: string,
                     attachPackRecord(segments, packObjectLocs, packBlobLocs, oid, recMeta)
                     result.segments = segments
                     if gk == gokBlob:
-                      memStore.packBlobs[oid].chainDepth = recDepth
+                      memStore.packBlobs.edit(oid).chainDepth = recDepth
                     replayOk = true
                 elif segUnlinkedLater or haveRecord:
                   var verr: string
@@ -2154,7 +2197,7 @@ proc openRoCaosDiskStore*(dir: string,
                     attachPackRecord(segments, packObjectLocs, packBlobLocs, oid, recMeta)
                     result.segments = segments
                     if gk == gokBlob:
-                      memStore.packBlobs[oid].chainDepth = recDepth
+                      memStore.packBlobs.edit(oid).chainDepth = recDepth
                     replayOk = true
 
     of walPublishTreeRecipes:
@@ -2188,7 +2231,7 @@ proc openRoCaosDiskStore*(dir: string,
             valid = false
             break
           if memStore.gitObjects256[oid].isTreeRecipe:
-            memStore.gitObjects256[oid].recipeBase = baseOid
+            memStore.gitObjects256.edit(oid).recipeBase = baseOid
             if oid in packObjectLocs:
               memStore.setPackBlobDiskLoc(oid, packObjectLocs[oid].segId, packObjectLocs[oid].offset)
           seen.incl(oid)
@@ -2425,7 +2468,7 @@ proc openRoCaosDiskStore*(dir: string,
   let targetCellsBytes = int64(committedCellsCount) * int64(CellBytes)
 
   # Audit before Phase 4, so a failed open never repairs or unlinks anything first.
-  for oid, meta in packObjectLocs:
+  for oid, meta in packObjectLocs.hot:
     if (meta.rpkKind and PackFlagDelta) != 0'u8 and
        (oid in memStore.gitObjects256 and memStore.gitObjects256[oid].lifecycle != olcReclaimed):
       let depth = physicalDeltaDepth(packObjectLocs, oid)
@@ -2438,7 +2481,7 @@ proc openRoCaosDiskStore*(dir: string,
   # Physical record ownership is authoritative after snapshot restore and WAL replay.
   # A cell-backed blob can acquire/reuse a slab record later; do not leave its Git index
   # alias pointing at an earlier, evacuated location (or with no location after promotion).
-  for oid, meta in packObjectLocs:
+  for oid, meta in packObjectLocs.hot:
     memStore.setPackBlobDiskLoc(oid, meta.segId, meta.offset)
 
   # Audit the replayed logical/physical graph BEFORE any repair or unlink. Otherwise a
@@ -2623,6 +2666,9 @@ proc close*(ds: RoCaosDiskStore, writeSnapshot: bool = false) =
       if ds.walFd >= 0:
         discard posix.close(ds.walFd)
         ds.walFd = -1
+      if ds.cold != nil:
+        ds.cold.segs.setLen(0) ## unmaps the indexes no reader holds
+        ds.cold.graph.clear()
       if ds.cellsFd >= 0:
         discard posix.close(ds.cellsFd)
         ds.cellsFd = -1
@@ -3225,7 +3271,7 @@ proc postGitObjectKeyed(ds: RoCaosDiskStore,
   )
 
   if kind == gokBlob:
-    ds.store.packBlobs[oid256].chainDepth = depth
+    ds.store.packBlobs.edit(oid256).chainDepth = depth
 
   var walBody: seq[byte]
   walBody.add(uint8(ord(kind)))
@@ -3296,7 +3342,7 @@ proc publishTreeCheckpoint*(ds: RoCaosDiskStore, leaves: openArray[GitTreeLeaf],
     ds.ridxNoteLoose(recipe.oid)
     checkDiskInvariant(ds.store.registerTreeRecipe(recipe.oid, recipe.entries), "Recipe preflight mismatch")
     if ds.store.gitObjects256[recipe.oid].isTreeRecipe:
-      ds.store.gitObjects256[recipe.oid].recipeBase = base
+      ds.store.gitObjects256.edit(recipe.oid).recipeBase = base
       if recipe.oid in ds.packObjectLocs: # a retained delta base still has a slab record
         let meta = ds.packObjectLocs[recipe.oid]
         ds.store.setPackBlobDiskLoc(recipe.oid, meta.segId, meta.offset)

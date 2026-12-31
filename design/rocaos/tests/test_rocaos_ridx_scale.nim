@@ -3,7 +3,7 @@
 ## Build with `--threads:on --mm:atomicArc -d:useMalloc`.
 
 import std/[algorithm, monotimes, os, random, strutils, tables, times]
-import ../src/[rocaos_crypto, rocaos_store, rocaos_disk, rocaos_reader]
+import ../src/[rocaos_crypto, rocaos_store, rocaos_disk, rocaos_reader, rocaos_scrub]
 
 const
   Objects = 100_000
@@ -107,6 +107,45 @@ proc run() =
   doAssert ridxFiles(dir).len == segments - 1
   doAssert stats.overlay < 16, "overlay holds sealed objects: " & $stats
 
+  var t: MonoTime
+  # The writer keeps only what is not sealed (and handle-referenced blobs) in memory.
+  proc expectCold(ds: RoCaosDiskStore) =
+    let n = ds.hotIndexEntries()
+    doAssert n.hot < 64 and n.cold >= Objects, "writer hot tables: " & $n
+    doAssert ds.store.gitObjects256.hot.len < 64 and ds.store.packBlobs.hot.len < 64
+  ds.expectCold()
+  doAssert getFileSize(dir / "index.snap") < 512 * 1024, "index.snap still lists sealed keys"
+
+  # The file-only scrubber (no open) reads the header of a cold `index.snap`.
+  let scrubbed = scrubDir(dir)
+  doAssert scrubbed.findings.len == 0, $scrubbed.findings
+
+  # Writer HEAD / GET / P2 on cold objects leave them cold where nothing changes.
+  doAssert ds.headGitObject256(oids[1])
+  doAssert oids[1] in ds.store.gitObjects256 and oids[1] in ds.packObjectLocs
+  doAssert ds.store.gitObjects256[head].commitTreeOid == root
+  doAssert ds.store.gitObjects256[root].treeEntries.len == kept.len
+  for i in countup(1, Objects - 1, 9973):
+    let got = ds.getGitObject256(oids[i])
+    doAssert got.ok and got.content == body(i)
+  doAssert ds.post(gokTree, tree) == root
+  ds.writeIndexSnapshot()
+  ds.expectCold()
+
+  # Snapshot open.
+  ds.close()
+  var coldOpen: seq[float]
+  for _ in 0 ..< 5:
+    t = getMonoTime()
+    ds = openStore(dir)
+    coldOpen.add(micros(t) / 1000.0)
+    doAssert ds.lastRecovery.usedIndexSnapshot
+    ds.expectCold()
+    ds.close()
+  let openMs = pct(coldOpen, 0.0)
+  doAssert openMs < 35.0, "snapshot open " & $openMs & " ms"
+  ds = openStore(dir)
+
   # Reader open.
   var opens: seq[float]
   for _ in 0 ..< 200:
@@ -114,11 +153,6 @@ proc run() =
     let r = openSnapshotReader(ds)
     opens.add(micros(t))
     r.close()
-  var t = getMonoTime()
-  var clone = ds.packObjectLocs
-  let cloneUs = micros(t)
-  doAssert clone.len >= Objects
-  clone.clear()
   let openP50 = pct(opens, 0.5)
   doAssert openP50 < 500.0, "reader open p50 " & $openP50 & " us"
 
@@ -201,6 +235,29 @@ proc run() =
   ds.verify()
   ds.close()
 
+  # A crash after compaction unlinked a segment the last `index.snap` had cold keys in.
+  block:
+    let other = dir & "_unlink"
+    removeDir(other)
+    var cs = openStore(other)
+    var live: seq[Digest256]
+    for i in 0 ..< 20_000: live.add(cs.post(gokBlob, body(i)))
+    discard cs.rollPackSegment()
+    cs.writeIndexSnapshot()
+    doAssert cs.hotIndexEntries().hot == 0
+    doAssert cs.compactSparseSegments(1.0).segmentsCompacted > 0
+    cs.syncOrdered()
+    let crashed = dir & "_crashed"
+    removeDir(crashed)
+    copyDir(other, crashed) # the files as a power cut would leave them
+    cs.close()
+    for d in [crashed, other]:
+      var again = openStore(d)
+      for oid in live: doAssert again.headGitObject256(oid)
+      again.verifyFullDiskContents()
+      again.close()
+      removeDir(d)
+
   # One flipped bit anywhere, or a truncation: the file is refused and rebuilt.
   let victim = ridxFiles(dir)[0]
   let segId = uint32(parseInt(victim.extractFilename[RidxPrefix.len ..< RidxPrefix.len + 6]))
@@ -253,9 +310,9 @@ proc run() =
   ds.close()
 
   echo "  -> ridx scale PASS: objects=", Objects, " segments=", segments,
+    " snapshot_open=", formatFloat(openMs, ffDecimal, 1), "ms",
     " reader_open p50=", formatFloat(openP50, ffDecimal, 1), "us p99=",
-    formatFloat(pct(opens, 0.99), ffDecimal, 1), "us (full table copy ",
-    formatFloat(cloneUs, ffDecimal, 0), "us) get p50=",
+    formatFloat(pct(opens, 0.99), ffDecimal, 1), "us get p50=",
     formatFloat(pct(gets, 0.5), ffDecimal, 1), "us p99=",
     formatFloat(pct(gets, 0.99), ffDecimal, 1), "us snapshot reopen=",
     formatFloat(reopenMs, ffDecimal, 1), "ms reclaimed=", reclaimed, " compacted=",

@@ -32,9 +32,18 @@ proc sweepGcStage1Tombstone*(ds: RoCaosDiskStore): int =
   ds.queueWalFrame(walGcStage1, empty)
   ds.maybeAutoSync()
 
+proc releaseColdSegment(ds: RoCaosDiskStore, segId: uint32) =
+  ## Before the WAL frame that unlinks `segId`: a crash after it must not leave an
+  ## `index.snap` whose keys are only in that segment's index.
+  ds.pinnedHot.incl(segId)
+  ds.thawSegment(segId)
+  if segId in ds.snapColdSegs:
+    ds.writeIndexSnapshot()
+
 proc unlinkZeroLiveSealedSegment(ds: RoCaosDiskStore, segId: uint32): int64 =
   ## Commits `walUnlinkPackSegment(segId)` durably to `handles.wal` FIRST, then closes &
   ## physically `posix.unlink`s `pack_delta.<segId:06d>.slab` and `fsync`s `ds.dir` (`P10`).
+  ds.releaseColdSegment(segId)
   var seg = ds.segments[segId]
   doAssert seg.sealed and (not seg.unlinked) and segId < ds.activeSegId and
            seg.nonReclaimedRecordCount == 0
@@ -60,6 +69,7 @@ proc sweepGcStage2Reclaim*(ds: RoCaosDiskStore): int =
   doAssert ds.isOpen
   ds.flushDirtyTouchesToWal()
   result = ds.store.sweepGcStage2Reclaim()
+  ds.thawPartial()
   adjustSegCountersOnReclaim(ds.segments, ds.packObjectLocs, ds.packBlobLocs, ds.store)
 
   var deadCells: seq[CanonicalC32]
@@ -117,6 +127,8 @@ proc compactSparseSegments*(ds: RoCaosDiskStore,
     let ratio = float(oldSeg.nonReclaimedRecordBytes) / float(max(1'u64, oldSeg.committedBytes))
     if ratio > maxLiveRatio:
       continue
+
+    ds.releaseColdSegment(oldSegId)
 
     # Gather surviving (`olcLive` or `olcTombstoned`) records in ascending file-offset order
     type SurvivingRec = tuple[oid: Digest256, meta: PackRecordMeta]

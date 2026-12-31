@@ -10,9 +10,10 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
   for ch in IndexSnapshotMagic:
     result.add(byte(ord(ch)))
   var recipeIds: seq[Digest256]
-  for oid, grec in st.gitObjects256:
+  for oid, grec in st.gitObjects256.hot:
     if grec.isTreeRecipe and grec.lifecycle != olcReclaimed: recipeIds.add(oid)
   recipeIds.sort(proc(a, b: Digest256): int = cmp(oidHex(a), oidHex(b)))
+  let cold = ds.cold != nil and (ds.cold.counts[ColdLoc] > 0)
   result.putU32BE(if st.historyShallow: IndexSnapshotVersionHorizon
                   else: IndexSnapshotVersionSegmentedWal)
   result.putU64BE(ds.walEndOffset)
@@ -27,7 +28,7 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
     result.putI32BE(int32(st.commitHorizonDepth))
 
   # Store configuration & statistics
-  result.add(uint8(ord(st.ringKind)))
+  result.add(uint8(ord(st.ringKind)) or (if cold: IndexSnapshotColdFlag else: 0'u8))
   result.putI32BE(int32(st.graceEpochs))
   result.putI32BE(int32(st.currentEpoch))
   result.putI64BE(int64(st.stats.packetsIngested))
@@ -110,10 +111,10 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
         result.putU32BE(0'u32)
 
   # Section 3: Pack Blobs (`store.packBlobs`), assigning `0 ..< pbCount` indices & embedding `packObjectLocs`
-  var pbIdxMap = initTable[Digest256, uint32](max(16, st.packBlobs.len * 2))
+  var pbIdxMap = initTable[Digest256, uint32](max(16, st.packBlobs.hot.len * 2))
   var curPbIdx = 0'u32
-  result.putU32BE(uint32(st.packBlobs.len))
-  for oid, brec in st.packBlobs.mpairs:
+  result.putU32BE(uint32(st.packBlobs.hot.len))
+  for oid, brec in st.packBlobs.hot.mpairs:
     pbIdxMap[oid] = curPbIdx
     inc curPbIdx
     result.putBytes32(oid)
@@ -146,11 +147,11 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
 
   # Section 4: Non-`packBlobs` `256-Bit` Git Objects (`gokTree`, `gokCommit`)
   var nonPbGitCount = 0'u32
-  for _, grec in st.gitObjects256.mpairs:
+  for _, grec in st.gitObjects256.hot.mpairs:
     if not grec.backedByPackBlobs:
       inc nonPbGitCount
   result.putU32BE(nonPbGitCount)
-  for oid, grec in st.gitObjects256.mpairs:
+  for oid, grec in st.gitObjects256.hot.mpairs:
     if grec.backedByPackBlobs:
       continue
     result.putBytes32(oid)
@@ -272,8 +273,8 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
 
   # Section 9 (version >= 3): physical record table, including retained delta bases
   block:
-    result.putU32BE(uint32(ds.packObjectLocs.len))
-    for oid, meta in ds.packObjectLocs:
+    result.putU32BE(uint32(ds.packObjectLocs.hot.len))
+    for oid, meta in ds.packObjectLocs.hot:
       result.putBytes32(oid)
       result.putU32BE(meta.segId)
       result.putU64BE(meta.offset)
@@ -281,6 +282,9 @@ proc encodeIndexSnapshotImage(ds: RoCaosDiskStore, lastWalTag16: array[16, byte]
       result.add(meta.rpkKind)
       result.putU32BE(uint32(meta.uncompressedLen))
       result.putBytes32(meta.baseOid)
+
+  if cold:
+    result.putColdSection(ds)
 
   # Section 10 (version >= 4): recipe entries as step deltas, every base before the recipes built on it.
   # Lifecycle fields are in section 4, which lists no entries for a recipe.
@@ -480,6 +484,8 @@ proc writeIndexSnapshot*(ds: RoCaosDiskStore) =
   ds.store.pruneUnreachablePinnedMountSnapshots()
   ds.flushDirtyTouchesToWal()
   ds.syncOrdered()
+  ds.ridxSealPending()
+  ds.settleCold()
   if ds.walSegId == 0'u32:
     # Move off the legacy single-file WAL so that this snapshot can supersede it.
     ds.rollWalSegment()
@@ -511,7 +517,13 @@ proc writeIndexSnapshot*(ds: RoCaosDiskStore) =
     raiseOSError(osLastError(), "Atomic rename to index.snap failed")
   fsyncDirectory(ds.dir)
   ds.walFramesSinceSnapshot = 0
-  ds.ridxSealPending()
+  ds.snapColdSegs.clear()
+  if ds.cold != nil:
+    for s in ds.cold.segs:
+      for m in s.mask:
+        if m != 0:
+          ds.snapColdSegs.incl(s.segId)
+          break
   ds.pruneSupersededWalSegments()
   ds.reclaimDeadCells()
 
@@ -546,10 +558,11 @@ type
     lastWalTag16: array[16, byte]
     store: RoCaosStore
     segments: Table[uint32, PackSegmentInfo]
-    packObjectLocs: Table[Digest256, PackRecordMeta]
-    packBlobLocs: Table[Digest256, PackSlabLoc]
+    packObjectLocs: TierTable[PackRecordMeta]
+    packBlobLocs: TierTable[PackSlabLoc]
     canonicalCellSpans: Table[CanonicalC32, tuple[startIdx: uint64, count: uint16]]
     coordPathMap: Table[tuple[handleId: string, coords: ArgTreeCoords5], string]
+    cold: ColdTier
 
 func safeSnapTableCap(cnt: uint64): int {.inline.} =
   max(16, int(min(cnt * 2'u64, 16_777_216'u64)))
@@ -838,8 +851,10 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, wal: WalFiles,
   verifyCommittedSegmentsPresentOnDisk(outTailScan, diskSegSizes, checkSeg1 = false)
 
   if pos >= payloadEnd: return false
-  let rkByte = buf[pos]; inc pos
-  if rkByte > uint8(ord(high(RingModulusKind))): return false
+  var rkByte = buf[pos]; inc pos
+  let hasCold = (rkByte and IndexSnapshotColdFlag) != 0'u8
+  rkByte = rkByte and not IndexSnapshotColdFlag
+  if (hasCold and ver < IndexSnapshotVersionSegmentedWal) or rkByte > uint8(ord(high(RingModulusKind))): return false
   var graceI32, epochI32: int32
   if not readI32BE(buf, pos, graceI32) or graceI32 < 1: return false
   if not readI32BE(buf, pos, epochI32) or epochI32 < 0: return false
@@ -998,9 +1013,9 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, wal: WalFiles,
   if not readU32BE(buf, pos, pbCount): return false
   if not hasRemainingRecords(uint64(pbCount), 66, pos, payloadEnd): return false
   var pbKeys = newSeq[Digest256](int(pbCount))
-  st.packBlobs = initTable[Digest256, PackBlobRecord](safeSnapTableCap(uint64(pbCount)))
-  outSnap.packObjectLocs = initTable[Digest256, PackRecordMeta](64)
-  outSnap.packBlobLocs = initTable[Digest256, PackSlabLoc](64)
+  st.packBlobs = initTierTable[PackBlobRecord](safeSnapTableCap(uint64(pbCount)))
+  outSnap.packObjectLocs = initTierTable[PackRecordMeta](64)
+  outSnap.packBlobLocs = initTierTable[PackSlabLoc](64)
   for idx in 0 ..< int(pbCount):
     var oid: Digest256
     if not readBytesFixed[32](buf, pos, oid): return false
@@ -1118,8 +1133,8 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, wal: WalFiles,
   var goCount: uint32
   if not readU32BE(buf, pos, goCount): return false
   if not hasRemainingRecords(uint64(goCount), 51, pos, payloadEnd): return false
-  st.gitObjects256 = initTable[Digest256, GitObject256Record](safeSnapTableCap(uint64(pbCount) + uint64(goCount)))
-  for oid, brec in st.packBlobs.mpairs:
+  st.gitObjects256 = initTierTable[GitObject256Record](safeSnapTableCap(uint64(pbCount) + uint64(goCount)))
+  for oid, brec in st.packBlobs.hot.mpairs:
     st.gitObjects256[oid] = GitObject256Record(
       oid256: oid,
       kind: gokBlob,
@@ -1365,8 +1380,8 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, wal: WalFiles,
     var locCnt: uint32
     if not readU32BE(buf, pos, locCnt): return false
     if not hasRemainingRecords(uint64(locCnt), 85, pos, payloadEnd): return false
-    outSnap.packObjectLocs.clear()
-    outSnap.packBlobLocs.clear()
+    outSnap.packObjectLocs.hot.clear()
+    outSnap.packBlobLocs.hot.clear()
     for _ in 0'u32 ..< locCnt:
       var oid: Digest256
       var meta: PackRecordMeta
@@ -1388,6 +1403,12 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, wal: WalFiles,
       outSnap.packObjectLocs[oid] = meta
       outSnap.packBlobLocs[oid] = (meta.segId, meta.offset)
 
+  outSnap.cold = ColdTier()
+  if hasCold and
+     not readColdSection(buf, pos, payloadEnd, dir, outSnap.segments, outSnap.cold):
+    return false
+  outSnap.cold.attachColdTier(st, outSnap.packObjectLocs, outSnap.packBlobLocs)
+
   if ver >= IndexSnapshotVersionRecipes:
     var recipeCount: uint32
     if not readU32BE(buf, pos, recipeCount) or
@@ -1398,7 +1419,7 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, wal: WalFiles,
       if not readTreeRecipe(buf, pos, payloadEnd, st.gitObjects256, oid, baseOid, entries) or
          oid notin st.gitObjects256: return false
       var grec = st.gitObjects256[oid]
-      if grec.kind != gokTree or grec.hasDiskLoc or grec.lifecycle == olcReclaimed or
+      if oid notin st.gitObjects256.hot or grec.kind != gokTree or grec.hasDiskLoc or grec.lifecycle == olcReclaimed or
          grec.isTreeRecipe or grec.treeEntries.len > 0 or oid in outSnap.packObjectLocs or
          serializeTreeRecipe(entries, isSha1Key(oid)).len != grec.uncompressedLen:
         return false
@@ -1533,7 +1554,7 @@ proc tryDecodeAndValidateIndexSnapshot(dir: string, wal: WalFiles,
           st.pinnedMountSnapshots[sid] = wsState
         st.workspaces[wid] = LtWorkspace(workspaceId: wid, state: wsState)
 
-  for oid in outSnap.packObjectLocs.keys:
+  for oid in outSnap.packObjectLocs.hot.keys:
     if (oid in st.gitObjects256 and st.gitObjects256[oid].lifecycle == olcReclaimed) or
        (oid in st.packBlobs and st.packBlobs[oid].lifecycle == olcReclaimed) or
        (oid notin st.gitObjects256 and oid notin st.packBlobs):

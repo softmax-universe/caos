@@ -224,6 +224,25 @@ type
     putMounts*: seq[tuple[prefix: string, childStepId: Digest256, childHintId: string]]
     expectedFinalStepId*: Digest256
 
+  ColdSource*[V] = ref object
+    ## Entries that are not in memory as records (the writer's sealed-segment `.ridx` tier).
+    ## A key is never both here and in the hot table.
+    count*: proc(): int {.closure.}
+    has*: proc(key: Digest256): bool {.closure.}
+    get*: proc(key: Digest256): V {.closure.} ## Only for keys that `has`
+    peek*: proc(key: Digest256): V {.closure.}
+      ## `get` without what has to be read from a slab (tree and commit edges)
+    same*: proc(key: Digest256, val: V): bool {.closure.}
+      ## `val` is exactly what `get` returns, so storing it changes nothing
+    drop*: proc(key: Digest256) {.closure.}
+    addKeys*: proc(dst: var seq[Digest256]) {.closure.}
+
+  TierTable*[V] = object
+    ## The `Table` operations the store needs, over a hot table and an optional cold source.
+    ## Reads return copies; change a record through `[]=` or `edit`.
+    hot*: Table[Digest256, V]
+    cold*: ColdSource[V]
+
   RoCaosStore* = ref object
     currentEpoch*: int
     graceEpochs*: int
@@ -234,8 +253,8 @@ type
     historyShallow*: bool
       ## A horizon was set at some time: a commit's parent may be gone (a shallow boundary).
     objects*: Table[CanonicalC32, CanonicalObjectRecord]
-    packBlobs*: Table[Digest256, PackBlobRecord]
-    gitObjects256*: Table[Digest256, GitObject256Record]
+    packBlobs*: TierTable[PackBlobRecord]
+    gitObjects256*: TierTable[GitObject256Record]
     gitRefs256*: Table[string, Digest256]
     handles*: Table[string, RoCaosHandle]
     workspaces*: Table[string, LtWorkspace]
@@ -276,6 +295,98 @@ const
     0'u8, byte('R'), byte('o'), byte('C'), byte('A'), byte('O'), byte('S'),
     byte('-'), byte('S'), byte('H'), byte('A'), byte('1')]
   Sha1RefPrefix* = "\0sha1:" ## SHA-1 refs live in `gitRefs256` under this prefix (C strings hold no NUL)
+
+# ---------------------------------------------------------------------------
+# Two-tier object tables
+# ---------------------------------------------------------------------------
+
+proc initTierTable*[V](cap: int = 32): TierTable[V] =
+  result.hot = initTable[Digest256, V](cap)
+
+proc inCold[V](t: TierTable[V], key: Digest256): bool {.inline.} =
+  t.cold != nil and t.cold.has(key)
+
+proc contains*[V](t: TierTable[V], key: Digest256): bool =
+  key in t.hot or t.inCold(key)
+
+proc hasKey*[V](t: TierTable[V], key: Digest256): bool = key in t
+
+proc len*[V](t: TierTable[V]): int =
+  result = t.hot.len
+  if t.cold != nil: result += t.cold.count()
+
+proc `[]`*[V](t: TierTable[V], key: Digest256): V =
+  if key in t.hot:
+    return t.hot[key]
+  if t.inCold(key):
+    return t.cold.get(key)
+  raise newException(KeyError, "key not found in object table")
+
+proc getOrDefault*[V](t: TierTable[V], key: Digest256): V =
+  if key in t.hot:
+    return t.hot[key]
+  if t.inCold(key):
+    return t.cold.get(key)
+
+proc peek*[V](t: TierTable[V], key: Digest256): V =
+  ## For lifecycle and kind probes: edges of a cold tree or commit may be left out.
+  if key in t.hot:
+    return t.hot[key]
+  if t.inCold(key):
+    return t.cold.peek(key)
+  raise newException(KeyError, "key not found in object table")
+
+proc `[]=`*[V](t: var TierTable[V], key: Digest256, val: sink V) =
+  if key notin t.hot and t.inCold(key):
+    if t.cold.same(key, val): return
+    t.cold.drop(key)
+  t.hot[key] = val
+
+proc edit*[V](t: var TierTable[V], key: Digest256): var V =
+  ## The record in the hot table, moved there first if it is cold.
+  if key notin t.hot and t.inCold(key):
+    let val = t.cold.get(key)
+    t.cold.drop(key)
+    t.hot[key] = val
+  t.hot[key]
+
+proc del*[V](t: var TierTable[V], key: Digest256) =
+  if key in t.hot: t.hot.del(key)
+  elif t.inCold(key): t.cold.drop(key)
+
+proc keySeq*[V](t: TierTable[V]): seq[Digest256] =
+  result = newSeqOfCap[Digest256](t.len)
+  for k in t.hot.keys: result.add(k)
+  if t.cold != nil: t.cold.addKeys(result)
+
+# The iterators walk a copy of the keys, so the loop body may move records between the tiers.
+iterator keys*[V](t: TierTable[V]): Digest256 =
+  for k in t.keySeq: yield k
+
+iterator pairs*[V](t: TierTable[V]): (Digest256, V) =
+  for k in t.keySeq:
+    if k in t: yield (k, t[k])
+
+iterator values*[V](t: TierTable[V]): V =
+  for k in t.keySeq:
+    if k in t: yield t[k]
+
+template withValue*[V](t: TierTable[V], key: Digest256, val, body: untyped) =
+  ## Read access: writing through `val` is lost for a cold key.
+  let k = key
+  if k in t:
+    var copied = t[k]
+    let val {.inject.} = addr copied
+    body
+
+template withValue*[V](t: TierTable[V], key: Digest256, val, body, orElse: untyped) =
+  let k = key
+  if k in t:
+    var copied = t[k]
+    let val {.inject.} = addr copied
+    body
+  else:
+    orElse
 
 func widenOid160*(oid: Digest160): Digest256 =
   for i in 0 ..< 20: result[i] = oid[i]
@@ -332,8 +443,8 @@ func newRoCaosStore*(graceEpochs: int = 2,
   result.graceEpochs = max(1, graceEpochs)
   result.ringKind = ringKind
   result.objects = initTable[CanonicalC32, CanonicalObjectRecord]()
-  result.packBlobs = initTable[Digest256, PackBlobRecord]()
-  result.gitObjects256 = initTable[Digest256, GitObject256Record]()
+  result.packBlobs = initTierTable[PackBlobRecord]()
+  result.gitObjects256 = initTierTable[GitObject256Record]()
   result.gitRefs256 = initTable[string, Digest256]()
   result.handles = initTable[string, RoCaosHandle]()
   result.workspaces = initTable[string, LtWorkspace]()
@@ -419,10 +530,19 @@ proc ensureCanonicalCellsLoaded*(store: RoCaosStore, c: CanonicalC32): bool =
   false
 
 proc resolveGitBlobBytes*(store: RoCaosStore, blobOid: Digest256, outBytes: var seq[byte]): bool
+proc gitObjectBody*(store: RoCaosStore, oid256: Digest256, body: var seq[byte]): bool
+proc ensureGitObjectContentLoaded*(store: RoCaosStore, oid256: Digest256): bool
 
 proc ensurePackBlobLoaded*(store: RoCaosStore, blobOid: Digest256): bool =
   if blobOid notin store.packBlobs:
     return false
+  if blobOid notin store.packBlobs.hot: ## cold: verify the record, cache nothing
+    var rpkKind: uint8
+    var loadedBytes: seq[byte]
+    let cold = store.packBlobs[blobOid]
+    return store.packPayloadLoader != nil and
+      store.packPayloadLoader(cold.diskSegId, cold.diskRecOffset, blobOid, false,
+                              rpkKind, loadedBytes)
   var rec = store.packBlobs[blobOid]
   if rec.lifecycle == olcReclaimed:
     return false
@@ -567,6 +687,15 @@ proc resolveGitBlobBytes*(store: RoCaosStore, blobOid: Digest256, outBytes: var 
   while true:
     if cur notin store.packBlobs:
       return false
+    if cur notin store.packBlobs.hot: ## a cold blob is a full base
+      let cold = store.packBlobs[cur]
+      var rpkKind: uint8
+      if store.packPayloadLoader == nil or
+         not store.packPayloadLoader(cold.diskSegId, cold.diskRecOffset, cur, false,
+                                     rpkKind, outBytes):
+        return false
+      chain.add(cur)
+      break
     if not store.ensurePackBlobLoaded(cur):
       return false
     let rec = store.packBlobs[cur]
@@ -680,7 +809,7 @@ proc retainFullPackBlob(store: RoCaosStore, blobOid: Digest256,
         dec store.stats.tombstonedObjects
         inc store.stats.revivedObjects
       rec.lastTouchedEpoch = max(rec.lastTouchedEpoch, store.currentEpoch)
-      if not rec.payloadLoaded and rec.kind == pskFullBaseBlob:
+      if not rec.payloadLoaded and rec.kind == pskFullBaseBlob and blobOid in store.packBlobs.hot:
         rec.rawBlob = rawBytes
         rec.payloadLoaded = true
       if storedInCellSlabs:
@@ -1581,14 +1710,37 @@ func serializeTreeRecipe*(entries: openArray[GitTreeEntry], sha1: bool): seq[byt
     else:
       result.add(@(te.childOid))
 
+proc gitObjectBody*(store: RoCaosStore, oid256: Digest256, body: var seq[byte]): bool =
+  ## The body of a tree or commit, from the cache, the recipe or (cold records) the slab.
+  if oid256 notin store.gitObjects256.hot:
+    if oid256 notin store.gitObjects256 or store.packPayloadLoader == nil:
+      return false
+    let cold = store.gitObjects256.peek(oid256)
+    var rpkKind: uint8
+    return store.packPayloadLoader(cold.diskSegId, cold.diskRecOffset, oid256, false,
+                                   rpkKind, body) and
+      body.len == cold.uncompressedLen and
+      gitObjectKey(gitKindString(cold.kind), body, isSha1Key(oid256)).digest == oid256
+  if not store.ensureGitObjectContentLoaded(oid256):
+    return false
+  let grec = store.gitObjects256[oid256]
+  body =
+    if grec.isTreeRecipe: serializeTreeRecipe(grec.treeEntries, isSha1Key(oid256))
+    else: grec.rawContent
+  true
+
 proc ensureGitObjectContentLoaded*(store: RoCaosStore, oid256: Digest256): bool =
   if oid256 notin store.gitObjects256:
     return false
-  var grec = store.gitObjects256[oid256]
+  var grec = store.gitObjects256.peek(oid256)
   if grec.lifecycle == olcReclaimed:
     return false
   if grec.kind == gokBlob:
     return store.ensurePackBlobLoaded(oid256)
+  if oid256 notin store.gitObjects256.hot: ## cold: verify the record, cache nothing
+    var body: seq[byte]
+    return store.gitObjectBody(oid256, body)
+  grec = store.gitObjects256[oid256]
   if grec.isTreeRecipe:
     if grec.kind != gokTree or grec.hasDiskLoc:
       return false
@@ -1667,11 +1819,11 @@ func refParentBudget*(store: RoCaosStore, refName: string): int =
   of crcExact: 0
   of crcFull: high(int)
 
-func followsParent*(store: RoCaosStore, parent: Digest256): bool =
+proc followsParent*(store: RoCaosStore, parent: Digest256): bool =
   ## Whether an export of a commit includes `parent`. In a shallow store a parent that was
   ## reclaimed, or tombstoned beyond the horizon, is a boundary.
   not store.historyShallow or
-    (parent in store.gitObjects256 and store.gitObjects256[parent].lifecycle == olcLive)
+    (parent in store.gitObjects256 and store.gitObjects256.peek(parent).lifecycle == olcLive)
 
 proc reviveGitObjectClosure*(store: RoCaosStore, rootOid: Digest256,
                              parentBudget: int = -1): bool =
@@ -1749,43 +1901,43 @@ proc validateParsedGitGraphClosureP2*(store: RoCaosStore, kind: GitObjectKind,
     for te in treeEntries:
       if te.mode == "160000":
         if te.childOid in store.gitObjects256 and
-           store.gitObjects256[te.childOid].lifecycle != olcReclaimed:
-          if store.gitObjects256[te.childOid].kind != gokCommit:
+           store.gitObjects256.peek(te.childOid).lifecycle != olcReclaimed:
+          if store.gitObjects256.peek(te.childOid).kind != gokCommit:
             outErr = "P2 closure violation: 160000 gitlink '" & te.name & "' targets non-commit object"
             return false
       elif te.mode == "40000":
         if te.childOid notin store.gitObjects256 or
-           store.gitObjects256[te.childOid].lifecycle == olcReclaimed:
+           store.gitObjects256.peek(te.childOid).lifecycle == olcReclaimed:
           outErr = "P2 closure violation: missing subtree " & oidHex(te.childOid) &
                    " for '" & te.name & "'"
           return false
-        if store.gitObjects256[te.childOid].kind != gokTree:
+        if store.gitObjects256.peek(te.childOid).kind != gokTree:
           outErr = "P2 closure violation: directory entry '" & te.name & "' targets non-tree object"
           return false
       else:
         if te.childOid notin store.gitObjects256 or
-           store.gitObjects256[te.childOid].lifecycle == olcReclaimed:
+           store.gitObjects256.peek(te.childOid).lifecycle == olcReclaimed:
           outErr = "P2 closure violation: missing blob " & oidHex(te.childOid) &
                    " for '" & te.name & "'"
           return false
-        if store.gitObjects256[te.childOid].kind != gokBlob:
+        if store.gitObjects256.peek(te.childOid).kind != gokBlob:
           outErr = "P2 closure violation: file entry '" & te.name & "' targets non-blob object"
           return false
     return true
   of gokCommit:
     if commitTreeOid notin store.gitObjects256 or
-       store.gitObjects256[commitTreeOid].lifecycle == olcReclaimed:
+       store.gitObjects256.peek(commitTreeOid).lifecycle == olcReclaimed:
       outErr = "P2 closure violation: commit references missing root tree " & oidHex(commitTreeOid)
       return false
-    if store.gitObjects256[commitTreeOid].kind != gokTree:
+    if store.gitObjects256.peek(commitTreeOid).kind != gokTree:
       outErr = "P2 closure violation: commit 'tree' header targets non-tree object"
       return false
     for pOid in commitParents:
       if pOid notin store.gitObjects256 or
-         store.gitObjects256[pOid].lifecycle == olcReclaimed:
+         store.gitObjects256.peek(pOid).lifecycle == olcReclaimed:
         outErr = "P2 closure violation: commit references missing parent commit " & oidHex(pOid)
         return false
-      if store.gitObjects256[pOid].kind != gokCommit:
+      if store.gitObjects256.peek(pOid).kind != gokCommit:
         outErr = "P2 closure violation: commit 'parent' header targets non-commit object"
         return false
     return true
@@ -1817,32 +1969,16 @@ proc probeGitObject256*(store: RoCaosStore, oid256: Digest256,
                         countTouch: bool = false): tuple[status: GitObjectStatus, epochAdvanced: bool] =
   if oid256 notin store.gitObjects256:
     return (gosMissing, false)
-  var grec = store.gitObjects256[oid256]
-  case grec.lifecycle
-  of olcReclaimed:
+  let grec = store.gitObjects256.peek(oid256)
+  if grec.lifecycle == olcReclaimed:
     return (gosReclaimed, false)
-  of olcTombstoned:
-    var advanced = false
-    if countTouch and store.currentEpoch > grec.lastTouchedEpoch:
-      grec.lastTouchedEpoch = store.currentEpoch
-      store.gitObjects256[oid256] = grec
-      if oid256 in store.packBlobs:
-        var brec = store.packBlobs[oid256]
-        brec.lastTouchedEpoch = store.currentEpoch
-        store.packBlobs[oid256] = brec
-      advanced = true
-    return (gosTombstonedRecoverable, advanced)
-  of olcLive:
-    var advanced = false
-    if countTouch and store.currentEpoch > grec.lastTouchedEpoch:
-      grec.lastTouchedEpoch = store.currentEpoch
-      store.gitObjects256[oid256] = grec
-      if oid256 in store.packBlobs:
-        var brec = store.packBlobs[oid256]
-        brec.lastTouchedEpoch = store.currentEpoch
-        store.packBlobs[oid256] = brec
-      advanced = true
-    return (gosLive, advanced)
+  var advanced = false
+  if countTouch and store.currentEpoch > grec.lastTouchedEpoch:
+    store.gitObjects256.edit(oid256).lastTouchedEpoch = store.currentEpoch
+    if oid256 in store.packBlobs:
+      store.packBlobs.edit(oid256).lastTouchedEpoch = store.currentEpoch
+    advanced = true
+  ((if grec.lifecycle == olcTombstoned: gosTombstonedRecoverable else: gosLive), advanced)
 
 proc getGitObject256InMemory*(store: RoCaosStore, oid256: Digest256,
                               allowTombstoned: bool = false,
@@ -1851,7 +1987,7 @@ proc getGitObject256InMemory*(store: RoCaosStore, oid256: Digest256,
                                 serializedGitObject: seq[byte], epochAdvanced: bool] =
   if oid256 notin store.gitObjects256:
     return
-  let grec = store.gitObjects256[oid256]
+  let grec = store.gitObjects256.peek(oid256)
   if grec.lifecycle == olcReclaimed:
     return
   if grec.lifecycle == olcTombstoned and (not allowTombstoned):
@@ -1863,12 +1999,8 @@ proc getGitObject256InMemory*(store: RoCaosStore, oid256: Digest256,
     if not store.resolveGitBlobBytes(oid256, body):
       return
   of gokTree, gokCommit:
-    if not store.ensureGitObjectContentLoaded(oid256):
+    if not store.gitObjectBody(oid256, body):
       return
-    if grec.isTreeRecipe:
-      body = serializeTreeRecipe(grec.treeEntries, isSha1Key(oid256))
-    else:
-      body = store.gitObjects256[oid256].rawContent
 
   let (computedOid, fullRaw) = gitObjectKey(gitKindString(grec.kind), body, isSha1Key(oid256))
   if computedOid != oid256:
@@ -1939,7 +2071,7 @@ proc registerDirectGitObject256*(store: RoCaosStore,
   if oid256 in store.gitObjects256 and store.gitObjects256[oid256].lifecycle != olcReclaimed:
     discard store.reviveGitObjectClosure(oid256)
     var grec = store.gitObjects256[oid256]
-    if not grec.contentLoaded:
+    if not grec.contentLoaded and oid256 in store.gitObjects256.hot:
       grec.rawContent = content
       grec.contentLoaded = true
     if hasDiskLoc and (not grec.hasDiskLoc):
@@ -1983,9 +2115,9 @@ proc registerTreeRecipe*(store: RoCaosStore, oid: Digest256,
   let existed = oid in store.gitObjects256 and store.gitObjects256[oid].lifecycle != olcReclaimed
   discard store.registerDirectGitObject256(gokTree, oid, body, parsed, default(Digest256), @[])
   if not existed:
-    store.gitObjects256[oid].isTreeRecipe = true
-    store.gitObjects256[oid].contentLoaded = false
-    store.gitObjects256[oid].rawContent = @[]
+    store.gitObjects256.edit(oid).isTreeRecipe = true
+    store.gitObjects256.edit(oid).contentLoaded = false
+    store.gitObjects256.edit(oid).rawContent = @[]
   true
 
 proc registerGhostHistoricalGitPostForUnlinkedSeg*(store: RoCaosStore,
@@ -2412,8 +2544,9 @@ proc sweepGcStage1Tombstone*(store: RoCaosStore): int =
   var gitKeys: seq[Digest256]
   for k in store.gitObjects256.keys: gitKeys.add(k)
   for k in gitKeys:
-    var grec = store.gitObjects256[k]
-    if grec.kind != gokBlob and grec.lifecycle == olcLive and k notin reachableGit:
+    let probe = store.gitObjects256.peek(k)
+    if probe.kind != gokBlob and probe.lifecycle == olcLive and k notin reachableGit:
+      var grec = store.gitObjects256[k]
       grec.lifecycle = olcTombstoned
       grec.tombstonedEpoch = store.currentEpoch
       store.gitObjects256[k] = grec
@@ -2482,8 +2615,9 @@ proc sweepGcStage2Reclaim*(store: RoCaosStore): int =
   var gitKeys: seq[Digest256]
   for k in store.gitObjects256.keys: gitKeys.add(k)
   for k in gitKeys:
-    var grec = store.gitObjects256[k]
-    if grec.kind != gokBlob and grec.lifecycle == olcTombstoned and k notin protectedGit:
+    let probe = store.gitObjects256.peek(k)
+    if probe.kind != gokBlob and probe.lifecycle == olcTombstoned and k notin protectedGit:
+      var grec = store.gitObjects256[k]
       let inactiveStart = max(grec.tombstonedEpoch, grec.lastTouchedEpoch)
       if (store.currentEpoch - inactiveStart) >= store.graceEpochs:
         grec.lifecycle = olcReclaimed
@@ -2638,7 +2772,11 @@ proc emitPackBlobChainRec(store: RoCaosStore, oid: Digest256,
                           packInputs: var seq[GitPackInputEntry]) =
   if oid in emittedIdx:
     return
-  doAssert store.ensurePackBlobLoaded(oid), "Failed to load pack blob for Git PACK v2 export"
+  var coldBlob: seq[byte]
+  if oid notin store.packBlobs.hot:
+    doAssert store.resolveGitBlobBytes(oid, coldBlob), "Failed to load pack blob for Git PACK v2 export"
+  else:
+    doAssert store.ensurePackBlobLoaded(oid), "Failed to load pack blob for Git PACK v2 export"
   let rec = store.packBlobs[oid]
   doAssert rec.lifecycle != olcReclaimed
   case rec.kind
@@ -2647,7 +2785,7 @@ proc emitPackBlobChainRec(store: RoCaosStore, oid: Digest256,
     packInputs.add(GitPackInputEntry(
       kind: gpikRawObject,
       objType: GitObjBlob,
-      rawBody: rec.rawBlob
+      rawBody: (if oid in store.packBlobs.hot: rec.rawBlob else: coldBlob)
     ))
   of pskGitDelta:
     store.emitPackBlobChainRec(rec.baseBlobOid, emittedIdx, packInputs)
@@ -2724,12 +2862,17 @@ proc gitClosurePackInputs(store: RoCaosStore,
     of gokBlob:
       store.emitPackBlobChainRec(oid, emittedIdx, packInputs)
     of gokTree:
-      doAssert store.ensureGitObjectContentLoaded(oid)
+      var coldBody: seq[byte]
+      if oid notin store.gitObjects256.hot:
+        doAssert store.gitObjectBody(oid, coldBody)
+      else:
+        doAssert store.ensureGitObjectContentLoaded(oid)
       emittedIdx[oid] = packInputs.len
       packInputs.add(GitPackInputEntry(
         kind: gpikRawObject,
         objType: GitObjTree,
         rawBody: (if grec.isTreeRecipe: serializeTreeRecipe(grec.treeEntries, isSha1Key(oid))
+                  elif oid notin store.gitObjects256.hot: coldBody
                   else: store.gitObjects256[oid].rawContent)
       ))
       for te in grec.treeEntries:
@@ -2737,12 +2880,17 @@ proc gitClosurePackInputs(store: RoCaosStore,
            store.gitObjects256[te.childOid].lifecycle != olcReclaimed:
           stack.add(te.childOid)
     of gokCommit:
-      doAssert store.ensureGitObjectContentLoaded(oid)
+      var coldBody: seq[byte]
+      if oid notin store.gitObjects256.hot:
+        doAssert store.gitObjectBody(oid, coldBody)
+      else:
+        doAssert store.ensureGitObjectContentLoaded(oid)
       emittedIdx[oid] = packInputs.len
       packInputs.add(GitPackInputEntry(
         kind: gpikRawObject,
         objType: GitObjCommit,
         rawBody: (if grec.isTreeRecipe: serializeTreeRecipe(grec.treeEntries, isSha1Key(oid))
+                  elif oid notin store.gitObjects256.hot: coldBody
                   else: store.gitObjects256[oid].rawContent)
       ))
       stack.add(grec.commitTreeOid)

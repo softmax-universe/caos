@@ -24,16 +24,27 @@ proc lifecycleStamp(ds: RoCaosDiskStore): array[3, int] =
   [s.tombstonedObjects, s.revivedObjects, s.reclaimedObjects]
 
 proc sealedSegment(ds: RoCaosDiskStore, segId: uint32, file: RidxFile): SealedSegment =
-  newSealedSegment(segId, file, proc(e: RidxEntry): uint8 =
-    ds.packObjectLocs.withValue(e.key, meta):
-      if meta.segId == segId and meta.offset == e.offset:
-        ds.store.gitObjects256.withValue(e.key, grec):
-          case grec.lifecycle
-          of olcLive: return RidxLive
-          of olcTombstoned: return RidxTombstoned
-          of olcReclaimed: return RidxRecordOnly
-        return RidxRecordOnly
-    RidxStale)
+  ## The state of a cold entry comes from the cold tier alone, so that open and refresh cost
+  ## one pass over the entries and a hot-table lookup only for the rest.
+  let cold = if ds.cold == nil: nil else: ds.cold.coldSegment(segId)
+  var states = newSeq[uint8]((file.len + 3) div 4)
+  for i in 0 ..< file.len:
+    var state = RidxStale
+    if cold != nil and (cold.mask[i] and (1'u8 shl ColdGit)) != 0:
+      state = if ds.cold.classes[cold.classOf[i]].lifecycle == uint8(ord(olcLive)): RidxLive
+              else: RidxTombstoned
+    else:
+      let e = file.entry(i)
+      ds.packObjectLocs.withValue(e.key, meta):
+        if meta.segId == segId and meta.offset == e.offset:
+          state = RidxRecordOnly
+          if e.key in ds.store.gitObjects256:
+            case ds.store.gitObjects256.peek(e.key).lifecycle
+            of olcLive: state = RidxLive
+            of olcTombstoned: state = RidxTombstoned
+            of olcReclaimed: discard
+    states[i shr 2] = states[i shr 2] or (state shl (2 * (i and 3)))
+  newSealedSegment(segId, file, states)
 
 proc ridxRefreshStates(ds: RoCaosDiskStore) =
   ## New state bits after GC or revival; open readers keep the ones they hold.
@@ -63,15 +74,12 @@ proc ridxEntryFor(oid: Digest256, meta: PackRecordMeta): RidxEntry =
   RidxEntry(key: oid, offset: meta.offset, storedLen: uint32(meta.recBytes),
             rawLen: uint32(meta.uncompressedLen), kind: meta.rpkKind, baseKey: meta.baseOid)
 
-proc ridxBuild(ds: RoCaosDiskStore, segId: uint32, oids: openArray[Digest256]): bool =
+proc ridxBuild(ds: RoCaosDiskStore, segId: uint32): bool =
   ## Writes and maps the index of one sealed segment. A failure leaves the segment in the
-  ## overlay: the index is only a derived copy.
+  ## overlay and its records in the hot tables.
   var entries: seq[RidxEntry]
-  var seen = initHashSet[Digest256]()
-  for oid in oids:
-    ds.packObjectLocs.withValue(oid, meta):
-      if meta.segId == segId and not seen.containsOrIncl(oid):
-        entries.add(ridxEntryFor(oid, meta[]))
+  if not slabEntries(packSegmentPath(ds.dir, segId), ds.segments[segId].committedBytes, entries):
+    return false
   try:
     writeRidx(ds.dir, segId, entries)
   except OSError:
@@ -93,11 +101,13 @@ proc ridxSealPending(ds: RoCaosDiskStore) =
   ids.sort()
   for segId in ids:
     if segId notin ds.segments or ds.segments[segId].unlinked or
-       ds.ridxBuild(segId, ds.unsealedOids[segId]):
+       ds.ridxBuild(segId):
       ds.unsealedOids.del(segId)
+  ds.evictCold()
 
 proc ridxDrop(ds: RoCaosDiskStore, segId: uint32) =
   ## The segment is being unlinked. Readers keep their mapping.
+  ds.thawSegment(segId)
   ds.ridxSealed.del(segId)
   ds.unsealedOids.del(segId)
   discard unlinkIdempotent(ridxPath(ds.dir, segId))
@@ -114,16 +124,17 @@ proc ridxAfterGc(ds: RoCaosDiskStore) =
 
 proc ridxAttach(ds: RoCaosDiskStore) =
   ## End of a successful open: maps the sealed indexes, rebuilding any that is missing (older
-  ## store), damaged or behind the recovered index, and removes the ones without a segment.
+  ## store), damaged or behind the recovered index, removes the ones without a segment, and
+  ## moves the clean sealed objects to the cold tier.
   var bySeg = initTable[uint32, seq[Digest256]]()
-  for oid, meta in ds.packObjectLocs:
+  for oid, meta in ds.packObjectLocs.hot:
     bySeg.mgetOrPut(meta.segId, @[]).add(oid)
     if meta.segId == ds.activeSegId:
       ds.activeOids.add(oid)
-  for oid in ds.store.gitObjects256.keys:
+  for oid in ds.store.gitObjects256.hot.keys:
     if oid notin ds.packObjectLocs:
       ds.looseOids.incl(oid)
-  for oid, brec in ds.store.packBlobs:
+  for oid, brec in ds.store.packBlobs.hot:
     if brec.storedInCellSlabs or oid notin ds.packObjectLocs:
       ds.looseOids.incl(oid)
   ds.ridxStamp = ds.lifecycleStamp
@@ -134,26 +145,37 @@ proc ridxAttach(ds: RoCaosDiskStore) =
       continue
     wanted.incl(ridxFileName(segId))
     let path = ridxPath(ds.dir, segId)
-    var file = openRidx(path, segId)
-    if file != nil:
-      for oid in bySeg.getOrDefault(segId):
-        let i = file.find(oid)
-        if i < 0 or file.entry(i) != ridxEntryFor(oid, ds.packObjectLocs[oid]):
-          file = nil
-          break
-    if file != nil:
-      ds.ridxSealed[segId] = ds.sealedSegment(segId, file)
+    let cold = ds.cold.coldSegment(segId)
+    var file: RidxFile
+    var entries: seq[RidxEntry]
+    var sound = false
+    if cold != nil: ## `index.snap` vouches for the image
+      file = openRidxChecked(path, segId, cold.file.checksum)
+      sound = file != nil
     else:
-      if fileExists(path): inc ds.ridxFilesRejected
-      discard ds.ridxBuild(segId, bySeg.getOrDefault(segId))
-      if segId notin ds.ridxSealed:
+      # An index must equal what its slab gives, or it could not be rebuilt for a later
+      # `index.snap`. Earlier builds left superseded records out.
+      file = openRidx(path, segId)
+      if file != nil and
+         slabEntries(packSegmentPath(ds.dir, segId), seg.committedBytes, entries):
+        let canon = memoryRidx(segId, entries)
+        sound = canon != nil and canon.checksum == file.checksum
+    if sound:
+      ds.ridxSealed[segId] = ds.sealedSegment(segId, file)
+      if cold != nil: cold.file = file
+    else:
+      if file == nil and fileExists(path): inc ds.ridxFilesRejected
+      if not ds.ridxBuild(segId):
         ds.unsealedOids[segId] = bySeg.getOrDefault(segId)
+      elif cold != nil:
+        cold.file = ds.ridxSealed[segId].file
 
   for kind, path in walkDir(ds.dir):
     let name = extractFilename(path)
     if kind == pcFile and name.startsWith(RidxPrefix) and
        (name.endsWith(RidxTmpSuffix) or (name.endsWith(".ridx") and name notin wanted)):
       discard unlinkIdempotent(path)
+  ds.evictCold()
 
 proc sealedIndexView*(ds: RoCaosDiskStore): tuple[sealed: seq[SealedSegment],
                                                   overlay: seq[Digest256]] =
@@ -176,3 +198,7 @@ proc ridxStats*(ds: RoCaosDiskStore): tuple[mapped, written, rejected, overlay: 
   var overlay = ds.activeOids.len + ds.looseOids.len
   for oids in ds.unsealedOids.values: overlay += oids.len
   (ds.ridxSealed.len, ds.ridxFilesWritten, ds.ridxFilesRejected, overlay)
+
+proc hotIndexEntries*(ds: RoCaosDiskStore): tuple[hot, cold: int] =
+  ## Records of the physical record table held in memory, and only in sealed `.ridx` files.
+  (ds.packObjectLocs.hot.len, ds.packObjectLocs.len - ds.packObjectLocs.hot.len)

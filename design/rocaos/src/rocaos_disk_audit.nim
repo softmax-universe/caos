@@ -90,7 +90,7 @@ proc verifyDiskStoreClosure*(ds: RoCaosDiskStore) =
   ## Verifies 100% dependency closure across `gitRefs256`, `gitObjects256`, `packBlobs`,
   ## `objects`, `segments`, and `handles`. Raises catchable `IOError` on any on-disk corruption.
   let st = ds.store
-  for oid, brec in st.packBlobs.mpairs:
+  for oid, brec in st.packBlobs:
     if brec.lifecycle != olcReclaimed:
       if brec.kind == pskGitDelta:
         checkDiskInvariant(
@@ -160,7 +160,7 @@ proc verifyDiskStoreClosure*(ds: RoCaosDiskStore) =
         "Delta record lost its base record: " & oidHex(oid)
       )
 
-  for oid, grec in st.gitObjects256.mpairs:
+  for oid, grec in st.gitObjects256:
     if grec.lifecycle != olcReclaimed:
       if grec.hasDiskLoc:
         checkDiskInvariant(

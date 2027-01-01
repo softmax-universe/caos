@@ -943,6 +943,61 @@ static void test_batch_and_pack(const char* base_dir) {
     assert(rocaos_ingest_pack_sha1(dst, NULL, 0, NULL) == ROCAOS_ERR_INVALID_ARG);
     rocaos_free_buffer(pack);
 
+    /* Objects and refs of one batch; readers see the refs of their own moment. */
+    rocaos_reader_t* before = NULL;
+    static const uint8_t blob2[] = "blob 6\0world\n";
+    char blob2_hex[41], got_hex[65];
+    assert(rocaos_batch_cas_ref_sha1(dst, "refs/heads/main", tree_hex, "") == ROCAOS_ERR_INVALID_ARG);
+    assert(rocaos_batch_ingest_pack_sha1(dst, blob2, sizeof(blob2), NULL) == ROCAOS_ERR_INVALID_ARG);
+    assert(rocaos_cas_ref_sha1(dst, "refs/heads/old", tree_hex, "") == ROCAOS_OK);
+    assert(rocaos_reader_open(dst, &before) == ROCAOS_OK);
+    assert(rocaos_begin_batch(dst) == ROCAOS_OK);
+    assert(rocaos_post_object_sha1(dst, blob2, sizeof(blob2) - 1, blob2_hex) == ROCAOS_OK);
+    assert(rocaos_batch_cas_ref_sha1(dst, "refs/heads/main", blob2_hex, "") == ROCAOS_OK);
+    assert(rocaos_batch_delete_ref_sha1(dst, "refs/heads/old", blob_hex) == ROCAOS_OK);
+    assert(rocaos_commit_batch(dst) == ROCAOS_ERR_CAS_CONFLICT);
+    assert(rocaos_head_object_sha1(dst, blob2_hex, 0) == ROCAOS_HEAD_MISSING);
+    assert(rocaos_get_ref_sha1(dst, "refs/heads/main", got_hex) == ROCAOS_ERR_NOT_FOUND);
+    assert(rocaos_begin_batch(dst) == ROCAOS_OK);
+    assert(rocaos_post_object_sha1(dst, blob2, sizeof(blob2) - 1, blob2_hex) == ROCAOS_OK);
+    assert(rocaos_batch_cas_ref_sha1(dst, "refs/heads/main", "junk", NULL) == ROCAOS_ERR_INVALID_ARG);
+    assert(rocaos_commit_batch(dst) == ROCAOS_ERR_INVALID_ARG);
+    assert(rocaos_head_object_sha1(dst, blob2_hex, 0) == ROCAOS_HEAD_MISSING);
+    assert(rocaos_begin_batch(dst) == ROCAOS_OK);
+    assert(rocaos_batch_delete_ref_sha256(dst, "refs/heads/none", NULL) == ROCAOS_OK);
+    assert(rocaos_commit_batch(dst) == ROCAOS_ERR_NOT_FOUND);
+    assert(rocaos_begin_batch(dst) == ROCAOS_OK);
+    assert(rocaos_post_object_sha1(dst, blob2, sizeof(blob2) - 1, blob2_hex) == ROCAOS_OK);
+    assert(rocaos_batch_cas_ref_sha1(dst, "refs/heads/main", blob2_hex, "") == ROCAOS_OK);
+    assert(rocaos_batch_delete_ref_sha1(dst, "refs/heads/old", tree_hex) == ROCAOS_OK);
+    assert(rocaos_commit_batch(dst) == ROCAOS_OK);
+
+    assert(rocaos_reader_get_ref_sha1(before, "refs/heads/old", got_hex) == ROCAOS_OK);
+    assert(strcmp(got_hex, tree_hex) == 0);
+    assert(rocaos_reader_get_ref_sha1(before, "refs/heads/main", got_hex) == ROCAOS_ERR_NOT_FOUND);
+    assert(rocaos_reader_get_ref_sha256(before, "refs/heads/old", got_hex) == ROCAOS_ERR_NOT_FOUND);
+    rocaos_reader_close(before);
+
+    rocaos_reader_t* after = NULL;
+    assert(rocaos_reader_open(dst, &after) == ROCAOS_OK);
+    rocaos_ref_list_t refs;
+    assert(rocaos_reader_list_refs(after, &refs) == ROCAOS_OK);
+    assert(refs.count == 1 && refs.refs[0].is_sha1 == 1);
+    assert(strcmp(refs.refs[0].name, "refs/heads/main") == 0);
+    assert(strcmp(refs.refs[0].target_hex, blob2_hex) == 0);
+    rocaos_ref_list_free(&refs);
+
+    /* The doctor runs on a reader while `dst` is open for writing. */
+    rocaos_doctor_report_t doctor;
+    assert(rocaos_reader_doctor(after, 1, &doctor) == ROCAOS_OK);
+    assert(doctor.healthy && doctor.scrubbed && doctor.error_count == 0);
+    assert(doctor.live_objects == 3 && doctor.would_tombstone == 2 && doctor.segment_count == 1);
+    assert(doctor.segments[0].live_bytes > 0 && doctor.scrub.records_verified == 3);
+    rocaos_doctor_report_free(&doctor);
+    rocaos_doctor_report_free(&doctor);
+    assert(rocaos_reader_doctor(after, 0, NULL) == ROCAOS_ERR_INVALID_ARG);
+    rocaos_reader_close(after);
+
     /* Closing drops an open batch. */
     assert(rocaos_begin_batch(dst) == ROCAOS_OK);
     assert(rocaos_close(dst, 0) == ROCAOS_OK);
@@ -1462,6 +1517,6 @@ int main(int argc, char** argv) {
     test_scrub_and_backup(dir_buf);
     test_batch_and_pack(dir_buf);
 
-    printf("  -> C FFI test_rocaos_c_ffi PASS (62-fn ABI: atomic write batches, Pack v2 ingestion, online scrub, hot backup, writer flock, rolling WAL, SHA-1/SHA-256, LtHash1024 workspaces/mounts/IBLT, Phase 5 rotary cells/deltas/Pack v2, rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 v6 index.snap reopen, commit horizon GC under reader threads, ROCAOS_ERR_CORRUPTION zero-mutation refusal).\n");
+    printf("  -> C FFI test_rocaos_c_ffi PASS (74-fn ABI: atomic write batches with multi-ref CAS, reader ref snapshots and doctor, Pack v2 ingestion, online scrub, hot backup, writer flock, rolling WAL, SHA-1/SHA-256, LtHash1024 workspaces/mounts/IBLT, Phase 5 rotary cells/deltas/Pack v2, rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 v6 index.snap reopen, commit horizon GC under reader threads, ROCAOS_ERR_CORRUPTION zero-mutation refusal).\n");
     return 0;
 }

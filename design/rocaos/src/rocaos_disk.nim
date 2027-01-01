@@ -160,7 +160,8 @@ type
     walSetCommitHorizon    = 23'u8
     walPostGitBatch        = 24'u8
       ## A whole write batch in one frame: `u32` count, then per object a `u32` length and a
-      ## `walPostGitObject256` body. One frame tag makes the batch all-or-nothing on replay.
+      ## `walPostGitObject256` body, then optionally the batch's ref updates. One frame tag makes
+      ## objects and refs all-or-nothing on replay.
 
   WalPutSubKind = enum
     wpskApplyCellCommit = 0'u8
@@ -267,9 +268,18 @@ type
     wbsInvalid   ## A malformed object, or a batch over a size limit
     wbsClosure   ## `P2`: a referenced object or delta base is missing or of the wrong kind
     wbsCorruption ## A damaged pack stream or stored delta base
+    wbsRefConflict ## A staged ref update whose expected old value is stale
+    wbsRefNotFound ## A staged delete, without expected value, of a ref that does not exist
+
+  StagedRefOp = object
+    key: string ## Key in `gitRefs256` (SHA-1 refs carry `Sha1RefPrefix`)
+    isDelete, checkExpected: bool
+    target, expected: Digest256
 
   WriteBatchState = ref object
     objects: seq[StagedGitObject]
+    refOps: seq[StagedRefOp] ## At most one per ref
+    refKeys: HashSet[string]
     index: Table[Digest256, int]
     bytes: int64
     failStatus: WriteBatchStatus ## Not `wbsOk`: rolled back, waiting for commit or abort
@@ -694,6 +704,8 @@ proc preadSegmentBytes(ds: RoCaosDiskStore, segId: uint32, offset: uint64,
   true
 
 const
+  BatchRefSet = 1'u8 ## Ref update ops of a `walPostGitBatch` frame
+  BatchRefDelete = 2'u8
   MaxDeltaBaseCacheEntries = 256
   MaxDeltaBaseCacheBytes = 8 * 1024 * 1024
   MaxSingleDeltaBaseCacheBytes = 1024 * 1024
@@ -2319,9 +2331,11 @@ proc openRoCaosDiskStore*(dir: string,
     of walPostGitBatch:
       # The tag covers every object of the batch; a member that does not replay is refused as
       # corruption below, so a part of a batch is never opened.
+      # Layout: u32 count, that many `walPostGitObject256` bodies, then optionally the ref
+      # updates of the batch: u32 count > 0, each `u8 op | string16 key | [32B target]`.
       var cnt: uint32
       if readU32BE(walBuf, pos, cnt) and hasRemainingRecords(uint64(cnt), 46, pos, bodyEnd):
-        replayOk = cnt > 0'u32
+        replayOk = true
         for _ in 0'u32 ..< cnt:
           var len: uint32
           if not readU32BE(walBuf, pos, len) or int(len) > bodyEnd - pos:
@@ -2333,7 +2347,32 @@ proc openRoCaosDiskStore*(dir: string,
           replayGitPost(subEnd)
           replayOk = replayOk and before
           if not replayOk: break
-        replayOk = replayOk and pos == bodyEnd
+        var refCount: uint32
+        if replayOk and pos < bodyEnd:
+          template bodySlice: untyped = walBuf.toOpenArray(0, bodyEnd - 1)
+          replayOk = readU32BE(bodySlice, pos, refCount) and refCount > 0'u32 and
+                     hasRemainingRecords(uint64(refCount), 3, pos, bodyEnd)
+          for _ in 0'u32 ..< (if replayOk: refCount else: 0'u32):
+            replayOk = false
+            if pos >= bodyEnd: break
+            let op = bodySlice[pos]
+            inc pos
+            var refName: string
+            if not readString16(bodySlice, pos, refName): break
+            if op == BatchRefSet:
+              var targetOid: Digest256
+              if not readBytesFixed[32](bodySlice, pos, targetOid) or
+                 targetOid notin memStore.gitObjects256 or
+                 memStore.gitObjects256[targetOid].lifecycle == olcReclaimed:
+                break
+              discard memStore.reviveGitObjectClosure(targetOid, memStore.refParentBudget(refName))
+              memStore.gitRefs256[refName] = targetOid
+            elif op == BatchRefDelete:
+              memStore.gitRefs256.del(refName)
+            else:
+              break
+            replayOk = true
+        replayOk = replayOk and (cnt > 0'u32 or refCount > 0'u32) and pos == bodyEnd
 
     of walPublishTreeRecipes:
       # A checkpoint is one tagged WAL frame, with no slab prerequisites for interiors.
@@ -3478,6 +3517,9 @@ proc postGitObjectNow(ds: RoCaosDiskStore,
   ds.maybeAutoSync()
   (true, oid256, hex64, "")
 
+func validRefName*(refName: string): bool =
+  refName.len > 0 and refName.len <= 1024 and '\0' notin refName
+
 include ./rocaos_disk_batch
 
 proc publishTreeCheckpoint*(ds: RoCaosDiskStore, leaves: openArray[GitTreeLeaf],
@@ -3716,9 +3758,6 @@ proc unpinGitRefKeyed(ds: RoCaosDiskStore, refName: string,
   ds.maybeAutoSync()
   true
 
-func validRefName(refName: string): bool =
-  refName.len > 0 and refName.len <= 1024 and '\0' notin refName
-
 proc pinGitRef256*(ds: RoCaosDiskStore, refName: string, targetOid256: Digest256,
                    expectedOldOid256: Digest256 = default(Digest256),
                    checkExpectedOld: bool = false): bool =
@@ -3819,6 +3858,10 @@ proc deleteGitRef160*(ds: RoCaosDiskStore, refName: string,
   if not validRefName(refName):
     return false
   ds.unpinGitRefKeyed(Sha1RefPrefix & refName, refExpect160(expectedOld), checkExpectedOld)
+
+proc gitRefSnapshot*(ds: RoCaosDiskStore): Table[string, Digest256] =
+  ## A copy of every ref (SHA-1 ones under `Sha1RefPrefix`), for snapshot readers.
+  ds.store.gitRefs256
 
 proc getGitRef160*(ds: RoCaosDiskStore, refName: string): tuple[ok: bool, oid160: Digest160, hex40: string] =
   ds.checkNotPoisoned()

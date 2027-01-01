@@ -105,6 +105,16 @@ proc parsePackEntries(pack: openArray[byte], sha1: bool,
 
 proc packBaseFromStore(ds: RoCaosDiskStore, oid: Digest256,
                        code: var uint8, body: var seq[byte]): bool =
+  ## Also an object staged in the open batch.
+  if ds.batch != nil:
+    let j = ds.batch.index.getOrDefault(oid, -1)
+    if j >= 0:
+      code = case ds.batch.objects[j].kind
+             of gokBlob: GitObjBlob
+             of gokTree: GitObjTree
+             of gokCommit: GitObjCommit
+      body = ds.batch.objects[j].body
+      return true
   if not ds.isStored(oid):
     return false
   let got = ds.getGitObjectKeyed(oid, allowTombstoned = true, countTouch = false)
@@ -205,8 +215,32 @@ proc checkPackTag(ds: RoCaosDiskStore, body: seq[byte], sha1: bool,
     parsed = parseHexDigest256(hex, target)
   if not parsed:
     refusePack(wbsInvalid, "malformed tag object in pack")
-  if target notin inPack and not ds.isStored(target):
+  if target notin inPack and not ds.isStored(target) and
+     (ds.batch == nil or target notin ds.batch.index):
     refusePack(wbsClosure, "P2 closure violation: tag references missing object " & oidHex(target))
+
+proc readPack(ds: RoCaosDiskStore, pack: openArray[byte], sha1: bool): seq[PackEntry] =
+  ## Every entry resolved and checked; raises `PackIngestError`.
+  var offsets = initTable[int, int]()
+  result = parsePackEntries(pack, sha1, offsets)
+  ds.resolvePackDeltas(result, offsets, sha1)
+  var inPack = initHashSet[Digest256]()
+  for e in result: inPack.incl(e.oid)
+  for e in result:
+    if e.code == GitObjTag:
+      ds.checkPackTag(e.data, sha1, inPack)
+
+proc stagePack(ds: RoCaosDiskStore, entries: var seq[PackEntry], sha1: bool,
+               info: var PackIngestResult) =
+  for e in entries.mitems:
+    let kind = case e.code
+               of GitObjCommit: gokCommit
+               of GitObjTree: gokTree
+               else: gokBlob
+    if e.code == GitObjTag: inc info.tagCount
+    if not ds.stageGitObject(kind, e.data, sha1).ok:
+      break ## the batch records why
+    e.data = @[]
 
 proc ingestGitPack(ds: RoCaosDiskStore, pack: openArray[byte], sha1: bool): PackIngestResult =
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
@@ -214,14 +248,7 @@ proc ingestGitPack(ds: RoCaosDiskStore, pack: openArray[byte], sha1: bool): Pack
     return PackIngestResult(status: wbsNoBatch, err: "a write batch is already active")
   var entries: seq[PackEntry]
   try:
-    var offsets = initTable[int, int]()
-    entries = parsePackEntries(pack, sha1, offsets)
-    ds.resolvePackDeltas(entries, offsets, sha1)
-    var inPack = initHashSet[Digest256]()
-    for e in entries: inPack.incl(e.oid)
-    for e in entries:
-      if e.code == GitObjTag:
-        ds.checkPackTag(e.data, sha1, inPack)
+    entries = ds.readPack(pack, sha1)
   except PackIngestError as e:
     return PackIngestResult(status: e.status, err: e.msg)
 
@@ -230,17 +257,32 @@ proc ingestGitPack(ds: RoCaosDiskStore, pack: openArray[byte], sha1: bool): Pack
   var staged = false
   defer:
     if not staged: ds.batch = nil
-  for e in entries.mitems:
-    let kind = case e.code
-               of GitObjCommit: gokCommit
-               of GitObjTree: gokTree
-               else: gokBlob
-    if e.code == GitObjTag: inc result.tagCount
-    if not ds.stageGitObject(kind, e.data, sha1).ok:
-      break ## the commit reports why
-    e.data = @[]
+  ds.stagePack(entries, sha1, result)
   staged = true
   (result.status, result.err) = ds.commitWriteBatch()
+
+proc batchIngestGitPack(ds: RoCaosDiskStore, pack: openArray[byte],
+                        sha1: bool): PackIngestResult =
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  if ds.batch == nil:
+    return PackIngestResult(status: wbsNoBatch, err: "no write batch is active")
+  if ds.batch.failStatus != wbsOk:
+    return PackIngestResult(status: ds.batch.failStatus,
+                            err: "write batch already rolled back: " & ds.batch.failErr)
+  var staged = false
+  try:
+    var entries = ds.readPack(pack, sha1)
+    result.objectCount = entries.len
+    ds.stagePack(entries, sha1, result)
+    staged = true
+  except PackIngestError as e:
+    ds.failWriteBatch(e.status, e.msg)
+    return PackIngestResult(status: e.status, err: e.msg)
+  finally:
+    # An I/O error must not leave a part of the pack to be committed.
+    if not staged and ds.batch.failStatus == wbsOk:
+      ds.failWriteBatch(wbsInvalid, "pack could not be read into the batch")
+  (result.status, result.err) = (ds.batch.failStatus, ds.batch.failErr)
 
 proc ingestGitPackSha1*(ds: RoCaosDiskStore, pack: openArray[byte]): PackIngestResult =
   ## Stores every object of a Pack v2 stream (also a thin one) in one write batch. Anything but
@@ -252,3 +294,13 @@ proc ingestGitPackSha1*(ds: RoCaosDiskStore, pack: openArray[byte]): PackIngestR
 proc ingestGitPackSha256*(ds: RoCaosDiskStore, pack: openArray[byte]): PackIngestResult =
   ds.checkNotPoisoned()
   ds.ingestGitPack(pack, sha1 = false)
+
+proc batchIngestGitPackSha1*(ds: RoCaosDiskStore, pack: openArray[byte]): PackIngestResult =
+  ## Stages every object of a pack in the open write batch; thin-pack bases may be stored or
+  ## staged. A bad pack rolls the whole batch back, like a refused post.
+  ds.checkNotPoisoned()
+  ds.batchIngestGitPack(pack, sha1 = true)
+
+proc batchIngestGitPackSha256*(ds: RoCaosDiskStore, pack: openArray[byte]): PackIngestResult =
+  ds.checkNotPoisoned()
+  ds.batchIngestGitPack(pack, sha1 = false)

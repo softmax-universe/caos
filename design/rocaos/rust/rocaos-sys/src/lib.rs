@@ -100,6 +100,61 @@ pub struct rocaos_scrub_report_t {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct rocaos_ref_t {
+    pub name: *const c_char,
+    pub target_hex: [c_char; 65],
+    pub is_sha1: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct rocaos_ref_list_t {
+    pub count: u64,
+    pub refs: *mut rocaos_ref_t,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct rocaos_doctor_segment_t {
+    pub seg_id: u32,
+    pub cold: i32,
+    pub bytes: u64,
+    pub live_bytes: u64,
+    pub tombstoned_bytes: u64,
+    pub dead_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct rocaos_doctor_report_t {
+    pub live_objects: u64,
+    pub tombstoned_objects: u64,
+    pub reclaimed_objects: u64,
+    pub cold_tier_objects: u64,
+    pub wal_segments: u64,
+    pub wal_tail_frames: u64,
+    pub wal_bytes: u64,
+    pub cells_bytes: u64,
+    pub cells_allocated_bytes: u64,
+    pub cells_reclaimable_bytes: u64,
+    pub commit_horizon: u64,
+    pub would_tombstone: u64,
+    pub tombstoned_unreachable: u64,
+    pub segments_compactable: u64,
+    pub reclaimable_bytes: u64,
+    pub index_snapshot: i32,
+    pub shallow: i32,
+    pub scrubbed: i32,
+    pub healthy: i32,
+    pub segment_count: u64,
+    pub segments: *mut rocaos_doctor_segment_t,
+    pub scrub: rocaos_scrub_report_t,
+    pub error_count: u64,
+    pub errors: *mut *mut c_char,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct rocaos_backup_stats_t {
     pub files_linked: u32,
     pub files_copied: u32,
@@ -156,6 +211,18 @@ extern "C" {
     pub fn rocaos_reader_get_object_sha256(reader: *const rocaos_reader_t, hex64: *const c_char, out_raw_git_obj: *mut *mut u8, out_raw_len: *mut usize, out_obj_kind: *mut i32) -> i32;
     pub fn rocaos_reader_last_error(reader: *const rocaos_reader_t) -> *const c_char;
     pub fn rocaos_reader_apply_touches(store: *mut rocaos_store_t, reader: *mut rocaos_reader_t) -> i32;
+    pub fn rocaos_batch_cas_ref_sha1(store: *mut rocaos_store_t, ref_name: *const c_char, target_hex40: *const c_char, expected_old_hex40: *const c_char) -> i32;
+    pub fn rocaos_batch_delete_ref_sha1(store: *mut rocaos_store_t, ref_name: *const c_char, expected_old_hex40: *const c_char) -> i32;
+    pub fn rocaos_batch_ingest_pack_sha1(store: *mut rocaos_store_t, pack: *const u8, pack_len: usize, out_info: *mut rocaos_pack_ingest_info_t) -> i32;
+    pub fn rocaos_reader_get_ref_sha1(reader: *const rocaos_reader_t, ref_name: *const c_char, out_hex40: *mut c_char) -> i32;
+    pub fn rocaos_batch_cas_ref_sha256(store: *mut rocaos_store_t, ref_name: *const c_char, target_hex64: *const c_char, expected_old_hex64: *const c_char) -> i32;
+    pub fn rocaos_batch_delete_ref_sha256(store: *mut rocaos_store_t, ref_name: *const c_char, expected_old_hex64: *const c_char) -> i32;
+    pub fn rocaos_batch_ingest_pack_sha256(store: *mut rocaos_store_t, pack: *const u8, pack_len: usize, out_info: *mut rocaos_pack_ingest_info_t) -> i32;
+    pub fn rocaos_reader_get_ref_sha256(reader: *const rocaos_reader_t, ref_name: *const c_char, out_hex64: *mut c_char) -> i32;
+    pub fn rocaos_reader_list_refs(reader: *const rocaos_reader_t, out_list: *mut rocaos_ref_list_t) -> i32;
+    pub fn rocaos_ref_list_free(list: *mut rocaos_ref_list_t);
+    pub fn rocaos_reader_doctor(reader: *const rocaos_reader_t, full_scrub: i32, out_report: *mut rocaos_doctor_report_t) -> i32;
+    pub fn rocaos_doctor_report_free(report: *mut rocaos_doctor_report_t);
     pub fn rocaos_workspace_create(store: *mut rocaos_store_t, workspace_id: *const c_char, sha1: i32) -> i32;
     pub fn rocaos_workspace_put_leaf(store: *mut rocaos_store_t, workspace_id: *const c_char, path: *const c_char, mode: *const c_char, oid_hex: *const c_char) -> i32;
     pub fn rocaos_workspace_delete_leaf(store: *mut rocaos_store_t, workspace_id: *const c_char, path: *const c_char) -> i32;

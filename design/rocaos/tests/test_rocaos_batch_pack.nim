@@ -1,7 +1,7 @@
 ## Atomic write batches and Git Pack v2 ingestion (`docs/BATCH_COMMIT_AND_PACK_INGEST.md`), with
 ## packs written by real `git pack-objects`.
 
-import std/[algorithm, os, osproc, posix, streams, strutils]
+import std/[algorithm, os, osproc, posix, streams, strutils, tables]
 import ../src/[rocaos_crypto, rocaos_git_delta, rocaos_deflate, rocaos_store, rocaos_disk, rocaos_reader]
 
 var RLIMIT_FSIZE {.importc, header: "<sys/resource.h>".}: cint
@@ -262,6 +262,37 @@ proc has(ds: RoCaosDiskStore, g: Graph): int =
   for oid in [g.blob, g.tree, g.commit]:
     if oid in ds.store.gitObjects256: inc result
 
+proc stagedPack(format: string) =
+  ## A pack staged into a batch commits with the batch's refs; a bad pack rolls it all back.
+  let repo = root / ("src_" & format)
+  let head = git(repo, ["rev-parse", "HEAD"]).strip()
+  let pack = packObjects(repo, ["--all", "--revs"])
+  proc stagePack(ds: RoCaosDiskStore, data: openArray[byte]): PackIngestResult =
+    if format == "sha1": ds.batchIngestGitPackSha1(data) else: ds.batchIngestGitPackSha256(data)
+  proc setHead(ds: RoCaosDiskStore): WriteBatchStatus =
+    if format == "sha1":
+      ds.batchCasRef160("refs/heads/main", narrowOid160(keyOf(head)), checkExpectedOld = true).status
+    else:
+      ds.batchCasRef256("refs/heads/main", keyOf(head), checkExpectedOld = true).status
+  var ds = openRoCaosDiskStore(root / (format & "_staged"))
+  doAssert ds.stagePack(pack).status == wbsNoBatch
+  var damaged = pack
+  damaged[^1] = damaged[^1] xor 1'u8
+  doAssert ds.beginWriteBatch()
+  doAssert ds.setHead() == wbsOk
+  doAssert ds.stagePack(damaged).status == wbsCorruption
+  doAssert ds.commitWriteBatch().status == wbsCorruption
+  doAssert ds.ids == 0 and ds.gitRefSnapshot().len == 0
+  doAssert ds.beginWriteBatch()
+  let res = ds.stagePack(pack)
+  doAssert res.status == wbsOk and res.objectCount > 0, res.err
+  doAssert ds.setHead() == wbsOk
+  doAssert ds.ids == 0
+  doAssert ds.commitWriteBatch().status == wbsOk
+  doAssert ds.ids > 0 and ds.gitRefSnapshot().len == 1
+  ds.verifyFullDiskContents()
+  ds.close()
+
 proc batches() =
   let dir = root / "batch"
   var ds = openRoCaosDiskStore(dir, maxSegmentBytes = 1024, syncEveryCommit = false)
@@ -378,6 +409,7 @@ proc postCommitFault(point: FaultPoint) =
   doAssert ds.beginWriteBatch()
   ds.postReversed(kept)
   for g in batch: ds.postReversed(g)
+  doAssert ds.batchCasRef256("refs/heads/batch", batch[1].commit).status == wbsOk
   ds.injectFault = point
   var poisoned, postCommit = false
   try: discard ds.commitWriteBatch()
@@ -414,6 +446,7 @@ proc postCommitFault(point: FaultPoint) =
 
   ds = openRoCaosDiskStore(dir, maxSegmentBytes = 1024)
   doAssert not ds.poisoned
+  doAssert ds.getGitRef256("refs/heads/batch").oid256 == batch[1].commit, $point
   for g in [kept, batch[0], batch[1]]:
     for i, oid in [g.blob, g.tree, g.commit]:
       let got = ds.store.getGitObject256InMemory(oid, countTouch = false)
@@ -428,6 +461,7 @@ try:
   for format in ["sha1", "sha256"]:
     realPacks(format)
     reverseOrderAndMissingChild(format)
+    stagedPack(format)
   refDeltaBeforeBase()
   batches()
   tornBatchFrame(DefaultMaxSegmentBytes)

@@ -53,6 +53,12 @@ func ridxPath*(dir: string, segId: uint32): string =
 
 func len*(f: RidxFile): int = f.count
 
+proc image*(f: RidxFile): seq[byte] =
+  ## A copy of the whole mapped file. The mapping outlives an unlink, so no descriptor is needed.
+  result = newSeq[byte](f.size)
+  if f.size > 0:
+    copyMem(addr result[0], f.data, f.size)
+
 proc bytes(f: RidxFile): ptr UncheckedArray[byte] {.inline.} =
   f.data
 

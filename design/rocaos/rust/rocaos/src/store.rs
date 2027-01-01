@@ -158,11 +158,7 @@ impl Store {
     pub fn cas_ref<I: ObjectId>(&self, name: &str, target: &I, expect: Expect<I>) -> Result<()> {
         let name = cstring(name.as_bytes())?;
         let target = hex_cstring(target)?;
-        let old = match expect {
-            Expect::Any => None,
-            Expect::Absent => Some(CString::default()),
-            Expect::Current(id) => Some(hex_cstring(&id)?),
-        };
+        let old = expected_cstring(expect)?;
         let old = old.as_ref().map_or(ptr::null(), |o| o.as_ptr());
         self.call(|s| unsafe { (I::ABI.cas_ref)(s, name.as_ptr(), target.as_ptr(), old) })
             .map(drop)
@@ -607,6 +603,106 @@ unsafe impl Send for Reader {}
 unsafe impl Sync for Reader {}
 
 impl Reader {
+    /// The ref as it was at open, consistent with the objects this reader sees.
+    pub fn get_ref<I: ObjectId>(&self, name: &str) -> Result<Option<I>> {
+        let name = cstring(name.as_bytes())?;
+        let mut hex = [0 as c_char; 65];
+        let rc = unsafe {
+            (I::ABI.reader_get_ref)(self.raw.as_ptr(), name.as_ptr(), hex.as_mut_ptr())
+        };
+        match check(rc, || self.error()) {
+            Ok(_) => parse_hex(&hex).map(Some),
+            Err(RocaosError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Every ref as it was at open: SHA-1 first, each namespace sorted by name. Names that are
+    /// not UTF-8 are listed with replacement characters.
+    pub fn list_refs(&self) -> Result<Vec<RefEntry>> {
+        // SAFETY: an integer and a null pointer.
+        let mut list: sys::rocaos_ref_list_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe { sys::rocaos_reader_list_refs(self.raw.as_ptr(), &mut list) };
+        check(rc, || self.error())?;
+        let found: &[sys::rocaos_ref_t] = if list.refs.is_null() {
+            &[]
+        } else {
+            // SAFETY: `refs` holds `count` entries until it is freed below.
+            unsafe { std::slice::from_raw_parts(list.refs, list.count as usize) }
+        };
+        let refs = found
+            .iter()
+            .map(|r| {
+                // SAFETY: both strings are NUL-terminated by the library.
+                let (name, hex) =
+                    unsafe { (c_string(r.name), c_string(r.target_hex.as_ptr())) };
+                let target = if r.is_sha1 != 0 {
+                    RefTarget::Sha1(hex.parse()?)
+                } else {
+                    RefTarget::Sha256(hex.parse()?)
+                };
+                Ok(RefEntry { name, target })
+            })
+            .collect();
+        unsafe { sys::rocaos_ref_list_free(&mut list) };
+        refs
+    }
+
+    /// Diagnoses the store from this snapshot: space use, a GC and compaction dry run and, with
+    /// `full_scrub`, a scrub. Takes no lock and writes nothing, so the writer goes on. Damage is
+    /// reported in [`DoctorReport::healthy`], not as an error.
+    pub fn doctor(&self, full_scrub: bool) -> Result<DoctorReport> {
+        // SAFETY: integers and null pointers.
+        let mut raw: sys::rocaos_doctor_report_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            sys::rocaos_reader_doctor(self.raw.as_ptr(), full_scrub.into(), &mut raw)
+        };
+        if rc != sys::ROCAOS_ERR_CORRUPTION {
+            check(rc, last_error)?;
+        }
+        // SAFETY: the arrays hold as many entries as counted until the report is freed below.
+        let segments = unsafe { c_slice(raw.segments, raw.segment_count) }
+            .iter()
+            .map(|s| DoctorSegment {
+                id: s.seg_id,
+                bytes: s.bytes,
+                live_bytes: s.live_bytes,
+                tombstoned_bytes: s.tombstoned_bytes,
+                dead_bytes: s.dead_bytes,
+                cold: s.cold != 0,
+            })
+            .collect();
+        let errors = unsafe { c_slice(raw.errors, raw.error_count) }
+            .iter()
+            .map(|&e| unsafe { c_string(e) })
+            .collect();
+        let report = DoctorReport {
+            healthy: raw.healthy != 0,
+            live_objects: raw.live_objects,
+            tombstoned_objects: raw.tombstoned_objects,
+            reclaimed_objects: raw.reclaimed_objects,
+            cold_tier_objects: raw.cold_tier_objects,
+            segments,
+            wal_segments: raw.wal_segments,
+            wal_tail_frames: raw.wal_tail_frames,
+            wal_bytes: raw.wal_bytes,
+            index_snapshot: raw.index_snapshot != 0,
+            cells_bytes: raw.cells_bytes,
+            cells_allocated_bytes: raw.cells_allocated_bytes,
+            cells_reclaimable_bytes: raw.cells_reclaimable_bytes,
+            commit_horizon: raw.commit_horizon,
+            shallow: raw.shallow != 0,
+            would_tombstone: raw.would_tombstone,
+            tombstoned_unreachable: raw.tombstoned_unreachable,
+            segments_compactable: raw.segments_compactable,
+            reclaimable_bytes: raw.reclaimable_bytes,
+            scrub: (raw.scrubbed != 0).then(|| scrub_report(&raw.scrub)),
+            errors,
+        };
+        unsafe { sys::rocaos_doctor_report_free(&mut raw) };
+        Ok(report)
+    }
+
     /// Verifies every byte committed when this reader was opened.
     pub fn scrub(&self) -> Result<ScrubReport> {
         scrub_with(|out| unsafe { sys::rocaos_reader_scrub(self.raw.as_ptr(), out) })
@@ -650,13 +746,19 @@ fn scrub_with(f: impl FnOnce(*mut sys::rocaos_scrub_report_t) -> i32) -> Result<
     // SAFETY: integers and a null pointer.
     let mut raw: sys::rocaos_scrub_report_t = unsafe { std::mem::zeroed() };
     let rc = f(&mut raw);
-    let found: &[sys::rocaos_scrub_finding_t] = if raw.findings.is_null() {
-        &[]
-    } else {
-        // SAFETY: `findings` holds `finding_count` entries until it is freed below.
-        unsafe { std::slice::from_raw_parts(raw.findings, raw.finding_count as usize) }
-    };
-    let findings: Vec<ScrubFinding> = found
+    let report = scrub_report(&raw);
+    unsafe { sys::rocaos_scrub_report_free(&mut raw) };
+    // Corruption with findings is the report; without any it is an error.
+    if report.findings.is_empty() || rc != sys::ROCAOS_ERR_CORRUPTION {
+        check(rc, last_error)?;
+    }
+    Ok(report)
+}
+
+/// Copies a C scrub report, which the caller still owns.
+fn scrub_report(raw: &sys::rocaos_scrub_report_t) -> ScrubReport {
+    // SAFETY: `findings` holds `finding_count` entries until the report is freed.
+    let findings = unsafe { c_slice(raw.findings, raw.finding_count) }
         .iter()
         .map(|x| {
             // SAFETY: both arrays are NUL-terminated by the library.
@@ -669,18 +771,23 @@ fn scrub_with(f: impl FnOnce(*mut sys::rocaos_scrub_report_t) -> i32) -> Result<
             }
         })
         .collect();
-    unsafe { sys::rocaos_scrub_report_free(&mut raw) };
-    // Corruption with findings is the report; without any it is an error.
-    if findings.is_empty() || rc != sys::ROCAOS_ERR_CORRUPTION {
-        check(rc, last_error)?;
-    }
-    Ok(ScrubReport {
+    ScrubReport {
         segments_checked: raw.segments_checked,
         ridx_checked: raw.ridx_checked,
         records_verified: raw.records_verified,
         cells_verified: raw.cells_verified,
         findings,
-    })
+    }
+}
+
+/// # Safety
+/// `p` is null or holds `n` entries that outlive `'a`.
+unsafe fn c_slice<'a, T>(p: *const T, n: u64) -> &'a [T] {
+    if p.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(p, n as usize) }
+    }
 }
 
 fn read_object(f: impl FnOnce(*mut *mut u8, *mut usize, *mut i32) -> Result<i32>) -> Result<Object> {
@@ -774,6 +881,48 @@ impl WriteBatch<'_> {
         parse_hex(&hex)
     }
 
+    /// Stages a ref update that commits with the objects, all or nothing. `expect` is compared at
+    /// [`WriteBatch::commit`], which fails with [`RocaosError::CasConflict`] if it is stale and
+    /// [`RocaosError::Closure`] if `target` is neither stored nor staged. Naming a ref twice
+    /// rolls the batch back.
+    pub fn cas_ref<I: ObjectId>(
+        &mut self,
+        name: &str,
+        target: &I,
+        expect: Expect<I>,
+    ) -> Result<()> {
+        let name = cstring(name.as_bytes())?;
+        let target = hex_cstring(target)?;
+        let old = expected_cstring(expect)?;
+        let old = old.as_ref().map_or(ptr::null(), |o| o.as_ptr());
+        self.call(|s| unsafe { (I::ABI.batch_cas_ref)(s, name.as_ptr(), target.as_ptr(), old) })
+    }
+
+    /// Stages a ref deletion; commit fails with [`RocaosError::NotFound`] if the ref is absent.
+    pub fn delete_ref<I: ObjectId>(&mut self, name: &str, expected: Option<&I>) -> Result<()> {
+        let name = cstring(name.as_bytes())?;
+        let old = expected.map(hex_cstring).transpose()?;
+        let old = old.as_ref().map_or(ptr::null(), |o| o.as_ptr());
+        self.call(|s| unsafe { (I::ABI.batch_delete_ref)(s, name.as_ptr(), old) })
+    }
+
+    /// Stages every object of a SHA-1 Git Pack v2 stream (thin packs included). A refused pack
+    /// rolls the whole batch back.
+    pub fn ingest_pack_sha1(&mut self, pack: &[u8]) -> Result<PackIngest> {
+        self.ingest_pack(pack, sys::rocaos_batch_ingest_pack_sha1)
+    }
+
+    /// [`WriteBatch::ingest_pack_sha1`] for a SHA-256 pack.
+    pub fn ingest_pack_sha256(&mut self, pack: &[u8]) -> Result<PackIngest> {
+        self.ingest_pack(pack, sys::rocaos_batch_ingest_pack_sha256)
+    }
+
+    fn ingest_pack(&mut self, pack: &[u8], ingest: IngestFn) -> Result<PackIngest> {
+        let mut info = sys::rocaos_pack_ingest_info_t { object_count: 0, tag_count: 0 };
+        self.call(|s| unsafe { ingest(s, pack.as_ptr(), pack.len(), &mut info) })?;
+        Ok(PackIngest { object_count: info.object_count as u32, tag_count: info.tag_count as u32 })
+    }
+
     /// A snapshot of the committed store, without anything staged here.
     pub fn reader(&self) -> Result<Arc<Reader>> {
         let mut out = ptr::null_mut();
@@ -807,6 +956,14 @@ impl Drop for WriteBatch<'_> {
             let _ = self.finish(sys::rocaos_abort_batch);
         }
     }
+}
+
+fn expected_cstring<I: ObjectId>(expect: Expect<I>) -> Result<Option<CString>> {
+    Ok(match expect {
+        Expect::Any => None,
+        Expect::Absent => Some(CString::default()),
+        Expect::Current(id) => Some(hex_cstring(&id)?),
+    })
 }
 
 fn hex_cstring<I: ObjectId>(id: &I) -> Result<CString> {

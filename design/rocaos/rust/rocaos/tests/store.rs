@@ -353,3 +353,54 @@ fn git_packs_are_ingested_atomically() {
         assert_eq!(ingest(&pack).unwrap(), PackIngest { object_count: 3, tag_count: 0 });
     }
 }
+
+#[test]
+fn batches_move_refs_atomically_and_readers_diagnose() {
+    let tmp = TempDir::new("batch-refs");
+    let mut store = Store::open(&tmp.0).unwrap();
+    let old: Sha256Oid = store.post(ObjectKind::Blob, b"old").unwrap();
+    store.cas_ref("refs/heads/main", &old, Expect::Absent).unwrap();
+    let before = store.reader().unwrap();
+
+    let mut batch = store.begin_batch().unwrap();
+    let new: Sha256Oid = batch.post(ObjectKind::Blob, b"new").unwrap();
+    batch.cas_ref("refs/heads/main", &new, Expect::Absent).unwrap();
+    assert_eq!(batch.commit(), Err(RocaosError::CasConflict));
+    assert_eq!(store.peek(&new).unwrap(), HeadStatus::Missing);
+
+    let mut batch = store.begin_batch().unwrap();
+    let new: Sha256Oid = batch.post(ObjectKind::Blob, b"new").unwrap();
+    let short: Sha1Oid = batch.post(ObjectKind::Blob, b"new").unwrap();
+    batch.cas_ref("refs/heads/main", &new, Expect::Current(old)).unwrap();
+    batch.cas_ref("refs/heads/main", &short, Expect::Absent).unwrap();
+    batch.delete_ref::<Sha256Oid>("refs/heads/none", None).unwrap();
+    assert_eq!(batch.commit(), Err(RocaosError::NotFound));
+
+    let mut batch = store.begin_batch().unwrap();
+    let new: Sha256Oid = batch.post(ObjectKind::Blob, b"new").unwrap();
+    let short: Sha1Oid = batch.post(ObjectKind::Blob, b"new").unwrap();
+    batch.cas_ref("refs/heads/main", &new, Expect::Current(old)).unwrap();
+    batch.cas_ref("refs/heads/main", &short, Expect::Absent).unwrap();
+    batch.commit().unwrap();
+
+    assert_eq!(before.get_ref("refs/heads/main").unwrap(), Some(old));
+    assert_eq!(before.get_ref::<Sha1Oid>("refs/heads/main").unwrap(), None);
+    let after = store.reader().unwrap();
+    let main = |target| RefEntry { name: "refs/heads/main".into(), target };
+    assert_eq!(
+        after.list_refs().unwrap(),
+        [main(RefTarget::Sha1(short)), main(RefTarget::Sha256(new))]
+    );
+
+    let report = after.doctor(true).unwrap();
+    assert!(report.healthy, "{:?}", report.errors);
+    assert_eq!((report.live_objects, report.would_tombstone), (3, 1));
+    assert!(report.scrub.unwrap().is_clean());
+    assert!(after.doctor(false).unwrap().scrub.is_none());
+    assert_eq!(before.doctor(false).unwrap().live_objects, 1);
+
+    let mut batch = store.begin_batch().unwrap();
+    batch.delete_ref("refs/heads/main", Some(&new)).unwrap();
+    batch.commit().unwrap();
+    assert_eq!(store.get_ref::<Sha256Oid>("refs/heads/main").unwrap(), None);
+}

@@ -8,8 +8,9 @@
 | `rocaos_scrub_dir`, `rocaos::scrub_dir`, `rocaos scrub <store> [--json]` | the directory only | yes, any process; also on a store that refuses to open |
 
 Both `pread` what was committed when the scrub started and never write. The first uses the
-reader's descriptors (slabs, `.ridx` files and `cells.slab`, all opened with the reader) and
-watermarks, so a concurrent compaction takes nothing from it. The second takes the watermarks from the intact WAL frames
+reader's descriptors (slabs and `cells.slab`, opened with the reader) and watermarks; a `.ridx` is
+opened by name while its segment is checked, and read from the reader's mapping if it has been
+unlinked, so a concurrent compaction takes nothing from it. The second takes the watermarks from the intact WAL frames
 and `index.snap`; it does not call `open`, which would recover (truncate, rebuild `.ridx`).
 `Store::scrub_online` holds the store lock only to open the reader (one `fsync` of pending bytes).
 

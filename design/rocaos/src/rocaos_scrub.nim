@@ -50,7 +50,9 @@ type
     fd*: cint
     extent*: uint64 ## Committed bytes to verify
     sealed*: bool
-    ridxFd*: cint ## Pinned `.ridx` of a sealed segment, `-1` when it has none
+    ridxFd*: cint ## Pinned `.ridx` of a sealed segment, `-1` when none is held
+    ridxPath*: string ## Opened only while the segment is scrubbed, when `ridxFd` is `-1`
+    ridxMapped*: RidxFile ## Mapping of a sealed index, read when `ridxPath` was unlinked
 
   CellRef* = tuple[start, count: uint64] ## Cell indices the index or the WAL points at
 
@@ -162,6 +164,14 @@ proc scrubSegment(src: ScrubSource, seg: ScrubSegment, slabs: var Slabs, rep: va
 
   var ridx: tuple[present: bool, data: seq[byte]]
   if seg.ridxFd >= 0: ridx = (true, readAt(seg.ridxFd, 0, int(fileSize(seg.ridxFd))))
+  elif seg.ridxPath.len > 0:
+    # The file by name, so that damage shows up (a truncated mapping would fault instead).
+    let fd = openPinned(seg.ridxPath)
+    if fd >= 0:
+      try: ridx = (true, readAt(fd, 0, int(fileSize(fd))))
+      finally: discard posix.close(fd)
+    elif seg.ridxMapped != nil: ## compacted away since the source was taken
+      ridx = (true, seg.ridxMapped.image)
   # The `.ridx` supplies the id of a record whose own header is damaged.
   var named = initTable[uint64, Digest256]()
   var count = 0

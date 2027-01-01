@@ -1,21 +1,24 @@
 # Included by `rocaos_disk.nim`: atomic write batches (`docs/BATCH_COMMIT_AND_PACK_INGEST.md`).
 #
-# Staged objects live only in memory: no read, reader, GC or snapshot sees them. Commit checks `P2`
-# closure over stored and staged objects, makes the slab records durable, then one
-# `walPostGitBatch` frame, and only then changes the index. A failure before that point leaves the
+# Staged objects and ref updates live only in memory: no read, reader, GC or snapshot sees them.
+# Commit checks every expected ref value and `P2` closure over stored and staged objects, makes the
+# slab records durable, then one `walPostGitBatch` frame (objects and refs), and only then changes
+# the index. A failure before that point leaves the
 # index untouched and cuts the files back. A failure after it cannot undo the batch: it raises
 # `RoCaosPostCommitError` (maintenance) or `RoCaosPoisonedError` (the index update itself).
 
 const
   MaxWriteBatchBytes* = 2'i64 * 1024 * 1024 * 1024 ## Object bytes one batch may hold in memory
+  MaxWriteBatchRefs* = 65536 ## Ref updates one batch may hold
 
 proc inWriteBatch*(ds: RoCaosDiskStore): bool =
   ds != nil and ds.isOpen and ds.batch != nil
 
 proc beginWriteBatch*(ds: RoCaosDiskStore): bool =
   ## From here on `postGitObject160` / `postGitObject256` only stage: the objects can arrive in any
-  ## order and become visible and durable together at `commitWriteBatch`. All other writes (refs,
-  ## handles, workspaces, checkpoints, GC) stay immediate. `false` if a batch is already active.
+  ## order and become visible and durable together at `commitWriteBatch`, as do the ref updates
+  ## staged with `batchCasRef*` / `batchDeleteRef*`. All other writes (`pinGitRef*`, handles,
+  ## workspaces, checkpoints, GC) stay immediate. `false` if a batch is already active.
   ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   if ds.batch != nil:
@@ -60,6 +63,91 @@ proc stageGitObject(ds: RoCaosDiskStore, kind: GitObjectKind, content: openArray
     ds.failWriteBatch(wbsInvalid, err)
     return (false, default(Digest256), "", err)
   (true, obj.oid, oidHex(obj.oid), "")
+
+proc rejectWriteBatch*(ds: RoCaosDiskStore, err: string) =
+  ## For an update that cannot be staged: rolls the open batch back, like a refused post, so that
+  ## a commit cannot publish the rest without it.
+  if ds.inWriteBatch and ds.batch.failStatus == wbsOk:
+    ds.failWriteBatch(wbsInvalid, err)
+
+proc stageRef(ds: RoCaosDiskStore, refName, keyPrefix: string, op: StagedRefOp):
+              tuple[status: WriteBatchStatus, err: string] =
+  ds.checkNotPoisoned()
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  let batch = ds.batch
+  if batch == nil:
+    return (wbsNoBatch, "no write batch is active")
+  if batch.failStatus != wbsOk:
+    return (batch.failStatus, "write batch already rolled back: " & batch.failErr)
+  var staged = op
+  staged.key = keyPrefix & refName
+  var err: string
+  if not validRefName(refName):
+    err = "invalid ref name"
+  elif not op.isDelete and isSha1Key(op.target) != (keyPrefix.len > 0):
+    err = "ref target is of the other hash namespace"
+  elif staged.key in batch.refKeys:
+    err = "ref updated twice in one write batch: " & refName
+  elif batch.refOps.len >= MaxWriteBatchRefs:
+    err = "write batch exceeds MaxWriteBatchRefs"
+  if err.len > 0:
+    ds.failWriteBatch(wbsInvalid, err)
+    return (wbsInvalid, err)
+  batch.refKeys.incl(staged.key)
+  batch.refOps.add(staged)
+  (wbsOk, "")
+
+proc batchCasRef256*(ds: RoCaosDiskStore, refName: string, target: Digest256,
+                     expectedOld: Digest256 = default(Digest256),
+                     checkExpectedOld: bool = false): tuple[status: WriteBatchStatus, err: string] =
+  ## Stages `pinGitRef256`. The expected value (all-zero: create only) is compared at commit,
+  ## and the target may be an object staged in the same batch.
+  ds.stageRef(refName, "", StagedRefOp(target: target, expected: expectedOld,
+                                       checkExpected: checkExpectedOld))
+
+proc batchDeleteRef256*(ds: RoCaosDiskStore, refName: string,
+                        expectedOld: Digest256 = default(Digest256),
+                        checkExpectedOld: bool = false):
+                        tuple[status: WriteBatchStatus, err: string] =
+  ds.stageRef(refName, "", StagedRefOp(isDelete: true, expected: expectedOld,
+                                       checkExpected: checkExpectedOld))
+
+proc batchCasRef160*(ds: RoCaosDiskStore, refName: string, target: Digest160,
+                     expectedOld: Digest160 = default(Digest160),
+                     checkExpectedOld: bool = false): tuple[status: WriteBatchStatus, err: string] =
+  ds.stageRef(refName, Sha1RefPrefix,
+              StagedRefOp(target: widenOid160(target), checkExpected: checkExpectedOld,
+                          expected: (if expectedOld == default(Digest160): default(Digest256)
+                                     else: widenOid160(expectedOld))))
+
+proc batchDeleteRef160*(ds: RoCaosDiskStore, refName: string,
+                        expectedOld: Digest160 = default(Digest160),
+                        checkExpectedOld: bool = false):
+                        tuple[status: WriteBatchStatus, err: string] =
+  ds.stageRef(refName, Sha1RefPrefix,
+              StagedRefOp(isDelete: true, checkExpected: checkExpectedOld,
+                          expected: (if expectedOld == default(Digest160): default(Digest256)
+                                     else: widenOid160(expectedOld))))
+
+proc validateBatchRefs(ds: RoCaosDiskStore, batch: WriteBatchState):
+                       tuple[status: WriteBatchStatus, err: string] =
+  ## Against the refs as they are now: nothing else writes until the commit is applied.
+  for op in batch.refOps:
+    let name = if op.key.startsWith(Sha1RefPrefix): op.key[Sha1RefPrefix.len .. ^1] else: op.key
+    let present = op.key in ds.store.gitRefs256
+    if op.isDelete and not present: ## as the immediate delete: before the expected value
+      return (wbsRefNotFound, "ref not found: " & name)
+    if op.checkExpected:
+      let matches =
+        if op.expected == default(Digest256): not present and not op.isDelete
+        else: present and ds.store.gitRefs256[op.key] == op.expected
+      if not matches:
+        return (wbsRefConflict, "CAS conflict on ref " & name)
+    if not op.isDelete and op.target notin batch.index and
+         (op.target notin ds.store.gitObjects256 or
+          ds.store.gitObjects256.peek(op.target).lifecycle == olcReclaimed):
+      return (wbsClosure, "P2 closure violation: ref target missing or reclaimed: " & name)
+  (wbsOk, "")
 
 proc postGitObjectKeyed(ds: RoCaosDiskStore, kind: GitObjectKind, content: openArray[byte],
                         sha1: bool): tuple[ok: bool, oid256: Digest256, hex64: string, err: string] =
@@ -194,6 +282,13 @@ proc applyBatch(ds: RoCaosDiskStore, batch: WriteBatchState, records: seq[BatchR
     ds.ridxNoteRecord(r.meta.segId, obj.oid)
     if obj.kind == gokBlob:
       ds.store.packBlobs.edit(obj.oid).chainDepth = r.depth
+  for i, op in batch.refOps: ## after the objects: a target may be one of them
+    if records.len + i > 0: ds.faultAt(fpApplyBatch)
+    if op.isDelete:
+      ds.store.gitRefs256.del(op.key)
+    else:
+      discard ds.store.reviveGitObjectClosure(op.target, ds.store.refParentBudget(op.key))
+      ds.store.gitRefs256[op.key] = op.target
 
 proc persistBatch(ds: RoCaosDiskStore, batch: WriteBatchState): string =
   ## `""` once the whole batch is durable and indexed.
@@ -235,12 +330,18 @@ proc persistBatch(ds: RoCaosDiskStore, batch: WriteBatchState): string =
 
   var frames: seq[byte]
   var frameCount = 0
-  if bodies.len > 0:
+  if bodies.len > 0 or batch.refOps.len > 0:
     var body: seq[byte]
     body.putU32BE(uint32(bodies.len))
     for b in bodies:
       body.putU32BE(uint32(b.len))
       body.add(b)
+    if batch.refOps.len > 0:
+      body.putU32BE(uint32(batch.refOps.len))
+      for op in batch.refOps:
+        body.add(if op.isDelete: BatchRefDelete else: BatchRefSet)
+        body.putString16(op.key)
+        if not op.isDelete: body.putBytes32(op.target)
     if body.len > MaxSlabPayloadBytes - WalCommonBodyHeaderBytes:
       return "write batch frame exceeds MaxSlabPayloadBytes"
     for i in 1 ..< segs.len:
@@ -296,8 +397,11 @@ proc commitWriteBatch*(ds: RoCaosDiskStore): tuple[status: WriteBatchStatus, err
   ds.batch = nil
   if batch.failStatus != wbsOk:
     return (batch.failStatus, batch.failErr)
-  if batch.objects.len == 0:
+  if batch.objects.len == 0 and batch.refOps.len == 0:
     return (wbsOk, "")
+  let refCheck = ds.validateBatchRefs(batch)
+  if refCheck.status != wbsOk:
+    return refCheck
   var err = ds.validateBatchClosure(batch)
   if err.len > 0:
     return (wbsClosure, err)

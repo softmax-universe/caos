@@ -131,6 +131,23 @@ int32_t rocaos_begin_batch(rocaos_store_t* store);
 int32_t rocaos_commit_batch(rocaos_store_t* store);
 int32_t rocaos_abort_batch(rocaos_store_t* store);
 
+/* Ref updates of the open batch. They commit with its objects, all or nothing, in the same atomic
+ * WAL commit; `rocaos_cas_ref_*` / `rocaos_delete_ref_*` stay immediate. `expected_old_hex` is as
+ * for those calls (NULL: any; for a CAS "" : create only) and is compared at
+ * `rocaos_commit_batch`, which then returns `ROCAOS_ERR_CAS_CONFLICT` (a stale expected value),
+ * `ROCAOS_ERR_NOT_FOUND` (deleting an absent ref) or `ROCAOS_ERR_CLOSURE` (target neither stored
+ * nor staged) and stores nothing, neither objects nor refs. A target may be staged after its ref.
+ * Staging needs an open batch; naming a ref twice in one batch, or another malformed update, is
+ * `ROCAOS_ERR_INVALID_ARG` and rolls the batch back like a refused post. */
+int32_t rocaos_batch_cas_ref_sha1(rocaos_store_t* store, const char* ref_name,
+                                  const char* target_hex40, const char* expected_old_hex40);
+int32_t rocaos_batch_delete_ref_sha1(rocaos_store_t* store, const char* ref_name,
+                                     const char* expected_old_hex40);
+int32_t rocaos_batch_cas_ref_sha256(rocaos_store_t* store, const char* ref_name,
+                                    const char* target_hex64, const char* expected_old_hex64);
+int32_t rocaos_batch_delete_ref_sha256(rocaos_store_t* store, const char* ref_name,
+                                       const char* expected_old_hex64);
+
 /* Stores every object of a Git Pack v2 stream (`OBJ_OFS_DELTA`, `OBJ_REF_DELTA` also against
  * stored objects, i.e. thin packs) in one write batch of its own. A truncated stream or a wrong
  * trailing checksum is `ROCAOS_ERR_CORRUPTION`; a missing referenced object or delta base is
@@ -144,6 +161,13 @@ int32_t rocaos_ingest_pack_sha1(rocaos_store_t* store, const uint8_t* pack, size
                                 rocaos_pack_ingest_info_t* out_info);
 int32_t rocaos_ingest_pack_sha256(rocaos_store_t* store, const uint8_t* pack, size_t pack_len,
                                   rocaos_pack_ingest_info_t* out_info);
+
+/* Stages a pack's objects in the open batch instead (thin-pack bases may be stored or staged).
+ * A refused pack rolls the whole batch back. */
+int32_t rocaos_batch_ingest_pack_sha1(rocaos_store_t* store, const uint8_t* pack, size_t pack_len,
+                                      rocaos_pack_ingest_info_t* out_info);
+int32_t rocaos_batch_ingest_pack_sha256(rocaos_store_t* store, const uint8_t* pack, size_t pack_len,
+                                        rocaos_pack_ingest_info_t* out_info);
 
 /* Atomically writes `index.snap` (`RIS1`) for `< 20 ms` `O(tail)` cold startup, then unlinks
  * the WAL segments it supersedes and reclaims dead `cells.slab` space. Call it periodically:
@@ -342,6 +366,28 @@ const char* rocaos_reader_last_error(const rocaos_reader_t* reader);
 
 int32_t rocaos_reader_apply_touches(rocaos_store_t* store, rocaos_reader_t* reader);
 
+/* Refs as they were at `rocaos_reader_open`, captured together with the object index: a reader
+ * sees the objects and refs of a batch both or neither. `ROCAOS_ERR_NOT_FOUND` if absent. */
+int32_t rocaos_reader_get_ref_sha1(const rocaos_reader_t* reader, const char* ref_name,
+                                   char* out_hex40 /* 41 bytes */);
+int32_t rocaos_reader_get_ref_sha256(const rocaos_reader_t* reader, const char* ref_name,
+                                     char* out_hex64 /* 65 bytes */);
+
+typedef struct {
+    const char* name;
+    char target_hex[65]; /* 40 or 64 hex characters */
+    int32_t is_sha1;
+} rocaos_ref_t;
+
+typedef struct {
+    uint64_t count;
+    rocaos_ref_t* refs; /* free with rocaos_ref_list_free */
+} rocaos_ref_list_t;
+
+/* Every ref of both namespaces: SHA-1 first, each sorted by name. */
+int32_t rocaos_reader_list_refs(const rocaos_reader_t* reader, rocaos_ref_list_t* out_list);
+void rocaos_ref_list_free(rocaos_ref_list_t* list);
+
 /* ------------------------------------------------------------------------------------------
  * Online scrub and point-in-time hot backup (docs/ONLINE_SCRUB_AND_HOT_BACKUP.md).
  * ------------------------------------------------------------------------------------------ */
@@ -385,6 +431,34 @@ int32_t rocaos_scrub_dir(const char* dir_path, rocaos_scrub_report_t* out_report
 
 /* Safe on NULL and on a report without findings. */
 void rocaos_scrub_report_free(rocaos_scrub_report_t* report);
+
+/* Store doctor over a snapshot reader (docs/READER_DOCTOR.md): space use, GC and compaction dry
+ * run and, with `full_scrub` non-zero, a scrub of every committed byte. No lock, no write, no
+ * copy of the store; the writer goes on. Returns `ROCAOS_OK` when healthy and
+ * `ROCAOS_ERR_CORRUPTION` with the filled report when not. Free the report in both cases. */
+typedef struct {
+    uint32_t seg_id;
+    int32_t cold; /* has a sealed `.ridx` index */
+    uint64_t bytes, live_bytes, tombstoned_bytes, dead_bytes;
+} rocaos_doctor_segment_t;
+
+typedef struct {
+    uint64_t live_objects, tombstoned_objects, reclaimed_objects, cold_tier_objects;
+    uint64_t wal_segments, wal_tail_frames, wal_bytes;
+    uint64_t cells_bytes, cells_allocated_bytes, cells_reclaimable_bytes;
+    uint64_t commit_horizon; /* 0 is unlimited */
+    uint64_t would_tombstone, tombstoned_unreachable, segments_compactable, reclaimable_bytes;
+    int32_t index_snapshot, shallow, scrubbed, healthy;
+    uint64_t segment_count;
+    rocaos_doctor_segment_t* segments;
+    rocaos_scrub_report_t scrub;
+    uint64_t error_count;
+    char** errors; /* why part of the report is missing, or a broken reference */
+} rocaos_doctor_report_t;
+
+int32_t rocaos_reader_doctor(const rocaos_reader_t* reader, int32_t full_scrub,
+                             rocaos_doctor_report_t* out_report);
+void rocaos_doctor_report_free(rocaos_doctor_report_t* report);
 
 /* STORE call (hold the store lock). Writes `index.snap`, then clones the store as of it into
  * `dst_dir`, which must be absent or empty and outside the store. Sealed `.slab` and `.ridx`

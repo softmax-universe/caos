@@ -192,6 +192,64 @@ pub struct ScrubFinding {
     pub failure_kind: String,
 }
 
+/// Target of a ref listed by `Reader::list_refs`; the two namespaces are independent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefTarget {
+    Sha1(crate::Sha1Oid),
+    Sha256(crate::Sha256Oid),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefEntry {
+    pub name: String,
+    pub target: RefTarget,
+}
+
+/// One pack segment of a `DoctorReport`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DoctorSegment {
+    pub id: u32,
+    pub bytes: u64,
+    pub live_bytes: u64,
+    pub tombstoned_bytes: u64,
+    /// Records of reclaimed objects and superseded copies.
+    pub dead_bytes: u64,
+    /// Whether it has a sealed `.ridx` index.
+    pub cold: bool,
+}
+
+/// `Reader::doctor`: health and space use as of the reader's open. Object counts are of objects
+/// with a pack record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DoctorReport {
+    pub healthy: bool,
+    pub live_objects: u64,
+    pub tombstoned_objects: u64,
+    pub reclaimed_objects: u64,
+    pub cold_tier_objects: u64,
+    pub segments: Vec<DoctorSegment>,
+    pub wal_segments: u64,
+    pub wal_tail_frames: u64,
+    pub wal_bytes: u64,
+    pub index_snapshot: bool,
+    pub cells_bytes: u64,
+    pub cells_allocated_bytes: u64,
+    pub cells_reclaimable_bytes: u64,
+    /// `0` is unlimited.
+    pub commit_horizon: u64,
+    pub shallow: bool,
+    /// Live objects GC stage 1 would tombstone.
+    pub would_tombstone: u64,
+    /// Tombstoned ones that stage 2 reclaims once their grace is over.
+    pub tombstoned_unreachable: u64,
+    pub segments_compactable: u64,
+    pub reclaimable_bytes: u64,
+    /// `None` without a full scrub.
+    pub scrub: Option<ScrubReport>,
+    /// Why part of the report is missing, or a broken reference.
+    pub errors: Vec<String>,
+}
+
 /// Result of a scrub; damage is reported here, not as an error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScrubReport {

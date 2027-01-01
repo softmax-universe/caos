@@ -10,7 +10,7 @@
 ## Everything reachable from a `RoCaosSnapshotReader` is immutable after open, except the atomic
 ## touch flags. Build with `--threads:on --mm:atomicArc -d:useMalloc` to share it across threads.
 
-import std/[algorithm, posix, tables]
+import std/[algorithm, os, posix, sets, strutils, tables]
 import ./[rocaos_crypto, rocaos_git_delta, rocaos_cell, rocaos_store, rocaos_disk, rocaos_scrub]
 export rocaos_scrub
 
@@ -51,7 +51,12 @@ type
     packLocs: Table[Digest256, PackRecordMeta]
     cellBlobs: Table[Digest256, CellBlob]
     segFds: Table[uint32, cint]
-    ridxFds: Table[uint32, cint] ## Sealed segments' `.ridx`, for `scrub`
+    ridxFds: Table[uint32, cint] ## `.ridx` of sealed segments without a mapped index, for `scrub`
+    refs: Table[string, Digest256] ## SHA-1 refs under `Sha1RefPrefix`
+    gcRoots: seq[Digest256] ## Blobs and objects that handles and workspaces keep live
+    horizon: int
+    shallow: bool
+    tailFrames: int ## WAL frames since `index.snap`
     cellsFd: cint
     dir: string
     extents: seq[tuple[segId: uint32, bytes: uint64, sealed: bool]] ## Ascending, for `scrub`
@@ -97,16 +102,33 @@ proc openSnapshotReader*(ds: RoCaosDiskStore): RoCaosSnapshotReader =
       result.sealed.add(SealedView(index: index, touched:
         cast[ptr UncheckedArray[bool]](allocShared0(max(1, index.file.len)))))
     result.cellsFd = dupFd(ds.cellsFd)
+    var mapped = initHashSet[uint32]()
+    for index in view.sealed:
+      mapped.incl(index.segId)
     for segId, seg in ds.segments:
       if not seg.unlinked and seg.fd >= 0:
         result.segFds[segId] = dupFd(seg.fd)
         result.extents.add((segId, seg.committedBytes, segId != ds.activeSegId))
-        if segId != ds.activeSegId:
-          # Opened now, so that a later compaction cannot take the file from `scrub`.
+        if segId != ds.activeSegId and segId notin mapped:
+          # A mapped index needs no descriptor: the mapping survives a compaction's unlink.
+          # Anything else is opened now, so that compaction cannot take it from `scrub`.
           let ridx = openPinned(ridxPath(ds.dir, segId))
           if ridx >= 0: result.ridxFds[segId] = ridx
     result.extents.sort(proc(a, b: auto): int = cmp(a.segId, b.segId))
     result.dir = ds.dir
+    result.refs = ds.gitRefSnapshot()
+    result.horizon = ds.store.commitHorizonDepth
+    result.shallow = ds.store.historyShallow
+    result.tailFrames = ds.walFramesSinceSnapshot
+    for _, h in ds.store.handles:
+      for _, ent in h.entries:
+        if ent.hasGitBlob: result.gcRoots.add(ent.gitBlobOid)
+    for _, ws in ds.store.workspaces:
+      if ws != nil and ws.state != nil:
+        for _, leaf in ws.state.leaves: result.gcRoots.add(leaf.oid)
+    for sid in ds.store.collectReachablePinnedMountSnapshots():
+      ds.store.pinnedMountSnapshots.withValue(sid, snap):
+        for _, leaf in snap[].leaves: result.gcRoots.add(leaf.oid)
     result.cellsEnd = ds.cellsEndCount
     for c, span in ds.canonicalCellSpans:
       result.cellExpect[span.startIdx] = c
@@ -167,9 +189,16 @@ proc scrub*(r: RoCaosSnapshotReader): ScrubReport =
   ## reads, it takes no lock and runs while the writer goes on.
   var src = ScrubSource(dir: r.dir, cellsFd: r.cellsFd, cellsEnd: r.cellsEnd,
                         cellExpect: r.cellExpect, cellRefs: r.cellRefs)
+  var mapped = initTable[uint32, RidxFile]()
+  for view in r.sealed:
+    mapped[view.index.segId] = view.index.file
   for e in r.extents:
-    src.segments.add(ScrubSegment(segId: e.segId, fd: r.segFds[e.segId], extent: e.bytes,
-                                  sealed: e.sealed, ridxFd: r.ridxFds.getOrDefault(e.segId, -1)))
+    var seg = ScrubSegment(segId: e.segId, fd: r.segFds[e.segId], extent: e.bytes,
+                           sealed: e.sealed, ridxFd: r.ridxFds.getOrDefault(e.segId, -1))
+    if e.segId in mapped:
+      seg.ridxPath = ridxPath(r.dir, e.segId)
+      seg.ridxMapped = mapped[e.segId]
+    src.segments.add(seg)
   runScrub(src, result)
 
 proc findSealed(r: RoCaosSnapshotReader, oid: Digest256,
@@ -326,19 +355,18 @@ proc readContent(r: RoCaosSnapshotReader, oid: Digest256, outBytes: var seq[byte
       return true
   false
 
-proc readObject*(r: RoCaosSnapshotReader, oid: Digest256, outKind: var GitObjectKind,
-                 outRaw: var seq[byte]): tuple[live, ok: bool] =
-  ## `<type> <size>\0<content>` of a live object, verified against `oid`.
-  ## `live and not ok` means the stored bytes are damaged.
+proc loadObject(r: RoCaosSnapshotReader, oid: Digest256, outKind: var GitObjectKind,
+                outRaw: var seq[byte], touch, anyState: bool): tuple[live, ok: bool] =
+  ## `readObject`; `touch = false` leaves no trace, `anyState` also reads tombstoned objects.
   var source: ReaderSource
   var segId: uint32
   var offset: uint64
   var body: seq[byte]
   var recBytes = 0
   r.objects.withValue(oid, obj):
-    if obj.lifecycle != olcLive:
+    if obj.lifecycle != olcLive and not anyState:
       return
-    atomicStoreN(addr obj.touched, true, ATOMIC_RELAXED)
+    if touch: atomicStoreN(addr obj.touched, true, ATOMIC_RELAXED)
     outKind = obj.kind
     source = obj.source
     segId = obj.segId
@@ -346,9 +374,10 @@ proc readObject*(r: RoCaosSnapshotReader, oid: Digest256, outKind: var GitObject
     if oid in r.packLocs: recBytes = r.packLocs[oid].recBytes
   do:
     let hit = r.findSealedObject(oid)
-    if hit.view < 0 or r.sealed[hit.view].index.state(hit.entry) != RidxLive:
+    if hit.view < 0 or (r.sealed[hit.view].index.state(hit.entry) != RidxLive and not anyState):
       return
-    atomicStoreN(addr r.sealed[hit.view].touched[hit.entry], true, ATOMIC_RELAXED)
+    if touch:
+      atomicStoreN(addr r.sealed[hit.view].touched[hit.entry], true, ATOMIC_RELAXED)
     let e = r.sealed[hit.view].index.file.entry(hit.entry)
     outKind = kindOfRecord(e.kind)
     source = rsPack
@@ -373,3 +402,41 @@ proc readObject*(r: RoCaosSnapshotReader, oid: Digest256, outKind: var GitObject
   if computed == oid:
     outRaw = raw
     result.ok = true
+
+proc readObject*(r: RoCaosSnapshotReader, oid: Digest256, outKind: var GitObjectKind,
+                 outRaw: var seq[byte]): tuple[live, ok: bool] =
+  ## `<type> <size>\0<content>` of a live object, verified against `oid`.
+  ## `live and not ok` means the stored bytes are damaged.
+  r.loadObject(oid, outKind, outRaw, touch = true, anyState = false)
+
+# ---------------------------------------------------------------------------
+# Refs as they were at open
+# ---------------------------------------------------------------------------
+
+type ReaderRef* = object
+  name*: string
+  sha1*: bool
+  target*: Digest256 ## A SHA-1 id is widened (`narrowOid160`)
+
+proc getRef256*(r: RoCaosSnapshotReader, name: string): tuple[ok: bool, oid256: Digest256] =
+  if not validRefName(name) or name notin r.refs:
+    return
+  (true, r.refs.getOrDefault(name))
+
+proc getRef160*(r: RoCaosSnapshotReader, name: string): tuple[ok: bool, oid160: Digest160] =
+  let key = Sha1RefPrefix & name
+  if not validRefName(name) or key notin r.refs:
+    return
+  (true, narrowOid160(r.refs.getOrDefault(key)))
+
+proc listRefs*(r: RoCaosSnapshotReader): seq[ReaderRef] =
+  ## Every ref of both namespaces, SHA-1 first, each sorted by name.
+  var keys = newSeqOfCap[string](r.refs.len)
+  for key in r.refs.keys: keys.add(key)
+  keys.sort() # `Sha1RefPrefix` starts with NUL
+  for key in keys:
+    let sha1 = key.startsWith(Sha1RefPrefix)
+    result.add(ReaderRef(name: (if sha1: key[Sha1RefPrefix.len .. ^1] else: key), sha1: sha1,
+                         target: r.refs.getOrDefault(key)))
+
+include ./rocaos_reader_doctor

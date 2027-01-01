@@ -284,6 +284,8 @@ func batchStatusCode(status: WriteBatchStatus): int32 =
   of wbsNoBatch, wbsInvalid: ROCAOS_ERR_INVALID_ARG
   of wbsClosure: ROCAOS_ERR_CLOSURE
   of wbsCorruption: ROCAOS_ERR_CORRUPTION
+  of wbsRefConflict: ROCAOS_ERR_CAS_CONFLICT
+  of wbsRefNotFound: ROCAOS_ERR_NOT_FOUND
 
 template onStore(storePtr: pointer, ds, body: untyped): int32 =
   rocaosEnsureNimInit()
@@ -334,7 +336,7 @@ proc rocaos_abort_batch*(storePtr: pointer): int32 {.exportc: "rocaos_abort_batc
       ROCAOS_ERR_INVALID_ARG
 
 proc ingestPack(storePtr: pointer, pack: ptr uint8, packLen: csize_t,
-                outInfo: ptr CRocaosPackIngestInfo, sha1: bool): int32 =
+                outInfo: ptr CRocaosPackIngestInfo, sha1: bool, staged = false): int32 =
   if outInfo != nil: outInfo[] = CRocaosPackIngestInfo()
   onStore(storePtr, ds):
     if pack == nil or packLen == 0 or uint64(packLen) > uint64(MaxWriteBatchBytes):
@@ -342,9 +344,12 @@ proc ingestPack(storePtr: pointer, pack: ptr uint8, packLen: csize_t,
       ROCAOS_ERR_INVALID_ARG
     else:
       let bytes = cast[ptr UncheckedArray[byte]](pack)
+      template data: untyped = bytes.toOpenArray(0, int(packLen) - 1)
       let res =
-        if sha1: ds.ingestGitPackSha1(bytes.toOpenArray(0, int(packLen) - 1))
-        else: ds.ingestGitPackSha256(bytes.toOpenArray(0, int(packLen) - 1))
+        if staged:
+          if sha1: ds.batchIngestGitPackSha1(data) else: ds.batchIngestGitPackSha256(data)
+        else:
+          if sha1: ds.ingestGitPackSha1(data) else: ds.ingestGitPackSha256(data)
       if res.status != wbsOk:
         setLastError(res.err)
       elif outInfo != nil:
@@ -361,6 +366,75 @@ proc rocaos_ingest_pack_sha256*(storePtr: pointer, pack: ptr uint8, pack_len: cs
                                 out_info: ptr CRocaosPackIngestInfo): int32 {.
     exportc: "rocaos_ingest_pack_sha256", cdecl, dynlib.} =
   ingestPack(storePtr, pack, pack_len, out_info, sha1 = false)
+
+proc rocaos_batch_ingest_pack_sha1*(storePtr: pointer, pack: ptr uint8, pack_len: csize_t,
+                                    out_info: ptr CRocaosPackIngestInfo): int32 {.
+    exportc: "rocaos_batch_ingest_pack_sha1", cdecl, dynlib.} =
+  ingestPack(storePtr, pack, pack_len, out_info, sha1 = true, staged = true)
+
+proc rocaos_batch_ingest_pack_sha256*(storePtr: pointer, pack: ptr uint8, pack_len: csize_t,
+                                      out_info: ptr CRocaosPackIngestInfo): int32 {.
+    exportc: "rocaos_batch_ingest_pack_sha256", cdecl, dynlib.} =
+  ingestPack(storePtr, pack, pack_len, out_info, sha1 = false, staged = true)
+
+proc parseRefOid(hex: cstring, sha1: bool, oid: var Digest256): bool =
+  if sha1:
+    var short: Digest160
+    if not parseHexDigest160($hex, short):
+      return false
+    oid = widenOid160(short)
+    return true
+  parseHexDigest256($hex, oid)
+
+proc stageRefUpdate(storePtr: pointer, refName, targetHex, expectedHex: cstring,
+                    sha1, isDelete: bool): int32 =
+  onStore(storePtr, ds):
+    var target, old: Digest256
+    let checkOld = expectedHex != nil
+    var err = ""
+    if refName == nil or (not isDelete and targetHex == nil):
+      err = "NULL argument to a batch ref update"
+    elif not isDelete and not parseRefOid(targetHex, sha1, target):
+      err = "invalid target object id"
+    elif checkOld and not (not isDelete and expectedHex[0] == '\0') and
+         not parseRefOid(expectedHex, sha1, old):
+      err = "invalid expected old object id"
+    if err.len > 0:
+      ds.rejectWriteBatch(err)
+      setLastError(err)
+      ROCAOS_ERR_INVALID_ARG
+    else:
+      let name = $refName
+      let res =
+        if sha1:
+          let want = if old == default(Digest256): default(Digest160) else: narrowOid160(old)
+          if isDelete: ds.batchDeleteRef160(name, want, checkOld)
+          else: ds.batchCasRef160(name, narrowOid160(target), want, checkOld)
+        else:
+          if isDelete: ds.batchDeleteRef256(name, old, checkOld)
+          else: ds.batchCasRef256(name, target, old, checkOld)
+      if res.status != wbsOk: setLastError(res.err)
+      batchStatusCode(res.status)
+
+proc rocaos_batch_cas_ref_sha1*(storePtr: pointer, ref_name, target_hex40,
+                                expected_old_hex40: cstring): int32 {.
+    exportc: "rocaos_batch_cas_ref_sha1", cdecl, dynlib.} =
+  stageRefUpdate(storePtr, ref_name, target_hex40, expected_old_hex40, true, false)
+
+proc rocaos_batch_delete_ref_sha1*(storePtr: pointer, ref_name,
+                                   expected_old_hex40: cstring): int32 {.
+    exportc: "rocaos_batch_delete_ref_sha1", cdecl, dynlib.} =
+  stageRefUpdate(storePtr, ref_name, nil, expected_old_hex40, true, true)
+
+proc rocaos_batch_cas_ref_sha256*(storePtr: pointer, ref_name, target_hex64,
+                                  expected_old_hex64: cstring): int32 {.
+    exportc: "rocaos_batch_cas_ref_sha256", cdecl, dynlib.} =
+  stageRefUpdate(storePtr, ref_name, target_hex64, expected_old_hex64, false, false)
+
+proc rocaos_batch_delete_ref_sha256*(storePtr: pointer, ref_name,
+                                     expected_old_hex64: cstring): int32 {.
+    exportc: "rocaos_batch_delete_ref_sha256", cdecl, dynlib.} =
+  stageRefUpdate(storePtr, ref_name, nil, expected_old_hex64, false, true)
 
 proc rocaos_head_object_sha256*(storePtr: pointer,
                                 hex64: cstring,
@@ -1112,22 +1186,13 @@ proc rocaos_reader_apply_touches*(storePtr: pointer, readerPtr: pointer): int32 
     setLastError(e.msg)
     return ROCAOS_ERR_IO
 
-proc parseReaderOid(hex: cstring, sha1: bool, oid: var Digest256): bool =
-  if sha1:
-    var short: Digest160
-    if not parseHexDigest160($hex, short):
-      return false
-    oid = widenOid160(short)
-    return true
-  parseHexDigest256($hex, oid)
-
 proc readerHead(readerPtr: pointer, hex: cstring, sha1: bool): int32 =
   if readerPtr == nil or hex == nil:
     return readerFail(readerPtr, ROCAOS_ERR_INVALID_ARG, "NULL reader argument")
   readerClear(readerPtr)
   try:
     var oid: Digest256
-    if not parseReaderOid(hex, sha1, oid):
+    if not parseRefOid(hex, sha1, oid):
       return readerFail(readerPtr, ROCAOS_ERR_INVALID_ARG, "invalid hex object id")
     if not sha1 and isSha1Key(oid):
       return ROCAOS_HEAD_MISSING
@@ -1149,7 +1214,7 @@ proc readerGet(readerPtr: pointer, hex: cstring, sha1: bool, outObj: ptr ptr uin
   readerClear(readerPtr)
   try:
     var oid: Digest256
-    if not parseReaderOid(hex, sha1, oid):
+    if not parseRefOid(hex, sha1, oid):
       return readerFail(readerPtr, ROCAOS_ERR_INVALID_ARG, "invalid hex object id")
     var kind: GitObjectKind
     var raw: seq[byte]
@@ -1194,6 +1259,94 @@ proc rocaos_reader_get_object_sha1*(reader: pointer, hex: cstring, outObj: ptr p
     outLen: ptr csize_t, outKind: ptr int32): int32 {.exportc, cdecl, dynlib.} =
   readerGet(reader, hex, true, outObj, outLen, outKind)
 
+proc copyCString(dst: var openArray[char], s: string) =
+  for i in 0 ..< min(s.len, dst.len - 1): dst[i] = s[i]
+
+proc readerGetRef(readerPtr: pointer, refName: cstring, outHex: ptr char, sha1: bool): int32 =
+  if readerPtr == nil or refName == nil or outHex == nil:
+    return readerFail(readerPtr, ROCAOS_ERR_INVALID_ARG, "NULL reader argument")
+  readerClear(readerPtr)
+  try:
+    let reader = cast[RoCaosSnapshotReader](readerPtr)
+    var hex: string
+    if sha1:
+      let got = reader.getRef160($refName)
+      if got.ok: hex = digest160ToHex(got.oid160)
+    else:
+      let got = reader.getRef256($refName)
+      if got.ok: hex = digestToHex(got.oid256)
+    if hex.len == 0:
+      return readerFail(readerPtr, ROCAOS_ERR_NOT_FOUND, "ref not found")
+    copyMem(outHex, addr hex[0], hex.len)
+    cast[ptr UncheckedArray[char]](outHex)[hex.len] = '\0'
+    ROCAOS_OK
+  except CatchableError as e:
+    readerFail(readerPtr, ROCAOS_ERR_IO, e.msg)
+  except Defect as e:
+    readerFail(readerPtr, ROCAOS_ERR_IO, e.msg)
+
+proc rocaos_reader_get_ref_sha1*(reader: pointer, ref_name: cstring, out_hex40: ptr char): int32 {.
+    exportc, cdecl, dynlib.} =
+  readerGetRef(reader, ref_name, out_hex40, true)
+
+proc rocaos_reader_get_ref_sha256*(reader: pointer, ref_name: cstring,
+                                   out_hex64: ptr char): int32 {.exportc, cdecl, dynlib.} =
+  readerGetRef(reader, ref_name, out_hex64, false)
+
+type
+  CRocaosRef {.bycopy.} = object
+    name: cstring
+    target_hex: array[65, char]
+    is_sha1: int32
+
+  CRocaosRefList {.bycopy.} = object
+    count: uint64
+    refs: ptr UncheckedArray[CRocaosRef]
+
+static:
+  doAssert sizeof(CRocaosRef) == 80
+  doAssert sizeof(CRocaosRefList) == 16
+
+proc rocaos_reader_list_refs*(readerPtr: pointer, outList: ptr CRocaosRefList): int32 {.
+    exportc, cdecl, dynlib.} =
+  rocaosEnsureNimInit()
+  if outList != nil: zeroMem(outList, sizeof(CRocaosRefList))
+  if readerPtr == nil or outList == nil:
+    return readerFail(readerPtr, ROCAOS_ERR_INVALID_ARG, "NULL reader argument")
+  readerClear(readerPtr)
+  try:
+    let refs = cast[RoCaosSnapshotReader](readerPtr).listRefs()
+    if refs.len == 0: return ROCAOS_OK
+    # One block: the array, then the names.
+    var size = refs.len * sizeof(CRocaosRef)
+    for r in refs: size += r.name.len + 1
+    let buf = c_malloc(csize_t(size))
+    if buf == nil:
+      return readerFail(readerPtr, ROCAOS_ERR_IO, "malloc failed")
+    zeroMem(buf, size)
+    let arr = cast[ptr UncheckedArray[CRocaosRef]](buf)
+    var at = cast[uint](buf) + uint(refs.len * sizeof(CRocaosRef))
+    for i, r in refs:
+      arr[i].name = cast[cstring](at)
+      copyMem(cast[pointer](at), cstring(r.name), r.name.len)
+      at += uint(r.name.len + 1)
+      copyCString(arr[i].target_hex,
+                  if r.sha1: digest160ToHex(narrowOid160(r.target)) else: digestToHex(r.target))
+      arr[i].is_sha1 = int32(ord(r.sha1))
+    outList.refs = arr
+    outList.count = uint64(refs.len)
+    ROCAOS_OK
+  except CatchableError as e:
+    readerFail(readerPtr, ROCAOS_ERR_IO, e.msg)
+  except Defect as e:
+    readerFail(readerPtr, ROCAOS_ERR_IO, e.msg)
+
+proc rocaos_ref_list_free*(list: ptr CRocaosRefList) {.exportc, cdecl, dynlib.} =
+  if list != nil and list.refs != nil:
+    c_free(list.refs)
+    list.refs = nil
+    list.count = 0
+
 # ---------------------------------------------------------------------------
 # Online scrub and hot backup
 # ---------------------------------------------------------------------------
@@ -1220,9 +1373,6 @@ static:
   doAssert sizeof(CRocaosScrubFinding) == 120
   doAssert sizeof(CRocaosScrubReport) == 48
   doAssert sizeof(CRocaosBackupStats) == 48
-
-proc copyCString(dst: var openArray[char], s: string) =
-  for i in 0 ..< min(s.len, dst.len - 1): dst[i] = s[i]
 
 proc exportScrub(report: ScrubReport, outReport: ptr CRocaosScrubReport): int32 =
   outReport.segments_checked = uint64(report.segmentsChecked)
@@ -1265,6 +1415,114 @@ proc rocaos_reader_scrub*(readerPtr: pointer, outReport: ptr CRocaosScrubReport)
   except Defect as e:
     setLastError(e.msg)
     ROCAOS_ERR_IO
+
+type
+  CRocaosDoctorSegment {.bycopy.} = object
+    seg_id: uint32
+    cold: int32
+    bytes, live_bytes, tombstoned_bytes, dead_bytes: uint64
+
+  CRocaosDoctorReport {.bycopy.} = object
+    live_objects, tombstoned_objects, reclaimed_objects, cold_tier_objects: uint64
+    wal_segments, wal_tail_frames, wal_bytes: uint64
+    cells_bytes, cells_allocated_bytes, cells_reclaimable_bytes: uint64
+    commit_horizon, would_tombstone, tombstoned_unreachable: uint64
+    segments_compactable, reclaimable_bytes: uint64
+    index_snapshot, shallow, scrubbed, healthy: int32
+    segment_count: uint64
+    segments: ptr UncheckedArray[CRocaosDoctorSegment]
+    scrub: CRocaosScrubReport
+    error_count: uint64
+    errors: ptr UncheckedArray[cstring]
+
+static:
+  doAssert sizeof(CRocaosDoctorSegment) == 40
+  doAssert sizeof(CRocaosDoctorReport) == 216
+
+proc rocaos_doctor_report_free*(report: ptr CRocaosDoctorReport) {.exportc, cdecl, dynlib.} =
+  if report == nil: return
+  if report.segments != nil: c_free(report.segments)
+  if report.scrub.findings != nil: c_free(report.scrub.findings)
+  if report.errors != nil: c_free(report.errors)
+  report.segments = nil
+  report.segment_count = 0
+  report.scrub.findings = nil
+  report.scrub.finding_count = 0
+  report.errors = nil
+  report.error_count = 0
+
+proc exportDoctor(d: DoctorReport, o: ptr CRocaosDoctorReport): int32 =
+  o.live_objects = uint64(d.liveObjects)
+  o.tombstoned_objects = uint64(d.tombstonedObjects)
+  o.reclaimed_objects = uint64(d.reclaimedObjects)
+  o.cold_tier_objects = uint64(d.coldTierObjects)
+  o.wal_segments = uint64(d.walSegments)
+  o.wal_tail_frames = uint64(d.walTailFrames)
+  o.wal_bytes = d.walBytes
+  o.cells_bytes = d.cellsBytes
+  o.cells_allocated_bytes = d.cellsAllocatedBytes
+  o.cells_reclaimable_bytes = d.cellsReclaimableBytes
+  o.commit_horizon = uint64(d.commitHorizon)
+  o.would_tombstone = uint64(d.wouldTombstone)
+  o.tombstoned_unreachable = uint64(d.tombstonedUnreachable)
+  o.segments_compactable = uint64(d.segmentsCompactable)
+  o.reclaimable_bytes = d.reclaimableBytes
+  o.index_snapshot = int32(ord(d.indexSnapshot))
+  o.shallow = int32(ord(d.shallow))
+  o.scrubbed = int32(ord(d.scrubbed))
+  o.healthy = int32(ord(d.healthy))
+  if d.segments.len > 0:
+    let buf = c_malloc(csize_t(d.segments.len * sizeof(CRocaosDoctorSegment)))
+    if buf == nil:
+      setLastError("malloc failed")
+      return ROCAOS_ERR_IO
+    o.segments = cast[ptr UncheckedArray[CRocaosDoctorSegment]](buf)
+    for i, s in d.segments:
+      o.segments[i] = CRocaosDoctorSegment(seg_id: s.segId, cold: int32(ord(s.cold)),
+        bytes: s.bytes, live_bytes: s.liveBytes, tombstoned_bytes: s.tombstonedBytes,
+        dead_bytes: s.deadBytes)
+    o.segment_count = uint64(d.segments.len)
+  if d.errors.len > 0:
+    var size = d.errors.len * sizeof(cstring)
+    for e in d.errors: size += e.len + 1
+    let buf = c_malloc(csize_t(size))
+    if buf == nil:
+      setLastError("malloc failed")
+      return ROCAOS_ERR_IO
+    zeroMem(buf, size)
+    o.errors = cast[ptr UncheckedArray[cstring]](buf)
+    var at = cast[uint](buf) + uint(d.errors.len * sizeof(cstring))
+    for i, e in d.errors:
+      o.errors[i] = cast[cstring](at)
+      copyMem(cast[pointer](at), cstring(e), e.len)
+      at += uint(e.len + 1)
+    o.error_count = uint64(d.errors.len)
+  result = exportScrub(d.scrub, addr o.scrub)
+  if result == ROCAOS_OK and not d.healthy:
+    setLastError("doctor found damage: " & d.errors[0])
+    result = ROCAOS_ERR_CORRUPTION
+
+proc rocaos_reader_doctor*(readerPtr: pointer, full_scrub: int32,
+                           outReport: ptr CRocaosDoctorReport): int32 {.exportc, cdecl, dynlib.} =
+  ## Takes no lock and writes nothing. Its diagnostic is in `rocaos_last_error`.
+  rocaosEnsureNimInit()
+  clearLastError()
+  if outReport != nil: zeroMem(outReport, sizeof(CRocaosDoctorReport))
+  if readerPtr == nil or outReport == nil:
+    setLastError("NULL argument to rocaos_reader_doctor")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let report = cast[RoCaosSnapshotReader](readerPtr).doctor(fullScrub = full_scrub != 0'i32)
+    result = exportDoctor(report, outReport)
+    if result == ROCAOS_ERR_IO: rocaos_doctor_report_free(outReport)
+  except CatchableError as e:
+    rocaos_doctor_report_free(outReport)
+    setLastError(e.msg)
+    result = ROCAOS_ERR_IO
+  except Defect as e:
+    rocaos_doctor_report_free(outReport)
+    setLastError(e.msg)
+    result = ROCAOS_ERR_IO
 
 proc rocaos_scrub_dir*(dirPath: cstring, outReport: ptr CRocaosScrubReport): int32 {.
     exportc, cdecl, dynlib.} =

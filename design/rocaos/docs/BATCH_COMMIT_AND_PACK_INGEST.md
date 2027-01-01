@@ -8,8 +8,16 @@
 - While a batch is open, object posts (SHA-1 and SHA-256, and the post inside
   `rocaos_apply_delta_put`) are **staged in memory**. They may arrive in any order. No `HEAD`,
   `GET`, reader, GC, snapshot or backup sees them.
-- All other writes (refs, handles, workspaces, checkpoints, epochs, GC) stay immediate and are not
-  part of the batch. A ref cannot name a staged object: commit first.
+- Ref updates staged with `rocaos_batch_cas_ref_sha1` / `_sha256` and
+  `rocaos_batch_delete_ref_sha1` / `_sha256` (Rust: `WriteBatch::cas_ref` / `delete_ref`) are part
+  of the batch and may name staged objects. Commit compares every expected value first: one stale
+  value (`ROCAOS_ERR_CAS_CONFLICT`), a delete of an absent ref (`ROCAOS_ERR_NOT_FOUND`) or a
+  missing target (`ROCAOS_ERR_CLOSURE`) rejects the whole batch, objects included. A batch names
+  each ref once and holds at most `MaxWriteBatchRefs` (65,536) updates.
+- `rocaos_batch_ingest_pack_sha1` / `_sha256` (Rust: `WriteBatch::ingest_pack_*`) stage a pack's
+  objects in the open batch.
+- All other writes (`rocaos_cas_ref_*`, handles, workspaces, checkpoints, epochs, GC) stay
+  immediate and are not part of the batch. An immediate ref update cannot name a staged object.
 - Commit checks `P2` closure over (stored ∪ staged). A missing or wrong-kind reference refuses the
   whole batch before anything changes.
 - A refused post (malformed object, size limit) rolls the batch back at once. Later posts are
@@ -28,14 +36,17 @@
 3. After a rollover, the directory is `fsync`ed. Then one WAL write and one `fsync`: a
    `walRollPackSegment` frame per rollover, then a single
    `walPostGitBatch` (op `24`) frame holding `u32 count` and, per object, a `u32` length and a
-   `walPostGitObject256` body.
+   `walPostGitObject256` body. A batch with ref updates appends `u32 count` and, per update, a
+   `u8` operation (1 set, 2 delete), the ref name (`string16`; SHA-1 refs with their namespace
+   prefix) and, for a set, the 32-byte target.
 4. Only then is the in-memory index changed.
 
 So a batch is one atomic WAL commit (`walPostGitBatch`) with amortized durability costs: touched
 slab segments, the directory on rollover and the WAL are synced once per batch rather than once
 per object. Even a one-segment batch takes at least two `fsync`s.
 
-The frame has one tag, so a power cut leaves either every object of the batch or none. After a
+The frame has one tag, so a power cut leaves either every object and ref update of the batch or
+none. After a
 rollover, a cut may leave unindexed records of the lost batch in a sealed segment; they are dead
 space until compaction.
 
@@ -59,6 +70,7 @@ supersedes the log. Rust has `RocaosError::PostCommit` / `Poisoned`, Python `Roc
 
 **Downgrade:** builds older than this one do not know op `24`. They treat a batch frame at the end
 of the WAL as a torn tail (and drop that batch), and refuse the store as corrupt if frames follow.
+The same holds for builds that do not know ref updates and a frame that carries them.
 
 ## Pack v2 ingestion
 
@@ -83,6 +95,10 @@ itself does not resolve, and no CLI tag catalog entry is written. `tag_count` in
 many there were; callers that need tags by id keep using `rocaos import-pack`.
 
 ## Verification
+
+`tests/test_rocaos_batch_refs.nim` (shard 1) holds the release gates of multi-ref batches: a stale
+ref rejects everything, readers see old or new objects and refs, and images of a power cut at
+every WAL byte and around every slab, `.ridx` and snapshot write recover all or nothing.
 
 `tests/test_rocaos_batch_pack.nim` (`ROCAOS_CHECK_STAGE=nim ROCAOS_CHECK_SHARD=3` in `scripts/check_rocaos.sh`):
 

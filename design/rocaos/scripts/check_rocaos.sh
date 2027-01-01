@@ -120,6 +120,10 @@ if want nim; then
     nim c --parallelBuild:2 --threads:off -d:release --assertions:on \
       --nimcache:"$WORK_TMP/nc_crash" -o:"$WORK_TMP/test_rocaos_disk_crash" tests/test_rocaos_disk_crash.nim >/dev/null
     "$WORK_TMP/test_rocaos_disk_crash"
+
+    # Release gates: multi-ref CAS batches (reader isolation, power cuts), lazy `.ridx`, reader doctor.
+    nim c -r --parallelBuild:2 --threads:on --mm:atomicArc -d:useMalloc -d:release --assertions:on \
+      --nimcache:"$WORK_TMP/nc_batch_refs" -o:"$WORK_TMP/test_batch_refs" tests/test_rocaos_batch_refs.nim >/dev/null
   fi
 
   if shard 2; then

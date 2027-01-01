@@ -3,6 +3,7 @@
 mod admin;
 mod archive;
 mod backup;
+mod doctor;
 mod grep;
 mod inspect;
 mod migrate;
@@ -38,6 +39,7 @@ const USAGE: &str = "usage: rocaos <command> [options] <store_dir> ...
   stats <store> [--json]
   fsck <store> [--json]
   scrub <store> [--json]                            online, read-only integrity check
+  doctor <store> [--json]                           health and space report, changes nothing
   backup <src_store> <dst_dir> [--json]             point-in-time clone, then verified
   archive <store> <ref_or_oid|--workspace <ws>> <out.tar|out.tar.gz|->
         [--format tar|tar.gz] [--prefix <dir/>]     reproducible tarball, no checkout
@@ -259,6 +261,7 @@ fn run(args: &Args) -> Result<()> {
         Some("stats") => admin::stats(args),
         Some("fsck") => admin::fsck(args),
         Some("scrub") => scrub::run(args),
+        Some("doctor") => doctor::run(args),
         Some("backup") => backup::run(args),
         Some("hash-object") => objects::hash_object(args),
         Some("cat-file") => objects::cat_file(args),

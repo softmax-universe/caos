@@ -171,7 +171,8 @@ fn push_one(
     if options.dry_run {
         return Ok(());
     }
-    repo.import(&[new], |oid| local.read(oid))?;
+    // A no-op for what `push_pack` stored; else the same walk into one write batch.
+    repo.import_atomic(&[new], |oid| local.read(oid))?;
     if dst.starts_with("refs/heads/") && repo.get(&new)?.0 != Kind::Commit {
         return Err(Error::usage("a branch has to point to a commit"));
     }
@@ -186,35 +187,83 @@ fn push_one(
     repo.set_ref(dst, new, Some(old))
 }
 
+/// Stores what the store lacks of all pushed tips as one pack in one write batch. The tips of
+/// the store's refs that the local repository has bound the pack.
+fn push_pack(repo: &mut Repo, algo: Algo, specs: &[String]) -> Result<()> {
+    let mut wants = Vec::new();
+    for spec in specs {
+        let src = spec.trim_start_matches('+').split_once(':').map_or("", |s| s.0);
+        if src.is_empty() {
+            continue;
+        }
+        // An unresolvable source is reported for its ref by `push_one`.
+        let args = ["rev-parse", "--verify", "--quiet", "--end-of-options", src];
+        if let Some(hex) = git::output(&args)? {
+            let oid = Oid::parse(&hex)?;
+            if !repo.contains(&oid)? {
+                wants.push(oid.to_string());
+            }
+        }
+    }
+    if wants.is_empty() {
+        return Ok(());
+    }
+    let mut local = git::CatFile::new(false)?;
+    for (_, have) in repo.refs(algo)? {
+        if local.has(&have)? {
+            wants.push(format!("^{have}"));
+        }
+    }
+    let pack = git::pack_objects(&wants)?;
+    // Else `push_one` stores it from `git cat-file`, in little memory.
+    if pack.len() <= repo::BATCH_PACK_BYTES {
+        repo.ingest_pack(algo, &pack)?;
+    }
+    Ok(())
+}
+
 fn push(dir: &Path, specs: &[String], options: &Options, out: &mut impl Write) -> Result<()> {
     let mut repo = Repo::open(dir)?;
     let algo = git::object_format()?;
     let mut local = git::CatFile::new(true)?;
     let fresh = !repo.refs(algo)?.iter().any(|(name, _)| name.starts_with("refs/heads/"));
-    for spec in specs {
-        let (force, spec) = match spec.strip_prefix('+') {
-            Some(rest) => (true, rest),
-            None => (false, spec.as_str()),
-        };
-        let (src, dst) =
-            spec.split_once(':').ok_or_else(|| Error::usage(format!("bad refspec {spec:?}")))?;
-        match push_one(&mut repo, &mut local, options, algo, force, src, dst) {
-            Ok(()) => writeln!(out, "ok {dst}")?,
-            Err(e) => {
-                writeln!(out, "error {dst} {}", e.message.replace('\n', " "))?;
-                // The reader may be mid-object after a failed read.
-                local = git::CatFile::new(true)?;
-            }
+    if !options.dry_run {
+        // `push_one` stores whatever is still missing and reports what cannot be stored.
+        if let Err(e) = push_pack(&mut repo, algo, specs) {
+            eprintln!("git-remote-rocaos: storing ref by ref ({})", e.message.replace('\n', " "));
         }
     }
-    // The first push of a repository makes its checked-out branch the default.
-    if fresh && !options.dry_run && repo.recorded_head(algo).is_none() {
-        if let Some(head) = git::output(&["symbolic-ref", "--quiet", "HEAD"])? {
-            if repo.get_ref(algo, &head)?.is_some() {
-                repo.set_head(algo, &head)?;
+    // Reported only once the one flush for all the refs has made them durable.
+    let mut report = Vec::new();
+    repo.deferred(|repo| {
+        for spec in specs {
+            let (force, spec) = match spec.strip_prefix('+') {
+                Some(rest) => (true, rest),
+                None => (false, spec.as_str()),
+            };
+            let (src, dst) = spec
+                .split_once(':')
+                .ok_or_else(|| Error::usage(format!("bad refspec {spec:?}")))?;
+            match push_one(repo, &mut local, options, algo, force, src, dst) {
+                Ok(()) => writeln!(report, "ok {dst}")?,
+                Err(e) => {
+                    writeln!(report, "error {dst} {}", e.message.replace('\n', " "))?;
+                    // The reader may be mid-object after a failed read.
+                    local = git::CatFile::new(true)?;
+                }
             }
         }
-    }
+        // The first push of a repository makes its checked-out branch the default.
+        if fresh && !options.dry_run && repo.recorded_head(algo).is_none() {
+            if let Some(head) = git::output(&["symbolic-ref", "--quiet", "HEAD"])? {
+                if repo.get_ref(algo, &head)?.is_some() {
+                    repo.set_head(algo, &head)?;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    out.write_all(&report)?;
     repo.close(true)?;
     writeln!(out)?;
     Ok(())

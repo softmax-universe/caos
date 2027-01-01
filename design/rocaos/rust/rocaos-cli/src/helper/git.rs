@@ -128,6 +128,24 @@ impl Drop for CatFile {
     }
 }
 
+/// A pack of what `revs` (ids, `^id` to exclude) name in the local repository.
+pub fn pack_objects(revs: &[String]) -> Result<Vec<u8>> {
+    let mut child = Command::new(git_bin())
+        .args(["pack-objects", "--revs", "--stdout", "--delta-base-offset", "-q"])
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let input: String = revs.iter().map(|r| format!("{r}\n")).collect();
+    // git reads all of stdin before it writes the pack.
+    child.stdin.take().ok_or_else(|| Error::io("no pipe to git"))?.write_all(input.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(Error::io("git pack-objects failed"));
+    }
+    Ok(out.stdout)
+}
+
 /// Adds a pack to the local repository; returns the `.keep` file that protects it until git
 /// has updated its refs.
 pub fn index_pack(pack: &[u8]) -> Result<Option<String>> {

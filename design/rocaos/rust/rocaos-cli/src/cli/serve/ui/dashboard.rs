@@ -48,6 +48,43 @@ fn host_of(header: Option<&str>) -> &str {
         .unwrap_or("HOST:PORT")
 }
 
+/// What is cheap to know now, and what the last `GET /admin/doctor` found: a page load does
+/// not run the doctor, which copies the store.
+fn health(out: &mut String, d: &Daemon) -> Result<()> {
+    let horizon = {
+        let repo = d.repo.lock().map_err(|_| Error::io("writer lock"))?;
+        repo.store().commit_horizon()?.0
+    };
+    let mut rows = vec![
+        ("last scrub", d.admin.scrub_status().to_string()),
+        ("commit horizon", if horizon == 0 { "unlimited".into() } else { horizon.to_string() }),
+    ];
+    let last = d.admin.last_doctor();
+    if let Some((timestamp, report)) = &last {
+        let o = &report.objects;
+        rows.extend([
+            ("doctor", if report.healthy() { "ok" } else { "DAMAGED" }.to_string()),
+            ("doctor run at (Unix time)", timestamp.to_string()),
+            ("live objects", o.live.to_string()),
+            ("tombstoned objects", o.tombstoned.to_string()),
+            ("cold-tier objects", o.cold_tier.to_string()),
+            ("segment utilization", format!("{:.1}%", 100.0 * report.segment_utilization())),
+            ("dead bytes", report.dead_bytes().to_string()),
+            ("reclaimable by compaction", report.gc.reclaimable_bytes.to_string()),
+            ("WAL frames to replay", report.wal.tail_frames.to_string()),
+        ]);
+    }
+    out.push_str("<h2>Health</h2><table>");
+    for (name, value) in rows {
+        let _ = write!(out, "<tr><th>{name}</th><td>{}</td></tr>", escape(&value));
+    }
+    out.push_str("</table>");
+    if last.is_none() {
+        out.push_str("<p>For a full report, request <code>GET /admin/doctor</code>.</p>");
+    }
+    Ok(())
+}
+
 pub fn page(d: &Daemon, host: Option<&str>) -> Result<Response> {
     let view = d.view()?;
     let refs: Vec<(String, String)> = (view.refs.iter().chain(&view.refs256))
@@ -125,5 +162,9 @@ pub fn page(d: &Daemon, host: Option<&str>) -> Result<Response> {
         let _ = write!(out, "<tr><th>{name}</th><td>{value}</td></tr>");
     }
     out.push_str("</table>");
+    // The admin figures are behind the token, as `/admin/*` is.
+    if d.admin.authenticated() {
+        health(&mut out, d)?;
+    }
     Ok(super::page(200, "Repository", &out))
 }

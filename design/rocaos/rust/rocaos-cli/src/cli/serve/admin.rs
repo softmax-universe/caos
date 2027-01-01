@@ -12,6 +12,7 @@ use std::{
 };
 
 use rocaos_cli::{
+    doctor,
     json::Json,
     object::Algo,
     repo::Usage,
@@ -64,6 +65,8 @@ pub struct State {
     backup_root: Option<PathBuf>,
     traffic: [Traffic; 3],
     last_scrub: Mutex<LastScrub>,
+    /// Unix time and result of the last `/admin/doctor`, for `/ui`.
+    last_doctor: Mutex<Option<(u64, doctor::Report)>>,
 }
 
 impl State {
@@ -79,7 +82,18 @@ impl State {
             })
             .transpose()?;
         let last_scrub = Mutex::new(LastScrub { timestamp: 0, status: "never", findings: 0 });
-        Ok(State { authenticated, backup_root, traffic: Default::default(), last_scrub })
+        let traffic = Default::default();
+        let last_doctor = Mutex::new(None);
+        Ok(State { authenticated, backup_root, traffic, last_scrub, last_doctor })
+    }
+
+    pub fn last_doctor(&self) -> Option<(u64, doctor::Report)> {
+        self.last_doctor.lock().ok().and_then(|last| last.clone())
+    }
+
+    /// `never`, `ok`, `corrupt` or `error`.
+    pub fn scrub_status(&self) -> &'static str {
+        self.last_scrub.lock().map_or("error", |last| last.status)
     }
 
     /// Whether requests need the bearer token.
@@ -114,12 +128,15 @@ pub fn handle(d: &Daemon, r: &Request) -> Result<Response> {
     match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/metrics") => Ok(Response::new(200, OPENMETRICS, Stats::of(d)?.openmetrics())),
         ("GET", "/admin/stats") => Ok(Response::json(Stats::of(d)?.json())),
+        ("GET", "/admin/doctor") => examine(d),
         ("POST", "/admin/scrub") => online_scrub(d),
         ("POST", "/admin/backup") => backup(d, &r.body),
         ("POST", "/admin/gc") => gc(d, &r.body),
-        (_, "/metrics" | "/admin/stats" | "/admin/scrub" | "/admin/backup" | "/admin/gc") => {
-            Ok(Response::text(405, "method not allowed"))
-        }
+        (
+            _,
+            "/metrics" | "/admin/stats" | "/admin/doctor" | "/admin/scrub" | "/admin/backup"
+            | "/admin/gc",
+        ) => Ok(Response::text(405, "method not allowed")),
         _ => Ok(Response::text(404, "not found")),
     }
 }
@@ -254,6 +271,20 @@ impl Stats {
         }
         out + "# EOF\n"
     }
+}
+
+/// `GET /admin/doctor`: writers wait while the store is copied, not while the copy is examined.
+fn examine(d: &Daemon) -> Result<Response> {
+    let copy = {
+        let mut repo = d.repo.lock().map_err(|_| Error::io("writer lock"))?;
+        repo.flush()?;
+        doctor::Scratch::copy(repo.dir())?
+    };
+    let report = doctor::examine(copy)?;
+    let response = Response::json(report.json());
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs());
+    *d.admin.last_doctor.lock().map_err(|_| Error::io("doctor lock"))? = Some((timestamp, report));
+    Ok(response)
 }
 
 /// Verifies a snapshot of the live store. The writer lock is only held to pin it.

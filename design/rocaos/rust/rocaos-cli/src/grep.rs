@@ -2,7 +2,7 @@
 //! scanned once, however many paths name it; see `docs/GIT_GREP_AND_SEARCH.md`.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ops::ControlFlow,
     rc::Rc,
     time::Instant,
@@ -117,6 +117,8 @@ struct Frame {
     rest: IntoIter<Node>,
     /// Matching files seen before it.
     before: u64,
+    /// Levels of directories walked below it.
+    height: usize,
 }
 
 /// Whether `path` is the prefix or below it.
@@ -137,7 +139,9 @@ pub fn search(
     let mut trees: HashMap<Oid, Vec<Node>> = HashMap::new();
     let mut blobs: HashMap<Oid, Rc<Vec<Line>>> = HashMap::new();
     // Trees searched as a whole without a match: not walked again, wherever they are mounted.
-    let mut barren: HashSet<Oid> = HashSet::new();
+    // Each keeps its height: where it is mounted so deep that a walk would pass `MAX_DEPTH`, it
+    // is walked again and refused, as without the cache.
+    let mut barren: HashMap<Oid, usize> = HashMap::new();
     let mut entries = |tree: Oid| -> Result<IntoIter<Node>> {
         Ok(match trees.get(&tree) {
             Some(nodes) => nodes.clone(),
@@ -149,7 +153,13 @@ pub fn search(
         }
         .into_iter())
     };
-    let mut stack = vec![Frame { tree: root, path: Vec::new(), rest: entries(root)?, before: 0 }];
+    let mut stack = vec![Frame {
+        tree: root,
+        path: Vec::new(),
+        rest: entries(root)?,
+        before: 0,
+        height: 0,
+    }];
     while let Some(frame) = stack.last_mut() {
         if options.deadline.is_some_and(|d| Instant::now() >= d) {
             summary.timed_out = true;
@@ -160,9 +170,13 @@ pub fn search(
             let dir = &frame.path[..frame.path.len().saturating_sub(1)];
             let whole = under(dir, &options.prefix);
             if whole && frame.before == summary.files_matched {
-                barren.insert(frame.tree);
+                barren.insert(frame.tree, frame.height);
             }
+            let height = frame.height;
             stack.pop();
+            if let Some(parent) = stack.last_mut() {
+                parent.height = parent.height.max(height + 1);
+            }
             continue;
         };
         let path = [frame.path.as_slice(), &node.name].concat();
@@ -170,7 +184,14 @@ pub fn search(
         if node.is_dir() {
             let below = [path.as_slice(), b"/"].concat();
             let above = options.prefix.starts_with(&below);
-            if !(inside || above) || (inside && barren.contains(&node.oid)) {
+            if !(inside || above) {
+                continue;
+            }
+            let cached = barren.get(&node.oid).filter(|&&h| inside && stack.len() + h <= MAX_DEPTH);
+            if let Some(&height) = cached {
+                if let Some(parent) = stack.last_mut() {
+                    parent.height = parent.height.max(height + 1);
+                }
                 continue;
             }
             if stack.len() > MAX_DEPTH {
@@ -178,7 +199,7 @@ pub fn search(
             }
             let rest = entries(node.oid)?;
             let before = summary.files_matched;
-            stack.push(Frame { tree: node.oid, path: below, rest, before });
+            stack.push(Frame { tree: node.oid, path: below, rest, before, height: 0 });
             continue;
         }
         if !inside || node.mode & 0o170000 != 0o100000 {

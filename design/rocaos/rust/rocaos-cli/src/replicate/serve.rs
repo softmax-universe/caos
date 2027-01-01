@@ -230,20 +230,17 @@ fn state<H: Host>(repo: &mut Repo<H>, workspaces: bool, extra: &[String]) -> Res
 }
 
 fn import<H: Host>(repo: &mut Repo<H>, algo: Algo, data: &[u8]) -> Result<()> {
-    let pack = pack::read(algo, data, |id| repo.get(id).ok())?;
-    repo.import(&pack.order, |oid| {
-        pack.objects.get(oid).cloned().ok_or_else(|| {
-            Error::new(
-                EXIT_CLOSURE,
-                format!(
-                    "object {oid} is neither in the pack nor in the destination (history the \
-                     source's commit horizon pruned cannot be seeded: start the replica from \
-                     rocaos backup)"
-                ),
-            )
-        })
-    })?;
-    Ok(())
+    repo.ingest_pack(algo, data).map_err(|e| match e.code {
+        EXIT_CLOSURE => Error::new(
+            EXIT_CLOSURE,
+            format!(
+                "{e} (an object is neither in the pack nor in the destination: history the \
+                 source's commit horizon pruned cannot be seeded, start the replica from \
+                 rocaos backup)"
+            ),
+        ),
+        _ => e,
+    })
 }
 
 /// Checks every change against the refs as they are, then makes them all. The caller is the
@@ -286,21 +283,23 @@ fn update<H: Host>(
             }
         }
     }
-    // Deletions first: a ref may turn into a directory.
-    for u in updates.iter().filter(|u| u.new.is_none()) {
-        if let Some(old) = u.old {
-            repo.delete_ref(old.algo(), &u.name, Some(old))?;
+    repo.deferred(|repo| {
+        // Deletions first: a ref may turn into a directory.
+        for u in updates.iter().filter(|u| u.new.is_none()) {
+            if let Some(old) = u.old {
+                repo.delete_ref(old.algo(), &u.name, Some(old))?;
+            }
         }
-    }
-    for u in updates {
-        if let Some(new) = u.new {
-            repo.set_ref(&u.name, new, Some(u.old))?;
+        for u in updates {
+            if let Some(new) = u.new {
+                repo.set_ref(&u.name, new, Some(u.old))?;
+            }
         }
-    }
-    for (algo, head) in heads {
-        repo.set_head(*algo, head)?;
-    }
-    Ok(())
+        for (algo, head) in heads {
+            repo.set_head(*algo, head)?;
+        }
+        Ok(())
+    })
 }
 
 fn workspace<H: Host>(

@@ -7,7 +7,7 @@
 //! without a ref are ignored, so a crash never hides a ref.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
     path::{Path, PathBuf},
     sync::Arc,
@@ -22,7 +22,7 @@ use rocaos_packet::ReliableServerEndpoint;
 
 use crate::{
     object::{self, Algo, Kind, Oid},
-    Error, Result, EXIT_CLOSURE, EXIT_CONFLICT,
+    pack, Error, Result, EXIT_CLOSURE, EXIT_CONFLICT,
 };
 
 const CATALOG_REF: &str = "refs/rocaos/catalog";
@@ -35,6 +35,18 @@ const LOCK_FILE: &str = "rocaos-cli.lock";
 const CONFIG_FILE: &str = "rocaos-cli.conf";
 /// Unsynced bytes after which a bulk import flushes.
 const SYNC_BYTES: usize = 32 << 20;
+
+/// Object bytes one [`Repo::import_atomic`] holds in memory.
+const ATOMIC_IMPORT_BYTES: usize = 256 << 20;
+/// The largest pack a local push or import hands to [`Repo::ingest_pack`]: the batch holds every
+/// object inflated. Larger ones are stored object by object, in little memory.
+pub const BATCH_PACK_BYTES: usize = 256 << 20;
+
+/// The engine's refusals of a pack that is sound but too large for one write batch.
+fn over_batch_limit(e: &RocaosError) -> bool {
+    matches!(e, RocaosError::InvalidArgument(m)
+        if m.contains("MaxWriteBatchBytes") || m.contains("frame exceeds"))
+}
 
 /// Runs `$body` with `$id` bound to the typed id inside an [`Oid`].
 macro_rules! typed {
@@ -278,10 +290,16 @@ pub fn check_ref_name(name: &str) -> Result<()> {
 /// packet endpoint, which has to own it to apply datagrams.
 pub trait Host {
     fn store(&self) -> &Store;
+    /// Exclusive access, which a write batch needs.
+    fn store_mut(&mut self) -> &mut Store;
 }
 
 impl Host for Store {
     fn store(&self) -> &Store {
+        self
+    }
+
+    fn store_mut(&mut self) -> &mut Store {
         self
     }
 }
@@ -289,6 +307,10 @@ impl Host for Store {
 impl Host for ReliableServerEndpoint {
     fn store(&self) -> &Store {
         &self.server.store
+    }
+
+    fn store_mut(&mut self) -> &mut Store {
+        &mut self.server.store
     }
 }
 
@@ -300,6 +322,8 @@ pub struct Repo<H: Host = Store> {
     unsynced: usize,
     /// Set during a bulk import: tags are recorded by the following [`Repo::reserve_names`].
     bulk: bool,
+    /// Set inside [`Repo::deferred`]: ref and catalog writes wait for its one flush.
+    deferred: bool,
     // Declared after `host`, so that the lock outlives the store.
     _lock: Option<File>,
 }
@@ -371,6 +395,7 @@ impl<H: Host> Repo<H> {
             catalogs: Default::default(),
             unsynced: 0,
             bulk: false,
+            deferred: false,
             _lock: lock,
         };
         for algo in Algo::ALL {
@@ -408,6 +433,174 @@ impl<H: Host> Repo<H> {
         self.store().sync()?;
         self.unsynced = 0;
         Ok(())
+    }
+
+    /// A flush that [`Repo::deferred`] postpones.
+    fn barrier(&mut self) -> Result<()> {
+        if self.deferred {
+            return Ok(());
+        }
+        self.flush()
+    }
+
+    /// Runs many ref updates and makes them durable with one flush at the end, also when `f`
+    /// fails half way. The updates are still separate: a crash keeps a prefix of them.
+    pub fn deferred<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let outer = std::mem::replace(&mut self.deferred, true);
+        let result = f(self);
+        self.deferred = outer;
+        self.barrier()?;
+        result
+    }
+
+    /// Stores every object of a Git Pack v2 stream (thin packs included) in one engine write
+    /// batch: a single `fsync(slab)` then `fsync(wal)`, and on a damaged pack or a missing
+    /// object nothing is stored. Annotated tags are also recorded in the ref catalog. No ref is
+    /// moved. A pack beyond the engine's batch limits is stored object by object instead.
+    pub fn ingest_pack(&mut self, algo: Algo, data: &[u8]) -> Result<()> {
+        let ingested = match algo {
+            Algo::Sha1 => self.store().ingest_pack_sha1(data),
+            Algo::Sha256 => self.store().ingest_pack_sha256(data),
+        };
+        match ingested {
+            Ok(info) if info.tag_count == 0 => Ok(()),
+            Ok(_) => {
+                let pack = pack::read(algo, data, |id| self.get(id).ok())?;
+                let tags = pack.order.iter().filter_map(|oid| {
+                    let (kind, body) = &pack.objects[oid];
+                    (*kind == Kind::Tag).then(|| (*oid, body.clone()))
+                });
+                self.record_tags(algo, tags.collect())
+            }
+            // The engine holds tags as blobs, so it cannot follow a tag id to one stored
+            // earlier. This side can; a really missing object fails the batch below.
+            Err(RocaosError::Closure(_)) => {
+                let mut pack = pack::read(algo, data, |id| self.get(id).ok())?;
+                let mut seen = HashSet::new();
+                let objects = pack.order.iter().filter(|&&oid| seen.insert(oid)).map(|oid| {
+                    let (kind, body) = pack.objects.remove(oid).expect("listed once");
+                    (*oid, kind, body)
+                });
+                let objects = objects.collect();
+                self.write_batch(algo, objects)
+            }
+            Err(e) if over_batch_limit(&e) => {
+                let pack = pack::read(algo, data, |id| self.get(id).ok())?;
+                self.import(&pack.order, |oid| {
+                    pack.objects.get(oid).cloned().ok_or_else(|| {
+                        Error::new(EXIT_CLOSURE, format!("missing object {oid}"))
+                    })
+                })?;
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// [`Repo::import`] as one atomic write batch: nothing is stored unless everything is.
+    /// Returns the number of objects stored.
+    pub fn import_atomic(
+        &mut self,
+        roots: &[Oid],
+        mut source: impl FnMut(&Oid) -> Result<(Kind, Vec<u8>)>,
+    ) -> Result<usize> {
+        enum Step {
+            Visit(Oid),
+            Take(Oid, Kind, Vec<u8>),
+        }
+        let mut stack: Vec<Step> = roots.iter().map(|&o| Step::Visit(o)).collect();
+        let mut seen = HashSet::new();
+        let mut objects = Vec::new();
+        let mut bytes = 0;
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Visit(oid) => {
+                    if !seen.insert(oid) || self.contains(&oid)? {
+                        continue;
+                    }
+                    let (kind, body) = source(&oid)?;
+                    if object::hash(oid.algo(), kind, &body) != oid {
+                        return Err(Error::corruption(format!("object {oid} does not match its id")));
+                    }
+                    let deps = object::references(oid.algo(), kind, &body)?;
+                    bytes += body.len();
+                    // Too much for one batch: store as it comes.
+                    if bytes > ATOMIC_IMPORT_BYTES {
+                        return self.import(roots, source);
+                    }
+                    stack.push(Step::Take(oid, kind, body));
+                    stack.extend(deps.into_iter().map(Step::Visit));
+                }
+                Step::Take(oid, kind, body) => objects.push((oid, kind, body)),
+            }
+        }
+        let stored = objects.len();
+        if let Some(algo) = roots.first().map(Oid::algo) {
+            self.write_batch(algo, objects)?;
+        }
+        Ok(stored)
+    }
+
+    /// Commits objects of one namespace in one engine write batch; the engine checks closure.
+    fn write_batch(&mut self, algo: Algo, objects: Vec<(Oid, Kind, Vec<u8>)>) -> Result<()> {
+        if objects.is_empty() {
+            return Ok(());
+        }
+        let staged: HashSet<Oid> = objects.iter().map(|o| o.0).collect();
+        for (oid, kind, body) in &objects {
+            if *kind == Kind::Tag {
+                let target = object::references(algo, Kind::Tag, body)?[0];
+                if !staged.contains(&target) && !self.contains(&target)? {
+                    let what = format!("tag {oid} names missing object {target}");
+                    return Err(Error::new(EXIT_CLOSURE, what));
+                }
+            }
+        }
+        let mut tags = Vec::new();
+        let mut batch = self.host.store_mut().begin_batch()?;
+        for (oid, kind, body) in objects {
+            let stored = match kind {
+                Kind::Commit => rocaos::ObjectKind::Commit,
+                Kind::Tree => rocaos::ObjectKind::Tree,
+                Kind::Blob | Kind::Tag => rocaos::ObjectKind::Blob,
+            };
+            match algo {
+                Algo::Sha1 => drop(batch.post::<Sha1Oid>(stored, &body)?),
+                Algo::Sha256 => drop(batch.post::<Sha256Oid>(stored, &body)?),
+            }
+            if kind == Kind::Tag {
+                tags.push((oid, body));
+            }
+        }
+        batch.commit()?;
+        self.record_tags(algo, tags)
+    }
+
+    /// Pins and catalogs tags whose blobs are stored, with one flush.
+    fn record_tags(&mut self, algo: Algo, tags: Vec<(Oid, Vec<u8>)>) -> Result<()> {
+        if tags.is_empty() {
+            return Ok(());
+        }
+        let mut pending: HashMap<Oid, Vec<u8>> = tags.into_iter().collect();
+        let order: Vec<Oid> = pending.keys().copied().collect();
+        let bulk = std::mem::replace(&mut self.bulk, true);
+        let recorded = self.deferred(|repo| {
+            for oid in order {
+                // A tag of a tag: the inner one first.
+                let mut chain = Vec::new();
+                let mut next = oid;
+                while let Some(body) = pending.remove(&next) {
+                    next = object::references(algo, Kind::Tag, &body)?[0];
+                    chain.push(body);
+                }
+                for body in chain.into_iter().rev() {
+                    repo.put_tag(algo, &body)?;
+                }
+            }
+            repo.save_catalog(algo)
+        });
+        self.bulk = bulk;
+        recorded
     }
 
     /// Whether `oid` is live. A live object has its whole closure.
@@ -572,7 +765,7 @@ impl<H: Host> Repo<H> {
 
     fn pin(&mut self, name: &str, target: &Oid) -> Result<()> {
         typed!(target, id => self.store().cas_ref(name, id, Expect::Any))?;
-        self.flush()
+        self.barrier()
     }
 
     fn unpin(&mut self, algo: Algo, name: &str) -> Result<()> {
@@ -582,13 +775,13 @@ impl<H: Host> Repo<H> {
                 Algo::Sha256 => self.store().delete_ref::<Sha256Oid>(name, None)?,
             }
         }
-        self.flush()
+        self.barrier()
     }
 
     fn save_catalog(&mut self, algo: Algo) -> Result<()> {
         let body = self.catalogs[algo as usize].encode();
         let blob = self.post(algo, &object::frame(Kind::Blob, &body))?;
-        self.flush()?;
+        self.barrier()?;
         self.pin(CATALOG_REF, &blob)
     }
 

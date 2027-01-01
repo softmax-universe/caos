@@ -366,25 +366,20 @@ pub fn receive_pack(daemon: &Daemon, mut data: &[u8]) -> Result<Response> {
         return Ok(result(SERVICE, Vec::new()));
     }
 
-    // The pack is parsed and verified without the writer lock.
-    let view = daemon.view()?;
-    let pack = if data.is_empty() {
-        Ok(None)
-    } else {
-        pack::read(Algo::Sha1, data, |id| view.snapshot.get(id).ok()).map(Some)
-    };
     let statuses = daemon.write(|repo| {
-        let unpacked = pack.and_then(|pack| {
-            let mut roots: Vec<Oid> = commands.iter().filter_map(|c| c.new).collect();
-            if let Some(pack) = &pack {
-                roots.extend_from_slice(&pack.order);
+        // One write batch: the whole pack is stored, or none of it.
+        let unpacked = if data.is_empty() { Ok(()) } else { repo.ingest_pack(Algo::Sha1, data) };
+        let unpacked = unpacked.map_err(|e| match e.code {
+            EXIT_CLOSURE => Error::new(EXIT_CLOSURE, format!("missing object: {e}")),
+            _ => e,
+        });
+        let unpacked = unpacked.and_then(|()| {
+            for new in commands.iter().filter_map(|c| c.new) {
+                if !repo.contains(&new)? {
+                    return Err(Error::new(EXIT_CLOSURE, format!("missing object {new}")));
+                }
             }
-            repo.import(&roots, |oid| {
-                pack.as_ref()
-                    .and_then(|p| p.objects.get(oid))
-                    .cloned()
-                    .ok_or_else(|| Error::new(EXIT_CLOSURE, format!("missing object {oid}")))
-            })
+            Ok(())
         });
         let mut report = Vec::new();
         pkt(
@@ -394,25 +389,30 @@ pub fn receive_pack(daemon: &Daemon, mut data: &[u8]) -> Result<Response> {
                 Err(e) => format!("unpack {}\n", one_line(e)),
             },
         );
-        for c in &commands {
-            let outcome = match &unpacked {
-                // Only what is advertised can be pushed.
-                Ok(_)
-                    if !(c.name.starts_with("refs/heads/") || c.name.starts_with("refs/tags/")) =>
-                {
-                    Err(Error::usage("only heads and tags may be pushed"))
-                }
-                Ok(_) => daemon.update_ref(repo, &c.name, c.new, Some(c.old)),
-                Err(_) => Err(Error::usage("unpacker error")),
-            };
-            pkt(
-                &mut report,
-                match outcome {
-                    Ok(()) => format!("ok {}\n", c.name),
-                    Err(e) => format!("ng {} {}\n", c.name, one_line(&e)),
-                },
-            );
-        }
+        // One flush for all the refs.
+        repo.deferred(|repo| {
+            for c in &commands {
+                let outcome = match &unpacked {
+                    // Only what is advertised can be pushed.
+                    Ok(_)
+                        if !(c.name.starts_with("refs/heads/")
+                            || c.name.starts_with("refs/tags/")) =>
+                    {
+                        Err(Error::usage("only heads and tags may be pushed"))
+                    }
+                    Ok(_) => daemon.update_ref(repo, &c.name, c.new, Some(c.old)),
+                    Err(_) => Err(Error::usage("unpacker error")),
+                };
+                pkt(
+                    &mut report,
+                    match outcome {
+                        Ok(()) => format!("ok {}\n", c.name),
+                        Err(e) => format!("ng {} {}\n", c.name, one_line(&e)),
+                    },
+                );
+            }
+            Ok(())
+        })?;
         flush(&mut report);
         Ok(report)
     })?;

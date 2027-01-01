@@ -4,6 +4,7 @@ pub mod archive;
 pub mod blame;
 pub mod codec;
 pub mod diff;
+pub mod doctor;
 pub mod grep;
 pub mod inspect;
 pub mod json;

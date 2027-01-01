@@ -116,27 +116,54 @@ pub fn import_git(args: &Args) -> Result<()> {
     }
     // HEAD may be detached.
     let head = text(source, &["symbolic-ref", "-q", "HEAD"]).ok();
-    let data = run(source, &["pack-objects", "--all", "--stdout", "--delta-base-offset", "-q"], b"")?;
+    let revs: String = refs.iter().map(|(_, oid)| format!("{oid}\n")).collect();
+    let command = ["pack-objects", "--revs", "--stdout", "--delta-base-offset", "-q"];
+    let data = run(source, &command, revs.as_bytes())?;
+    // A large pack is imported object by object, which needs little more than the pack itself.
+    let batched = (data.len() <= repo::BATCH_PACK_BYTES).then(|| data.clone());
     let mut pack = pack::Indexed::new(algo, data)?;
-    let objects = pack.order.len();
+    let order = pack.order.clone();
+    let objects = order.len();
 
     let mut repo = Repo::open_or_create(store)?;
     let roots: Vec<Oid> = refs.iter().map(|r| r.1).collect();
-    let stored = repo.import_bulk(&roots, |oid| {
+    let mut source_of = |oid: &Oid| {
         pack.get(oid).unwrap_or_else(|| {
-            Err(Error::new(EXIT_CLOSURE, format!("object {oid} is not in the repository's pack")))
+            let what = format!("object {oid} is not in the repository's pack");
+            Err(Error::new(EXIT_CLOSURE, what))
         })
-    })?;
-    repo.reserve_names(algo, refs.iter().map(|r| r.0.as_str()))?;
-    for (name, oid) in &refs {
-        let old = repo.get_ref(algo, name)?;
-        if old != Some(*oid) {
-            repo.set_ref(name, *oid, Some(old))?;
+    };
+    let stored = match batched {
+        Some(data) => {
+            let mut missing = 0;
+            for oid in &order {
+                missing += usize::from(!repo.contains(oid)?);
+            }
+            if missing == order.len() {
+                // Nothing is there yet: the pack goes to the engine as it is.
+                repo.ingest_pack(algo, &data)?;
+                missing
+            } else {
+                // Only what is new, still as one batch.
+                repo.import_atomic(&roots, &mut source_of)?
+            }
         }
-    }
-    if let Some(head) = head.filter(|h| refs.iter().any(|r| r.0 == *h)) {
-        repo.set_head(algo, &head)?;
-    }
+        None => repo.import_bulk(&roots, &mut source_of)?,
+    };
+    // One flush for all the refs.
+    repo.deferred(|repo| {
+        repo.reserve_names(algo, refs.iter().map(|r| r.0.as_str()))?;
+        for (name, oid) in &refs {
+            let old = repo.get_ref(algo, name)?;
+            if old != Some(*oid) {
+                repo.set_ref(name, *oid, Some(old))?;
+            }
+        }
+        if let Some(head) = head.filter(|h| refs.iter().any(|r| r.0 == *h)) {
+            repo.set_head(algo, &head)?;
+        }
+        Ok(())
+    })?;
     repo.close(true)?;
 
     if args.has("--verify") {

@@ -5,7 +5,7 @@ use std::{collections::HashMap, fmt::Write as _};
 use rocaos_cli::{
     archive,
     diff::{self, FileDiff},
-    inspect::{self, Commit, Overlay},
+    inspect::{self, iso8601, Commit, Overlay},
     object::Oid,
     repo::Objects,
     Error, Result, EXIT_NOT_FOUND,
@@ -22,38 +22,6 @@ const MAX_LOG: usize = 1000;
 const MAX_FILES: usize = 300;
 const MAX_PATCH: usize = 256 << 10;
 const BOUNDARY: &str = "<span class=badge>shallow boundary</span>";
-
-/// Seconds since the epoch at `zone` (`+hhmm`) as ISO 8601.
-fn iso8601(seconds: i64, zone: &str) -> String {
-    let digits = zone.get(1..).filter(|z| z.len() == 4 && z.bytes().all(|b| b.is_ascii_digit()));
-    let minutes: i64 = digits.map_or(0, |z| {
-        let z: i64 = z.parse().unwrap_or(0);
-        z / 100 * 60 + z % 100
-    });
-    let (sign, minutes) = if zone.starts_with('-') { ('-', minutes) } else { ('+', minutes) };
-    let offset = if sign == '-' { -minutes } else { minutes };
-    // Outside of about ±30,000 years the time is nonsense; do not overflow on it.
-    let local = seconds.clamp(-1_000_000_000_000, 1_000_000_000_000) + offset * 60;
-    let (days, time) = (local.div_euclid(86_400), local.rem_euclid(86_400));
-    // Howard Hinnant's `civil_from_days`.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}{sign}{:02}:{:02}",
-        time / 3600,
-        time / 60 % 60,
-        time % 60,
-        minutes / 60,
-        minutes % 60
-    )
-}
 
 /// The name and the time of an `author` line, `Name <email> <seconds> <zone>`.
 fn signature(line: &str) -> (&str, String) {
@@ -204,7 +172,11 @@ fn of_commit(objects: &impl Objects, oid: Oid) -> Result<(Commit, Option<Oid>, b
 pub fn diff(d: &Daemon, q: &Query) -> Result<Response> {
     let mut out = String::new();
     let mut trees = HashMap::new();
-    let (view, base, head) = if let Some(name) = q.get("commit") {
+    // `oid=` is what blame pages link with.
+    let (view, base, head) = if let Some(name) = q.get("commit").or_else(|| q.get("oid")) {
+        if q.get("commit").is_some() && q.get("oid").is_some() {
+            return Err(Error::usage("only one of commit and oid"));
+        }
         if ["base", "head", "base_workspace", "head_workspace"].iter().any(|k| q.get(k).is_some()) {
             return Err(Error::usage("commit goes without base and head"));
         }

@@ -1,6 +1,7 @@
 //! Shared core of the `rocaos` CLI and the `git-remote-rocaos` transport helper.
 
 pub mod archive;
+pub mod blame;
 pub mod codec;
 pub mod diff;
 pub mod grep;

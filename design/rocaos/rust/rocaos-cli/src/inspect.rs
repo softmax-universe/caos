@@ -80,7 +80,7 @@ fn parse_commit(oid: Oid, body: &[u8]) -> Result<Commit> {
 }
 
 /// The commit behind a commit or tag.
-fn peel_to_commit(objects: &impl Objects, mut oid: Oid) -> Result<Commit> {
+pub fn peel_to_commit(objects: &impl Objects, mut oid: Oid) -> Result<Commit> {
     loop {
         let (kind, body) = objects.get(&oid)?;
         match kind {
@@ -116,42 +116,189 @@ impl Ord for Queued {
     }
 }
 
+/// A path inside a tree, looked up along its own spine only: sibling subtrees are never read,
+/// and a tree shared by many commits is read once.
+pub struct PathSpine {
+    parts: Vec<Vec<u8>>,
+    /// The path ended in `/`, so it only names a directory.
+    dir_only: bool,
+    /// `(tree, depth)` to the entry of `parts[depth]` in that tree.
+    seen: HashMap<(Oid, usize), Option<(u32, Oid)>>,
+}
+
+impl PathSpine {
+    pub fn new(path: &[u8]) -> Result<PathSpine> {
+        let parts: Vec<Vec<u8>> = path
+            .split(|&b| b == b'/')
+            .filter(|p| !p.is_empty() && *p != b".")
+            .map(<[u8]>::to_vec)
+            .collect();
+        if parts.is_empty() || parts.iter().any(|p| p == b"..") {
+            return Err(Error::usage(format!("invalid path {:?}", String::from_utf8_lossy(path))));
+        }
+        if parts.len() > MAX_DEPTH {
+            return Err(Error::usage("path is nested too deeply"));
+        }
+        Ok(PathSpine { parts, dir_only: path.ends_with(b"/"), seen: HashMap::new() })
+    }
+
+    /// The path without redundant `/`.
+    pub fn path(&self) -> Vec<u8> {
+        self.parts.join(&b'/')
+    }
+
+    /// Mode and object id of the path below the root tree `tree`, if it is there.
+    pub fn entry(&mut self, objects: &impl Objects, mut tree: Oid) -> Result<Option<(u32, Oid)>> {
+        let mut found = None;
+        for (depth, part) in self.parts.iter().enumerate() {
+            if let Some((mode, oid)) = found {
+                if mode & 0o170000 != 0o040000 {
+                    return Ok(None);
+                }
+                tree = oid;
+            }
+            found = match self.seen.get(&(tree, depth)) {
+                Some(&entry) => entry,
+                None => {
+                    let entry = read_tree(objects, &tree)?
+                        .into_iter()
+                        .find(|n| n.name == *part)
+                        .map(|n| (n.mode, n.oid));
+                    self.seen.insert((tree, depth), entry);
+                    entry
+                }
+            };
+            if found.is_none() {
+                break;
+            }
+        }
+        Ok(found.filter(|(mode, _)| !self.dir_only || mode & 0o170000 == 0o040000))
+    }
+}
+
+/// The parent `oid` of a commit; `None` if the commit horizon pruned it.
+pub fn parent_commit(objects: &impl Objects, oid: Oid) -> Result<Option<Commit>> {
+    match objects.get(&oid) {
+        Ok((Kind::Commit, body)) => parse_commit(oid, &body).map(Some),
+        Ok(_) => Err(Error::corruption(format!("parent {oid} is not a commit"))),
+        Err(e) if e.code == EXIT_NOT_FOUND && objects.shallow() => Ok(None),
+        Err(e) if e.code == EXIT_NOT_FOUND => {
+            Err(Error::corruption(format!("parent {oid} is missing")))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// The history of `start`, newest committer time first as `git log` lists it, at most `limit`
 /// commits. A missing parent ends a shallow history and is corruption in any other.
 pub fn log(objects: &impl Objects, start: Oid, limit: usize) -> Result<Vec<Commit>> {
+    history(objects, start, limit, None)
+}
+
+/// [`log`] of the commits that change `path`, with the history simplification of
+/// `git log -- <path>`: where a commit has the path as one of its parents has it, the commit is
+/// left out and only that parent is followed.
+pub fn log_path(
+    objects: &impl Objects,
+    start: Oid,
+    limit: usize,
+    path: &[u8],
+) -> Result<Vec<Commit>> {
+    history(objects, start, limit, Some(PathSpine::new(path)?))
+}
+
+fn history(
+    objects: &impl Objects,
+    start: Oid,
+    limit: usize,
+    mut spine: Option<PathSpine>,
+) -> Result<Vec<Commit>> {
     let first = peel_to_commit(objects, start)?;
-    let mut seen = HashSet::from([first.oid]);
+    // Each queued commit with its root tree.
+    let mut seen = HashMap::from([(first.oid, first.tree)]);
     let mut pruned = HashSet::new();
     let mut queue = BinaryHeap::from([Queued(0, first)]);
     let mut out = Vec::new();
     while out.len() < limit {
         let Some(Queued(_, mut commit)) = queue.pop() else { break };
+        let mine = match &mut spine {
+            Some(spine) => spine.entry(objects, commit.tree)?,
+            None => None,
+        };
+        // The parents to go on with, those not queued yet with their content.
+        let mut next: Vec<Commit> = Vec::new();
+        let mut present = 0;
+        let mut same = false;
         for &parent in &commit.parents {
             if pruned.contains(&parent) {
                 commit.shallow = true;
-            } else if !seen.contains(&parent) {
-                match objects.get(&parent) {
-                    Ok((Kind::Commit, body)) => {
-                        seen.insert(parent);
-                        queue.push(Queued(seen.len(), parse_commit(parent, &body)?));
-                    }
-                    Ok(_) => {
-                        return Err(Error::corruption(format!("parent {parent} is not a commit")))
-                    }
-                    Err(e) if e.code == EXIT_NOT_FOUND && objects.shallow() => {
+                continue;
+            }
+            let (tree, unseen) = match seen.get(&parent) {
+                Some(&tree) => (tree, None),
+                None => match parent_commit(objects, parent)? {
+                    Some(found) => (found.tree, Some(found)),
+                    None => {
                         pruned.insert(parent);
                         commit.shallow = true;
+                        continue;
                     }
-                    Err(e) if e.code == EXIT_NOT_FOUND => {
-                        return Err(Error::corruption(format!("parent {parent} is missing")))
-                    }
-                    Err(e) => return Err(e),
+                },
+            };
+            present += 1;
+            if let Some(spine) = &mut spine {
+                if spine.entry(objects, tree)? == mine {
+                    same = true;
+                    next.clear();
+                    next.extend(unseen);
+                    break;
                 }
             }
+            next.extend(unseen);
         }
-        out.push(commit);
+        for parent in next {
+            if seen.insert(parent.oid, parent.tree).is_none() {
+                queue.push(Queued(seen.len(), parent));
+            }
+        }
+        // A root (or horizon floor) commit changes the path if it has it.
+        if spine.is_none() || (!same && (present > 0 || mine.is_some())) {
+            out.push(commit);
+        }
     }
     Ok(out)
+}
+
+/// Seconds since the epoch at `zone` (`+hhmm`) as ISO 8601.
+pub fn iso8601(seconds: i64, zone: &str) -> String {
+    let digits = zone.get(1..).filter(|z| z.len() == 4 && z.bytes().all(|b| b.is_ascii_digit()));
+    let minutes: i64 = digits.map_or(0, |z| {
+        let z: i64 = z.parse().unwrap_or(0);
+        z / 100 * 60 + z % 100
+    });
+    let (sign, minutes) = if zone.starts_with('-') { ('-', minutes) } else { ('+', minutes) };
+    let offset = if sign == '-' { -minutes } else { minutes };
+    // Outside of about ±30,000 years the time is nonsense; do not overflow on it.
+    let local = seconds.clamp(-1_000_000_000_000, 1_000_000_000_000) + offset * 60;
+    let (days, time) = (local.div_euclid(86_400), local.rem_euclid(86_400));
+    // Howard Hinnant's `civil_from_days`.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}{sign}{:02}:{:02}",
+        time / 3600,
+        time / 60 % 60,
+        time % 60,
+        minutes / 60,
+        minutes % 60
+    )
 }
 
 pub fn log_json(commits: &[Commit]) -> String {

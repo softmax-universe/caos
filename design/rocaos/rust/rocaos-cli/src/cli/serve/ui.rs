@@ -1,5 +1,5 @@
-//! The self-hosted web explorer: `/`, `/ui/tree`, `/ui/blob`, `/ui/log`, `/ui/diff` and
-//! `/ui/search`. Pages are rendered here, load nothing from elsewhere and run no script; see
+//! The self-hosted web explorer: `/`, `/ui/tree`, `/ui/blob`, `/ui/blame`, `/ui/log`,
+//! `/ui/diff` and `/ui/search`. Pages are rendered here, load nothing from elsewhere and run no script; see
 //! `docs/ROCAOS_WEB_EXPLORER.md`.
 //!
 //! Everything a repository holds is untrusted: it reaches a page only through [`escape`] and a
@@ -17,8 +17,8 @@ use super::{
 
 const CSP: &str =
     "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'";
-/// The policy of `/ui/search`, which shows no images.
-const SEARCH_CSP: &str =
+/// The policy of `/ui/search` and `/ui/blame`, which show no images.
+const TEXT_CSP: &str =
     "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'";
 const HTML: &str = "text/html; charset=utf-8";
 const COOKIE: &str = "rocaos_session";
@@ -29,7 +29,7 @@ const MAX_LOGIN: u64 = 8 << 10;
 /// prefix keeps its Smart-HTTP routes and their authentication.
 pub fn serves(path: &str) -> bool {
     matches!(path, "/" | "/ui" | "/ui/" | "/ui/tree" | "/ui/blob" | "/ui/log" | "/ui/diff")
-        || matches!(path, "/ui/login" | "/ui/search")
+        || matches!(path, "/ui/login" | "/ui/search" | "/ui/blame")
 }
 
 // ---- authentication ----
@@ -61,7 +61,7 @@ impl Sessions {
     }
 
     /// Refuses a request before its body is read. The cookie only reads: pages, the archives
-    /// they link to and `/grep`. Everything else needs the `Authorization` header, as ever.
+    /// they link to, `/grep` and `/blame`. Everything else needs the `Authorization` header, as ever.
     pub fn gate(&self, r: &Request) -> Option<Response> {
         let reading = matches!(r.method.as_str(), "GET" | "HEAD");
         if r.path == "/ui/login" {
@@ -74,7 +74,8 @@ impl Sessions {
         if r.path == "/healthz" || authorized(r, &self.token) {
             return None;
         }
-        if reading && (serves(&r.path) || matches!(r.path.as_str(), "/archive" | "/grep")) && self.has_session(r) {
+        let api = matches!(r.path.as_str(), "/archive" | "/grep" | "/blame");
+        if reading && (serves(&r.path) || api) && self.has_session(r) {
             return None;
         }
         if reading && serves(&r.path) {
@@ -203,10 +204,10 @@ fn secured(mut response: Response) -> Response {
 
 /// Puts the policy of the route on a page.
 fn policy(path: &str, mut response: Response) -> Response {
-    if path == "/ui/search" {
+    if matches!(path, "/ui/search" | "/ui/blame") {
         for (name, value) in &mut response.headers {
             if *name == "Content-Security-Policy" {
-                *value = SEARCH_CSP.to_string();
+                *value = TEXT_CSP.to_string();
             }
         }
     }
@@ -277,6 +278,7 @@ pub fn handle(d: &Daemon, r: &Request) -> Response {
     let answer = Query::parse(&r.query).and_then(|q| match r.path.as_str() {
         "/ui/tree" => browse::tree(d, &q),
         "/ui/blob" => browse::blob(d, &q),
+        "/ui/blame" => blame::page(d, &q),
         "/ui/log" => history::log(d, &q),
         "/ui/diff" => history::diff(d, &q),
         "/ui/search" => search::page(d, &q),
@@ -296,6 +298,7 @@ pub fn handle(d: &Daemon, r: &Request) -> Response {
     policy(&r.path, response)
 }
 
+mod blame;
 mod browse;
 mod dashboard;
 mod history;

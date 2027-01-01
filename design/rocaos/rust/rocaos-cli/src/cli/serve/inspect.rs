@@ -1,11 +1,11 @@
-//! `GET /log`, `/tree` and `/diff`. Everything is read from a published snapshot without the
+//! `GET /log`, `/blame`, `/tree` and `/diff`. Everything is read from a published snapshot without the
 //! writer lock; only a live workspace is read from the writer, briefly.
 
 use std::{collections::HashMap, sync::Arc};
 
 use rocaos::HeadStatus;
 use rocaos_cli::{
-    archive, diff as treediff,
+    archive, blame as attribution, diff as treediff,
     inspect::{self, Overlay, Workspace},
     object::{Algo, Oid},
     Error, Result,
@@ -55,6 +55,17 @@ pub fn log(d: &Daemon, query: &str) -> Result<Response> {
     let start = resolve(&view, field(&fields, "ref").unwrap_or("HEAD"))?;
     let commits = inspect::log(&view.snapshot, start, limit)?;
     Ok(Response::json(inspect::log_json(&commits)))
+}
+
+pub fn blame(d: &Daemon, query: &str) -> Result<Response> {
+    let fields = parameters(query, &["path", "ref", "start", "end"])?;
+    let path = field(&fields, "path").filter(|p| !p.is_empty());
+    let path = path.ok_or_else(|| Error::usage("path is required"))?;
+    let range = attribution::Range::new(field(&fields, "start"), field(&fields, "end"))?;
+    let view = d.view()?;
+    let start = resolve(&view, field(&fields, "ref").unwrap_or("HEAD"))?;
+    let blame = attribution::blame(&view.snapshot, start, path.as_bytes(), range)?;
+    Ok(Response::json(blame.json()))
 }
 
 /// Reads workspaces under the writer lock and returns a view that has their objects. A new

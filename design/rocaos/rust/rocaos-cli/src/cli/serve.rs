@@ -176,6 +176,7 @@ fn handle(d: &Daemon, r: Request) -> Result<Response> {
         (_, p) if p == "/metrics" || p.starts_with("/admin/") => admin::handle(d, &r),
         ("GET" | "HEAD", "/archive") => archive::handle(d, &r.query),
         ("GET" | "HEAD", "/log") => inspect::log(d, &r.query),
+        ("GET" | "HEAD", "/blame") => inspect::blame(d, &r.query),
         ("GET" | "HEAD", "/tree") => inspect::tree(d, &r.query),
         ("GET" | "HEAD", "/diff") => inspect::diff(d, &r.query),
         ("GET" | "HEAD", "/grep") => search::handle(d, &r.query),

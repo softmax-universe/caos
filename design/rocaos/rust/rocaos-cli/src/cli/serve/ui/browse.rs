@@ -16,8 +16,8 @@ use super::{
 };
 
 /// Larger files are not shown in a page, only offered raw.
-const MAX_VIEW: usize = 2 << 20;
-const MAX_LINES: usize = 50_000;
+pub(super) const MAX_VIEW: usize = 2 << 20;
+pub(super) const MAX_LINES: usize = 50_000;
 const MAX_README: usize = 256 << 10;
 
 /// The files that are looked at: a root tree (none in an empty workspace) and what holds it.
@@ -111,7 +111,7 @@ fn size(bytes: u64) -> String {
     }
 }
 
-fn is_binary(data: &[u8]) -> bool {
+pub(super) fn is_binary(data: &[u8]) -> bool {
     data.contains(&0)
 }
 
@@ -236,6 +236,15 @@ pub fn blob(d: &Daemon, q: &Query) -> Result<Response> {
         node.mode,
         if node.mode & 0o170000 == 0o120000 { " (symlink to)" } else { "" },
     );
+    // Only commits have a history to attribute lines to.
+    if source.at.starts_with("ref=") && !is_binary(&body) {
+        let _ = write!(
+            out,
+            "<p><a href=\"/ui/blame?{}&amp;path={}\">Blame</a></p>",
+            source.at,
+            encode(path)
+        );
+    }
     let lines = body.split_inclusive(|&b| b == b'\n').count();
     if is_binary(&body) {
         let _ = write!(out, "<p>Binary file, not shown. <a href=\"{link}\">Download</a></p>");

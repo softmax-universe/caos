@@ -41,7 +41,8 @@ const USAGE: &str = "usage: rocaos <command> [options] <store_dir> ...
   backup <src_store> <dst_dir> [--json]             point-in-time clone, then verified
   archive <store> <ref_or_oid|--workspace <ws>> <out.tar|out.tar.gz|->
         [--format tar|tar.gz] [--prefix <dir/>]     reproducible tarball, no checkout
-  log <store> [<ref_or_oid>] [-n <limit>] [--json]
+  log <store> [<ref_or_oid>] [-n <limit>] [--json] [-- <path>]
+  blame <store> <path> [<ref_or_oid>] [-L <start>,<end>] [--porcelain|--json]
   ls-tree <store> <ref_or_oid|--workspace <ws>> [<subpath>] [-r] [--json]
   diff <store> <base|--base-workspace <ws>> <head|--head-workspace <ws>> [--stat] [--json]
         [<path_prefix>]                             unified patch, no checkout
@@ -81,7 +82,7 @@ Every command accepts --sha1 / --sha256; ids tell their namespace by length (40 
 Exit codes: 0 ok, 1 not found, 2 usage, 3 corruption, 4 CAS conflict, 5 I/O, 6 missing closure.";
 
 /// Flags that take a value.
-const VALUED: [&str; 29] = [
+const VALUED: [&str; 30] = [
     "-t",
     "--grace-epochs",
     "--segment-mb",
@@ -111,20 +112,24 @@ const VALUED: [&str; 29] = [
     "-C",
     "--context",
     "--max-count",
+    "-L",
 ];
 
 pub struct Args {
     pub positional: Vec<String>,
     flags: Vec<(String, String)>,
+    /// How many positional arguments came before `--`, if it was given.
+    pub dashes: Option<usize>,
 }
 
 impl Args {
     /// `-t` takes a value for `hash-object` and is a switch for `cat-file`.
     fn parse(raw: impl Iterator<Item = String>) -> Result<Args> {
-        let mut args = Args { positional: Vec::new(), flags: Vec::new() };
+        let mut args = Args { positional: Vec::new(), flags: Vec::new(), dashes: None };
         let mut raw = raw.peekable();
         while let Some(a) = raw.next() {
             if a == "--" {
+                args.dashes = Some(args.positional.len());
                 args.positional.extend(raw);
                 break;
             }
@@ -260,6 +265,7 @@ fn run(args: &Args) -> Result<()> {
         Some("refs") => objects::refs(args),
         Some("archive") => archive::run(args),
         Some("log") => inspect::log(args),
+        Some("blame") => inspect::blame(args),
         Some("ls-tree") => inspect::ls_tree(args),
         Some("diff") => inspect::diff(args),
         Some("grep") => grep::run(args),

@@ -1,9 +1,9 @@
-//! `rocaos log`, `ls-tree` and `diff`: history, listings and patches without a checkout.
+//! `rocaos log`, `blame`, `ls-tree` and `diff`: history, attribution, listings and patches without a checkout.
 
 use std::collections::HashMap;
 
 use rocaos_cli::{
-    archive, diff,
+    archive, blame as attribution, diff,
     inspect::{self, Overlay, Workspace},
     repo::{Repo, Snapshot},
     Error, Result,
@@ -20,19 +20,68 @@ fn release(repo: Repo) -> Result<Snapshot> {
 
 pub fn log(args: &Args) -> Result<()> {
     args.allow(&["-n", "--json"])?;
-    let (dir, name) = match &args.positional[1..] {
+    let usage = || {
+        Error::usage("usage: rocaos log <store> [<ref_or_oid>] [-n <limit>] [--json] [-- <path>]")
+    };
+    // After `--` comes the path, if the store was named before it.
+    let (words, filter) = match args.dashes.filter(|&at| at >= 2) {
+        Some(at) => match &args.positional[at..] {
+            [] => (&args.positional[1..at], None),
+            [path] => (&args.positional[1..at], Some(path)),
+            _ => return Err(usage()),
+        },
+        None => (&args.positional[1..], None),
+    };
+    let (dir, name) = match words {
         [dir] => (dir, "HEAD"),
         [dir, name] => (dir, name.as_str()),
-        _ => return Err(Error::usage("usage: rocaos log <store> [<ref_or_oid>] [-n <limit>]")),
+        _ => return Err(usage()),
     };
     let limit = args.value::<usize>("-n")?.unwrap_or(usize::MAX);
     let repo = Repo::open(path(dir))?;
     let start = archive::resolve(&repo, name, args.algo_flag())?;
-    let commits = inspect::log(&release(repo)?, start, limit)?;
+    let snapshot = release(repo)?;
+    let commits = match filter {
+        Some(filter) => inspect::log_path(&snapshot, start, limit, filter.as_bytes())?,
+        None => inspect::log(&snapshot, start, limit)?,
+    };
     if args.has("--json") {
         line(inspect::log_json(&commits))
     } else {
         emit(inspect::log_text(&commits).as_bytes())
+    }
+}
+
+pub fn blame(args: &Args) -> Result<()> {
+    args.allow(&["-L", "--porcelain", "--json"])?;
+    let usage = || {
+        Error::usage(
+            "usage: rocaos blame <store> <path> [<ref_or_oid>] [-L <start>,<end>] \
+             [--porcelain|--json]",
+        )
+    };
+    let (dir, file, name) = match &args.positional[1..] {
+        [dir, file] => (dir, file, "HEAD"),
+        [dir, file, name] => (dir, file, name.as_str()),
+        _ => return Err(usage()),
+    };
+    if args.has("--porcelain") && args.has("--json") {
+        return Err(usage());
+    }
+    let range = match args.values("-L").as_slice() {
+        [] => attribution::Range::default(),
+        [range] => attribution::Range::parse(range)?,
+        _ => return Err(Error::usage("only one -L")),
+    };
+    let repo = Repo::open(path(dir))?;
+    let start = archive::resolve(&repo, name, args.algo_flag())?;
+    let blame = attribution::blame(&release(repo)?, start, file.as_bytes(), range)?;
+    if args.has("--json") {
+        line(blame.json())
+    } else if args.has("--porcelain") {
+        emit(&blame.porcelain())
+    } else {
+        emit(&blame.text())
     }
 }
 

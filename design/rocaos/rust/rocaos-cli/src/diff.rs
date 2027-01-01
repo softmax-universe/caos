@@ -197,6 +197,31 @@ fn lines(data: &[u8]) -> Vec<&[u8]> {
     data.split_inclusive(|&b| b == b'\n').collect()
 }
 
+/// For each line of `new`, the index of the line of `old` that it keeps, as [`unified`] pairs
+/// them; `None` for inserted lines.
+pub fn line_map(old: &[u8], new: &[u8]) -> Vec<Option<usize>> {
+    let (a, b) = (lines(old), lines(new));
+    let (ca, cb) = changed(&a, &b);
+    let mut kept = ca.iter().enumerate().filter(|(_, &c)| !c).map(|(i, _)| i);
+    cb.iter().map(|&c| if c { None } else { kept.next() }).collect()
+}
+
+/// Which lines of `a` are deleted and which of `b` are inserted.
+fn changed(a: &[&[u8]], b: &[&[u8]]) -> (Vec<bool>, Vec<bool>) {
+    let mut ids: HashMap<&[u8], u32> = HashMap::new();
+    let mut intern = |line| {
+        let next = ids.len() as u32;
+        *ids.entry(line).or_insert(next)
+    };
+    let ia: Vec<u32> = a.iter().map(|&l| intern(l)).collect();
+    let ib: Vec<u32> = b.iter().map(|&l| intern(l)).collect();
+    let (mut ca, mut cb) = (vec![false; a.len()], vec![false; b.len()]);
+    compare(&ia, &ib, &mut ca, &mut cb);
+    compact(&ia, &mut ca, &cb);
+    compact(&ib, &mut cb, &ca);
+    (ca, cb)
+}
+
 /// The unified diff of two texts, with the numbers of inserted and deleted lines.
 pub struct TextDiff {
     pub hunks: Vec<u8>,
@@ -215,17 +240,7 @@ fn range(start: usize, len: usize) -> String {
 pub fn unified(old: &[u8], new: &[u8]) -> TextDiff {
     const CONTEXT: usize = 3;
     let (a, b) = (lines(old), lines(new));
-    let mut ids: HashMap<&[u8], u32> = HashMap::new();
-    let mut intern = |line| {
-        let next = ids.len() as u32;
-        *ids.entry(line).or_insert(next)
-    };
-    let ia: Vec<u32> = a.iter().map(|&l| intern(l)).collect();
-    let ib: Vec<u32> = b.iter().map(|&l| intern(l)).collect();
-    let (mut ca, mut cb) = (vec![false; a.len()], vec![false; b.len()]);
-    compare(&ia, &ib, &mut ca, &mut cb);
-    compact(&ia, &mut ca, &cb);
-    compact(&ib, &mut cb, &ca);
+    let (ca, cb) = changed(&a, &b);
 
     // Changed regions as `(old start, old end, new start, new end)`.
     let mut changes: Vec<[usize; 4]> = Vec::new();

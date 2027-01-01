@@ -184,7 +184,8 @@ proc applyBatch(ds: RoCaosDiskStore, batch: WriteBatchState, records: seq[BatchR
     discard ds.store.registerDirectGitObject256(
       obj.kind, obj.oid, obj.body, obj.treeEntries, obj.commitTree, obj.commitParents,
       hasDiskLoc = true, diskSegId = r.meta.segId, diskRecOffset = r.meta.offset)
-    attachPackRecord(ds.segments, ds.packObjectLocs, ds.packBlobLocs, obj.oid, r.meta)
+    attachPackRecord(ds.segments, ds.packObjectLocs, ds.packBlobLocs, ds.snapColdSegs,
+                     obj.oid, r.meta)
     ds.store.setPackBlobDiskLoc(obj.oid, r.meta.segId, r.meta.offset)
     ds.ridxNoteRecord(r.meta.segId, obj.oid)
     if obj.kind == gokBlob:

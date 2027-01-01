@@ -71,7 +71,7 @@ proc queuePackRecord(ds: RoCaosDiskStore, kind: uint8, uncompressedLen: int,
   ds.packEndOffset = curSeg.queuedEndOffset
 
   ds.segments[segId] = curSeg
-  attachPackRecord(ds.segments, ds.packObjectLocs, ds.packBlobLocs, oid256, PackRecordMeta(
+  attachPackRecord(ds.segments, ds.packObjectLocs, ds.packBlobLocs, ds.snapColdSegs, oid256, PackRecordMeta(
     segId: segId,
     offset: off,
     recBytes: rec.len,

@@ -4492,26 +4492,16 @@ ${
     ax-neq-trans ax-mp ax-mp $.
 $}
 
-$( P19b: the recorded set stays closed over ancestor segments across a compaction step. $)
-$( Guard `moved -> recorded(destination)` is NOT in the engine: `compactSparseSegments` does $)
-$( not add it (docs/FORMAL_WAVE5_6_PROOFS.md, finding 1).                   $)
+$( P19b: the recorded set stays closed over ancestor segments across a step. Guards, as in $)
+$( the engine (`noteRecordMoved`, on compaction, re-post and replay): a record that leaves a $)
+$( recorded segment has its destination recorded; one that stays stays recorded. $)
 ${
   thm-pin-move-closed.1  $e |- ( q0 -> q1 ) $.
-  thm-pin-move-closed.2  $e |- ( q2 -> q3 ) $.
+  thm-pin-move-closed.2  $e |- ( q2 -> ( q1 -> q3 ) ) $.
   thm-pin-move-closed.3  $e |- ( ~ q2 -> ( q1 -> q3 ) ) $.
   thm-pin-move-closed $p |- ( q0 -> q3 ) $=
-    f-q2 f-q0 f-q3 syn-wi f-q2 f-q3 f-q0 f-q3 syn-wi thm-pin-move-closed.2
-    f-q3 f-q0 ax-1 lem-syl f-q2 syn-wn f-q2 syn-wn f-q0 syn-wa f-q3 f-q0
-    f-q2 syn-wn f-q0 ax-and-pr f-q2 syn-wn f-q0 syn-wa f-q3 syn-wi f-q2
-    syn-wn f-q2 syn-wn f-q0 syn-wa f-q3 syn-wi syn-wi f-q2 syn-wn f-q0
-    syn-wa f-q1 f-q3 f-q2 syn-wn f-q0 syn-wa f-q0 f-q1 f-q2 syn-wn f-q0
-    syn-wa f-q2 syn-wn f-q0 syn-wa f-q0 f-q2 syn-wn f-q0 syn-wa lem-id
-    f-q2 syn-wn f-q0 ax-and-er lem-syl thm-pin-move-closed.1 lem-syl f-q2
-    syn-wn f-q0 syn-wa f-q2 syn-wn f-q1 f-q3 syn-wi f-q2 syn-wn f-q0
-    syn-wa f-q2 syn-wn f-q0 syn-wa f-q2 syn-wn f-q2 syn-wn f-q0 syn-wa
-    lem-id f-q2 syn-wn f-q0 ax-and-el lem-syl thm-pin-move-closed.3
-    lem-syl lem-mpd f-q2 syn-wn f-q0 syn-wa f-q3 syn-wi f-q2 syn-wn ax-1
-    ax-mp lem-syld lem-cases $.
+    f-q0 f-q1 f-q3 thm-pin-move-closed.1 f-q2 f-q1 f-q3 syn-wi
+    thm-pin-move-closed.2 thm-pin-move-closed.3 lem-cases lem-syl $.
 $}
 
 $( P19c: replay can read every ancestor of an omitted live or tombstoned record. Guards: $)

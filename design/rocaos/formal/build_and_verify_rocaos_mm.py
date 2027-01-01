@@ -3649,22 +3649,15 @@ def build_rocaos_mm() -> str:
     needs, was, moved_, now = q[0], q[1], q[2], q[3]
 
     def p19_move(old_inv, dest, kept):
-        g = needs
-        case_moved = SYL(dest, rule("ax-1", Imp(now, Imp(g, now)), ph=now, ps=g))
-        z = And(Not(moved_), g)
-        nm_, nd_ = parts(z)
-        held = SYL(nd_, old_inv)
-        got = MPD(held, SYL(nm_, kept))
-        case_kept = EXPORT(Not(moved_), g, got)
-        return CASES(case_moved, case_kept)
+        return SYL(old_inv, CASES(dest, kept))
 
     theorem(
         "thm-pin-move-closed",
-        [Imp(needs, was), Imp(moved_, now), Imp(Not(moved_), Imp(was, now))],
+        [Imp(needs, was), Imp(moved_, Imp(was, now)), Imp(Not(moved_), Imp(was, now))],
         p19_move,
-        "P19b: the recorded set stays closed over ancestor segments across a compaction step.\n"
-        "Guard `moved -> recorded(destination)` is NOT in the engine: `compactSparseSegments` does\n"
-        "not add it (docs/FORMAL_WAVE5_6_PROOFS.md, finding 1).",
+        "P19b: the recorded set stays closed over ancestor segments across a step. Guards, as in\n"
+        "the engine (`noteRecordMoved`, on compaction, re-post and replay): a record that leaves a\n"
+        "recorded segment has its destination recorded; one that stays stays recorded.",
     )
 
     # q0 needed, q1 recorded, q2 its segment is gone, q3 a durable superseding snapshot names
@@ -4993,37 +4986,48 @@ def _p18_model() -> dict[str, int]:
 
 
 # P19: one delta base of a tree that `index.snap` omits.  State: (segment of the base,
-# recorded segments, segment named by the snapshot, WAL frames after it).
+# unlinked segments, recorded segments, segment named by the snapshot, WAL frames after it).
 def _p19_replays(state) -> bool:
     """Opening: replay the frames over the snapshot; a GC frame parses the omitted tree."""
-    seg, _, at, wal = state
+    seg, gone, _, at, wal = state
     for frame in wal:
-        if frame[0] == "evac":
+        if frame[0] == "move":
             at = frame[2] if at == frame[1] else at
-        elif at != seg:  # every other location the base had is unlinked
+        elif at in gone:
             return False
-    return at == seg
+    return at == seg and seg not in gone
 
 
 def _p19_model(steps: int = 6) -> dict[str, int]:
-    def search(record_destination: bool):
-        start = (1, frozenset({1}), 1, ())
+    """`compact` unlinks the source; `repost` (a reclaimed base written again) leaves it;
+    `reopen` rebuilds the recorded set from the snapshot and the replayed frames."""
+
+    def search(on_move: bool, on_replay: bool):
+        start = (1, frozenset(), frozenset({1}), 1, ())
         level, states, first_bad = [(start, ())], 1, None
         for _ in range(steps):
             nxt = []
-            for (seg, recorded, at, wal), ops in level:
-                for op in ("gc", "snapshot", "compact"):
+            for (seg, gone, recorded, at, wal), ops in level:
+                for op in ("gc", "snapshot", "compact", "repost", "reopen"):
                     if op == "gc":
-                        new = (seg, recorded, at, wal + (("gc",),))
+                        new = (seg, gone, recorded, at, wal + (("gc",),))
                     elif op == "snapshot":
-                        new = (seg, frozenset({seg}), seg, ())
+                        new = (seg, gone, frozenset({seg}), seg, ())
+                    elif op == "reopen":
+                        seen = {at}
+                        for frame in wal:
+                            if on_replay and frame[0] == "move" and frame[1] in seen:
+                                seen.add(frame[2])
+                        new = (seg, gone, frozenset(seen), at, wal)
                     else:
-                        if seg in recorded:  # `releaseColdSegment`: snapshot, then move
-                            recorded, at, wal = frozenset({seg}), seg, ()
+                        now, named, tail = recorded, at, wal
+                        if op == "compact" and seg in now:  # `releaseColdSegment`
+                            now, named, tail = frozenset({seg}), seg, ()
                         dst = seg + 1
-                        if record_destination:
-                            recorded = recorded | {dst}
-                        new = (dst, recorded, at, wal + (("evac", seg, dst),))
+                        if on_move and seg in now:  # `noteRecordMoved`
+                            now = now | {dst}
+                        left = gone | {seg} if op == "compact" else gone
+                        new = (dst, left, now, named, tail + (("move", seg, dst),))
                     states += 1
                     if not _p19_replays(new):
                         first_bad = first_bad or ops + (op,)
@@ -5032,12 +5036,15 @@ def _p19_model(steps: int = 6) -> dict[str, int]:
             level = nxt
         return states, first_bad
 
-    _, engine = search(False)
-    states, fixed = search(True)
-    assert engine == ("compact", "gc", "compact"), engine
-    assert fixed is None, fixed
-    return {"p19_states_with_destination_recorded": states,
-            "p19_engine_shortest_failure_steps": len(engine)}
+    _, before = search(False, False)
+    _, runtime_only = search(True, False)
+    states, engine = search(True, True)
+    assert before == ("compact", "gc", "compact"), before
+    assert runtime_only and len(runtime_only) == 4 and "reopen" in runtime_only, runtime_only
+    assert engine is None, engine
+    return {"p19_states_explored": states,
+            "p19_unrecorded_shortest_failure_steps": len(before),
+            "p19_replay_unrecorded_shortest_failure_steps": len(runtime_only)}
 
 
 # P20: a flat commit is {path: (mode, id)}; its trees are built bottom up and compared by value.
@@ -5099,8 +5106,8 @@ def _p20_model() -> dict[str, int]:
 
 
 def verify_wave64_finite_models() -> dict[str, int]:
-    """Small executable models of P18-P20.  P19 also models the engine as it is (no
-    destination recording) and must find its failure; P20 models no engine code."""
+    """Small executable models of P18-P20.  P19 also models the engine without destination
+    recording, at run time or in replay, and must find both failures; P20 models no engine code."""
     return {**_p18_model(), **_p19_model(), **_p20_model()}
 
 

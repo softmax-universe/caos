@@ -1039,15 +1039,24 @@ proc adjustSegCountersOnReclaim(segments: var Table[uint32, PackSegmentInfo],
     packObjectLocs.del(oid)
     packBlobLocs.del(oid)
 
+proc noteRecordMoved(snapColdSegs: var HashSet[uint32], fromSeg, toSeg: uint32) {.inline.} =
+  ## A record that leaves a segment which replay over `index.snap` may read takes that need with
+  ## it (it may be the delta base of an omitted tree): compacting the destination must write a
+  ## newer snapshot first, too.
+  if fromSeg in snapColdSegs:
+    snapColdSegs.incl(toSeg)
+
 proc attachPackRecord(segments: var Table[uint32, PackSegmentInfo],
                       packObjectLocs: var TierTable[PackRecordMeta],
                       packBlobLocs: var TierTable[PackSlabLoc],
+                      snapColdSegs: var HashSet[uint32],
                       oid: Digest256, meta: PackRecordMeta) =
   ## Makes `meta` the record of `oid`, moving the segment accounting off any older record.
   if oid in packObjectLocs:
     let prev = packObjectLocs[oid]
     if prev.segId == meta.segId and prev.offset == meta.offset:
       return
+    snapColdSegs.noteRecordMoved(prev.segId, meta.segId)
     if prev.segId in segments:
       var seg = segments[prev.segId]
       seg.nonReclaimedRecordCount = max(0, seg.nonReclaimedRecordCount - 1)
@@ -1653,7 +1662,7 @@ proc openRoCaosDiskStore*(dir: string,
                     gk, oid, bodyBytes, tEnts, cTree, cParents,
                     hasDiskLoc = true, diskSegId = pSegId, diskRecOffset = pOff
                   )
-                  attachPackRecord(segments, packObjectLocs, packBlobLocs, oid, recMeta)
+                  attachPackRecord(segments, packObjectLocs, packBlobLocs, result.snapColdSegs, oid, recMeta)
                   result.segments = segments
                   if gk == gokBlob:
                     memStore.packBlobs.edit(oid).chainDepth = recDepth
@@ -1665,7 +1674,7 @@ proc openRoCaosDiskStore*(dir: string,
                   memStore.registerGhostHistoricalGitPostForUnlinkedSeg(
                     gk, oid, int(uncompU32), walTreeEnts, walCommitTree, walCommitParents
                   )
-                  attachPackRecord(segments, packObjectLocs, packBlobLocs, oid, recMeta)
+                  attachPackRecord(segments, packObjectLocs, packBlobLocs, result.snapColdSegs, oid, recMeta)
                   result.segments = segments
                   if gk == gokBlob:
                     memStore.packBlobs.edit(oid).chainDepth = recDepth
@@ -1857,6 +1866,7 @@ proc openRoCaosDiskStore*(dir: string,
               if isLive or it.oid in packObjectLocs:
                 if it.oid in packObjectLocs:
                   let prev = packObjectLocs[it.oid]
+                  result.snapColdSegs.noteRecordMoved(prev.segId, it.dstSeg)
                   if prev.segId in segments:
                     var pseg = segments[prev.segId]
                     pseg.nonReclaimedRecordCount = max(0, pseg.nonReclaimedRecordCount - 1)
@@ -2096,7 +2106,7 @@ proc openRoCaosDiskStore*(dir: string,
                       if blobOid notin packObjectLocs and loc in packByLoc and
                          packByLoc[loc].gitBlobOid == blobOid:
                         let drec = packByLoc[loc]
-                        attachPackRecord(segments, packObjectLocs, packBlobLocs, blobOid,
+                        attachPackRecord(segments, packObjectLocs, packBlobLocs, result.snapColdSegs, blobOid,
                           PackRecordMeta(
                             segId: packSegId, offset: packRecOff,
                             recBytes: int(drec.endOffset - drec.offset), rpkKind: drec.kind,
@@ -2123,7 +2133,7 @@ proc openRoCaosDiskStore*(dir: string,
                             expParent, hasExpParent)
                           if ar.ok:
                             let drec = packByLoc[loc]
-                            attachPackRecord(segments, packObjectLocs, packBlobLocs, blobOid,
+                            attachPackRecord(segments, packObjectLocs, packBlobLocs, result.snapColdSegs, blobOid,
                               PackRecordMeta(segId: packSegId, offset: packRecOff,
                                 recBytes: int(drec.endOffset - drec.offset), rpkKind: drec.kind,
                                 uncompressedLen: drec.uncompressedLen, baseOid: drec.baseBlobOid))
@@ -2154,7 +2164,7 @@ proc openRoCaosDiskStore*(dir: string,
                             let c = canonicalC(ar.appliedCell)
                             if loc in packByLoc and packByLoc[loc].gitBlobOid == blobOid:
                               let drec = packByLoc[loc]
-                              attachPackRecord(segments, packObjectLocs, packBlobLocs, blobOid,
+                              attachPackRecord(segments, packObjectLocs, packBlobLocs, result.snapColdSegs, blobOid,
                                 PackRecordMeta(
                                   segId: packSegId, offset: packRecOff,
                                   recBytes: int(drec.endOffset - drec.offset), rpkKind: drec.kind,
@@ -2180,7 +2190,7 @@ proc openRoCaosDiskStore*(dir: string,
                           let payLen = if rpkKindByte == PackKindRefDelta: int(deltaLenU32) else: int(uncompU32)
                           let rBytes = PackMinRecordBytes + payLen
                           if blobOid notin packObjectLocs or blobOid in memStore.ghostBases:
-                            attachPackRecord(segments, packObjectLocs, packBlobLocs, blobOid,
+                            attachPackRecord(segments, packObjectLocs, packBlobLocs, result.snapColdSegs, blobOid,
                               PackRecordMeta(
                                 segId: packSegId, offset: packRecOff, recBytes: rBytes,
                                 rpkKind: rpkKindByte, uncompressedLen: int(uncompU32),

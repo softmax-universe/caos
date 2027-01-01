@@ -226,6 +226,7 @@ proc compactSparseSegments*(ds: RoCaosDiskStore,
     ds.syncOrdered()
 
     for p in placed:
+      ds.snapColdSegs.noteRecordMoved(oldSegId, p.newSegId)
       var newMeta = p.meta
       newMeta.segId = p.newSegId
       newMeta.offset = p.newOffset

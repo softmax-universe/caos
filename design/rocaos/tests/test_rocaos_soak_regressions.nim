@@ -114,6 +114,127 @@ proc replayReadsChains(baseMovesBeforeSnapshot: bool) =
   ds.close()
 
 # ---------------------------------------------------------------------------
+# A delta base that compaction moves twice (P19, docs/FORMAL_WAVE5_6_PROOFS.md finding 1)
+# ---------------------------------------------------------------------------
+
+proc wideTreeBody(blobs: openArray[Digest256]): seq[byte] =
+  for i, oid in blobs:
+    result.add(bytes("100644 f" & $(1000 + i) & "\0"))
+    result.add(oid)
+
+proc openWide(dir: string): RoCaosDiskStore =
+  openRoCaosDiskStore(dir, graceEpochs = 1, maxSegmentBytes = 4'i64 shl 20,
+                      syncEveryCommit = false)
+
+proc reopensClean(dir: string, tree: Digest256, body: seq[byte]) =
+  var ds = openWide(dir)
+  doAssert ds.lastRecovery.usedIndexSnapshot
+  doAssert ds.getGitObject256(tree).content == body
+  ds.verifyFullDiskContents()
+  ds.close()
+  let rep = scrubDir(dir)
+  doAssert rep.ok, $rep.findings
+
+proc cutReopensClean(ds: RoCaosDiskStore, dir: string, tree: Digest256, body: seq[byte]) =
+  ## The files as a power cut would leave them now.
+  ds.syncOrdered()
+  let cut = dir & "_cut"
+  removeDir(cut)
+  createDir(cut)
+  for name, data in image(dir): writeFile(cut / name, data)
+  reopensClean(cut, tree, body)
+
+proc twiceMovedBase(reopenBetween: bool) =
+  ## `compact -> GC -> compact` of the base of a delta tree that `index.snap` omits. With
+  ## `reopenBetween` the second compaction runs in a process that learnt of the first by replay.
+  let dir = fresh("twice")
+  defer: removeDir(dir); removeDir(dir & "_cut")
+  var ds = openWide(dir)
+  var kids: seq[Digest256]
+  for i in 0 ..< 60: kids.add(ds.post(gokBlob, bytes("blob " & $i)))
+  discard ds.rollPackSegment()
+  let base = ds.post(gokTree, wideTreeBody(kids))
+  doAssert ds.pinGitRef256("refs/heads/base", base)
+  discard ds.post(gokBlob, noise(1, 60_000)) # garbage that makes the segment sparse
+  discard ds.rollPackSegment()
+  kids[5] = kids[6]
+  let body = wideTreeBody(kids)
+  let delta = ds.post(gokTree, body)
+  doAssert ds.pinGitRef256("refs/heads/main", delta)
+  doAssert isDeltaKind(ds.packObjectLocs[delta].rpkKind)
+  doAssert ds.packObjectLocs[delta].baseOid == base
+  discard ds.rollPackSegment()
+  ds.reclaim()
+  ds.writeIndexSnapshot()
+  doAssert ds.hotIndexEntries().cold > 0
+
+  let first = ds.packObjectLocs[base].segId
+  doAssert ds.compactSparseSegments(0.25).segmentsCompacted > 0
+  let second = ds.packObjectLocs[base].segId
+  doAssert second != first
+  ds.cutReopensClean(dir, delta, body)
+  if reopenBetween:
+    ds.close()
+    ds = openWide(dir)
+    doAssert ds.lastRecovery.walRecordsReplayed > 0
+
+  discard ds.sweepGcStage1Tombstone() # replaying this frame parses the omitted delta tree
+  ds.cutReopensClean(dir, delta, body)
+  discard ds.post(gokBlob, noise(2, 60_000))
+  discard ds.rollPackSegment()
+  ds.reclaim()
+  doAssert ds.compactSparseSegments(0.25).segmentsCompacted > 0
+  doAssert ds.packObjectLocs[base].segId != second
+  doAssert ds.getGitObject256(delta).content == body
+  ds.cutReopensClean(dir, delta, body)
+  ds.close() # no new `index.snap`
+  reopensClean(dir, delta, body)
+
+proc repostedGhostBase(reopenBetween: bool) =
+  ## The same hole without a second compaction: a reclaimed tree that an omitted delta tree still
+  ## needs is posted again, which moves the base to a new record in a segment nobody recorded.
+  let dir = fresh("repost")
+  defer: removeDir(dir); removeDir(dir & "_cut")
+  var ds = openWide(dir)
+  var kids: seq[Digest256]
+  for i in 0 ..< 60: kids.add(ds.post(gokBlob, bytes("blob " & $i)))
+  discard ds.rollPackSegment()
+  let baseBody = wideTreeBody(kids)
+  let base = ds.post(gokTree, baseBody)
+  # Keeps the segment of the old record occupied: unlinking it would write a newer snapshot.
+  let keep = ds.post(gokBlob, noise(3, 60_000))
+  doAssert ds.pinGitRef256("refs/heads/keep", ds.post(gokTree, wideTreeBody([keep])))
+  discard ds.rollPackSegment()
+  kids[5] = kids[6]
+  let body = wideTreeBody(kids)
+  let delta = ds.post(gokTree, body)
+  doAssert ds.pinGitRef256("refs/heads/main", delta)
+  doAssert ds.packObjectLocs[delta].baseOid == base
+  discard ds.rollPackSegment()
+  ds.reclaim()
+  ds.writeIndexSnapshot()
+  doAssert ds.hotIndexEntries().cold > 0
+
+  let first = ds.packObjectLocs[base].segId
+  discard ds.post(gokBlob, bytes("blob 5"))
+  doAssert ds.post(gokTree, baseBody) == base
+  let second = ds.packObjectLocs[base].segId
+  doAssert second != first
+  doAssert ds.pinGitRef256("refs/heads/base", base)
+  discard ds.post(gokBlob, noise(4, 60_000))
+  discard ds.rollPackSegment()
+  if reopenBetween:
+    ds.close()
+    ds = openWide(dir)
+    doAssert ds.lastRecovery.walRecordsReplayed > 0
+  ds.reclaim()
+  doAssert ds.compactSparseSegments(0.25).segmentsCompacted > 0
+  doAssert ds.packObjectLocs[base].segId != second
+  ds.cutReopensClean(dir, delta, body)
+  ds.close()
+  reopensClean(dir, delta, body)
+
+# ---------------------------------------------------------------------------
 # Damaged bytes
 # ---------------------------------------------------------------------------
 
@@ -195,6 +316,10 @@ proc emptyWorkspacesShareAStepId() =
 
 replayReadsChains(baseMovesBeforeSnapshot = false)
 replayReadsChains(baseMovesBeforeSnapshot = true)
+twiceMovedBase(reopenBetween = false)
+twiceMovedBase(reopenBetween = true)
+repostedGhostBase(reopenBetween = false)
+repostedGhostBase(reopenBetween = true)
 damagedSealedHeaderKeepsIndex()
 scrubReportsTailOfSealedWal()
 damagedCellUnderReplayedFrameIsRefused()

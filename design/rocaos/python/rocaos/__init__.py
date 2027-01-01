@@ -10,7 +10,7 @@ from ._ffi import (
     RocaosMissingDepError,
     RocaosNotFoundError,
 )
-from ._query import CommitEntry, GrepMatch, TreeEntry
+from ._query import Blame, BlameCommit, BlameHunk, CommitEntry, GrepMatch, TreeEntry
 from .gitrepo import GitExportResult, GitImportResult
 from .remote import RemoteClient, RocaosRemoteError
 from .store import (
@@ -19,6 +19,7 @@ from .store import (
     CompactionStats,
     GitObject,
     HeadStatus,
+    PackIngestInfo,
     Reader,
     ReconcileResult,
     RecoveryInfo,
@@ -33,6 +34,9 @@ from .worktree import MaterializeResult, SyncResult
 
 __all__ = [
     "BackupStats",
+    "Blame",
+    "BlameCommit",
+    "BlameHunk",
     "CommitEntry",
     "CommitHorizon",
     "CompactionStats",
@@ -42,6 +46,7 @@ __all__ = [
     "GrepMatch",
     "HeadStatus",
     "MaterializeResult",
+    "PackIngestInfo",
     "Reader",
     "ReconcileResult",
     "RecoveryInfo",

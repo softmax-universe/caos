@@ -232,6 +232,64 @@ def _dependencies(kind: str, body: bytes, algo: str) -> list[str]:
     return []
 
 
+# One pack is held in memory whole, so larger imports post their objects one by one.
+_MAX_BATCH_BYTES = 512 << 20
+
+
+def _ingest_missing(
+    store: Store, scratch: str, algo: str, catalog: _Catalog
+) -> tuple[int, int | None]:
+    """Ingests, as one pack, the objects of ``scratch`` that are not live in ``store``, and pins
+    the annotated tags among them. Returns the objects of ``scratch`` and how many were new, or
+    ``None`` for the latter, with nothing stored, if they do not fit one write batch."""
+    listed = _git(scratch, "cat-file", "--batch-all-objects", "--batch-check").stdout
+    entries = [line.decode().split() for line in listed.splitlines()]
+    missing = [
+        (oid, kind, int(size))
+        for oid, kind, size in entries
+        if store.head_object(catalog.tags.get(oid, oid)) != 1
+    ]
+    if not missing:
+        return len(entries), 0
+    if sum(size for _, _, size in missing) > _MAX_BATCH_BYTES:
+        return len(entries), None
+    names = "".join(f"{oid}\n" for oid, _, _ in missing).encode()
+    pack = _git(
+        scratch, "pack-objects", "--stdout", "--delta-base-offset", "-q", data=names
+    ).stdout
+    try:
+        getattr(store, f"ingest_pack_{algo}")(pack)
+    except RocaosInvalidArgError:  # over an engine batch limit; one by one reports anything else
+        return len(entries), None
+
+    tags = {oid for oid, kind, _ in missing if kind == "tag"}
+    if tags:
+        with _Objects(scratch) as objects:
+            pending = sorted(tags)
+            while pending:
+                oid = pending[-1]
+                if oid not in tags:
+                    pending.pop()
+                    continue
+                body = objects.get(oid)[1]
+                target = header(body, b"object")
+                if target in tags:  # a tag of a tag: the inner one first
+                    pending.append(target)
+                    continue
+                _pin_tag(store, oid, body, algo, catalog)
+                tags.remove(pending.pop())
+    return len(entries), len(missing)
+
+
+def _pin_tag(store: Store, oid: str, body: bytes, algo: str, catalog: _Catalog) -> None:
+    """Keeps the annotated tag ``oid`` as a blob, pinned together with its target."""
+    target = header(body, b"object")
+    blob = store.post_blob(body, algo=algo)
+    store.cas_ref(f"refs/rocaos/tag/{oid}", blob)
+    store.cas_ref(f"refs/rocaos/peel/{oid}", catalog.tags.get(target, target))
+    catalog.tags[oid] = blob
+
+
 def _import_objects(
     store: Store, source: _Objects, roots: list[str], algo: str, catalog: _Catalog
 ) -> int:
@@ -256,11 +314,7 @@ def _import_objects(
         if hashlib.new(algo, raw).hexdigest() != oid:
             raise RocaosCorruptionError(f"object {oid} does not match its id")
         if kind == "tag":
-            target = header(body, b"object")
-            blob = store.post_blob(body, algo=algo)
-            store.cas_ref(f"refs/rocaos/tag/{oid}", blob)
-            store.cas_ref(f"refs/rocaos/peel/{oid}", catalog.tags.get(target, target))
-            catalog.tags[oid] = blob
+            _pin_tag(store, oid, body, algo, catalog)
         else:
             got = store.post_object(raw, algo=algo)
             if got != oid:
@@ -271,6 +325,8 @@ def _import_objects(
 
 
 def import_git_repo(store: Store, git_dir: str | os.PathLike[str]) -> GitImportResult:
+    if store._in_batch:
+        raise RocaosInvalidArgError("import_git_repo cannot run inside a write batch")
     source = os.fsdecode(git_dir)
     if not os.path.isdir(source):
         raise RocaosNotFoundError(f"not a directory: {source}")
@@ -292,12 +348,16 @@ def import_git_repo(store: Store, git_dir: str | os.PathLike[str]) -> GitImportR
     symbolic = _git(source, "symbolic-ref", "-q", "HEAD", check=False)
     head = os.fsdecode(symbolic.stdout).strip() or None
 
+    roots = list(dict.fromkeys(refs.values()))
     with tempfile.TemporaryDirectory(prefix="rocaos_import_") as scratch:
         # One verified pack of everything reachable, read through a scratch repository.
         _git(scratch, "init", "-q", "--bare", f"--object-format={algo}")
         with tempfile.TemporaryFile(dir=scratch) as pack:
-            _git(source, "pack-objects", "--all", "--stdout", "--delta-base-offset", "-q", stdout=pack)
-            if pack.tell():
+            _git(
+                source, "pack-objects", "--revs", "--stdout", "--delta-base-offset", "-q",
+                data="".join(f"{oid}\n" for oid in roots).encode(), stdout=pack,
+            )
+            if roots:
                 pack.seek(0)
                 command = [_git_program(), "-C", scratch, "index-pack", "--strict", "--stdin"]
                 done = subprocess.run(
@@ -306,12 +366,12 @@ def import_git_repo(store: Store, git_dir: str | os.PathLike[str]) -> GitImportR
                 if done.returncode != 0:
                     message = done.stderr.decode("utf-8", "replace").strip()
                     raise RocaosCorruptionError(f"git index-pack --strict failed: {message}")
-        with store._lock, _Objects(scratch) as objects:
+        with store._lock:
             catalog = _Catalog.load(store, algo)
-            roots = list(dict.fromkeys(refs.values()))
-            stored = _import_objects(store, objects, roots, algo, catalog)
-            total = sum(1 for _ in _git(scratch, "cat-file", "--batch-all-objects",
-                                        "--batch-check").stdout.splitlines())
+            total, stored = _ingest_missing(store, scratch, algo, catalog)
+            if stored is None:
+                with _Objects(scratch) as objects:
+                    stored = _import_objects(store, objects, roots, algo, catalog)
             catalog.names.update(refs)
             if head in refs:
                 catalog.head = head

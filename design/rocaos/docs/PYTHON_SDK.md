@@ -45,7 +45,8 @@ sync_every_commit=True)`; a size of 0 is the library default.
 | --- | --- |
 | Objects | `post_object` (framed `<type> <size>\0<body>`), `post_blob`, `head_object`, `get_object` |
 | Refs | `cas_ref`, `get_ref`, `delete_ref` |
-| Trees and packs | `checkpoint_tree`, `export_pack_v2` |
+| Batches | `write_batch` |
+| Trees and packs | `checkpoint_tree`, `export_pack_v2`, `ingest_pack`, `ingest_pack_sha1`, `ingest_pack_sha256` |
 | Maintenance | `sync`, `write_index_snapshot`, `advance_epoch`, `gc_stage1`, `gc_stage2`, `compact_segments`, `set_commit_horizon`, `get_commit_horizon`, `hot_backup`, `recovery_info` |
 | Scrubbing | `Reader.scrub()` (lock-free snapshot scrub) and `rocaos.scrub_dir(path)` (zero-open directory scrub returning `ScrubReport`) |
 | Git | `import_git_repo`, `export_git_repo`, `git_refs`, `set_git_ref`, `subtree` |
@@ -53,6 +54,32 @@ sync_every_commit=True)`; a size of 0 is the library default.
 
 An object id selects its hash by length (40 or 64 hex characters). Where there is no id to look at
 (`post_object`, `get_ref`, `delete_ref`, `workspace`), pass `algo="sha1"` (default) or `"sha256"`.
+
+## Write batches and packs
+
+```python
+with store.write_batch():                    # all or nothing
+    ids = [store.post_blob(data) for data in chunks]
+for oid in ids:                              # only now readable and nameable
+    ...
+
+info = store.ingest_pack(pack_bytes, algo="sha1")   # PackIngestInfo(object_count, tag_count)
+```
+
+- Inside the block `post_object` and `post_blob` stage in memory. Objects may come in any order;
+  references are checked at commit. Staged objects cannot be read, and a ref, workspace leaf or
+  `checkpoint_tree` that names one is refused. All other writes are immediate, not part of the batch.
+- A clean exit commits, durably also with `sync_every_commit=False`: one `fsync` for each slab
+  segment the batch touches (usually one) and one for the write-ahead log. An exception,
+  `KeyboardInterrupt` included, aborts and propagates.
+- A refused post rolls the whole batch back at once; if the block goes on and exits cleanly, the
+  commit raises. Batches do not nest, and `ingest_pack` and `import_git_repo` are refused inside.
+- The block holds the store lock: other threads' `Store` calls wait, so do not wait for them in it.
+  `Reader` reads go on.
+- `ingest_pack` stores a Pack v2 stream (also thin) as one batch of its own and moves no ref. It
+  stores annotated tags as blobs, without tag catalog entries. As with any `-6`, after a damaged
+  pack `close` writes no `index.snap`. Engine limits are in
+  [BATCH_COMMIT_AND_PACK_INGEST.md](BATCH_COMMIT_AND_PACK_INGEST.md).
 
 ## Threads
 
@@ -152,9 +179,11 @@ with rocaos.Store.open("trials.rocaos", sync_every_commit=False) as store:
     store.export_git_repo("result.git")                    # new bare repo, git fsck --full
 ```
 
-- Import packs everything reachable from `refs/*` (`git pack-objects --all`), checks it with
-  `git index-pack --strict`, stores what is new and sets the refs. Gitlinks are kept; the commits
-  they name are not needed. Refs under `refs/rocaos/` are skipped. A second import updates refs
+- Import packs everything reachable from `refs/*` (`git pack-objects --revs --stdout`), checks it
+  with `git index-pack --strict`, ingests what is new as one pack (`ingest_pack`, all or nothing)
+  and sets the refs. If the new objects exceed 512 MiB uncompressed or an engine batch limit, they
+  are stored one by one instead, which keeps memory bounded but is not atomic. Gitlinks are kept; the
+  commits they name are not needed. Refs under `refs/rocaos/` are skipped. A second import updates refs
   but deletes none.
 - **Shallow sources cannot be imported** (`RocaosMissingDepError`): the store requires all parents
   of a new commit, with or without a commit horizon.
@@ -166,13 +195,14 @@ with rocaos.Store.open("trials.rocaos", sync_every_commit=False) as store:
 - Symbolic refs other than `HEAD`, a detached `HEAD`, configuration, hooks and reflogs are not
   migrated. The exported pack has no deltas.
 
-## History, search, diffs and archives
+## History, blame, search, diffs and archives
 
 `Store`, `Reader` (also exported as `SnapshotReader`) and `RemoteClient` answer these without a
 checkout or temporary files:
 
 ```python
 store.log("HEAD", max_count=50, path=None)                  # list[CommitEntry]
+store.blame("src/a.py", "main", start_line=1, end_line=None)  # Blame
 store.ls_tree("main", path="src", recursive=True)           # list[TreeEntry]
 store.diff("v1", "main", context_lines=3, path_prefix="")   # str, a unified patch
 store.grep("TODO", "main", fixed=True, ignore_case=False)   # list[GrepMatch(path, line_number, line)]
@@ -188,6 +218,11 @@ data = store.archive_bytes("main", fmt="tar")
   `patch.encode("utf-8", "surrogateescape")` gives the bytes back.
 - `log(path=...)` lists the commits whose file or directory differs from that of every parent.
   Where a commit horizon pruned parents, the commit has `shallow=True`. `max_count=None` is all.
+- `blame` attributes lines as [`rocaos blame`](GIT_BLAME_AND_FILE_HISTORY.md) does (no rename
+  detection). `Blame(commit, path, total_lines, hunks, commits)` is the shape of `GET /blame`:
+  each `BlameHunk(start, end, original_start, commit, previous_line, lines)` names a
+  `BlameCommit(author, committer, timestamp, summary, previous, boundary, shallow)` in `commits`.
+  Line numbers count from 1 and `end_line` is included; bounds in the wrong order are swapped.
 - `grep` takes a Python `re` pattern over bytes, or a literal with `fixed=True`; `ignore_case`
   folds ASCII only. It searches regular files, skips blobs with a NUL in the first 8 KiB, and
   scans each distinct blob once. `max_count` limits the matches per file, as
@@ -204,9 +239,10 @@ a live workspace.
 
 `RemoteClient` has the same methods against `rocaos serve` (`workspace=` is a name there):
 
-- `ls_tree`, `diff`, `log` and archives use `GET /tree`, `/diff`, `/log` and `/archive`; archives
-  are streamed and are exactly the server's bytes. Names that are not UTF-8 are replaced by the
-  server in JSON listings.
+- `ls_tree`, `diff`, `log`, `blame` and archives use `GET /tree`, `/diff`, `/log`, `/blame` and
+  `/archive`; archives are streamed and are exactly the server's bytes. Names that are not UTF-8
+  are replaced by the server in JSON answers; `blame` reads lines that are not UTF-8 again from
+  the file's blob.
 - `diff` with `context_lines` other than 3 gets the changed files from the server and the blobs
   from `/object`, and renders the patch locally.
 - The server has no path filter for history: `log(path=...)` fetches the whole history, then the

@@ -128,6 +128,35 @@ class Queries:
         with self.assertRaises(rocaos.RocaosInvalidArgError):
             self.api.grep("(")
 
+    def test_blame(self) -> None:
+        blame = self.api.blame("a.txt")
+        self.assertEqual((blame.commit, blame.path, blame.total_lines), (self.second, "a.txt", 39))
+        self.assertEqual(
+            [(h.start, h.end, h.original_start, h.commit) for h in blame.hunks],
+            [(1, 5, 1, self.first), (6, 6, 6, self.second), (7, 30, 7, self.first),
+             (31, 39, 32, self.first)],
+        )
+        self.assertEqual((blame.hunks[1].lines, blame.hunks[1].previous_line), (("five",), 6))
+        one, two = blame.commits[self.first], blame.commits[self.second]
+        self.assertEqual((one.summary, one.previous, one.boundary), ("step 1", None, True))
+        self.assertEqual((two.timestamp, two.previous, two.boundary), (2, self.first, False))
+        self.assertFalse(one.shallow or two.shallow)
+        some = self.api.blame("a.txt", "main", start_line=5, end_line=6)
+        self.assertEqual([h.lines for h in some.hunks], [("line 4",), ("five",)])
+        self.assertEqual(some, self.api.blame("./a.txt", start_line=6, end_line=5))
+        self.assertEqual(self.api.blame("a.txt", "v1").total_lines, 40)
+        self.assertEqual(self.api.blame("a.txt", start_line=39, end_line=99).hunks[0].end, 39)
+        self.assertEqual(self.api.blame("same/two").hunks[0].lines, ("Needle here", "no newline"))
+        for bad in ({"start_line": 40}, {"start_line": 0}, {"end_line": 0}):
+            with self.assertRaises(rocaos.RocaosInvalidArgError):
+                self.api.blame("a.txt", **bad)
+        for path in ("same", "", "../a.txt"):
+            with self.assertRaises(rocaos.RocaosInvalidArgError):
+                self.api.blame(path)
+        for path in ("nothing", "a.txt/"):
+            with self.assertRaises(rocaos.RocaosNotFoundError):
+                self.api.blame(path)
+
     def test_archive(self) -> None:
         for fmt in ("tar", "tar.gz"):
             data = self.api.archive_bytes(fmt=fmt, prefix="p")
@@ -206,6 +235,10 @@ class StoreTest(WorkspaceQueries, Case):
         self.assertEqual([e.oid for e in entries], [head, self.second])
         self.assertTrue(entries[-1].shallow)
         self.assertEqual([e.oid for e in self.store.log(path="a.txt")], [self.second])
+        blame = self.store.blame("a.txt")
+        self.assertEqual({h.commit for h in blame.hunks}, {self.second})
+        self.assertTrue(blame.commits[self.second].shallow)
+        self.assertTrue(blame.commits[self.second].boundary)
 
     def test_sha256(self) -> None:
         blob = self.store.post_blob(b"needle\n", algo="sha256")
@@ -214,6 +247,7 @@ class StoreTest(WorkspaceQueries, Case):
         self.store.set_git_ref("refs/heads/other", head)
         self.assertEqual(self.store.log(head)[0].tree, tree)
         self.assertEqual(self.store.grep("needle", head)[0].path, "f")
+        self.assertEqual(self.store.blame("f", head).hunks[0].commit, head)
         empty = self.store.checkpoint_tree([], algo="sha256")
         self.assertIn("+needle\n", self.store.diff(empty, head))
 

@@ -1,4 +1,4 @@
-"""History, listings, diffs and search over Git objects, shared by the local and remote clients.
+"""History, blame, listings, diffs and search over Git objects, shared by the local and remote clients.
 
 Every function takes ``get(oid) -> (kind, body)``; nothing is checked out.
 """
@@ -51,6 +51,49 @@ class GrepMatch:
     path: str
     line_number: int
     line: str
+
+
+@dataclass(frozen=True, slots=True)
+class BlameHunk:
+    """Lines from one commit that are next to each other there too."""
+
+    start: int
+    """First line in the file asked for, from 1."""
+    end: int
+    """Last line, included."""
+    original_start: int
+    """Where ``start`` is in the file as ``commit`` has it."""
+    commit: str
+    previous_line: int | None
+    """Where in the ``previous`` version the change was made."""
+    lines: tuple[str, ...]
+    """Without their ``\\n``."""
+
+
+@dataclass(frozen=True, slots=True)
+class BlameCommit:
+    author: str
+    committer: str
+    timestamp: int
+    summary: str
+    previous: str | None
+    """The parent that has the file's earlier version."""
+    boundary: bool
+    """No parent is there to look at: a root commit, or one at the commit horizon."""
+    shallow: bool
+    """The commit horizon pruned a parent, so lines may be older than this commit."""
+
+
+@dataclass(frozen=True, slots=True)
+class Blame:
+    commit: str
+    """The commit asked about."""
+    path: str
+    total_lines: int
+    """Of the whole file, also outside of the range."""
+    hunks: tuple[BlameHunk, ...]
+    commits: dict[str, BlameCommit]
+    """The commits that the hunks name."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,6 +270,182 @@ def filter_log(
             if len(out) == max_count:
                 break
     return out
+
+
+# ---------------------------------------------------------------------------
+# Blame, as ``rocaos blame`` (``rust/rocaos-cli/src/blame.rs``) attributes lines
+# ---------------------------------------------------------------------------
+
+
+def blame_args(path: str, start_line: int, end_line: int | None) -> str:
+    """Checks the arguments of ``blame`` and returns ``path`` without redundant ``/``."""
+    parts = [p for p in path.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        raise RocaosInvalidArgError(f"invalid path {path!r}")
+    if len(parts) > _MAX_DEPTH:
+        raise RocaosInvalidArgError("path is nested too deeply")
+    if start_line < 1 or (end_line is not None and end_line < 1):
+        raise RocaosInvalidArgError("line numbers start at 1")
+    return "/".join(parts)
+
+
+def _anchors(mapping: list[int | None], old_lines: int) -> list[int | None]:
+    """Where in the old file each line that is not kept was put in."""
+    after = 0
+    out: list[int | None] = []
+    for kept in mapping:
+        at = after if kept is None else kept
+        if kept is not None:
+            after = kept + 1
+        out.append(min(at, old_lines - 1) + 1 if old_lines else None)
+    return out
+
+
+def blame(
+    get: Get, start: str, path: str, shallow: bool, start_line: int, end_line: int | None
+) -> Blame:
+    """Attributes each line of ``path``, as ``start`` has it, to the commit that brought it in.
+    Lines move to a parent for as long as it has them; there is no rename or copy detection."""
+    shown = blame_args(path, start_line, end_line)
+    parts = [raw(p) for p in shown.split("/")]
+    seen: dict[tuple[str, int], tuple[int, str] | None] = {}
+    blob = blob_of(get)
+
+    def entry(tree: str) -> tuple[int, str] | None:
+        found = (0o040000, tree)
+        for depth, part in enumerate(parts):
+            if found[0] & 0o170000 != 0o040000:
+                return None
+            key = found[1], depth
+            if key not in seen:
+                node = next((n for n in read_tree(get, key[0]) if n.name == part), None)
+                seen[key] = None if node is None else (node.mode, node.oid)
+            if (found := seen[key]) is None:
+                return None
+        if path.endswith("/") and found[0] & 0o170000 != 0o040000:
+            return None
+        return found
+
+    def file_at(tree: str) -> str | None:
+        found = entry(tree)
+        return found[1] if found and found[0] & 0o170000 in (0o100000, 0o120000) else None
+
+    while True:
+        kind, body = get(start)
+        if kind != "tag":
+            break
+        start = header(body, b"object")
+    if kind != "commit":
+        raise RocaosInvalidArgError(f"{start} is a {kind}, not a commit")
+    head = _commit(start, body)
+    if entry(head.tree) is None:
+        raise RocaosNotFoundError(f"path not found: {path}")
+    file = file_at(head.tree)
+    if file is None:
+        raise RocaosInvalidArgError(f"{path} is not a file")
+    data = blob(file)
+    contents = _udiff.lines(data)
+    total = len(contents)
+
+    # As in Git, bounds in the wrong order are swapped and an end past the file is cut.
+    first, last = start_line, total if end_line is None else end_line
+    if end_line is not None and last < first:
+        first, last = last, first
+    if (start_line != 1 or end_line is not None) and first > total:
+        raise RocaosInvalidArgError(f"the file has only {total} lines")
+    asked = range(first - 1, min(last, total))
+
+    # line -> (commit, line in that version, previous line)
+    found: dict[int, tuple[str, int, int | None]] = {}
+    origins: dict[str, BlameCommit] = {}
+    # The newest commit first, so that a commit has all of its lines when it is looked at.
+    # ``(commit, blob, [(line, line in this version)])`` of the commits still to look at.
+    pending: dict[str, tuple[CommitEntry, str, list[tuple[int, int]]]] = {}
+    queue: list[tuple[int, int, str]] = []
+    order = 0
+
+    def hand_on(commit: CommitEntry, oid: str, lines: list[tuple[int, int]]) -> None:
+        nonlocal order
+        if not lines:
+            return
+        if commit.oid not in pending:
+            heapq.heappush(queue, (-commit.timestamp, order, commit.oid))
+            order += 1
+            pending[commit.oid] = commit, oid, []
+        pending[commit.oid][2].extend(lines)
+
+    hand_on(head, file, [(i, i) for i in asked])
+    while queue:
+        _, _, oid = heapq.heappop(queue)
+        if oid not in pending:
+            continue
+        commit, mine, lines = pending.pop(oid)
+        cut = False
+        present = 0
+        parents: list[tuple[CommitEntry, str]] = []  # those that have the file
+        for parent in commit.parents:
+            try:
+                kind, body = get(parent)
+            except RocaosNotFoundError:
+                if not shallow:
+                    raise RocaosCorruptionError(f"parent {parent} is missing") from None
+                cut = True
+                continue
+            if kind != "commit":
+                raise RocaosCorruptionError(f"parent {parent} is not a commit")
+            present += 1
+            older = _commit(parent, body)
+            if theirs := file_at(older.tree):
+                parents.append((older, theirs))
+        # A parent with the very same file takes everything.
+        if same := next((p for p in parents if p[1] == mine), None):
+            hand_on(*same, lines)
+            continue
+        current = _udiff.lines(blob(mine)) if parents else []
+        previous = None
+        anchors: list[int | None] = []
+        for older, theirs in parents:
+            if not lines:
+                break
+            old = _udiff.lines(blob(theirs))
+            mapping = _udiff.line_map(old, current)
+            if previous is None:
+                previous = older.oid
+                anchors = _anchors(mapping, len(old))
+            passed = [(line, mapping[here]) for line, here in lines if mapping[here] is not None]
+            lines = [(line, here) for line, here in lines if mapping[here] is None]
+            hand_on(older, theirs, passed)
+        if not lines:
+            continue
+        for line, here in lines:
+            found[line] = oid, here + 1, anchors[here] if anchors else None
+        if oid not in origins:
+            message = commit.message.split("\n")
+            summary = next((s.removesuffix("\r") for s in message if s.strip()), f"({oid})")
+            origins[oid] = BlameCommit(
+                commit.author, commit.committer, commit.timestamp, summary, previous,
+                not present or cut, cut,
+            )
+    if len(found) != len(asked):
+        raise RocaosCorruptionError("cyclic commit history")
+
+    hunks: list[BlameHunk] = []
+    run: list[int] = []
+    for line in asked:
+        run.append(line)
+        oid, original, previous_line = found[run[0]]
+        if line + 1 in found and found[line + 1][:2] == (oid, original + len(run)):
+            continue
+        hunks.append(
+            BlameHunk(
+                run[0] + 1, line + 1, original, oid, previous_line,
+                tuple(text(contents[i].removesuffix(b"\n")) for i in run),
+            )
+        )
+        run = []
+    # In the order of their first line.
+    commits = {h.commit: origins[h.commit] for h in hunks}
+    return Blame(head.oid, shown, total, tuple(hunks), commits)
 
 
 # ---------------------------------------------------------------------------

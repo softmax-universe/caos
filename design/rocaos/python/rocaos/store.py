@@ -48,6 +48,14 @@ class GitObject:
 
 
 @dataclass(frozen=True, slots=True)
+class PackIngestInfo:
+    object_count: int
+    """Entries of the ingested pack."""
+    tag_count: int
+    """Annotated tags among them, stored as blobs."""
+
+
+@dataclass(frozen=True, slots=True)
 class CompactionStats:
     segments_evaluated: int
     segments_compacted: int
@@ -229,6 +237,7 @@ class Store(LocalQueries):
         self._pid = os.getpid()
         self._lock = threading.RLock()
         self._saw_corruption = False
+        self._in_batch = False
 
     @classmethod
     def open(
@@ -350,6 +359,51 @@ class Store(LocalQueries):
     def post_blob(self, data: bytes | bytearray | memoryview, *, algo: str = "sha1") -> str:
         body = _buffer(data)
         return self.post_object(b"blob %d\0" % len(body) + body, algo=algo)
+
+    # -- write batches and packs ---------------------------------------------
+
+    @contextlib.contextmanager
+    def write_batch(self) -> Iterator[Store]:
+        """An atomic batch of object posts. Inside ``with``, :meth:`post_object` and
+        :meth:`post_blob` only stage: ids are returned, but nothing can read or name the objects
+        before the batch is committed. A clean exit commits them all at once and durably, also
+        with ``sync_every_commit=False``; an exception aborts. Every other write is immediate.
+
+        The block holds the store lock, so other threads' ``Store`` calls wait for its end.
+        Batches do not nest.
+        """
+        with self._lock:
+            self._call("rocaos_begin_batch")
+            self._in_batch = True
+            try:
+                yield self
+            except BaseException:
+                self._in_batch = False
+                if self._handle is not None:  # close() has dropped the batch already
+                    with contextlib.suppress(Exception):  # keep the caller's exception
+                        self._call("rocaos_abort_batch")
+                raise
+            self._in_batch = False
+            self._call("rocaos_commit_batch")  # ends the batch also when it fails
+
+    def ingest_pack(
+        self, pack: bytes | bytearray | memoryview, *, algo: str = "sha1"
+    ) -> PackIngestInfo:
+        """Stores every object of a Git Pack v2 stream (also a thin one) in one atomic, durable
+        batch of its own, or nothing. No ref is moved, so set refs before the next GC. Annotated
+        tags are stored as blobs: their tag ids do not resolve (:meth:`import_git_repo` keeps
+        them). Refused inside :meth:`write_batch`."""
+        name = f"rocaos_ingest_pack_{_check_algo(algo)}"
+        data = _buffer(pack)
+        info = _ffi.PackIngestInfoStruct()
+        self._call(name, data, len(data), ctypes.byref(info))
+        return PackIngestInfo(info.object_count, info.tag_count)
+
+    def ingest_pack_sha1(self, pack: bytes | bytearray | memoryview) -> PackIngestInfo:
+        return self.ingest_pack(pack, algo="sha1")
+
+    def ingest_pack_sha256(self, pack: bytes | bytearray | memoryview) -> PackIngestInfo:
+        return self.ingest_pack(pack, algo="sha256")
 
     def head_object(self, oid: str, *, count_touch: bool = False) -> HeadStatus:
         algo = _algo_of(oid)

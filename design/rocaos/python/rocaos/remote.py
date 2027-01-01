@@ -198,8 +198,9 @@ class RemoteClient:
         return self._request("GET", f"/{endpoint}?{query}")
 
     def _get_json(self, endpoint: str, fields: dict):
+        reply = self._get_query(endpoint, fields)  # its errors are ValueErrors too
         try:
-            return json.loads(self._get_query(endpoint, fields))
+            return json.loads(reply)
         except ValueError:
             raise RocaosIoError(f"/{endpoint}: the server did not answer with JSON") from None
 
@@ -225,6 +226,47 @@ class RemoteClient:
             return commits
         trees = {c.oid: c.tree for c in commits}
         return _query.filter_log(self._getter(), iter(commits), trees.get, parts, max_count)
+
+    def blame(
+        self,
+        path: str,
+        ref_or_oid: str = "HEAD",
+        *,
+        start_line: int = 1,
+        end_line: int | None = None,
+    ) -> _query.Blame:
+        """As :meth:`Store.blame`, by ``GET /blame``. Lines that are not UTF-8 are read again
+        from the file's blob; the server replaces such bytes in names and messages."""
+        shown = _query.blame_args(path, start_line, end_line)
+        fields = {
+            "path": path,
+            "ref": ref_or_oid,
+            "start": None if start_line == 1 else start_line,
+            "end": end_line,
+        }
+        reply = self._get_json("blame", fields)
+        exact: list[bytes] = []
+        if any("\ufffd" in line for h in reply["hunks"] for line in h["lines"]):
+            tree = _query.root_tree(self._getter(), reply["commit"])
+            file = self.ls_tree(tree, path=shown)
+            # A name that is not UTF-8 is listed altered, but the entry is the only one.
+            exact = self.get_object(file[0].oid).data.split(b"\n")
+        hunks = tuple(
+            _query.BlameHunk(
+                h["start"], h["end"], h["original_start"], h["commit"], h["previous_line"],
+                tuple(_query.text(line) for line in exact[h["start"] - 1 : h["end"]])
+                if exact
+                else tuple(h["lines"]),
+            )
+            for h in reply["hunks"]
+        )
+        commits = {
+            h.commit: _query.BlameCommit(
+                *(reply["commits"][h.commit][name] for name in _query.BlameCommit.__slots__)
+            )
+            for h in hunks
+        }
+        return _query.Blame(reply["commit"], shown, reply["total_lines"], hunks, commits)
 
     def ls_tree(
         self,

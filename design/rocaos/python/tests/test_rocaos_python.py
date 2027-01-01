@@ -20,7 +20,7 @@ import rocaos
 from rocaos import HeadStatus, Store, _ffi
 
 ALGOS = ("sha1", "sha256")
-GIT = "/usr/bin/git" if os.path.exists("/usr/bin/git") else shutil.which("git")
+GIT = "/usr/bin/git" if os.path.isfile("/usr/bin/git") else shutil.which("git")
 AUTHOR = "T <t@example.invalid> 0 +0000"
 
 

@@ -143,7 +143,7 @@ def _compact(lines: list[int], changed: list[bool], other: list[bool]) -> None:
         o.next(other)
 
 
-def _lines(data: bytes) -> list[bytes]:
+def lines(data: bytes) -> list[bytes]:
     """Lines with their ``\\n``; the last one may have none."""
     parts = data.split(b"\n")
     last = parts.pop()
@@ -157,8 +157,8 @@ def _range(start: int, length: int) -> str:
     return f"{start + 1}" if length == 1 else f"{start + 1},{length}"
 
 
-def hunks(old: bytes, new: bytes, context: int) -> bytes:
-    a, b = _lines(old), _lines(new)
+def _changed(a: list[bytes], b: list[bytes]) -> tuple[list[bool], list[bool]]:
+    """Which lines of ``a`` are deleted and which of ``b`` are inserted."""
     ids: dict[bytes, int] = {}
     ia = [ids.setdefault(line, len(ids)) for line in a]
     ib = [ids.setdefault(line, len(ids)) for line in b]
@@ -166,7 +166,19 @@ def hunks(old: bytes, new: bytes, context: int) -> bytes:
     _compare(ia, ib, ca, cb)
     _compact(ia, ca, cb)
     _compact(ib, cb, ca)
+    return ca, cb
 
+
+def line_map(old: list[bytes], new: list[bytes]) -> list[int | None]:
+    """For each line of ``new``, the index of the line of ``old`` it was kept from."""
+    deleted, inserted = _changed(old, new)
+    kept = (i for i, gone in enumerate(deleted) if not gone)
+    return [None if added else next(kept) for added in inserted]
+
+
+def hunks(old: bytes, new: bytes, context: int) -> bytes:
+    a, b = lines(old), lines(new)
+    ca, cb = _changed(a, b)
     changes: list[tuple[int, int, int, int]] = []  # old start, old end, new start, new end
     i = j = 0
     while i < len(a) or j < len(b):

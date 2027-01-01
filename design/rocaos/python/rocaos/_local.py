@@ -53,7 +53,7 @@ def _resolve(store: Store, name: str) -> str:
 
 
 class LocalQueries:
-    """``log``, ``ls_tree``, ``diff``, ``grep`` and archives, without a checkout."""
+    """``log``, ``blame``, ``ls_tree``, ``diff``, ``grep`` and archives, without a checkout."""
 
     __slots__ = ()
 
@@ -109,6 +109,23 @@ class LocalQueries:
                     return None
 
             return _query.filter_log(get, commits, tree_of, parts, max_count)
+
+    def blame(
+        self,
+        path: str,
+        ref_or_oid: str = "HEAD",
+        *,
+        start_line: int = 1,
+        end_line: int | None = None,
+    ) -> _query.Blame:
+        """The commit that brought in each line of the file ``path``, as ``rocaos blame``.
+        ``start_line`` and ``end_line`` count from 1 and are included."""
+        _query.blame_args(path, start_line, end_line)
+        with self._queries() as store:
+            get = self._get(store)
+            shallow = store.closed or store.get_commit_horizon().shallow
+            start = _resolve(store, ref_or_oid)
+            return _query.blame(get, start, path, shallow, start_line, end_line)
 
     def ls_tree(
         self,

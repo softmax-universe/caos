@@ -130,6 +130,10 @@ class RecoveryInfoStruct(ctypes.Structure):
     ]
 
 
+class PackIngestInfoStruct(ctypes.Structure):
+    _fields_ = [("object_count", c_int32), ("tag_count", c_int32)]
+
+
 class TreeLeafStruct(ctypes.Structure):
     _fields_ = [("path", c_char_p), ("mode", c_char_p), ("oid_hex", c_char_p)]
 
@@ -186,6 +190,9 @@ def _prototypes() -> dict[str, tuple[object, list[object]]]:
         "rocaos_set_max_wal_segment_bytes": (i32, [_H, c_int64]),
         "rocaos_close": (i32, [_H, i32]),
         "rocaos_sync": (i32, [_H]),
+        "rocaos_begin_batch": (i32, [_H]),
+        "rocaos_commit_batch": (i32, [_H]),
+        "rocaos_abort_batch": (i32, [_H]),
         "rocaos_write_snapshot": (i32, [_H]),
         "rocaos_free_buffer": (None, [c_void_p]),
         "rocaos_checkpoint_tree": (i32, [_H, i32, POINTER(TreeLeafStruct), c_size_t, _S]),
@@ -221,6 +228,7 @@ def _prototypes() -> dict[str, tuple[object, list[object]]]:
     for algo in ("sha1", "sha256"):
         table |= {
             f"rocaos_post_object_{algo}": (i32, [_H, _S, c_size_t, _S]),
+            f"rocaos_ingest_pack_{algo}": (i32, [_H, _S, c_size_t, POINTER(PackIngestInfoStruct)]),
             f"rocaos_head_object_{algo}": (i32, [_H, _S, i32]),
             f"rocaos_get_object_{algo}": (i32, [_H, _S, _OUT_BUF, _OUT_LEN, _OUT_I32]),
             f"rocaos_cas_ref_{algo}": (i32, [_H, _S, _S, _S]),

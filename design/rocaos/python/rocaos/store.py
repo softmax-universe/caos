@@ -17,6 +17,7 @@ from enum import IntEnum
 
 from . import _ffi, gitrepo, worktree
 from ._ffi import RocaosCorruptionError, RocaosError, RocaosInvalidArgError
+from ._local import LocalQueries, SnapshotRefs
 
 _HEX_LEN = {"sha1": 40, "sha256": 64}
 _KINDS = ("blob", "tree", "commit")
@@ -215,7 +216,7 @@ def scrub_dir(path: StrPath) -> ScrubReport:
 # ---------------------------------------------------------------------------
 
 
-class Store:
+class Store(LocalQueries):
     """A writable RoCAOS store directory. Create it with :meth:`open`.
 
     One writer per directory: a second :meth:`open`, in any process, raises
@@ -287,6 +288,25 @@ class Store:
         if getattr(self, "_handle", None) is not None:
             with contextlib.suppress(Exception):
                 self.close(write_snapshot=False)
+
+    # -- queries (LocalQueries) ----------------------------------------------
+
+    @contextlib.contextmanager
+    def _queries(self) -> Iterator[Store]:
+        with self._lock:  # no write or GC while a query runs
+            self._live_handle()
+            yield self
+
+    def _workspace_tree(self, store: Store, workspace: Workspace | str) -> str:
+        """Publishes the workspace's tree objects (no ref), as ``rocaos archive`` does."""
+        if isinstance(workspace, Workspace):
+            if workspace._store is not self:
+                raise RocaosInvalidArgError("workspaces belong to different stores")
+            return workspace.checkpoint()
+        try:
+            return self.workspace(workspace).checkpoint()
+        except RocaosInvalidArgError:  # not in the SHA-1 namespace
+            return self.workspace(workspace, algo="sha256").checkpoint()
 
     # -- call plumbing -------------------------------------------------------
 
@@ -490,7 +510,12 @@ class Store:
         with self._lock:
             handle = ctypes.c_void_p()
             self._call("rocaos_reader_open", ctypes.byref(handle))
-            return Reader(self, handle.value)
+            reader = Reader(self, handle.value)
+            try:
+                reader._refs = SnapshotRefs(self)
+            except RocaosError as error:  # a damaged store must still get a reader, to scrub it
+                reader._refs = error
+            return reader
 
     def workspace(self, name: str, *, algo: str = "sha1") -> Workspace:
         """A handle on the workspace ``name``. Nothing is written until :meth:`Workspace.create`.
@@ -503,7 +528,7 @@ class Store:
 # ---------------------------------------------------------------------------
 
 
-class Reader:
+class Reader(LocalQueries):
     """Lock-free snapshot reader from :meth:`Store.reader`.
 
     It sees the objects that existed when it was opened, also while the writer appends and
@@ -522,6 +547,20 @@ class Reader:
     @property
     def closed(self) -> bool:
         return self._handle is None
+
+    @contextlib.contextmanager
+    def _queries(self) -> Iterator[Store]:
+        """Names resolve in the store as it is now; objects are read without its lock."""
+        if self.closed:
+            raise RocaosInvalidArgError("reader is closed")
+        if isinstance(self._refs, RocaosError):
+            raise self._refs.with_traceback(None)
+        yield self._refs
+
+    def _workspace_tree(self, store: Store, workspace: Workspace | str) -> str:
+        raise RocaosInvalidArgError(
+            "a Reader cannot see a live workspace; query it through the Store"
+        )
 
     @contextlib.contextmanager
     def _borrow(self) -> Iterator[int]:
@@ -763,3 +802,7 @@ class Workspace:
         """Checks the content out into ``path``, replacing each changed file atomically. With
         ``delete_extra``, also removes what the workspace does not have (ignored files stay)."""
         return worktree.materialize_to_dir(self, path, delete_extra=delete_extra)
+
+
+# Descriptive alias; Reader remains source compatible.
+SnapshotReader = Reader

@@ -166,6 +166,54 @@ with rocaos.Store.open("trials.rocaos", sync_every_commit=False) as store:
 - Symbolic refs other than `HEAD`, a detached `HEAD`, configuration, hooks and reflogs are not
   migrated. The exported pack has no deltas.
 
+## History, search, diffs and archives
+
+`Store`, `Reader` (also exported as `SnapshotReader`) and `RemoteClient` answer these without a
+checkout or temporary files:
+
+```python
+store.log("HEAD", max_count=50, path=None)                  # list[CommitEntry]
+store.ls_tree("main", path="src", recursive=True)           # list[TreeEntry]
+store.diff("v1", "main", context_lines=3, path_prefix="")   # str, a unified patch
+store.grep("TODO", "main", fixed=True, ignore_case=False)   # list[GrepMatch(path, line_number, line)]
+store.write_archive("out.tar.gz", "main", prefix="project/")
+data = store.archive_bytes("main", fmt="tar")
+```
+
+- A name is a full object id, `HEAD`, a ref, a tag or a branch; SHA-1 refs are tried before SHA-256
+  ones. `ls_tree`, `grep` and archives take `workspace=` (a `Workspace` or its name) instead.
+- `diff(a)` compares `a` with `HEAD`; `diff(a, workspace="ws")` compares it with a workspace.
+  Identical subtrees are not read. The patch is the one `rocaos diff` writes (no rename
+  detection). Bytes that are not UTF-8, in patches, paths and lines, become surrogates:
+  `patch.encode("utf-8", "surrogateescape")` gives the bytes back.
+- `log(path=...)` lists the commits whose file or directory differs from that of every parent.
+  Where a commit horizon pruned parents, the commit has `shallow=True`. `max_count=None` is all.
+- `grep` takes a Python `re` pattern over bytes, or a literal with `fixed=True`; `ignore_case`
+  folds ASCII only. It searches regular files, skips blobs with a NUL in the first 8 KiB, and
+  scans each distinct blob once. `max_count` limits the matches per file, as
+  `rocaos grep --max-count` does.
+- Archives are reproducible. The `tar` bytes are those of `rocaos archive` and `GET /archive`. A
+  local `tar.gz` holds the same tar, but Python's `zlib` compresses it, so the compressed bytes
+  differ from the CLI's. `write_archive` takes a path (written aside, then renamed) or a binary file.
+- A workspace query first stores the workspace's tree objects (no ref; GC reclaims them), as
+  `rocaos archive --workspace` does.
+
+A `Store` holds its lock for the whole query, so that no write or GC runs under it. A `Reader`
+reads objects without that lock and resolves refs as they were when it was opened; it cannot query
+a live workspace.
+
+`RemoteClient` has the same methods against `rocaos serve` (`workspace=` is a name there):
+
+- `ls_tree`, `diff`, `log` and archives use `GET /tree`, `/diff`, `/log` and `/archive`; archives
+  are streamed and are exactly the server's bytes. Names that are not UTF-8 are replaced by the
+  server in JSON listings.
+- `diff` with `context_lines` other than 3 gets the changed files from the server and the blobs
+  from `/object`, and renders the patch locally.
+- The server has no path filter for history: `log(path=...)` fetches the whole history, then the
+  trees along the path.
+- `grep(fixed=True)` uses `GET /grep`. A regular expression, or a search cut by the server's limits
+  (2000 lines, 10 seconds), runs in the client, which downloads each distinct file of the tree once.
+
 ## Remote server
 
 ```python
@@ -209,4 +257,5 @@ The rotary cell and delta functions of the C ABI are not wrapped.
 OMP_NUM_THREADS=2 PYTHONPATH=python python3 -B -m unittest discover -s python/tests -v
 ```
 
-Set `ROCAOS_BIN` to a built `rocaos` CLI to also test `RemoteClient` against `rocaos serve`.
+Set `ROCAOS_BIN` to a built `rocaos` CLI to also test `RemoteClient` against `rocaos serve` and
+to compare patches with the CLI's.

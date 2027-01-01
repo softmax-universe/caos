@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.client
+import io
 import json
 import os
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
 
+from . import _archive, _query, _udiff
 from ._ffi import (
     RocaosCasConflictError,
     RocaosCorruptionError,
@@ -81,13 +85,16 @@ class RemoteClient:
     def __repr__(self) -> str:
         return f"RemoteClient({self.url!r})"
 
-    def _request(self, method: str, path: str, body: bytes | None = None) -> bytes:
+    @contextlib.contextmanager
+    def _open(
+        self, method: str, path: str, body: bytes | None = None
+    ) -> Iterator[http.client.HTTPResponse]:
         request = urllib.request.Request(self.url + path, data=body, method=method)
         if self._token is not None:
             request.add_unredirected_header("Authorization", f"Bearer {self._token}")
         try:
             with self._opener.open(request, timeout=self.timeout) as response:
-                return response.read()
+                yield response
         except urllib.error.HTTPError as error:
             with error:
                 text = error.read(4096).decode("utf-8", "replace").strip()
@@ -96,6 +103,10 @@ class RemoteClient:
             raise (cls(message) if cls else RocaosRemoteError(message, error.code)) from None
         except (OSError, http.client.HTTPException) as error:
             raise RocaosIoError(f"{method} {self.url}: {error}") from error
+
+    def _request(self, method: str, path: str, body: bytes | None = None) -> bytes:
+        with self._open(method, path, body) as response:
+            return response.read()
 
     def _json(self, method: str, path: str, fields: dict | None = None) -> dict:
         body = None if fields is None else json.dumps(fields).encode()
@@ -164,6 +175,216 @@ class RemoteClient:
         if expected_old is not None:
             fields["old"] = expected_old
         self._request("POST", "/ref", urllib.parse.urlencode(fields).encode())
+
+    # -- queries and archives ------------------------------------------------
+
+    def _getter(self) -> _query.Get:
+        cache: dict[str, tuple[str, bytes]] = {}
+
+        def get(oid: str) -> tuple[str, bytes]:
+            if found := cache.get(oid):
+                return found
+            obj = self.get_object(oid)
+            if obj.kind != "blob":  # trees and commits are read repeatedly
+                cache[oid] = obj.kind, obj.data
+            return obj.kind, obj.data
+
+        return get
+
+    def _get_query(self, endpoint: str, fields: dict) -> bytes:
+        query = urllib.parse.urlencode(
+            {k: v for k, v in fields.items() if v is not None}, errors="surrogateescape"
+        )
+        return self._request("GET", f"/{endpoint}?{query}")
+
+    def _get_json(self, endpoint: str, fields: dict):
+        try:
+            return json.loads(self._get_query(endpoint, fields))
+        except ValueError:
+            raise RocaosIoError(f"/{endpoint}: the server did not answer with JSON") from None
+
+    def log(
+        self, ref_or_oid: str = "HEAD", *, max_count: int | None = 50, path: str | None = None
+    ) -> list[_query.CommitEntry]:
+        """As :meth:`Store.log`. With ``path`` the whole history is fetched and then the trees
+        along the path, until ``max_count`` commits are found."""
+        _query.log_limit(max_count)
+        parts = _query.path_parts(path or "")
+        unlimited = parts or max_count is None
+        reply = self._get_json(
+            "log", {"ref": ref_or_oid, "limit": (1 << 62) if unlimited else max_count}
+        )
+        commits = [
+            _query.CommitEntry(
+                c["oid"], c["tree"], tuple(c["parents"]), c["author"], c["committer"],
+                c["timestamp"], c["message"], c.get("shallow", False),
+            )
+            for c in reply
+        ]
+        if not parts:
+            return commits
+        trees = {c.oid: c.tree for c in commits}
+        return _query.filter_log(self._getter(), iter(commits), trees.get, parts, max_count)
+
+    def ls_tree(
+        self,
+        ref_or_oid: str = "HEAD",
+        *,
+        path: str = "",
+        recursive: bool = False,
+        workspace: str | None = None,
+    ) -> list[_query.TreeEntry]:
+        """As :meth:`Store.ls_tree`; the server replaces bytes of names that are not UTF-8."""
+        fields = self._source(ref_or_oid, workspace)
+        reply = self._get_json("tree", fields | {"path": path, "recursive": int(recursive)})
+        return [
+            _query.TreeEntry(e["path"], e["mode"], e["kind"], e["oid"], e["size"]) for e in reply
+        ]
+
+    def _source(self, ref_or_oid: str, workspace: str | None) -> dict:
+        if workspace is None:
+            return {"ref": ref_or_oid}
+        if not isinstance(workspace, str):
+            raise TypeError("workspace must be the name of a workspace on the server")
+        if ref_or_oid != "HEAD":
+            raise RocaosInvalidArgError("give only one of ref_or_oid and workspace")
+        return {"workspace": workspace}
+
+    def diff(
+        self,
+        a_ref: str,
+        b_ref: str | None = None,
+        *,
+        workspace: str | None = None,
+        context_lines: int = 3,
+        path_prefix: str = "",
+    ) -> str:
+        """As :meth:`Store.diff`. The server compares the trees; a ``context_lines`` other than
+        3 is rendered here from the changed blobs."""
+        context = _query.check_context(context_lines)
+        if b_ref is not None and workspace is not None:
+            raise RocaosInvalidArgError("give only one of b_ref and workspace")
+        head = self._source(b_ref or "HEAD", workspace)
+        fields = {"base": a_ref, "path": path_prefix}
+        fields["head_workspace" if workspace is not None else "head"] = next(iter(head.values()))
+        if context == 3:
+            return _query.text(self._get_query("diff", fields))
+        reply = self._get_json("diff", fields | {"format": "json", "stat": 1})
+        blob = _query.blob_of(self._getter())
+
+        def side(file: dict, which: str) -> tuple[int, str] | None:
+            oid = file[f"{which}_oid"]
+            return None if oid is None else (int(file[f"{which}_mode"], 8), oid)
+
+        return _query.text(
+            b"".join(
+                _udiff.patch(
+                    _query.raw(f["path"]), side(f, "old"), side(f, "new"), blob, context
+                )
+                for f in reply["files"]
+            )
+        )
+
+    def grep(
+        self,
+        pattern: str,
+        ref_or_oid: str = "HEAD",
+        *,
+        workspace: str | None = None,
+        fixed: bool = False,
+        ignore_case: bool = False,
+        path_prefix: str = "",
+        max_count: int | None = None,
+    ) -> list[_query.GrepMatch]:
+        """As :meth:`Store.grep`. A ``fixed`` pattern is searched by ``GET /grep``. A regular
+        expression, or a search whose server answer is cut (2000 lines or 10 seconds), is run
+        here with :mod:`re` over the tree listing, fetching each distinct blob once.
+        """
+        compiled = _query.matcher(pattern, fixed, ignore_case)
+        _query.log_limit(max_count)
+        source = self._source(ref_or_oid, workspace)
+        prefix = _query.grep_prefix(path_prefix)
+        if fixed:
+            found = self._grep_server(pattern, source, prefix, ignore_case, max_count)
+            if found is not None:
+                return found
+        return self._grep_here(compiled, source, prefix, max_count)
+
+    def _grep_server(
+        self, pattern: str, source: dict, prefix: str, ignore_case: bool, max_count: int | None
+    ) -> list[_query.GrepMatch] | None:
+        """A fixed-string search by ``GET /grep``, or ``None`` if its answer is cut."""
+        fields = {"q": pattern, "path": prefix, "fixed": 1, "i": int(ignore_case), "limit": 2000}
+        reply = self._get_json("grep", source | fields)
+        if reply["truncated"]:
+            return None
+        out: list[_query.GrepMatch] = []
+        counts: dict[str, int] = {}
+        blobs: dict[str, list[bytes]] = {}
+        for match in reply["matches"]:
+            path, line = match["path"], match["text"]
+            counts[path] = counts.get(path, 0) + 1
+            if max_count is not None and counts[path] > max_count:
+                continue
+            # A long or non-UTF-8 line is not whole in the reply.
+            if match.get("text_truncated") or "\ufffd" in line:
+                oid = match["oid"]
+                if oid not in blobs:
+                    blobs[oid] = self.get_object(oid).data.split(b"\n")
+                line = _query.text(blobs[oid][match["line"] - 1])
+            out.append(_query.GrepMatch(path, match["line"], line))
+        return out
+
+    def _grep_here(
+        self, pattern, source: dict, prefix: str, max_count: int | None
+    ) -> list[_query.GrepMatch]:
+        files = self._get_json("tree", source | {"recursive": 1})
+        scanned: dict[str, list[tuple[int, str]]] = {}
+        out: list[_query.GrepMatch] = []
+        for entry in files:
+            path, oid = entry["path"], entry["oid"]
+            if not entry["mode"].startswith("100"):
+                continue
+            if prefix and path != prefix and not path.startswith(prefix + "/"):
+                continue
+            if oid not in scanned:
+                scanned[oid] = _query.scan(pattern, self.get_object(oid).data, max_count)
+            out.extend(_query.GrepMatch(path, n, line) for n, line in scanned[oid])
+        return out
+
+    def archive_bytes(
+        self,
+        ref_or_oid: str = "HEAD",
+        *,
+        workspace: str | None = None,
+        fmt: str = "tar.gz",
+        prefix: str = "",
+    ) -> bytes:
+        out = io.BytesIO()
+        self.write_archive(out, ref_or_oid, workspace=workspace, fmt=fmt, prefix=prefix)
+        return out.getvalue()
+
+    def write_archive(
+        self,
+        dest,
+        ref_or_oid: str = "HEAD",
+        *,
+        workspace: str | None = None,
+        fmt: str = "tar.gz",
+        prefix: str = "",
+    ) -> None:
+        """Streams ``GET /archive`` to a path or binary file. A cut stream raises
+        :class:`~rocaos.RocaosIoError` and leaves no file at a new path."""
+        prefix = _archive.check_options(fmt, prefix)
+        fields = self._source(ref_or_oid, workspace) | {"format": fmt, "prefix": prefix}
+        path = "/archive?" + urllib.parse.urlencode(fields, errors="surrogateescape")
+
+        def produce(out) -> None:
+            with self._open("GET", path) as response:
+                while chunk := response.read(1 << 16):
+                    out.write(chunk)
+
+        _archive.write_to(dest, produce)
 
     # -- administration ------------------------------------------------------
 

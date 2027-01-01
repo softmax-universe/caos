@@ -30,6 +30,9 @@ typedef struct rocaos_store rocaos_store_t;
 #define ROCAOS_ERR_IO           -5
 #define ROCAOS_ERR_CORRUPTION   -6
 #define ROCAOS_ERR_LOCKED       -7
+/* Both mean that a write batch IS durably committed (see "Atomic write batches"). */
+#define ROCAOS_ERR_POST_COMMIT  -8 /* committed; the maintenance after the commit failed */
+#define ROCAOS_ERR_POISONED     -9 /* committed; the handle is unusable, close and reopen */
 
 /* `rocaos_head_object_sha256` existence & lifecycle codes */
 #define ROCAOS_HEAD_MISSING      0
@@ -87,7 +90,8 @@ int32_t rocaos_open(const char* dir_path,
 int32_t rocaos_set_max_wal_segment_bytes(rocaos_store_t* store, int64_t max_bytes);
 
 /* Flushes pending writes (and writes `index.snap` if `write_snapshot != 0`), closes all fds,
- * and releases the store handle exactly once. */
+ * and releases the store handle exactly once. A poisoned handle (`ROCAOS_ERR_POISONED`) writes
+ * nothing, whatever `write_snapshot` says, and returns `ROCAOS_OK`. */
 int32_t rocaos_close(rocaos_store_t* store, int32_t write_snapshot);
 
 /* Enforces ordered `ext4` durability (`fsync(segments) -> fsync(cells) -> fsync(wal)`). */
@@ -98,12 +102,31 @@ int32_t rocaos_sync(rocaos_store_t* store);
  * Between `rocaos_begin_batch` and commit/abort, `rocaos_post_object_*` (and the post inside
  * `rocaos_apply_delta_put`) only stage: ids are returned, objects may arrive in any order, and no
  * head/get/reader sees them. All other writes stay immediate and are not part of the batch.
- * `rocaos_commit_batch` checks `P2` closure over stored plus staged objects and makes the whole
- * batch durable and visible at once (also with `sync_every_commit == 0`). It ends the batch in
- * every case; anything but `ROCAOS_OK` means that none of it was stored (`ROCAOS_ERR_CLOSURE`,
- * `ROCAOS_ERR_INVALID_ARG` for a refused post or a size limit, `ROCAOS_ERR_CORRUPTION`,
- * `ROCAOS_ERR_IO`). A post refused inside a batch rolls the whole batch back at once; further
- * posts are refused until commit or abort. `rocaos_close` drops an open batch. */
+ * `rocaos_commit_batch` checks `P2` closure over stored plus staged objects, makes the slab data
+ * durable, and publishes the whole batch with one atomic WAL commit (`walPostGitBatch`), with
+ * amortized durability costs: touched slab segments, the directory on rollover and the WAL are
+ * synced once per batch, not once per object (also with `sync_every_commit == 0`). It ends the
+ * batch in every case. The result says what is on disk:
+ *
+ *   `ROCAOS_OK`               Committed: durable and visible.
+ *   `ROCAOS_ERR_CLOSURE`, `ROCAOS_ERR_INVALID_ARG` (refused post or size limit),
+ *   `ROCAOS_ERR_CORRUPTION`, `ROCAOS_ERR_IO`
+ *                             Rejected before the WAL commit: nothing of the batch was stored.
+ *                             (Should cutting the files back after an I/O error fail as well,
+ *                             the handle refuses further writes; reopen to see what is there.)
+ *   `ROCAOS_ERR_POST_COMMIT`  The batch is durably committed to the WAL and survives reopen, but
+ *                             the maintenance after it (`.ridx` sealing, flushing touches or a
+ *                             periodic `index.snap`) failed. The handle stays usable: reopen,
+ *                             or retry the maintenance (`rocaos_sync`, `rocaos_write_snapshot`).
+ *   `ROCAOS_ERR_POISONED`     The batch is durably committed to the WAL, but applying it to the
+ *                             handle's in-memory index failed. The handle is poisoned: every
+ *                             later call on it returns `ROCAOS_ERR_POISONED` until it is closed
+ *                             and the store reopened, which replays the batch. `rocaos_close`
+ *                             writes no `index.snap`. Readers opened earlier stay valid.
+ *
+ * Do not treat the last two as a rollback. A post refused inside a batch rolls the whole batch
+ * back at once; further posts are refused until commit or abort. `rocaos_close` drops an open
+ * batch. */
 int32_t rocaos_begin_batch(rocaos_store_t* store);
 int32_t rocaos_commit_batch(rocaos_store_t* store);
 int32_t rocaos_abort_batch(rocaos_store_t* store);
@@ -111,7 +134,9 @@ int32_t rocaos_abort_batch(rocaos_store_t* store);
 /* Stores every object of a Git Pack v2 stream (`OBJ_OFS_DELTA`, `OBJ_REF_DELTA` also against
  * stored objects, i.e. thin packs) in one write batch of its own. A truncated stream or a wrong
  * trailing checksum is `ROCAOS_ERR_CORRUPTION`; a missing referenced object or delta base is
- * `ROCAOS_ERR_CLOSURE`; on any error the store is unchanged. Refused with
+ * `ROCAOS_ERR_CLOSURE`; on any error the store is unchanged, except `ROCAOS_ERR_POST_COMMIT` and
+ * `ROCAOS_ERR_POISONED`, which mean that the pack's objects are committed (see above; `out_info`
+ * is then left zeroed). Refused with
  * `ROCAOS_ERR_INVALID_ARG` while a batch is open. No ref is moved. The engine has no tag type:
  * an annotated tag's body is stored as a blob (its target must exist), so the tag id itself does
  * not resolve. `out_info` may be NULL. */

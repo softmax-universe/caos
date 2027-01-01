@@ -122,6 +122,7 @@ proc ridxSealPending(ds: RoCaosDiskStore) =
   ## records get their new location only after the WAL commit.
   if ds.ridxHold or ds.unsealedOids.len == 0:
     return
+  ds.faultAt(fpRidxSeal)
   ds.ridxRefreshStates()
   var ids = toSeq(ds.unsealedOids.keys)
   ids.sort()
@@ -216,6 +217,7 @@ proc sealedIndexView*(ds: RoCaosDiskStore): tuple[sealed: seq[SealedSegment],
                                                   overlay: seq[Digest256]] =
   ## What a snapshot reader needs, at a cost linear in the segments and the overlay only (plus
   ## one pass over the sealed entries after a GC or revival). `sealed` is newest first.
+  ds.checkNotPoisoned()
   ds.ridxSealPending()
   ds.ridxRefreshStates()
   var ids = toSeq(ds.ridxSealed.keys)

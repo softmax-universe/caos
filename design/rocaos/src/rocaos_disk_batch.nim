@@ -3,7 +3,8 @@
 # Staged objects live only in memory: no read, reader, GC or snapshot sees them. Commit checks `P2`
 # closure over stored and staged objects, makes the slab records durable, then one
 # `walPostGitBatch` frame, and only then changes the index. A failure before that point leaves the
-# index untouched and cuts the files back.
+# index untouched and cuts the files back. A failure after it cannot undo the batch: it raises
+# `RoCaosPostCommitError` (maintenance) or `RoCaosPoisonedError` (the index update itself).
 
 const
   MaxWriteBatchBytes* = 2'i64 * 1024 * 1024 * 1024 ## Object bytes one batch may hold in memory
@@ -15,6 +16,7 @@ proc beginWriteBatch*(ds: RoCaosDiskStore): bool =
   ## From here on `postGitObject160` / `postGitObject256` only stage: the objects can arrive in any
   ## order and become visible and durable together at `commitWriteBatch`. All other writes (refs,
   ## handles, workspaces, checkpoints, GC) stay immediate. `false` if a batch is already active.
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   if ds.batch != nil:
     return false
@@ -23,6 +25,7 @@ proc beginWriteBatch*(ds: RoCaosDiskStore): bool =
 
 proc abortWriteBatch*(ds: RoCaosDiskStore): bool =
   ## Drops everything staged. `false` if no batch is active.
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   result = ds.batch != nil
   ds.batch = nil
@@ -173,7 +176,8 @@ proc applyBatch(ds: RoCaosDiskStore, batch: WriteBatchState, records: seq[BatchR
     ds.segments[segs[i].segId].committedBytes = endOffset
     ds.segments[segs[i].segId].queuedEndOffset = endOffset
     ds.packEndOffset = endOffset
-  for r in records:
+  for i, r in records:
+    if i > 0: ds.faultAt(fpApplyBatch) ## with the first record applied and the rest not
     let obj = batch.objects[r.obj]
     if not r.isNew:
       if ds.store.gitObjects256[obj.oid].lifecycle == olcTombstoned or obj.kind != gokBlob:
@@ -256,17 +260,35 @@ proc persistBatch(ds: RoCaosDiskStore, batch: WriteBatchState): string =
     ds.walEndOffset = ds.walSegBytes
     ds.walFramesSinceSnapshot += frameCount
 
-  ds.applyBatch(batch, records, segs)
+  # Committed: every object of the batch is durable, so no failure from here on may read as a
+  # rollback.
+  try:
+    ds.applyBatch(batch, records, segs)
+  except Exception as e: # also `Defect`
+    ds.poisoned = true
+    for i in 1 ..< segs.len: # rolled segments that `close` does not know about yet
+      if segs[i].segId notin ds.segments: discard posix.close(segs[i].fd)
+    raise newException(RoCaosPoisonedError,
+      "write batch is committed, but applying it failed; close and reopen the store: " & e.msg)
   ds.deltaCandidates = candidates
-  if segs.len > 1:
-    ds.ridxSealPending()
-  ds.syncOrdered() # touches of objects that were stored already
-  if ds.snapshotEveryWalFrames > 0 and ds.walFramesSinceSnapshot >= ds.snapshotEveryWalFrames:
-    ds.writeIndexSnapshot()
+  try:
+    if segs.len > 1:
+      ds.ridxSealPending()
+    when defined(rocaosFaultInjection):
+      ds.flushDirtyTouchesToWal() # so that the touches are pending when the flush "fails"
+      ds.faultAt(fpPostCommitSync)
+    ds.syncOrdered() # touches of objects that were stored already
+    if ds.snapshotEveryWalFrames > 0 and ds.walFramesSinceSnapshot >= ds.snapshotEveryWalFrames:
+      ds.writeIndexSnapshot()
+  except Exception as e:
+    raise newException(RoCaosPostCommitError,
+      "write batch is committed, but the maintenance after it failed: " & e.msg)
 
 proc commitWriteBatch*(ds: RoCaosDiskStore): tuple[status: WriteBatchStatus, err: string] =
   ## Ends the batch. Anything but `wbsOk` means that nothing of it is stored. On `wbsOk` it is
-  ## durable, also with `syncEveryCommit = false`. I/O errors raise, after the same rollback.
+  ## durable, also with `syncEveryCommit = false`. I/O errors before the commit raise, after the
+  ## same rollback; `RoCaosPostCommitError` and `RoCaosPoisonedError` mean that it is stored.
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   if ds.batch == nil:
     return (wbsNoBatch, "no write batch is active")

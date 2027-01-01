@@ -29,6 +29,7 @@ proc encodeWorkspaceBatchWalBody(dstId: string, sha1: bool, delta: WorkspaceBatc
 
 proc createWorkspace*(ds: RoCaosDiskStore, workspaceId: string,
                       sha1: bool = false): tuple[status: WorkspaceOpStatus, err: string] =
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   let cr = ds.store.createWorkspace(workspaceId, sha1)
   if cr.status != wosOk:
@@ -44,6 +45,7 @@ proc createWorkspace*(ds: RoCaosDiskStore, workspaceId: string,
 
 proc putWorkspaceLeaf*(ds: RoCaosDiskStore, workspaceId, path, mode: string,
                        oid: Digest256): tuple[status: WorkspaceOpStatus, err: string] =
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   let pr = ds.store.putWorkspaceLeaf(workspaceId, path, mode, oid)
   if pr.status != wosOk:
@@ -60,6 +62,7 @@ proc putWorkspaceLeaf*(ds: RoCaosDiskStore, workspaceId, path, mode: string,
 
 proc deleteWorkspaceLeaf*(ds: RoCaosDiskStore, workspaceId, path: string): tuple[
     status: WorkspaceOpStatus, err: string] =
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   let dr = ds.store.deleteWorkspaceLeaf(workspaceId, path)
   if dr.status != wosOk:
@@ -74,6 +77,7 @@ proc deleteWorkspaceLeaf*(ds: RoCaosDiskStore, workspaceId, path: string): tuple
 
 proc mountWorkspaceSubhandle*(ds: RoCaosDiskStore, parentId, prefix, childId: string): tuple[
     status: WorkspaceOpStatus, childStepId: Digest256, err: string] =
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   let mr = ds.store.mountWorkspaceSubhandle(parentId, prefix, childId)
   if mr.status != wosOk:
@@ -90,6 +94,7 @@ proc mountWorkspaceSubhandle*(ds: RoCaosDiskStore, parentId, prefix, childId: st
 
 proc unmountWorkspaceSubhandle*(ds: RoCaosDiskStore, parentId, prefix: string): tuple[
     status: WorkspaceOpStatus, err: string] =
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   let ur = ds.store.unmountWorkspaceSubhandle(parentId, prefix)
   if ur.status != wosOk:
@@ -104,6 +109,7 @@ proc unmountWorkspaceSubhandle*(ds: RoCaosDiskStore, parentId, prefix: string): 
 
 proc moveWorkspaceMount*(ds: RoCaosDiskStore, parentId, oldPrefix, newPrefix: string): tuple[
     status: WorkspaceOpStatus, err: string] =
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   let mvr = ds.store.moveWorkspaceMount(parentId, oldPrefix, newPrefix)
   if mvr.status != wosOk:
@@ -119,24 +125,29 @@ proc moveWorkspaceMount*(ds: RoCaosDiskStore, parentId, oldPrefix, newPrefix: st
 
 proc tryGetWorkspaceStepId*(ds: RoCaosDiskStore, workspaceId: string,
                             outStepId: var Digest256): WorkspaceOpStatus =
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   ds.store.tryGetWorkspaceStepId(workspaceId, outStepId)
 
 proc getWorkspaceStepId*(ds: RoCaosDiskStore, workspaceId: string): Digest256 =
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   ds.store.getWorkspaceStepId(workspaceId)
 
 proc tryGetWorkspaceLtHash*(ds: RoCaosDiskStore, workspaceId: string,
                             outLtHash: var LtHash1024): WorkspaceOpStatus =
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   ds.store.tryGetWorkspaceLtHash(workspaceId, outLtHash)
 
 proc getWorkspaceLtHash*(ds: RoCaosDiskStore, workspaceId: string): LtHash1024 =
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   ds.store.getWorkspaceLtHash(workspaceId)
 
 proc mergeWorkspaces3Way*(ds: RoCaosDiskStore, baseId, branchAId, branchBId, dstId: string): tuple[
     status: WorkspaceOpStatus, stepId: Digest256, err: string] =
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   var sha1: bool
   var delta: WorkspaceBatchDelta
@@ -170,6 +181,7 @@ proc mergeWorkspaces3Way*(ds: RoCaosDiskStore, baseId, branchAId, branchBId, dst
 
 proc checkpointWorkspaceTreeStatus*(ds: RoCaosDiskStore, workspaceId: string): tuple[
     status: WorkspaceOpStatus, root: Digest256, err: string] =
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   var leaves: seq[GitTreeLeaf]
   var sha1: bool
@@ -186,6 +198,7 @@ proc checkpointWorkspaceTreeStatus*(ds: RoCaosDiskStore, workspaceId: string): t
 
 proc checkpointWorkspaceTree*(ds: RoCaosDiskStore, workspaceId: string): tuple[
     ok: bool, root: Digest256, err: string] =
+  ds.checkNotPoisoned()
   let res = ds.checkpointWorkspaceTreeStatus(workspaceId)
   (res.status == wosOk, res.root, res.err)
 
@@ -193,6 +206,7 @@ proc encodeWorkspaceRatelessIblt*(ds: RoCaosDiskStore, workspaceId: string,
                                   bucketCount: int,
                                   outWire: var seq[byte],
                                   outErr: var string): WorkspaceOpStatus =
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   ds.store.encodeWorkspaceRatelessIblt(workspaceId, bucketCount, outWire, outErr)
 
@@ -202,6 +216,7 @@ proc reconcileWorkspaceRatelessIblt*(ds: RoCaosDiskStore, localId: string,
                                        status: WorkspaceOpStatus,
                                        addedCount, removedCount: int,
                                        err: string] =
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   var sha1: bool
   var delta: WorkspaceBatchDelta

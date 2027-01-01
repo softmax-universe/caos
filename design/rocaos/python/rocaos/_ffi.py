@@ -82,6 +82,20 @@ class RocaosLockedError(RocaosError):
     code = -7
 
 
+class RocaosPostCommitError(RocaosError):
+    """``ROCAOS_ERR_POST_COMMIT`` (-8): the write batch IS durably committed, but the
+    maintenance after the commit failed."""
+
+    code = -8
+
+
+class RocaosPoisonedError(RocaosError):
+    """``ROCAOS_ERR_POISONED`` (-9): the write batch IS durably committed, but the store handle
+    is unusable. Close it and reopen the store."""
+
+    code = -9
+
+
 _ERRORS: dict[int, type[RocaosError]] = {
     cls.code: cls
     for cls in (
@@ -92,6 +106,8 @@ _ERRORS: dict[int, type[RocaosError]] = {
         RocaosIoError,
         RocaosCorruptionError,
         RocaosLockedError,
+        RocaosPostCommitError,
+        RocaosPoisonedError,
     )
 }
 

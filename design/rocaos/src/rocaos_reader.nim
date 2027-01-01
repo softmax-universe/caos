@@ -87,6 +87,7 @@ proc openSnapshotReader*(ds: RoCaosDiskStore): RoCaosSnapshotReader =
   ## Must be serialized with every other call on `ds`. Cost is linear in the number of segments
   ## and of overlay objects, not of sealed ones. GC sweeps renew the sealed state bits
   ## themselves; the first open after a revival passes once over the sealed entries to do so.
+  ds.checkNotPoisoned()
   doAssert ds != nil and ds.isOpen, "RoCaosDiskStore is closed"
   ds.syncOrdered() # every indexed byte is now in its file, and durable
   let view = ds.sealedIndexView()

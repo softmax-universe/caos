@@ -27,6 +27,7 @@ proc syncOrdered*(ds: RoCaosDiskStore) =
   ##   1. Write & `posix.fsync` every dirty `pack_delta.<seg>.slab` segment FIRST,
   ##   2. Write & `posix.fsync` `cells.slab` SECOND,
   ##   3. Write & `posix.fsync` `handles.wal` THIRD (LAST, including queued `P3` touch epochs).
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   checkDiskInvariant(not ds.writePoisoned,
                      "An earlier write batch could not be rolled back on disk; reopen the store")
@@ -62,6 +63,7 @@ proc verifySegmentAccounting*(ds: RoCaosDiskStore) =
   ## per-segment live counters that decide what may be unlinked must agree. Part of the full
   ## audit, not of open: stores written by earlier builds may over-count (which only keeps a
   ## segment alive) and have to stay readable.
+  ds.checkNotPoisoned()
   let st = ds.store
   var counts = initCountTable[uint32]()
   var byteCounts = initCountTable[uint32]()
@@ -91,6 +93,7 @@ proc verifySegmentAccounting*(ds: RoCaosDiskStore) =
 proc verifyDiskStoreClosure*(ds: RoCaosDiskStore) =
   ## Verifies 100% dependency closure across `gitRefs256`, `gitObjects256`, `packBlobs`,
   ## `objects`, `segments`, and `handles`. Raises catchable `IOError` on any on-disk corruption.
+  ds.checkNotPoisoned()
   let st = ds.store
   for oid, brec in st.packBlobs:
     if brec.lifecycle != olcReclaimed:
@@ -379,6 +382,7 @@ proc verifyFullDiskContents*(ds: RoCaosDiskStore) =
   ## Deep `caosd doctor`-style full-byte disk audit: reads & verifies every on-disk `RPK1` tag,
   ## every `64-byte` cell in `cells.slab`, every `256-bit` Git object SHA-256 (`blob`, `tree`,
   ## `commit`), every delta chain, and full dependency/ring closure.
+  ds.checkNotPoisoned()
   ds.verifySegmentAccounting()
   let st = ds.store
   for oid, meta in ds.packObjectLocs:

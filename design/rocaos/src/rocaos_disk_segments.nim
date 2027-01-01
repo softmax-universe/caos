@@ -4,6 +4,7 @@ proc rollPackSegment*(ds: RoCaosDiskStore, emitWalFrame: bool = true): uint32 {.
   ## Seals & `fsync`s the current active `pack_delta.<seg>.slab`, opens
   ## `pack_delta.<activeSegId + 1:06d>.slab`, `fsync`s the parent directory, and records
   ## `walRollPackSegment` so sealed `(segId, offset)` coordinates never move (`P10`).
+  ds.checkNotPoisoned()
   doAssert ds.isOpen, "RoCaosDiskStore is closed"
   let oldSegId = ds.activeSegId
   var oldSeg = ds.segments[oldSegId]

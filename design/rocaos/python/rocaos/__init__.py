@@ -9,6 +9,8 @@ from ._ffi import (
     RocaosLockedError,
     RocaosMissingDepError,
     RocaosNotFoundError,
+    RocaosPoisonedError,
+    RocaosPostCommitError,
 )
 from ._query import Blame, BlameCommit, BlameHunk, CommitEntry, GrepMatch, TreeEntry
 from .gitrepo import GitExportResult, GitImportResult
@@ -59,6 +61,8 @@ __all__ = [
     "RocaosLockedError",
     "RocaosMissingDepError",
     "RocaosNotFoundError",
+    "RocaosPoisonedError",
+    "RocaosPostCommitError",
     "RocaosRemoteError",
     "ScrubFinding",
     "ScrubReport",

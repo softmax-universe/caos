@@ -65,7 +65,7 @@ impl From<RocaosError> for Error {
             RocaosError::NotFound => EXIT_NOT_FOUND,
             RocaosError::Closure(_) => EXIT_CLOSURE,
             RocaosError::CasConflict => EXIT_CONFLICT,
-            RocaosError::Io(_) => EXIT_IO,
+            RocaosError::Io(_) | RocaosError::PostCommit(_) | RocaosError::Poisoned(_) => EXIT_IO,
             RocaosError::Corruption(_) => EXIT_CORRUPTION,
             RocaosError::Locked(_) => EXIT_LOCKED,
         };

@@ -64,6 +64,15 @@ class Case(unittest.TestCase):
         return store
 
 
+class ErrorMappingTest(unittest.TestCase):
+    def test_post_commit_codes_are_not_plain_io_errors(self) -> None:
+        for code, cls in ((-8, rocaos.RocaosPostCommitError), (-9, rocaos.RocaosPoisonedError)):
+            error = _ffi.error_for(code, b"committed", "rocaos_commit_batch")
+            self.assertIs(type(error), cls)
+            self.assertEqual((error.code, str(error)), (code, "committed"))
+            self.assertNotIsInstance(error, rocaos.RocaosIoError)
+
+
 class ObjectAndRefTest(Case):
     def test_objects_refs_and_reopen(self) -> None:
         with Store.open(self.path, max_wal_segment_bytes=8192) as store:

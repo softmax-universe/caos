@@ -118,6 +118,19 @@ type
     ## Raised when mid-file on-disk corruption (or missing committed slab files) is detected
     ## ahead of valid trailing frames/records; startup refuses with zero on-disk mutations.
 
+  RoCaosPostCommitError* = object of IOError
+    ## A write batch is durable in the WAL (reopen replays it) and applied to the handle, but
+    ## the maintenance after the commit failed. The handle stays usable.
+
+  RoCaosPoisonedError* = object of IOError
+    ## A write batch is durable in the WAL, but applying it to the in-memory index failed: the
+    ## handle may disagree with the disk and refuses everything but `close`. Reopen the store.
+
+  FaultPoint* = enum
+    ## Post-commit failure points of a write batch; only `-d:rocaosFaultInjection` builds (tests)
+    ## can arm one.
+    fpNone, fpApplyBatch, fpRidxSeal, fpPostCommitSync, fpSnapshotWrite
+
   PackSlabLoc* = tuple[segId: uint32, offset: uint64]
 
   WalOpKind* = enum
@@ -265,6 +278,9 @@ type
   RoCaosDiskStore* = ref object
     batch: WriteBatchState ## `nil`: no active write batch
     writePoisoned: bool    ## A failed batch could not be undone on disk: no further writes
+    poisoned*: bool        ## See `RoCaosPoisonedError`
+    when defined(rocaosFaultInjection):
+      injectFault*: FaultPoint ## One-shot: cleared when it fires
     deltaCandidates: DeltaCandidateTable
       ## Recent `/object` writes per (kind, hash namespace, log2(size)); in memory only.
     lastRecipeByDir: Table[string, Digest256]
@@ -343,6 +359,17 @@ type
     malformedDatagramsDropped*: int
     bytesSent*: int
     bytesReceived*: int
+
+proc checkNotPoisoned*(ds: RoCaosDiskStore) {.inline.} =
+  if ds != nil and ds.poisoned:
+    raise newException(RoCaosPoisonedError,
+      "store handle is poisoned by a failed batch apply; close and reopen the store")
+
+template faultAt(ds: RoCaosDiskStore, point: FaultPoint) =
+  when defined(rocaosFaultInjection):
+    if ds.injectFault == point:
+      ds.injectFault = fpNone
+      raise newException(IOError, "injected fault: " & $point)
 
 include ./rocaos_disk_codec
 
@@ -587,6 +614,7 @@ proc mmapReadCellsFileRange(cellsPath: string, startCellIdx: int, cellCount: int
 
 proc mmapReadCells*(ds: RoCaosDiskStore): seq[RoCaosCell] =
   ## Reads all committed `64-byte` cells from `cells.slab` via `std/memfiles` (`mmap`).
+  ds.checkNotPoisoned()
   let committedOnDisk = int(ds.cellsEndCount) - (ds.pendingCellsBytes.len div CellBytes)
   result = mmapReadCellsFileRange(ds.cellsPath, 0, committedOnDisk)
   let pendingCount = ds.pendingCellsBytes.len div CellBytes
@@ -598,6 +626,7 @@ proc mmapReadCells*(ds: RoCaosDiskStore): seq[RoCaosCell] =
         result[base + idx][j] = char(ds.pendingCellsBytes[idx * CellBytes + j])
 
 proc preadCellAt*(ds: RoCaosDiskStore, cellIdx: uint64): RoCaosCell =
+  ds.checkNotPoisoned()
   let byteOff = int64(cellIdx) * int64(CellBytes)
   let diskBytes = int64(ds.cellsEndCount) * int64(CellBytes) - int64(ds.pendingCellsBytes.len)
   if byteOff >= diskBytes:
@@ -618,6 +647,7 @@ proc preadCellAt*(ds: RoCaosDiskStore, cellIdx: uint64): RoCaosCell =
 
 proc preadCellSpan*(ds: RoCaosDiskStore, startIdx: uint64, count: uint16,
                     outCells: var seq[RoCaosCell]): bool =
+  ds.checkNotPoisoned()
   if count == 0'u16 or startIdx + uint64(count) > ds.cellsEndCount:
     return false
   outCells = newSeq[RoCaosCell](int(count))
@@ -737,6 +767,7 @@ proc preadVerifiedPackRecord*(ds: RoCaosDiskStore, segId: uint32, offset: uint64
                               outPayload: var seq[byte],
                               outFullRecBytes: var seq[byte],
                               hintRecBytes: int = 0): bool =
+  ds.checkNotPoisoned()
   var totalLen = hintRecBytes
   if totalLen < PackMinRecordBytes:
     var hdr: seq[byte]
@@ -2757,7 +2788,9 @@ proc openRoCaosDiskStore*(dir: string,
 proc close*(ds: RoCaosDiskStore, writeSnapshot: bool = false) =
   if ds != nil and ds.isOpen:
     try:
-      if writeSnapshot:
+      if ds.poisoned:
+        discard ## the index may lack part of the WAL: write neither `index.snap` nor frames
+      elif writeSnapshot:
         ds.writeIndexSnapshot()
       else:
         ds.flushDirtyTouchesToWal()
@@ -2802,6 +2835,7 @@ include ./rocaos_disk_segments
 proc registerHandle*(ds: RoCaosDiskStore, handleId: string,
                      pinnedReducer: MergeReducerKind,
                      ownerAcl: uint32): RoCaosHandle =
+  ds.checkNotPoisoned()
   doAssert ds.isOpen
   result = ds.store.registerHandle(handleId, pinnedReducer, ownerAcl)
   var body: seq[byte]
@@ -2813,10 +2847,12 @@ proc registerHandle*(ds: RoCaosDiskStore, handleId: string,
 
 proc bindArgCoordsPath*(ds: RoCaosDiskStore, handleId: string,
                         coords: ArgTreeCoords5, path: string) =
+  ds.checkNotPoisoned()
   ds.coordPathMap[(handleId, coords)] = path
 
 proc resolvePathForCommit*(ds: RoCaosDiskStore, handleId: string,
                            coords: ArgTreeCoords5): string =
+  ds.checkNotPoisoned()
   let key = (handleId, coords)
   if key in ds.coordPathMap:
     return ds.coordPathMap[key]
@@ -2831,6 +2867,7 @@ proc applyCommitToHandle*(ds: RoCaosDiskStore, handleId: string,
                           hasExpectedParent: bool = false,
                           ingressSrcIpv6: OverlayIPv6 = default(OverlayIPv6),
                           sealIngressIpv6: bool = false): ApplyResult =
+  ds.checkNotPoisoned()
   doAssert ds.isOpen
   # Nim passes large values by reference: a caller may hand in `handle.headCommitC` itself, which
   # this write changes before the WAL record is framed. Log what the caller asked for.
@@ -2944,6 +2981,7 @@ proc putBulkOrGitDelta*(ds: RoCaosDiskStore, handleId: string,
                         checkClaimedReducer: bool = false,
                         expectedParentC: CanonicalC32 = default(CanonicalC32),
                         hasExpectedParent: bool = false): ApplyResult =
+  ds.checkNotPoisoned()
   doAssert ds.isOpen
   # As in `applyCommitToHandle`: these may alias handle state that the write below replaces.
   var expectedParent = expectedParentC
@@ -3149,6 +3187,7 @@ proc putBulkOrGitDelta*(ds: RoCaosDiskStore, handleId: string,
 proc ingestPacket*(ds: RoCaosDiskStore, handleId: string, pkt: RoCaosPacket,
                    sealIngressIpv6: bool = true,
                    hlcBaseTick: uint64 = 0'u64): seq[ApplyResult] =
+  ds.checkNotPoisoned()
   doAssert ds.isOpen
   doAssert pkt.cells.len >= 1 and pkt.cells.len <= MaxCellsPerPacket
   inc ds.store.stats.packetsIngested
@@ -3181,6 +3220,7 @@ proc ingestPacket*(ds: RoCaosDiskStore, handleId: string, pkt: RoCaosPacket,
 
 proc curryArgTreeHandles*(ds: RoCaosDiskStore, dstHandleId, baseHandleId, overlayHandleId: string,
                           mountPrefix: string, mountLevel: int, shiftOffset: int): RoCaosHandle =
+  ds.checkNotPoisoned()
   doAssert ds.isOpen
   doAssert mountLevel in 0 .. 4
   result = ds.store.curryArgTreeHandles(
@@ -3201,6 +3241,7 @@ proc curryArgTreeHandles*(ds: RoCaosDiskStore, dstHandleId, baseHandleId, overla
   ds.maybeAutoSync()
 
 proc deleteHandleEntry*(ds: RoCaosDiskStore, handleId: string, path: string): bool =
+  ds.checkNotPoisoned()
   doAssert ds.isOpen
   # `handleId` / `path` may alias the entry that the delete frees.
   var handleId = handleId
@@ -3215,6 +3256,7 @@ proc deleteHandleEntry*(ds: RoCaosDiskStore, handleId: string, path: string): bo
 
 proc sealHandle*(ds: RoCaosDiskStore, handleId: string,
                  alignPageOnCheckpoint: bool = true): tuple[sealCell: RoCaosCell, netDiffCount: int] =
+  ds.checkNotPoisoned()
   doAssert ds.isOpen
   result = ds.store.sealHandle(handleId)
   let sealCellIdx = ds.queueCells([result.sealCell])
@@ -3442,6 +3484,7 @@ proc publishTreeCheckpoint*(ds: RoCaosDiskStore, leaves: openArray[GitTreeLeaf],
                             sha1: bool = false): tuple[ok: bool, root: Digest256, err: string] =
   ## Publish a tree-free step from leaf references. Hash-consed recipes are stored only in WAL
   ## and RIS1 v4; no interior `RPK1` record is written. Use CAS refs to retain chosen steps.
+  ds.checkNotPoisoned()
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   let plan = planTreeRecipes(leaves, sha1)
   if not plan.ok: return (false, default(Digest256), plan.err)
@@ -3494,6 +3537,7 @@ proc checkpointHandleTree*(ds: RoCaosDiskStore, handleId: string,
                              ok: bool, root: Digest256, err: string] =
   ## Explicit boundary: streaming writes stay tree-free. The handle is not mutated or sealed.
   ## SHA-256 reuses existing handle blobs; SHA-1 stores a namespace-local copy of each leaf.
+  ds.checkNotPoisoned()
   if ds == nil or not ds.isOpen or handleId notin ds.store.handles or
      ds.store.handles[handleId].pinnedReducer != mrArgTreeCurry:
     return (false, default(Digest256), "Checkpoint requires an open ArgTree handle")
@@ -3554,12 +3598,14 @@ proc postGitObject256*(ds: RoCaosDiskStore,
                        content: openArray[byte]): tuple[
                          ok: bool, oid256: Digest256, hex64: string, err: string] =
   ## Persists a `blob`, `tree`, or `commit` body under its SHA-256 id.
+  ds.checkNotPoisoned()
   ds.postGitObjectKeyed(kind, content, sha1 = false)
 
 proc postGitObject256*(ds: RoCaosDiskStore,
                        rawGitObject: openArray[byte]): tuple[
                          ok: bool, oid256: Digest256, hex64: string, err: string] =
   ## Parses canonical `<type> <size>\0<content>` and persists under full `256-bit` Git SHA-256.
+  ds.checkNotPoisoned()
   ds.postRawGitObjectKeyed(rawGitObject, sha1 = false)
 
 proc probeGitObjectKeyed(ds: RoCaosDiskStore, oid256: Digest256,
@@ -3573,6 +3619,7 @@ proc probeGitObjectKeyed(ds: RoCaosDiskStore, oid256: Digest256,
 
 proc probeGitObject256*(ds: RoCaosDiskStore, oid256: Digest256,
                         countTouch: bool = false): GitObjectStatus =
+  ds.checkNotPoisoned()
   if isSha1Key(oid256):
     return gosMissing
   ds.probeGitObjectKeyed(oid256, countTouch = countTouch)
@@ -3580,6 +3627,7 @@ proc probeGitObject256*(ds: RoCaosDiskStore, oid256: Digest256,
 proc headGitObject256*(ds: RoCaosDiskStore, oid256: Digest256,
                        countTouch: bool = true,
                        includeTombstoned: bool = false): bool =
+  ds.checkNotPoisoned()
   let st = ds.probeGitObject256(oid256, countTouch = countTouch)
   if includeTombstoned:
     st in {gosLive, gosTombstonedRecoverable}
@@ -3589,6 +3637,7 @@ proc headGitObject256*(ds: RoCaosDiskStore, oid256: Digest256,
 proc headGitObject256*(ds: RoCaosDiskStore, hex64: string,
                        countTouch: bool = true,
                        includeTombstoned: bool = false): bool =
+  ds.checkNotPoisoned()
   var oid: Digest256
   if not parseHexDigest256(hex64, oid):
     return false
@@ -3609,6 +3658,7 @@ proc getGitObject256*(ds: RoCaosDiskStore, oid256: Digest256,
                       allowTombstoned: bool = false,
                       countTouch: bool = true): tuple[
                         ok: bool, kind: GitObjectKind, content: seq[byte], serializedGitObject: seq[byte]] =
+  ds.checkNotPoisoned()
   if isSha1Key(oid256):
     return
   ds.getGitObjectKeyed(oid256, allowTombstoned = allowTombstoned, countTouch = countTouch)
@@ -3617,6 +3667,7 @@ proc getGitObject256*(ds: RoCaosDiskStore, hex64: string,
                       allowTombstoned: bool = false,
                       countTouch: bool = true): tuple[
                         ok: bool, kind: GitObjectKind, content: seq[byte], serializedGitObject: seq[byte]] =
+  ds.checkNotPoisoned()
   var oid: Digest256
   if not parseHexDigest256(hex64, oid):
     return
@@ -3673,6 +3724,7 @@ proc pinGitRef256*(ds: RoCaosDiskStore, refName: string, targetOid256: Digest256
                    checkExpectedOld: bool = false): bool =
   ## Atomic compare-and-swap (`P8`) ref update persisted in `handles.wal` + `index.snap`.
   ## When `checkExpectedOld == true` and `expectedOldOid256` is all-zero, enforces create-if-absent.
+  ds.checkNotPoisoned()
   if not validRefName(refName) or isSha1Key(targetOid256):
     return false
   ds.pinGitRefKeyed(refName, targetOid256, expectedOldOid256, checkExpectedOld)
@@ -3680,11 +3732,13 @@ proc pinGitRef256*(ds: RoCaosDiskStore, refName: string, targetOid256: Digest256
 proc unpinGitRef256*(ds: RoCaosDiskStore, refName: string,
                      expectedOldOid256: Digest256 = default(Digest256),
                      checkExpectedOld: bool = false): bool =
+  ds.checkNotPoisoned()
   if not validRefName(refName):
     return false
   ds.unpinGitRefKeyed(refName, expectedOldOid256, checkExpectedOld)
 
 proc getGitRef256*(ds: RoCaosDiskStore, refName: string): tuple[ok: bool, oid256: Digest256, hex64: string] =
+  ds.checkNotPoisoned()
   doAssert ds.isOpen, "RoCaosDiskStore is closed"
   if not validRefName(refName) or refName notin ds.store.gitRefs256:
     return (false, default(Digest256), "")
@@ -3698,27 +3752,32 @@ proc getGitRef256*(ds: RoCaosDiskStore, refName: string): tuple[ok: bool, oid256
 proc postGitObject160*(ds: RoCaosDiskStore, kind: GitObjectKind,
                        content: openArray[byte]): tuple[
                          ok: bool, oid160: Digest160, hex40: string, err: string] =
+  ds.checkNotPoisoned()
   let res = ds.postGitObjectKeyed(kind, content, sha1 = true)
   (res.ok, narrowOid160(res.oid256), res.hex64, res.err)
 
 proc postGitObject160*(ds: RoCaosDiskStore, rawGitObject: openArray[byte]): tuple[
                          ok: bool, oid160: Digest160, hex40: string, err: string] =
+  ds.checkNotPoisoned()
   let res = ds.postRawGitObjectKeyed(rawGitObject, sha1 = true)
   (res.ok, narrowOid160(res.oid256), res.hex64, res.err)
 
 proc probeGitObject160*(ds: RoCaosDiskStore, oid: Digest160,
                         countTouch: bool = false): GitObjectStatus =
+  ds.checkNotPoisoned()
   ds.probeGitObjectKeyed(widenOid160(oid), countTouch = countTouch)
 
 proc headGitObject160*(ds: RoCaosDiskStore, oid: Digest160,
                        countTouch: bool = true,
                        includeTombstoned: bool = false): bool =
+  ds.checkNotPoisoned()
   let st = ds.probeGitObject160(oid, countTouch = countTouch)
   st == gosLive or (includeTombstoned and st == gosTombstonedRecoverable)
 
 proc headGitObject160*(ds: RoCaosDiskStore, hex40: string,
                        countTouch: bool = true,
                        includeTombstoned: bool = false): bool =
+  ds.checkNotPoisoned()
   var oid: Digest160
   parseHexDigest160(hex40, oid) and
     ds.headGitObject160(oid, countTouch = countTouch, includeTombstoned = includeTombstoned)
@@ -3727,12 +3786,14 @@ proc getGitObject160*(ds: RoCaosDiskStore, oid: Digest160,
                       allowTombstoned: bool = false,
                       countTouch: bool = true): tuple[
                         ok: bool, kind: GitObjectKind, content: seq[byte], serializedGitObject: seq[byte]] =
+  ds.checkNotPoisoned()
   ds.getGitObjectKeyed(widenOid160(oid), allowTombstoned = allowTombstoned, countTouch = countTouch)
 
 proc getGitObject160*(ds: RoCaosDiskStore, hex40: string,
                       allowTombstoned: bool = false,
                       countTouch: bool = true): tuple[
                         ok: bool, kind: GitObjectKind, content: seq[byte], serializedGitObject: seq[byte]] =
+  ds.checkNotPoisoned()
   var oid: Digest160
   if not parseHexDigest160(hex40, oid):
     return
@@ -3745,6 +3806,7 @@ func refExpect160(oid: Digest160): Digest256 =
 proc pinGitRef160*(ds: RoCaosDiskStore, refName: string, target: Digest160,
                    expectedOld: Digest160 = default(Digest160),
                    checkExpectedOld: bool = false): bool =
+  ds.checkNotPoisoned()
   if not validRefName(refName):
     return false
   ds.pinGitRefKeyed(Sha1RefPrefix & refName, widenOid160(target),
@@ -3753,11 +3815,13 @@ proc pinGitRef160*(ds: RoCaosDiskStore, refName: string, target: Digest160,
 proc deleteGitRef160*(ds: RoCaosDiskStore, refName: string,
                       expectedOld: Digest160 = default(Digest160),
                       checkExpectedOld: bool = false): bool =
+  ds.checkNotPoisoned()
   if not validRefName(refName):
     return false
   ds.unpinGitRefKeyed(Sha1RefPrefix & refName, refExpect160(expectedOld), checkExpectedOld)
 
 proc getGitRef160*(ds: RoCaosDiskStore, refName: string): tuple[ok: bool, oid160: Digest160, hex40: string] =
+  ds.checkNotPoisoned()
   doAssert ds.isOpen, "RoCaosDiskStore is closed"
   let key = Sha1RefPrefix & refName
   if not validRefName(refName) or key notin ds.store.gitRefs256:

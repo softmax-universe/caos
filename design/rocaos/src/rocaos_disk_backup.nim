@@ -58,6 +58,7 @@ proc hotBackup*(ds: RoCaosDiskStore, dstDir: string): HotBackupStats =
   ## Writes `index.snap`, then clones the store as of that checkpoint into `dstDir`, which must
   ## not exist or be empty. A writer call: snapshot readers go on undisturbed, the next write
   ## waits. The clone appears under its name only once complete and durable.
+  ds.checkNotPoisoned()
   doAssert ds != nil and ds.isOpen, "RoCaosDiskStore is closed"
   var dst = absolutePath(dstDir)
   normalizePath(dst)

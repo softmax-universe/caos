@@ -361,6 +361,67 @@ proc tornBatchFrame(segmentBytes: int64) =
   ds.verifyFullDiskContents()
   ds.close()
 
+proc postCommitFault(point: FaultPoint) =
+  ## A failure after the batch frame is durable: never reported as a rollback, and reopening the
+  ## store finds the whole batch.
+  let dir = root / ("fault_" & $point)
+  let periodic = if point == fpSnapshotWrite: 1 else: 0
+  var ds = openRoCaosDiskStore(dir, maxSegmentBytes = 1024, syncEveryCommit = false,
+                               snapshotEveryWalFrames = periodic)
+  let kept = graph(20)
+  let batch = [graph(21), graph(22)]
+  doAssert ds.beginWriteBatch()
+  ds.postReversed(kept)
+  doAssert ds.commitWriteBatch().status == wbsOk
+  ds.advanceEpoch() # posting `kept` again now leaves touches for the post-commit flush
+  ds.syncOrdered()
+  doAssert ds.beginWriteBatch()
+  ds.postReversed(kept)
+  for g in batch: ds.postReversed(g)
+  ds.injectFault = point
+  var poisoned, postCommit = false
+  try: discard ds.commitWriteBatch()
+  except RoCaosPoisonedError: poisoned = true
+  except RoCaosPostCommitError: postCommit = true
+  doAssert ds.injectFault == fpNone, "fault not reached: " & $point
+  doAssert poisoned == (point == fpApplyBatch) and postCommit != poisoned, $point
+  doAssert ds.poisoned == poisoned
+
+  template refused(op: untyped) =
+    doAssertRaises(RoCaosPoisonedError):
+      op
+  if poisoned:
+    refused: discard ds.beginWriteBatch()
+    refused: discard ds.commitWriteBatch()
+    refused: discard ds.postGitObject256(gokBlob, noise(23, 9))
+    refused: discard ds.getGitObject256(kept.blob)
+    refused: discard ds.headGitObject256(kept.blob)
+    refused: discard ds.getGitRef256("refs/heads/main")
+    refused: discard ds.pinGitRef256("refs/heads/main", kept.commit)
+    refused: discard openSnapshotReader(ds)
+    refused: ds.advanceEpoch()
+    refused: ds.syncOrdered()
+    refused: ds.writeIndexSnapshot()
+    let image = dirImage(dir)
+    ds.close(writeSnapshot = true)
+    doAssert dirImage(dir) == image and not fileExists(dir / "index.snap")
+  else:
+    for g in batch: doAssert ds.has(g) == 3
+    ds.syncOrdered() # the handle stays usable, and the maintenance can be retried
+    ds.writeIndexSnapshot()
+    ds.verifyFullDiskContents()
+    ds.close()
+
+  ds = openRoCaosDiskStore(dir, maxSegmentBytes = 1024)
+  doAssert not ds.poisoned
+  for g in [kept, batch[0], batch[1]]:
+    for i, oid in [g.blob, g.tree, g.commit]:
+      let got = ds.store.getGitObject256InMemory(oid, countTouch = false)
+      doAssert got.ok and got.content == g.bodies[i], $point
+  ds.verifyFullDiskContents()
+  doAssert scrubDir(dir).findings.len == 0
+  ds.close()
+
 removeDir(root)
 createDir(root)
 try:
@@ -371,6 +432,8 @@ try:
   batches()
   tornBatchFrame(DefaultMaxSegmentBytes)
   tornBatchFrame(1024)
+  for point in [fpApplyBatch, fpRidxSeal, fpPostCommitSync, fpSnapshotWrite]:
+    postCommitFault(point)
   echo "  -> test_rocaos_batch_pack PASS"
 finally:
   removeDir(root)

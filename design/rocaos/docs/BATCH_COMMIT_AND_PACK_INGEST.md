@@ -25,10 +25,15 @@
 1. Pending earlier writes are synced; the file ends are the rollback points.
 2. All records are appended to the active slab segment (rolling as usual) and `fsync`ed: one
    `fsync` per segment the batch touches.
-3. One WAL write and one `fsync`: a `walRollPackSegment` frame per rollover, then a single
+3. After a rollover, the directory is `fsync`ed. Then one WAL write and one `fsync`: a
+   `walRollPackSegment` frame per rollover, then a single
    `walPostGitBatch` (op `24`) frame holding `u32 count` and, per object, a `u32` length and a
    `walPostGitObject256` body.
 4. Only then is the in-memory index changed.
+
+So a batch is one atomic WAL commit (`walPostGitBatch`) with amortized durability costs: touched
+slab segments, the directory on rollover and the WAL are synced once per batch rather than once
+per object. Even a one-segment batch takes at least two `fsync`s.
 
 The frame has one tag, so a power cut leaves either every object of the batch or none. After a
 rollover, a cut may leave unindexed records of the lost batch in a sealed segment; they are dead
@@ -36,6 +41,21 @@ space until compaction.
 
 If a write or `fsync` fails, the WAL and then the slab are cut back and the index is untouched. If
 even that fails, the handle refuses further syncs; reopen the store.
+
+### Failures after the commit
+
+Once the `walPostGitBatch` frame is `fsync`ed, the batch cannot be rolled back, and replay brings
+it back on every open. A later failure has its own code:
+
+| Failure | Code (Nim exception) | Handle |
+|---|---|---|
+| sealing `.ridx`, flushing touches, periodic `index.snap` | `ROCAOS_ERR_POST_COMMIT = -8` (`RoCaosPostCommitError`) | usable; reopen or retry the maintenance |
+| applying the batch to the in-memory index | `ROCAOS_ERR_POISONED = -9` (`RoCaosPoisonedError`) | refuses everything; close and reopen |
+
+Closing a poisoned handle writes neither `index.snap` nor WAL frames, so a partial index never
+supersedes the log. Rust has `RocaosError::PostCommit` / `Poisoned`, Python `RocaosPostCommitError`
+/ `RocaosPoisonedError`. Tests arm the four failure points in builds with
+`-d:rocaosFaultInjection`; production builds do not contain them.
 
 **Downgrade:** builds older than this one do not know op `24`. They treat a batch frame at the end
 of the WAL as a torn tail (and drop that batch), and refuse the store as corrupt if frames follow.

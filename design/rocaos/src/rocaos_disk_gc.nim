@@ -1,6 +1,7 @@
 # Included by `rocaos_disk.nim`: epochs, two-stage GC and sparse compaction.
 
 proc advanceEpoch*(ds: RoCaosDiskStore, alignPageOnEpoch: bool = true) =
+  ds.checkNotPoisoned()
   doAssert ds.isOpen
   ds.flushDirtyTouchesToWal()
   if alignPageOnEpoch:
@@ -12,6 +13,7 @@ proc advanceEpoch*(ds: RoCaosDiskStore, alignPageOnEpoch: bool = true) =
 
 proc setCommitHorizon*(ds: RoCaosDiskStore, maxParentDepth: int) =
   ## `<= 0` is unlimited. Takes effect at the next GC; logged in the WAL and kept in `index.snap`.
+  ds.checkNotPoisoned()
   doAssert ds.isOpen
   let depth = clamp(maxParentDepth, 0, int(high(int32)))
   if depth == ds.store.commitHorizonDepth:
@@ -24,6 +26,7 @@ proc setCommitHorizon*(ds: RoCaosDiskStore, maxParentDepth: int) =
   ds.maybeAutoSync()
 
 proc sweepGcStage1Tombstone*(ds: RoCaosDiskStore): int =
+  ds.checkNotPoisoned()
   doAssert ds.isOpen
   ds.flushDirtyTouchesToWal()
   result = ds.store.sweepGcStage1Tombstone()
@@ -66,6 +69,7 @@ proc unlinkZeroLiveSealedSegment(ds: RoCaosDiskStore, segId: uint32): int64 =
   reclaimedBytes
 
 proc sweepGcStage2Reclaim*(ds: RoCaosDiskStore): int =
+  ds.checkNotPoisoned()
   doAssert ds.isOpen
   ds.flushDirtyTouchesToWal()
   result = ds.store.sweepGcStage2Reclaim()
@@ -103,6 +107,7 @@ proc compactSparseSegments*(ds: RoCaosDiskStore,
   ##   2. Writes & `posix.fsync`s `walEvacuatePackSegment(oldSegId, remappedLocs)` in `handles.wal`
   ##      SECOND (atomically switching in-memory `(segId, offset)` pointers).
   ##   3. Closes & `posix.unlink`s `pack_delta.<oldSegId:06d>.slab` + `fsyncDirectory(dir)` LAST.
+  ds.checkNotPoisoned()
   doAssert ds.isOpen, "RoCaosDiskStore is closed"
   ds.flushDirtyTouchesToWal()
   ds.syncOrdered()

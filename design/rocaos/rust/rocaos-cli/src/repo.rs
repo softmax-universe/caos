@@ -454,8 +454,9 @@ impl<H: Host> Repo<H> {
     }
 
     /// Stores every object of a Git Pack v2 stream (thin packs included) in one engine write
-    /// batch: a single `fsync(slab)` then `fsync(wal)`, and on a damaged pack or a missing
-    /// object nothing is stored. Annotated tags are also recorded in the ref catalog. No ref is
+    /// batch: one atomic WAL commit (`walPostGitBatch`) with amortized durability costs (touched
+    /// slab segments, the directory on rollover and the WAL are synced once per batch, not once
+    /// per object), and on a damaged pack or a missing object nothing is stored. Annotated tags are also recorded in the ref catalog. No ref is
     /// moved. A pack beyond the engine's batch limits is stored object by object instead.
     pub fn ingest_pack(&mut self, algo: Algo, data: &[u8]) -> Result<()> {
         let ingested = match algo {

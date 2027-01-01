@@ -115,7 +115,8 @@ impl Store {
     }
 
     /// Stores every object of a SHA-1 Git Pack v2 stream (thin packs included) atomically: on an
-    /// error nothing is stored. No ref is moved; annotated tags are stored as blobs.
+    /// error nothing is stored, except [`RocaosError::PostCommit`] and [`RocaosError::Poisoned`]
+    /// (see [`WriteBatch::commit`]). No ref is moved; annotated tags are stored as blobs.
     pub fn ingest_pack_sha1(&self, pack: &[u8]) -> Result<PackIngest> {
         self.ingest_pack(pack, sys::rocaos_ingest_pack_sha1)
     }
@@ -718,6 +719,8 @@ fn check(rc: i32, message: impl FnOnce() -> String) -> Result<i32> {
         sys::ROCAOS_ERR_CAS_CONFLICT => RocaosError::CasConflict,
         sys::ROCAOS_ERR_CORRUPTION => RocaosError::Corruption(message()),
         sys::ROCAOS_ERR_LOCKED => RocaosError::Locked(message()),
+        sys::ROCAOS_ERR_POST_COMMIT => RocaosError::PostCommit(message()),
+        sys::ROCAOS_ERR_POISONED => RocaosError::Poisoned(message()),
         _ => RocaosError::Io(message()),
     })
 }
@@ -779,8 +782,10 @@ impl WriteBatch<'_> {
         Ok(Arc::new(Reader { raw }))
     }
 
-    /// Checks `P2` closure and makes the whole batch durable and visible. On an error nothing of
-    /// it is stored.
+    /// Checks `P2` closure and makes the whole batch durable and visible: one atomic WAL commit
+    /// with amortized durability costs. [`RocaosError::PostCommit`] and
+    /// [`RocaosError::Poisoned`] mean that the batch IS committed (after the latter, drop the
+    /// `Store` and reopen it); on any other error nothing of it is stored.
     pub fn commit(mut self) -> Result<()> {
         self.finish(sys::rocaos_commit_batch)
     }
@@ -832,6 +837,16 @@ mod writer_lock_and_wal_tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn post_commit_codes_are_not_plain_io_errors() {
+        let map = |rc| check(rc, || "m".into());
+        let post = map(sys::ROCAOS_ERR_POST_COMMIT);
+        assert_eq!(post, Err(RocaosError::PostCommit("m".into())));
+        let poisoned = map(sys::ROCAOS_ERR_POISONED);
+        assert_eq!(poisoned, Err(RocaosError::Poisoned("m".into())));
+        assert_eq!(map(sys::ROCAOS_ERR_IO), Err(RocaosError::Io("m".into())));
     }
 
     #[test]

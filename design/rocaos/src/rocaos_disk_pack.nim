@@ -244,8 +244,11 @@ proc ingestGitPack(ds: RoCaosDiskStore, pack: openArray[byte], sha1: bool): Pack
 
 proc ingestGitPackSha1*(ds: RoCaosDiskStore, pack: openArray[byte]): PackIngestResult =
   ## Stores every object of a Pack v2 stream (also a thin one) in one write batch. Anything but
-  ## `wbsOk` means that the store is unchanged.
+  ## `wbsOk` means that the store is unchanged; the exceptions of a failure after the commit
+  ## (`commitWriteBatch`) mean that the objects are stored.
+  ds.checkNotPoisoned()
   ds.ingestGitPack(pack, sha1 = true)
 
 proc ingestGitPackSha256*(ds: RoCaosDiskStore, pack: openArray[byte]): PackIngestResult =
+  ds.checkNotPoisoned()
   ds.ingestGitPack(pack, sha1 = false)

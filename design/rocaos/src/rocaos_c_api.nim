@@ -29,6 +29,8 @@ const
   ROCAOS_ERR_IO*            = -5'i32
   ROCAOS_ERR_CORRUPTION*    = -6'i32
   ROCAOS_ERR_LOCKED*        = -7'i32
+  ROCAOS_ERR_POST_COMMIT*   = -8'i32
+  ROCAOS_ERR_POISONED*      = -9'i32
 
   ROCAOS_HEAD_MISSING*      = 0'i32
   ROCAOS_HEAD_LIVE*         = 1'i32
@@ -96,6 +98,13 @@ proc rocaos_last_error*(): cstring {.exportc: "rocaos_last_error", cdecl, dynlib
   rocaosEnsureNimInit()
   cast[cstring](addr gLastErrorBuf[0])
 
+proc isPoisoned(storePtr: pointer): bool =
+  ## For a live handle. Sets the diagnostic: every call but `rocaos_close` then returns
+  ## `ROCAOS_ERR_POISONED`.
+  result = cast[RoCaosDiskStore](storePtr).poisoned
+  if result:
+    setLastError("store handle is poisoned by a failed batch apply; close and reopen the store")
+
 proc rocaos_open*(dir_path: cstring,
                   grace_epochs: int32,
                   max_segment_bytes: int64,
@@ -151,6 +160,8 @@ proc rocaos_set_max_wal_segment_bytes*(storePtr: pointer, max_bytes: int64): int
   if storePtr == nil or not isLive(storePtr):
     setLastError("NULL or closed store handle")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   let ds = cast[RoCaosDiskStore](storePtr)
   ds.maxWalSegmentBytes =
     if max_bytes <= 0'i64: DefaultMaxWalSegmentBytes
@@ -184,6 +195,8 @@ proc rocaos_sync*(storePtr: pointer): int32 {.exportc: "rocaos_sync", cdecl, dyn
   if storePtr == nil or not isLive(storePtr):
     setLastError("NULL or closed store handle")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -204,6 +217,8 @@ proc rocaos_write_snapshot*(storePtr: pointer): int32 {.exportc: "rocaos_write_s
   if storePtr == nil or not isLive(storePtr):
     setLastError("NULL or closed store handle")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -228,6 +243,8 @@ proc rocaos_post_object_sha256*(storePtr: pointer,
      (raw_git_obj == nil and raw_len > 0) or out_hex64 == nil:
     setLastError("NULL or invalid argument to rocaos_post_object_sha256")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   if uint64(raw_len) > uint64(MaxSlabPayloadBytes):
     setLastError("Git object exceeds MaxSlabPayloadBytes (128 MiB)")
     return ROCAOS_ERR_INVALID_ARG
@@ -274,10 +291,18 @@ template onStore(storePtr: pointer, ds, body: untyped): int32 =
   if storePtr == nil or not isLive(storePtr):
     setLastError("NULL or closed store handle")
     ROCAOS_ERR_INVALID_ARG
+  elif isPoisoned(storePtr):
+    ROCAOS_ERR_POISONED
   else:
     try:
       let ds {.inject.} = cast[RoCaosDiskStore](storePtr)
       body
+    except RoCaosPostCommitError as e:
+      setLastError(e.msg)
+      ROCAOS_ERR_POST_COMMIT
+    except RoCaosPoisonedError as e:
+      setLastError(e.msg)
+      ROCAOS_ERR_POISONED
     except RoCaosCorruptionError as e:
       setLastError(e.msg)
       ROCAOS_ERR_CORRUPTION
@@ -345,6 +370,8 @@ proc rocaos_head_object_sha256*(storePtr: pointer,
   if storePtr == nil or not isLive(storePtr) or hex64 == nil:
     setLastError("NULL or closed argument to rocaos_head_object_sha256")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -380,6 +407,8 @@ proc rocaos_get_object_sha256*(storePtr: pointer,
      out_raw_git_obj == nil or out_raw_len == nil:
     setLastError("NULL or closed argument to rocaos_get_object_sha256")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   out_raw_git_obj[] = nil
   out_raw_len[] = 0
   try:
@@ -432,6 +461,8 @@ proc rocaos_cas_ref_sha256*(storePtr: pointer,
   if storePtr == nil or not isLive(storePtr) or ref_name == nil or target_hex64 == nil:
     setLastError("NULL or closed argument to rocaos_cas_ref_sha256")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -474,6 +505,8 @@ proc rocaos_delete_ref_sha256*(storePtr: pointer,
   if storePtr == nil or not isLive(storePtr) or ref_name == nil:
     setLastError("NULL or closed argument to rocaos_delete_ref_sha256")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -509,6 +542,8 @@ proc rocaos_get_ref_sha256*(storePtr: pointer,
   if storePtr == nil or not isLive(storePtr) or ref_name == nil or out_hex64 == nil:
     setLastError("NULL or closed argument to rocaos_get_ref_sha256")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -540,6 +575,8 @@ proc rocaos_post_object_sha1*(storePtr: pointer,
      (raw_git_obj == nil and raw_len > 0) or out_hex40 == nil:
     setLastError("NULL or invalid argument to rocaos_post_object_sha1")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   if uint64(raw_len) > uint64(MaxSlabPayloadBytes):
     setLastError("Git object exceeds MaxSlabPayloadBytes (128 MiB)")
     return ROCAOS_ERR_INVALID_ARG
@@ -577,6 +614,8 @@ proc rocaos_head_object_sha1*(storePtr: pointer,
   if storePtr == nil or not isLive(storePtr) or hex40 == nil:
     setLastError("NULL or closed argument to rocaos_head_object_sha1")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -612,6 +651,8 @@ proc rocaos_get_object_sha1*(storePtr: pointer,
      out_raw_git_obj == nil or out_raw_len == nil:
     setLastError("NULL or closed argument to rocaos_get_object_sha1")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   out_raw_git_obj[] = nil
   out_raw_len[] = 0
   try:
@@ -659,6 +700,8 @@ proc rocaos_cas_ref_sha1*(storePtr: pointer,
   if storePtr == nil or not isLive(storePtr) or ref_name == nil or target_hex40 == nil:
     setLastError("NULL or closed argument to rocaos_cas_ref_sha1")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -702,6 +745,8 @@ proc rocaos_delete_ref_sha1*(storePtr: pointer,
   if storePtr == nil or not isLive(storePtr) or ref_name == nil:
     setLastError("NULL or closed argument to rocaos_delete_ref_sha1")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -737,6 +782,8 @@ proc rocaos_get_ref_sha1*(storePtr: pointer,
   if storePtr == nil or not isLive(storePtr) or ref_name == nil or out_hex40 == nil:
     setLastError("NULL or closed argument to rocaos_get_ref_sha1")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -764,6 +811,8 @@ proc rocaos_advance_epoch*(storePtr: pointer): int32 {.exportc: "rocaos_advance_
   if storePtr == nil or not isLive(storePtr):
     setLastError("NULL or closed store handle")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -783,6 +832,8 @@ proc rocaos_gc_stage1*(storePtr: pointer, out_tombstoned: ptr int32): int32 {.ex
   if storePtr == nil or not isLive(storePtr):
     setLastError("NULL or closed store handle")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -804,6 +855,8 @@ proc rocaos_gc_stage2*(storePtr: pointer, out_reclaimed: ptr int32): int32 {.exp
   if storePtr == nil or not isLive(storePtr):
     setLastError("NULL or closed store handle")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -827,6 +880,8 @@ proc rocaos_compact_segments*(storePtr: pointer,
   if storePtr == nil or not isLive(storePtr):
     setLastError("NULL or closed store handle")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -853,6 +908,8 @@ proc rocaos_set_commit_horizon*(storePtr: pointer, max_parent_depth: int32): int
   if storePtr == nil or not isLive(storePtr):
     setLastError("NULL or closed store handle")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -874,6 +931,8 @@ proc rocaos_get_commit_horizon*(storePtr: pointer, out_depth: ptr int32,
   if storePtr == nil or not isLive(storePtr):
     setLastError("NULL or closed store handle")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   let ds = cast[RoCaosDiskStore](storePtr)
   if not ds.isOpen:
     return ROCAOS_ERR_INVALID_ARG
@@ -888,6 +947,8 @@ proc rocaos_get_recovery_info*(storePtr: pointer,
   if storePtr == nil or not isLive(storePtr) or out_info == nil:
     setLastError("NULL or closed argument to rocaos_get_recovery_info")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     let rep = ds.lastRecovery
@@ -923,6 +984,8 @@ proc rocaos_checkpoint_tree*(storePtr: pointer, sha1: int32,
      uint64(leaf_count) > uint64(MaxSlabPayloadBytes div 36):
     setLastError("Invalid tree checkpoint arguments")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     var input: seq[GitTreeLeaf]
     for i in 0 ..< int(leaf_count):
@@ -995,6 +1058,8 @@ proc rocaos_reader_open*(storePtr: pointer, out_reader: ptr pointer): int32 {.ex
   if storePtr == nil or not isLive(storePtr) or out_reader == nil:
     setLastError("NULL or closed argument to rocaos_reader_open")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -1027,6 +1092,8 @@ proc rocaos_reader_apply_touches*(storePtr: pointer, readerPtr: pointer): int32 
   if storePtr == nil or not isLive(storePtr) or readerPtr == nil:
     setLastError("NULL or closed argument to rocaos_reader_apply_touches")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -1230,6 +1297,8 @@ proc rocaos_hot_backup*(storePtr: pointer, dstDir: cstring,
   if storePtr == nil or not isLive(storePtr) or dstDir == nil or dstDir[0] == '\0':
     setLastError("NULL or closed argument to rocaos_hot_backup")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -1278,6 +1347,8 @@ proc rocaos_workspace_create*(storePtr: pointer,
   if storePtr == nil or not isLive(storePtr) or workspace_id == nil or sha1 notin [0'i32, 1'i32]:
     setLastError("Invalid arguments to rocaos_workspace_create")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -1309,6 +1380,8 @@ proc rocaos_workspace_put_leaf*(storePtr: pointer,
      path == nil or mode == nil or oid_hex == nil:
     setLastError("NULL or closed argument to rocaos_workspace_put_leaf")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -1356,6 +1429,8 @@ proc rocaos_workspace_delete_leaf*(storePtr: pointer,
   if storePtr == nil or not isLive(storePtr) or workspace_id == nil or path == nil:
     setLastError("NULL or closed argument to rocaos_workspace_delete_leaf")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -1386,6 +1461,8 @@ proc rocaos_workspace_mount*(storePtr: pointer,
      prefix == nil or child_workspace_id == nil:
     setLastError("NULL or closed argument to rocaos_workspace_mount")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -1414,6 +1491,8 @@ proc rocaos_workspace_unmount*(storePtr: pointer,
   if storePtr == nil or not isLive(storePtr) or parent_workspace_id == nil or prefix == nil:
     setLastError("NULL or closed argument to rocaos_workspace_unmount")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -1444,6 +1523,8 @@ proc rocaos_workspace_move_mount*(storePtr: pointer,
      old_prefix == nil or new_prefix == nil:
     setLastError("NULL or closed argument to rocaos_workspace_move_mount")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -1472,6 +1553,8 @@ proc rocaos_workspace_step_id*(storePtr: pointer,
   if storePtr == nil or not isLive(storePtr) or workspace_id == nil or out_step_hex64 == nil:
     setLastError("NULL or closed argument to rocaos_workspace_step_id")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -1511,6 +1594,8 @@ proc rocaos_workspace_merge_3way*(storePtr: pointer,
      branch_b_id == nil or dst_id == nil or out_step_hex64 == nil:
     setLastError("NULL or closed argument to rocaos_workspace_merge_3way")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -1547,6 +1632,8 @@ proc rocaos_workspace_checkpoint_tree*(storePtr: pointer,
      out_root_hex == nil or sha1 notin [0'i32, 1'i32]:
     setLastError("NULL, closed, or invalid argument to rocaos_workspace_checkpoint_tree")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -1597,6 +1684,8 @@ proc rocaos_workspace_iblt_encode*(storePtr: pointer,
      bucket_count == 0 or uint64(bucket_count) > uint64(MaxRatelessBuckets):
     setLastError("Invalid arguments to rocaos_workspace_iblt_encode")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -1644,6 +1733,8 @@ proc rocaos_workspace_iblt_reconcile*(storePtr: pointer,
      uint64(remote_sketch_len) > uint64(MaxSlabPayloadBytes):
     setLastError("Invalid arguments to rocaos_workspace_iblt_reconcile")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -1754,6 +1845,8 @@ proc rocaos_apply_delta_put*(storePtr: pointer,
      uint64(delta_len) > uint64(MaxSlabPayloadBytes):
     setLastError("Invalid arguments to rocaos_apply_delta_put")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -1882,6 +1975,8 @@ proc rocaos_export_pack_v2*(storePtr: pointer,
      out_pack_buf == nil or out_pack_len == nil:
     setLastError("Invalid arguments to rocaos_export_pack_v2")
     return ROCAOS_ERR_INVALID_ARG
+  if isPoisoned(storePtr):
+    return ROCAOS_ERR_POISONED
   try:
     let ds = cast[RoCaosDiskStore](storePtr)
     if not ds.isOpen:
@@ -2099,3 +2194,16 @@ proc rocaos_cell_unpack_single*(cells_buf: ptr char,
   out_payload_buf[] = cast[ptr uint8](buf)
   out_payload_len[] = csize_t(cm.payload.len)
   ROCAOS_OK
+
+when defined(rocaosFaultInjection):
+  proc rocaos_test_inject_fault*(storePtr: pointer, point: int32): int32 {.
+      exportc: "rocaos_test_inject_fault", cdecl, dynlib.} =
+    ## Test builds only, not in `rocaos.h`: arms one `FaultPoint` of the next batch commit.
+    onStore(storePtr, ds):
+      if point < int32(ord(fpNone)) or point > int32(ord(high(FaultPoint))):
+        ROCAOS_ERR_INVALID_ARG
+      else:
+        ds.injectFault = FaultPoint(point)
+        if ds.injectFault == fpSnapshotWrite:
+          ds.snapshotEveryWalFrames = 1 ## the C ABI has no setter for the periodic snapshot
+        ROCAOS_OK

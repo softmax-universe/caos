@@ -14,7 +14,8 @@ or `WriteBatch`; see [`BATCH_COMMIT_AND_PACK_INGEST.md`](BATCH_COMMIT_AND_PACK_I
 
 ### What is atomic and durable
 
-- The objects of a batch: one `fsync` per slab segment it touches, then one WAL `fsync`. A damaged
+- The objects of a batch: one atomic WAL commit (`walPostGitBatch`) with amortized durability
+  costs. Each slab segment it touches is `fsync`ed, and the directory on rollover, then the WAL. A damaged
   pack or a missing object stores nothing.
 - Annotated tags: the engine stores their bodies as blobs; the CLI then records them in its ref
   catalog, with one flush for all of them.
@@ -22,7 +23,7 @@ or `WriteBatch`; see [`BATCH_COMMIT_AND_PACK_INGEST.md`](BATCH_COMMIT_AND_PACK_I
   one push, import or replication update share **one** more flush, and success is reported after
   it. They are not one atomic step: after a crash in between, some of the refs may have moved.
 
-So a push costs a fixed number of `fsync`s, not one per object or per ref.
+So the `fsync`s of a push grow with the slab segments it touches, not with its objects or refs.
 
 ### Beyond the batch
 

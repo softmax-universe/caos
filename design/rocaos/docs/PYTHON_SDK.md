@@ -69,9 +69,12 @@ info = store.ingest_pack(pack_bytes, algo="sha1")   # PackIngestInfo(object_coun
 - Inside the block `post_object` and `post_blob` stage in memory. Objects may come in any order;
   references are checked at commit. Staged objects cannot be read, and a ref, workspace leaf or
   `checkpoint_tree` that names one is refused. All other writes are immediate, not part of the batch.
-- A clean exit commits, durably also with `sync_every_commit=False`: one `fsync` for each slab
-  segment the batch touches (usually one) and one for the write-ahead log. An exception,
+- A clean exit commits, durably also with `sync_every_commit=False`: one atomic WAL commit
+  (`walPostGitBatch`) with amortized durability costs, an `fsync` for each slab segment the batch
+  touches (usually one), the directory on rollover and the write-ahead log. An exception,
   `KeyboardInterrupt` included, aborts and propagates.
+- `RocaosPostCommitError` and `RocaosPoisonedError` from the commit (or `ingest_pack`) mean that
+  the batch **is** stored; after the latter, close the store and open it again.
 - A refused post rolls the whole batch back at once; if the block goes on and exits cleanly, the
   commit raises. Batches do not nest, and `ingest_pack` and `import_git_repo` are refused inside.
 - The block holds the store lock: other threads' `Store` calls wait, so do not wait for them in it.

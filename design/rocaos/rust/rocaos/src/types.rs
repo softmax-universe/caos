@@ -37,6 +37,10 @@ pub enum RocaosError {
     Corruption(String),
     /// Another writer holds the store's `rocaos.lock`.
     Locked(String),
+    /// A write batch IS durably committed, but the maintenance after the commit failed.
+    PostCommit(String),
+    /// A write batch IS durably committed, but the handle is unusable: drop it and reopen.
+    Poisoned(String),
 }
 
 impl fmt::Display for RocaosError {
@@ -49,6 +53,8 @@ impl fmt::Display for RocaosError {
             Self::Io(m) => write!(f, "I/O error: {m}"),
             Self::Corruption(m) => write!(f, "corruption: {m}"),
             Self::Locked(m) => write!(f, "store locked: {m}"),
+            Self::PostCommit(m) => write!(f, "committed, maintenance failed: {m}"),
+            Self::Poisoned(m) => write!(f, "store handle poisoned: {m}"),
         }
     }
 }

@@ -159,6 +159,14 @@ if want ffi; then
   cc -O2 -Wall -Wextra -Werror -Iinclude tests/test_rocaos_concurrent_readers.c "$WORK_TMP/librocaos.a" \
     -lm -lpthread -o "$WORK_TMP/test_rocaos_concurrent_readers"
   "$WORK_TMP/test_rocaos_concurrent_readers"
+
+  # Failure points after a batch's WAL commit, from a library that can inject them.
+  nim c --parallelBuild:2 --app:staticLib --noMain --mm:atomicArc --threads:on -d:useMalloc -d:release --passC:-fPIC \
+    -d:rocaosFaultInjection --nimcache:"$WORK_TMP/nc_fault" -o:"$WORK_TMP/librocaos_fault.a" src/rocaos_c_api.nim >/dev/null
+  cc -O2 -Wall -Wextra -Werror -Iinclude tests/test_rocaos_fault_ffi.c "$WORK_TMP/librocaos_fault.a" \
+    -lm -lpthread -o "$WORK_TMP/test_rocaos_fault_ffi"
+  mkdir "$WORK_TMP/fault_ffi"
+  "$WORK_TMP/test_rocaos_fault_ffi" "$WORK_TMP/fault_ffi"
 fi
 
 # Zero-dependency Python 3.12+ SDK (`python/rocaos` over `librocaos.so` via ctypes).

@@ -480,6 +480,7 @@ proc reclaimDeadCells(ds: RoCaosDiskStore) =
 proc writeIndexSnapshot*(ds: RoCaosDiskStore) =
   ## Persists an atomic `RIS1` startup index snapshot (`index.snap`) after `ds.syncOrdered()`:
   ## writes `index.snap.tmp.<pid>.<seq>` -> `fsync` -> `close` -> `rename` -> `fsyncDirectory`.
+  ds.checkNotPoisoned()
   doAssert ds.isOpen, "RoCaosDiskStore is closed"
   ds.store.pruneUnreachablePinnedMountSnapshots()
   ds.flushDirtyTouchesToWal()
@@ -512,6 +513,7 @@ proc writeIndexSnapshot*(ds: RoCaosDiskStore) =
   finally:
     discard posix.close(tmpFd)
 
+  ds.faultAt(fpSnapshotWrite)
   if c_rename_atomic(tmpPath.cstring, ds.snapPath.cstring) != 0:
     discard unlinkIdempotent(tmpPath)
     raiseOSError(osLastError(), "Atomic rename to index.snap failed")

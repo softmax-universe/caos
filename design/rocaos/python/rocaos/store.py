@@ -368,6 +368,8 @@ class Store(LocalQueries):
         :meth:`post_blob` only stage: ids are returned, but nothing can read or name the objects
         before the batch is committed. A clean exit commits them all at once and durably, also
         with ``sync_every_commit=False``; an exception aborts. Every other write is immediate.
+        :class:`RocaosPostCommitError` and :class:`RocaosPoisonedError` from the commit mean that
+        the batch is stored (after the latter, close and reopen the store).
 
         The block holds the store lock, so other threads' ``Store`` calls wait for its end.
         Batches do not nest.
@@ -390,7 +392,8 @@ class Store(LocalQueries):
         self, pack: bytes | bytearray | memoryview, *, algo: str = "sha1"
     ) -> PackIngestInfo:
         """Stores every object of a Git Pack v2 stream (also a thin one) in one atomic, durable
-        batch of its own, or nothing. No ref is moved, so set refs before the next GC. Annotated
+        batch of its own, or nothing (but :class:`RocaosPostCommitError` and
+        :class:`RocaosPoisonedError` mean that it is stored). No ref is moved, so set refs before the next GC. Annotated
         tags are stored as blobs: their tag ids do not resolve (:meth:`import_git_repo` keeps
         them). Refused inside :meth:`write_batch`."""
         name = f"rocaos_ingest_pack_{_check_algo(algo)}"

@@ -58,6 +58,11 @@ typedef struct rocaos_recovery_info {
     int32_t  wal_records_replayed;
 } rocaos_recovery_info_t;
 
+typedef struct rocaos_pack_ingest_info {
+    int32_t object_count; /* entries of the ingested pack */
+    int32_t tag_count;    /* annotated tags among them, stored as blobs (see below) */
+} rocaos_pack_ingest_info_t;
+
 /* Opens or creates a `RoCaosDiskStore` at `dir_path`.
  * Pass `max_segment_bytes <= 0` for the default 256 MiB rolling segment cap.
  * Refuses mid-file corruption across WAL, cells, or rolled pack segments with
@@ -87,6 +92,33 @@ int32_t rocaos_close(rocaos_store_t* store, int32_t write_snapshot);
 
 /* Enforces ordered `ext4` durability (`fsync(segments) -> fsync(cells) -> fsync(wal)`). */
 int32_t rocaos_sync(rocaos_store_t* store);
+
+/* Atomic write batches (docs/BATCH_COMMIT_AND_PACK_INGEST.md).
+ *
+ * Between `rocaos_begin_batch` and commit/abort, `rocaos_post_object_*` (and the post inside
+ * `rocaos_apply_delta_put`) only stage: ids are returned, objects may arrive in any order, and no
+ * head/get/reader sees them. All other writes stay immediate and are not part of the batch.
+ * `rocaos_commit_batch` checks `P2` closure over stored plus staged objects and makes the whole
+ * batch durable and visible at once (also with `sync_every_commit == 0`). It ends the batch in
+ * every case; anything but `ROCAOS_OK` means that none of it was stored (`ROCAOS_ERR_CLOSURE`,
+ * `ROCAOS_ERR_INVALID_ARG` for a refused post or a size limit, `ROCAOS_ERR_CORRUPTION`,
+ * `ROCAOS_ERR_IO`). A post refused inside a batch rolls the whole batch back at once; further
+ * posts are refused until commit or abort. `rocaos_close` drops an open batch. */
+int32_t rocaos_begin_batch(rocaos_store_t* store);
+int32_t rocaos_commit_batch(rocaos_store_t* store);
+int32_t rocaos_abort_batch(rocaos_store_t* store);
+
+/* Stores every object of a Git Pack v2 stream (`OBJ_OFS_DELTA`, `OBJ_REF_DELTA` also against
+ * stored objects, i.e. thin packs) in one write batch of its own. A truncated stream or a wrong
+ * trailing checksum is `ROCAOS_ERR_CORRUPTION`; a missing referenced object or delta base is
+ * `ROCAOS_ERR_CLOSURE`; on any error the store is unchanged. Refused with
+ * `ROCAOS_ERR_INVALID_ARG` while a batch is open. No ref is moved. The engine has no tag type:
+ * an annotated tag's body is stored as a blob (its target must exist), so the tag id itself does
+ * not resolve. `out_info` may be NULL. */
+int32_t rocaos_ingest_pack_sha1(rocaos_store_t* store, const uint8_t* pack, size_t pack_len,
+                                rocaos_pack_ingest_info_t* out_info);
+int32_t rocaos_ingest_pack_sha256(rocaos_store_t* store, const uint8_t* pack, size_t pack_len,
+                                  rocaos_pack_ingest_info_t* out_info);
 
 /* Atomically writes `index.snap` (`RIS1`) for `< 20 ms` `O(tail)` cold startup, then unlinks
  * the WAL segments it supersedes and reclaims dead `cells.slab` space. Call it periodically:

@@ -887,6 +887,68 @@ static void test_scrub_and_backup(const char* base) {
     assert(rocaos_close(store, 0) == ROCAOS_OK);
 }
 
+static void test_batch_and_pack(const char* base_dir) {
+    char src_dir[512], dst_dir[512];
+    snprintf(src_dir, sizeof(src_dir), "%s_batch_src", base_dir);
+    snprintf(dst_dir, sizeof(dst_dir), "%s_batch_dst", base_dir);
+    rocaos_store_t* src = NULL;
+    rocaos_store_t* dst = NULL;
+    assert(rocaos_open(src_dir, 2, 0, 1, &src) == ROCAOS_OK);
+    assert(rocaos_open(dst_dir, 2, 0, 1, &dst) == ROCAOS_OK);
+
+    /* A tree posted ahead of its blob is committed with it. */
+    static const uint8_t blob[] = "blob 6\0hello\n";
+    char blob_hex[41], tree_hex[41];
+    assert(rocaos_post_object_sha1(dst, blob, sizeof(blob) - 1, blob_hex) == ROCAOS_OK);
+    uint8_t tree[64] = "tree 29\000100644 f";
+    size_t tree_len = 8 + 8 + 1;
+    for (int i = 0; i < 20; i++) {
+        unsigned byte = 0;
+        assert(sscanf(blob_hex + 2 * i, "%2x", &byte) == 1);
+        tree[tree_len++] = (uint8_t)byte;
+    }
+    assert(rocaos_post_object_sha1(src, tree, tree_len, tree_hex) == ROCAOS_ERR_CLOSURE);
+
+    assert(rocaos_commit_batch(src) == ROCAOS_ERR_INVALID_ARG);
+    assert(rocaos_abort_batch(src) == ROCAOS_ERR_INVALID_ARG);
+    assert(rocaos_begin_batch(src) == ROCAOS_OK);
+    assert(rocaos_begin_batch(src) == ROCAOS_ERR_INVALID_ARG);
+    assert(rocaos_post_object_sha1(src, tree, tree_len, tree_hex) == ROCAOS_OK);
+    assert(rocaos_head_object_sha1(src, tree_hex, 0) == ROCAOS_HEAD_MISSING);
+    assert(rocaos_commit_batch(src) == ROCAOS_ERR_CLOSURE);
+    assert(rocaos_begin_batch(src) == ROCAOS_OK);
+    assert(rocaos_post_object_sha1(src, tree, tree_len, tree_hex) == ROCAOS_OK);
+    assert(rocaos_abort_batch(src) == ROCAOS_OK);
+    assert(rocaos_begin_batch(src) == ROCAOS_OK);
+    assert(rocaos_post_object_sha1(src, tree, tree_len, tree_hex) == ROCAOS_OK);
+    assert(rocaos_post_object_sha1(src, blob, sizeof(blob) - 1, blob_hex) == ROCAOS_OK);
+    assert(rocaos_commit_batch(src) == ROCAOS_OK);
+    assert(rocaos_head_object_sha1(src, tree_hex, 0) == ROCAOS_HEAD_LIVE);
+
+    /* The exported closure ingests into a store that lacks the tree. */
+    const char* roots[1] = { tree_hex };
+    uint8_t* pack = NULL;
+    size_t pack_len = 0;
+    assert(rocaos_export_pack_v2(src, 1, roots, 1, &pack, &pack_len) == ROCAOS_OK);
+    rocaos_pack_ingest_info_t info;
+    pack[pack_len - 1] ^= 1;
+    assert(rocaos_ingest_pack_sha1(dst, pack, pack_len, &info) == ROCAOS_ERR_CORRUPTION);
+    assert(info.object_count == 0);
+    assert(rocaos_head_object_sha1(dst, tree_hex, 0) == ROCAOS_HEAD_MISSING);
+    pack[pack_len - 1] ^= 1;
+    assert(rocaos_ingest_pack_sha1(dst, pack, pack_len, &info) == ROCAOS_OK);
+    assert(info.object_count == 2 && info.tag_count == 0);
+    assert(rocaos_head_object_sha1(dst, tree_hex, 0) == ROCAOS_HEAD_LIVE);
+    assert(rocaos_ingest_pack_sha256(dst, pack, pack_len, NULL) == ROCAOS_ERR_CORRUPTION);
+    assert(rocaos_ingest_pack_sha1(dst, NULL, 0, NULL) == ROCAOS_ERR_INVALID_ARG);
+    rocaos_free_buffer(pack);
+
+    /* Closing drops an open batch. */
+    assert(rocaos_begin_batch(dst) == ROCAOS_OK);
+    assert(rocaos_close(dst, 0) == ROCAOS_OK);
+    assert(rocaos_close(src, 0) == ROCAOS_OK);
+}
+
 int main(int argc, char** argv) {
     char dir_buf[256];
     if (argc >= 2) {
@@ -1398,7 +1460,8 @@ int main(int argc, char** argv) {
     test_writer_lock_and_rolling_wal(dir_buf);
     test_commit_horizon(dir_buf);
     test_scrub_and_backup(dir_buf);
+    test_batch_and_pack(dir_buf);
 
-    printf("  -> C FFI test_rocaos_c_ffi PASS (57-fn ABI: online scrub, hot backup, writer flock, rolling WAL, SHA-1/SHA-256, LtHash1024 workspaces/mounts/IBLT, Phase 5 rotary cells/deltas/Pack v2, rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 v6 index.snap reopen, commit horizon GC under reader threads, ROCAOS_ERR_CORRUPTION zero-mutation refusal).\n");
+    printf("  -> C FFI test_rocaos_c_ffi PASS (62-fn ABI: atomic write batches, Pack v2 ingestion, online scrub, hot backup, writer flock, rolling WAL, SHA-1/SHA-256, LtHash1024 workspaces/mounts/IBLT, Phase 5 rotary cells/deltas/Pack v2, rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 v6 index.snap reopen, commit horizon GC under reader threads, ROCAOS_ERR_CORRUPTION zero-mutation refusal).\n");
     return 0;
 }

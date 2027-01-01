@@ -285,3 +285,71 @@ fn workspaces_mounts_3way_merge_checkpoint_and_rateless_iblt() {
     reopened.workspace_unmount("sync_peer", "cached/data").unwrap();
     reopened.workspace_delete_leaf("sync_peer", "src/lib.rs").unwrap();
 }
+
+#[test]
+fn write_batches_are_atomic_and_abort_on_drop() {
+    let tmp = TempDir::new("batch");
+    let mut store = Store::open(&tmp.0).unwrap();
+    let blob: Sha1Oid = {
+        // The id of the blob, learned without storing it.
+        let mut batch = store.begin_batch().unwrap();
+        batch.post(ObjectKind::Blob, b"batched").unwrap()
+    };
+    assert_eq!(store.head(&blob).unwrap(), HeadStatus::Missing);
+    let mut tree = b"100644 f\0".to_vec();
+    tree.extend_from_slice(&blob.0);
+
+    let mut batch = store.begin_batch().unwrap();
+    let _: Sha1Oid = batch.post(ObjectKind::Tree, &tree).unwrap();
+    assert!(matches!(batch.commit(), Err(RocaosError::Closure(_))));
+
+    let before = store.reader().unwrap();
+    let mut batch = store.begin_batch().unwrap();
+    let root: Sha1Oid = batch.post(ObjectKind::Tree, &tree).unwrap();
+    batch.post::<Sha1Oid>(ObjectKind::Blob, b"batched").unwrap();
+    assert_eq!(batch.reader().unwrap().head(&root).unwrap(), HeadStatus::Missing);
+    batch.commit().unwrap();
+    assert_eq!(before.head(&root).unwrap(), HeadStatus::Missing);
+    assert_eq!(store.get(&blob).unwrap().body(), b"batched");
+    assert_eq!(store.head(&root).unwrap(), HeadStatus::Live);
+
+    // A leaked batch is aborted by the next call, so that later posts are not lost in it.
+    std::mem::forget(store.begin_batch().unwrap());
+    let later: Sha1Oid = store.post(ObjectKind::Blob, b"after a leak").unwrap();
+    assert_eq!(store.head(&later).unwrap(), HeadStatus::Live);
+}
+
+#[test]
+fn git_packs_are_ingested_atomically() {
+    use std::process::{Command, Stdio};
+    let tmp = TempDir::new("pack");
+    for (format, dir) in [("sha1", "one"), ("sha256", "two")] {
+        let repo = tmp.0.join(dir);
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+            out.stdout
+        };
+        git(&["init", "-q", &format!("--object-format={format}")]);
+        fs::write(repo.join("file"), b"packed\n").unwrap();
+        git(&["add", "file"]);
+        git(&["commit", "-q", "-m", "m"]);
+        let pack = git(&["pack-objects", "-q", "--all", "--revs", "--stdout"]);
+        let store = Store::open(tmp.0.join(format!("store-{dir}"))).unwrap();
+        let ingest = |p: &[u8]| match format {
+            "sha1" => store.ingest_pack_sha1(p),
+            _ => store.ingest_pack_sha256(p),
+        };
+        let cut = ingest(&pack[..pack.len() - 1]);
+        assert!(matches!(cut, Err(RocaosError::Corruption(_))), "{cut:?}");
+        assert_eq!(ingest(&pack).unwrap(), PackIngest { object_count: 3, tag_count: 0 });
+    }
+}

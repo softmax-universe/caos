@@ -18,5 +18,5 @@ mod store;
 mod types;
 
 pub use id::ObjectId;
-pub use store::{create_git_delta, scrub_dir, ObjectRead, ObjectStore, OpenOptions, Reader, Store};
+pub use store::{create_git_delta, scrub_dir, ObjectRead, ObjectStore, OpenOptions, Reader, Store, WriteBatch};
 pub use types::*;

@@ -359,9 +359,11 @@ proc decode(r: var BitReader, src: openArray[byte], h: Huffman, ok: var bool): i
     code = code shl 1
   ok = false
 
-proc zlibDecompress*(src: openArray[byte], maxLen: int, outBytes: var seq[byte]): bool =
-  ## `false` on a malformed or truncated stream, an Adler-32 mismatch, trailing bytes, or output
-  ## longer than `maxLen`.
+proc zlibDecompressPrefix*(src: openArray[byte], maxLen: int, outBytes: var seq[byte],
+                           consumed: var int): bool =
+  ## Inflates the one zlib stream at the start of `src` and sets `consumed` to its length. `false`
+  ## on a malformed or truncated stream, an Adler-32 mismatch, or output longer than `maxLen`.
+  consumed = 0
   outBytes = @[]
   if maxLen < 0 or src.len < 6 or (src[0] shr 4) > 7 or (src[0] and 0x0F'u8) != 8'u8 or (src[1] and 0x20'u8) != 0'u8 or
      (int(src[0]) * 256 + int(src[1])) mod 31 != 0:
@@ -440,7 +442,13 @@ proc zlibDecompress*(src: openArray[byte], maxLen: int, outBytes: var seq[byte])
         for k in 0 ..< length:
           let b = outBytes[start + k]
           outBytes.add(b)
-  if r.pos + 4 != src.len: return false
+  if r.pos + 4 > src.len: return false
+  consumed = r.pos + 4
   var want = 0'u32
   for k in 0 ..< 4: want = (want shl 8) or uint32(src[r.pos + k])
   want == adler32Checksum(outBytes)
+
+proc zlibDecompress*(src: openArray[byte], maxLen: int, outBytes: var seq[byte]): bool =
+  ## `zlibDecompressPrefix` for a buffer that holds exactly one stream (no trailing bytes).
+  var consumed = 0
+  zlibDecompressPrefix(src, maxLen, outBytes, consumed) and consumed == src.len

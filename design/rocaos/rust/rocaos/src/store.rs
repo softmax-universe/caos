@@ -3,7 +3,10 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::Path,
     ptr::{self, NonNull},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+    },
 };
 
 use rocaos_sys as sys;
@@ -60,7 +63,7 @@ impl OpenOptions {
         };
         check(rc, last_error)?;
         let raw = NonNull::new(raw).ok_or_else(|| RocaosError::Io("no store handle".into()))?;
-        let store = Store { raw: Mutex::new(Raw(raw)) };
+        let store = Store { raw: Mutex::new(Raw(raw)), batch_open: AtomicBool::new(false) };
         let wal_cap = i64::try_from(self.max_wal_segment_bytes).unwrap_or(i64::MAX);
         store.call(|s| unsafe { sys::rocaos_set_max_wal_segment_bytes(s, wal_cap) })?;
         Ok(store)
@@ -76,6 +79,8 @@ unsafe impl Send for Raw {}
 /// The single writer of a store directory. Dropping it closes without writing `index.snap`.
 pub struct Store {
     raw: Mutex<Raw>,
+    /// Set while a [`WriteBatch`] is open. Seen through `&self` it means the batch was leaked.
+    batch_open: AtomicBool,
 }
 
 impl Store {
@@ -91,7 +96,39 @@ impl Store {
     /// Runs one C call under the lock and reads its error before releasing it.
     fn call(&self, f: impl FnOnce(*mut sys::rocaos_store_t) -> i32) -> Result<i32> {
         let raw = self.lock();
+        if self.batch_open.swap(false, Ordering::Relaxed) {
+            // A `WriteBatch` borrows the store exclusively, so this one was `mem::forget`ed:
+            // abort it rather than letting later posts be staged and lost.
+            unsafe { sys::rocaos_abort_batch(raw.0.as_ptr()) };
+        }
         check(f(raw.0.as_ptr()), last_error)
+    }
+
+    /// Starts an atomic write batch: posts through it become visible and durable together at
+    /// [`WriteBatch::commit`]; dropping it discards them. The exclusive borrow keeps every other
+    /// writer of this store out until then. Readers opened before, or with
+    /// [`WriteBatch::reader`], see none of the batch.
+    pub fn begin_batch(&mut self) -> Result<WriteBatch<'_>> {
+        self.call(|s| unsafe { sys::rocaos_begin_batch(s) })?;
+        self.batch_open.store(true, Ordering::Relaxed);
+        Ok(WriteBatch { store: self, open: true })
+    }
+
+    /// Stores every object of a SHA-1 Git Pack v2 stream (thin packs included) atomically: on an
+    /// error nothing is stored. No ref is moved; annotated tags are stored as blobs.
+    pub fn ingest_pack_sha1(&self, pack: &[u8]) -> Result<PackIngest> {
+        self.ingest_pack(pack, sys::rocaos_ingest_pack_sha1)
+    }
+
+    /// [`Store::ingest_pack_sha1`] for a SHA-256 pack.
+    pub fn ingest_pack_sha256(&self, pack: &[u8]) -> Result<PackIngest> {
+        self.ingest_pack(pack, sys::rocaos_ingest_pack_sha256)
+    }
+
+    fn ingest_pack(&self, pack: &[u8], ingest: IngestFn) -> Result<PackIngest> {
+        let mut info = sys::rocaos_pack_ingest_info_t { object_count: 0, tag_count: 0 };
+        self.call(|s| unsafe { ingest(s, pack.as_ptr(), pack.len(), &mut info) })?;
+        Ok(PackIngest { object_count: info.object_count as u32, tag_count: info.tag_count as u32 })
     }
 
     /// Closes, optionally writing `index.snap` for a fast reopen.
@@ -695,6 +732,76 @@ fn head_status(rc: i32) -> HeadStatus {
 
 fn cstring(bytes: &[u8]) -> Result<CString> {
     CString::new(bytes).map_err(|_| RocaosError::InvalidArgument("embedded NUL byte".into()))
+}
+
+type IngestFn = unsafe extern "C" fn(
+    *mut sys::rocaos_store_t,
+    *const u8,
+    usize,
+    *mut sys::rocaos_pack_ingest_info_t,
+) -> i32;
+
+/// An open atomic write batch ([`Store::begin_batch`]). Aborts on drop unless committed.
+#[must_use = "dropping a WriteBatch discards it"]
+pub struct WriteBatch<'a> {
+    store: &'a mut Store,
+    open: bool,
+}
+
+impl WriteBatch<'_> {
+    fn call(&self, f: impl FnOnce(*mut sys::rocaos_store_t) -> i32) -> Result<()> {
+        let raw = self.store.lock();
+        check(f(raw.0.as_ptr()), last_error).map(drop)
+    }
+
+    /// Stages one object and returns its id. Referenced objects may follow later. An error rolls
+    /// the whole batch back: later posts and the commit fail.
+    pub fn post<I: ObjectId>(&mut self, kind: ObjectKind, body: &[u8]) -> Result<I> {
+        let mut raw = format!("{} {}\0", kind.as_str(), body.len()).into_bytes();
+        raw.extend_from_slice(body);
+        self.post_raw(&raw)
+    }
+
+    /// [`WriteBatch::post`] from already framed `<type> <size>\0<content>` bytes.
+    pub fn post_raw<I: ObjectId>(&mut self, raw_object: &[u8]) -> Result<I> {
+        let mut hex = [0 as c_char; 65];
+        self.call(|s| unsafe {
+            (I::ABI.post)(s, raw_object.as_ptr(), raw_object.len(), hex.as_mut_ptr())
+        })?;
+        parse_hex(&hex)
+    }
+
+    /// A snapshot of the committed store, without anything staged here.
+    pub fn reader(&self) -> Result<Arc<Reader>> {
+        let mut out = ptr::null_mut();
+        self.call(|s| unsafe { sys::rocaos_reader_open(s, &mut out) })?;
+        let raw = NonNull::new(out).ok_or_else(|| RocaosError::Io("no reader handle".into()))?;
+        Ok(Arc::new(Reader { raw }))
+    }
+
+    /// Checks `P2` closure and makes the whole batch durable and visible. On an error nothing of
+    /// it is stored.
+    pub fn commit(mut self) -> Result<()> {
+        self.finish(sys::rocaos_commit_batch)
+    }
+
+    pub fn abort(mut self) -> Result<()> {
+        self.finish(sys::rocaos_abort_batch)
+    }
+
+    fn finish(&mut self, f: unsafe extern "C" fn(*mut sys::rocaos_store_t) -> i32) -> Result<()> {
+        self.open = false;
+        self.store.batch_open.store(false, Ordering::Relaxed);
+        self.call(|s| unsafe { f(s) })
+    }
+}
+
+impl Drop for WriteBatch<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            let _ = self.finish(sys::rocaos_abort_batch);
+        }
+    }
 }
 
 fn hex_cstring<I: ObjectId>(id: &I) -> Result<CString> {

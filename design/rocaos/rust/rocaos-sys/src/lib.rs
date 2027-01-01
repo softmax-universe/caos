@@ -62,6 +62,13 @@ pub struct rocaos_recovery_info_t {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct rocaos_pack_ingest_info_t {
+    pub object_count: i32,
+    pub tag_count: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct rocaos_tree_leaf_t {
     pub path: *const c_char,
     pub mode: *const c_char,
@@ -112,6 +119,11 @@ extern "C" {
     pub fn rocaos_close(store: *mut rocaos_store_t, write_snapshot: i32) -> i32;
     pub fn rocaos_sync(store: *mut rocaos_store_t) -> i32;
     pub fn rocaos_write_snapshot(store: *mut rocaos_store_t) -> i32;
+    pub fn rocaos_begin_batch(store: *mut rocaos_store_t) -> i32;
+    pub fn rocaos_commit_batch(store: *mut rocaos_store_t) -> i32;
+    pub fn rocaos_abort_batch(store: *mut rocaos_store_t) -> i32;
+    pub fn rocaos_ingest_pack_sha1(store: *mut rocaos_store_t, pack: *const u8, pack_len: usize, out_info: *mut rocaos_pack_ingest_info_t) -> i32;
+    pub fn rocaos_ingest_pack_sha256(store: *mut rocaos_store_t, pack: *const u8, pack_len: usize, out_info: *mut rocaos_pack_ingest_info_t) -> i32;
     pub fn rocaos_post_object_sha256(store: *mut rocaos_store_t, raw_git_obj: *const u8, raw_len: usize, out_hex64: *mut c_char) -> i32;
     pub fn rocaos_head_object_sha256(store: *mut rocaos_store_t, hex64: *const c_char, count_touch: i32) -> i32;
     pub fn rocaos_get_object_sha256(store: *mut rocaos_store_t, hex64: *const c_char, out_raw_git_obj: *mut *mut u8, out_raw_len: *mut usize, out_obj_kind: *mut i32) -> i32;

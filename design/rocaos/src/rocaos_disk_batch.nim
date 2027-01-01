@@ -1,0 +1,284 @@
+# Included by `rocaos_disk.nim`: atomic write batches (`docs/BATCH_COMMIT_AND_PACK_INGEST.md`).
+#
+# Staged objects live only in memory: no read, reader, GC or snapshot sees them. Commit checks `P2`
+# closure over stored and staged objects, makes the slab records durable, then one
+# `walPostGitBatch` frame, and only then changes the index. A failure before that point leaves the
+# index untouched and cuts the files back.
+
+const
+  MaxWriteBatchBytes* = 2'i64 * 1024 * 1024 * 1024 ## Object bytes one batch may hold in memory
+
+proc inWriteBatch*(ds: RoCaosDiskStore): bool =
+  ds != nil and ds.isOpen and ds.batch != nil
+
+proc beginWriteBatch*(ds: RoCaosDiskStore): bool =
+  ## From here on `postGitObject160` / `postGitObject256` only stage: the objects can arrive in any
+  ## order and become visible and durable together at `commitWriteBatch`. All other writes (refs,
+  ## handles, workspaces, checkpoints, GC) stay immediate. `false` if a batch is already active.
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  if ds.batch != nil:
+    return false
+  ds.batch = WriteBatchState()
+  true
+
+proc abortWriteBatch*(ds: RoCaosDiskStore): bool =
+  ## Drops everything staged. `false` if no batch is active.
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  result = ds.batch != nil
+  ds.batch = nil
+
+proc failWriteBatch(ds: RoCaosDiskStore, status: WriteBatchStatus, err: string) =
+  ## Rolls the batch back at once. It stays active, refusing posts, so that the caller's later
+  ## posts do not turn into immediate writes; commit reports `err`, and commit or abort end it.
+  ds.batch = WriteBatchState(failStatus: status, failErr: err)
+
+proc stageGitObject(ds: RoCaosDiskStore, kind: GitObjectKind, content: openArray[byte],
+                    sha1: bool): tuple[ok: bool, oid256: Digest256, hex64: string, err: string] =
+  let batch = ds.batch
+  if batch.failStatus != wbsOk:
+    return (false, default(Digest256), "", "write batch already rolled back: " & batch.failErr)
+  var obj = StagedGitObject(kind: kind, oid: gitObjectKey(gitKindString(kind), content, sha1).digest)
+  var err: string
+  if int64(content.len) > MaxSlabPayloadBytes:
+    err = "Git object payload exceeds MaxSlabPayloadBytes"
+  elif kind == gokTree:
+    discard parseGitTreeBody(content, obj.treeEntries, err, sha1)
+  elif kind == gokCommit:
+    discard parseGitCommitBody(content, obj.commitTree, obj.commitParents, err, sha1)
+  if err.len == 0 and obj.oid notin batch.index:
+    if batch.bytes + content.len > MaxWriteBatchBytes:
+      err = "write batch exceeds MaxWriteBatchBytes"
+    else:
+      obj.body = @content
+      batch.bytes += content.len
+      batch.index[obj.oid] = batch.objects.len
+      batch.objects.add(obj)
+  if err.len > 0:
+    ds.failWriteBatch(wbsInvalid, err)
+    return (false, default(Digest256), "", err)
+  (true, obj.oid, oidHex(obj.oid), "")
+
+proc postGitObjectKeyed(ds: RoCaosDiskStore, kind: GitObjectKind, content: openArray[byte],
+                        sha1: bool): tuple[ok: bool, oid256: Digest256, hex64: string, err: string] =
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  if ds.batch != nil:
+    return ds.stageGitObject(kind, content, sha1)
+  ds.postGitObjectNow(kind, content, sha1)
+
+proc dependencyOrder(batch: WriteBatchState): seq[int] =
+  ## Staged objects with everything they reference ahead of them. Iterative: histories are deep,
+  ## and content addressing rules out cycles.
+  result = newSeqOfCap[int](batch.objects.len)
+  var done = newSeq[uint8](batch.objects.len) ## 1 = expanded, 2 = emitted
+  var stack: seq[int]
+  for root in 0 ..< batch.objects.len:
+    stack.add(root)
+    while stack.len > 0:
+      let i = stack[^1]
+      if done[i] == 0:
+        done[i] = 1
+        template need(oid: Digest256) =
+          let j = batch.index.getOrDefault(oid, -1)
+          if j >= 0 and done[j] == 0: stack.add(j)
+        for te in batch.objects[i].treeEntries: need(te.childOid)
+        if batch.objects[i].kind == gokCommit:
+          need(batch.objects[i].commitTree)
+          for p in batch.objects[i].commitParents: need(p)
+      else:
+        discard stack.pop()
+        if done[i] == 1:
+          done[i] = 2
+          result.add(i)
+
+proc isStored(ds: RoCaosDiskStore, oid: Digest256): bool =
+  oid in ds.store.gitObjects256 and ds.store.gitObjects256.peek(oid).lifecycle != olcReclaimed
+
+proc validateBatchClosure(ds: RoCaosDiskStore, batch: WriteBatchState): string =
+  var kinds = initTable[Digest256, GitObjectKind]()
+  for obj in batch.objects: kinds[obj.oid] = obj.kind
+  for obj in batch.objects:
+    if obj.kind == gokBlob or
+       (obj.kind == gokCommit and ds.store.historyShallow and ds.isStored(obj.oid)):
+      continue ## a stored shallow boundary commit may be posted again
+    var err: string
+    if not ds.store.validateParsedGitGraphClosureP2(obj.kind, obj.treeEntries, obj.commitTree,
+                                                    obj.commitParents, err, kinds):
+      return err
+
+type
+  BatchRecord = object
+    obj: int
+    meta: PackRecordMeta ## Unused when the object is stored already
+    depth: int
+    isNew: bool
+
+  BatchSegment = object
+    segId: uint32
+    start: uint64 ## Offset of `bytes` in the segment
+    bytes: seq[byte]
+    fd: cint
+
+proc truncateAndSeek(fd: cint, size: int64) =
+  ftruncateChecked(fd, size)
+  fsyncChecked(fd)
+  discard seekEndChecked(fd)
+
+proc writeBatchFiles(ds: RoCaosDiskStore, segs: var seq[BatchSegment], frames: seq[byte]) =
+  ## Slab data first, then the WAL frames. On failure the files are cut back to where they were.
+  let walMark = int64(ds.walSegBytes)
+  var written = false
+  try:
+    for i in 0 ..< segs.len:
+      if i > 0:
+        let path = packSegmentPath(ds.dir, segs[i].segId)
+        segs[i].fd = posix.open(path.cstring, O_RDWR or O_CREAT or O_TRUNC, 0o644)
+        if segs[i].fd < 0:
+          raiseOSError(osLastError(), "Failed to create next slab segment " & path)
+      if segs[i].bytes.len > 0:
+        writeAllFd(segs[i].fd, segs[i].bytes)
+        fsyncChecked(segs[i].fd)
+        inc ds.fsyncCountPack
+    if segs.len > 1:
+      fsyncDirectory(ds.dir)
+    writeAllFd(ds.walFd, frames)
+    fsyncChecked(ds.walFd)
+    inc ds.fsyncCountWal
+    written = true
+  finally:
+    if not written:
+      try:
+        truncateAndSeek(ds.walFd, walMark) # first: the WAL must never outlive its slab data
+        for i in 1 ..< segs.len:
+          if segs[i].fd >= 0:
+            discard posix.close(segs[i].fd)
+            discard unlinkIdempotent(packSegmentPath(ds.dir, segs[i].segId))
+        truncateAndSeek(segs[0].fd, int64(segs[0].start))
+        if segs.len > 1:
+          fsyncDirectory(ds.dir)
+      except CatchableError:
+        ds.writePoisoned = true
+
+proc applyBatch(ds: RoCaosDiskStore, batch: WriteBatchState, records: seq[BatchRecord],
+                segs: seq[BatchSegment]) =
+  ## The in-memory side of a durable batch; replay of `walPostGitBatch` does the same.
+  for i in 0 ..< segs.len:
+    let endOffset = segs[i].start + uint64(segs[i].bytes.len)
+    if i > 0:
+      ds.segments[segs[i].segId] = PackSegmentInfo(segId: segs[i].segId, fd: segs[i].fd)
+      ds.segments[segs[i - 1].segId].sealed = true
+      ds.ridxNoteSealed(segs[i - 1].segId)
+      ds.activeSegId = segs[i].segId
+      ds.packPath = packSegmentPath(ds.dir, segs[i].segId)
+      ds.packFd = segs[i].fd
+    ds.segments[segs[i].segId].committedBytes = endOffset
+    ds.segments[segs[i].segId].queuedEndOffset = endOffset
+    ds.packEndOffset = endOffset
+  for r in records:
+    let obj = batch.objects[r.obj]
+    if not r.isNew:
+      if ds.store.gitObjects256[obj.oid].lifecycle == olcTombstoned or obj.kind != gokBlob:
+        discard ds.store.reviveGitObjectClosure(obj.oid)
+      if ds.store.probeGitObject256(obj.oid, countTouch = true).epochAdvanced:
+        ds.dirtyTouchedInEpoch.incl(obj.oid)
+      continue
+    discard ds.store.registerDirectGitObject256(
+      obj.kind, obj.oid, obj.body, obj.treeEntries, obj.commitTree, obj.commitParents,
+      hasDiskLoc = true, diskSegId = r.meta.segId, diskRecOffset = r.meta.offset)
+    attachPackRecord(ds.segments, ds.packObjectLocs, ds.packBlobLocs, obj.oid, r.meta)
+    ds.store.setPackBlobDiskLoc(obj.oid, r.meta.segId, r.meta.offset)
+    ds.ridxNoteRecord(r.meta.segId, obj.oid)
+    if obj.kind == gokBlob:
+      ds.store.packBlobs.edit(obj.oid).chainDepth = r.depth
+
+proc persistBatch(ds: RoCaosDiskStore, batch: WriteBatchState): string =
+  ## `""` once the whole batch is durable and indexed.
+  ds.syncOrdered() # earlier unsynced writes: the file ends are now the rollback points
+  if ds.walSegId == 0'u32 or ds.walSegBytes >= uint64(ds.maxWalSegmentBytes):
+    ds.rollWalSegment() # the legacy `handles.wal` is never appended to
+
+  var segs = @[BatchSegment(segId: ds.activeSegId, start: ds.packEndOffset, fd: ds.packFd)]
+  var records: seq[BatchRecord]
+  var bodies: seq[seq[byte]] ## `walPostGitObject256` bodies
+  var planned = initTable[Digest256, PlannedBase]()
+  var candidates = ds.deltaCandidates
+  for i in batch.dependencyOrder():
+    let obj = batch.objects[i]
+    if ds.isStored(obj.oid):
+      records.add(BatchRecord(obj: i))
+      # Replay has to repeat the revival that `applyBatch` does.
+      if obj.kind != gokBlob or ds.store.gitObjects256.peek(obj.oid).lifecycle == olcTombstoned:
+        bodies.add(encodeGitReviveBody(obj.kind, obj.oid, obj.body.len))
+      continue
+    let sha1 = isSha1Key(obj.oid)
+    let (rpkKind, payload, baseOid, depth) =
+      ds.frameGitRecord(obj.kind, sha1, obj.oid, obj.body, candidates, planned)
+    let rec = encodePackDeltaRecord(rpkKind, obj.body.len, obj.oid, baseOid, payload)
+    var endOffset = segs[^1].start + uint64(segs[^1].bytes.len)
+    if endOffset > 0'u64 and endOffset + uint64(rec.len) > uint64(ds.maxSegmentBytes):
+      segs.add(BatchSegment(segId: segs[^1].segId + 1'u32, fd: -1))
+      endOffset = 0'u64
+    segs[^1].bytes.add(rec)
+    planned[obj.oid] = PlannedBase(body: obj.body, depth: depth)
+    let loc = (segs[^1].segId, endOffset)
+    records.add(BatchRecord(obj: i, depth: depth, isNew: true, meta: PackRecordMeta(
+      segId: loc[0], offset: loc[1], recBytes: rec.len, rpkKind: rpkKind,
+      uncompressedLen: obj.body.len,
+      baseOid: (if isDeltaKind(rpkKind): baseOid else: default(Digest256)))))
+    bodies.add(encodeGitPostBody(obj.kind, obj.oid, loc, obj.body.len, rpkKind, payload.len,
+                                 depth, baseOid, obj.treeEntries, obj.commitTree,
+                                 obj.commitParents))
+
+  var frames: seq[byte]
+  var frameCount = 0
+  if bodies.len > 0:
+    var body: seq[byte]
+    body.putU32BE(uint32(bodies.len))
+    for b in bodies:
+      body.putU32BE(uint32(b.len))
+      body.add(b)
+    if body.len > MaxSlabPayloadBytes - WalCommonBodyHeaderBytes:
+      return "write batch frame exceeds MaxSlabPayloadBytes"
+    for i in 1 ..< segs.len:
+      var roll: seq[byte]
+      roll.putU32BE(segs[i - 1].segId)
+      roll.putU64BE(segs[i - 1].start + uint64(segs[i - 1].bytes.len))
+      roll.putU32BE(segs[i].segId)
+      frames.add(encodeWalRecordFrame(walRollPackSegment, ds.store.ringKind, ds.store.graceEpochs,
+                                      segs[i].segId, 0'u64, ds.cellsEndCount, roll))
+      inc frameCount
+    frames.add(encodeWalRecordFrame(walPostGitBatch, ds.store.ringKind, ds.store.graceEpochs,
+                                    segs[^1].segId, segs[^1].start + uint64(segs[^1].bytes.len),
+                                    ds.cellsEndCount, body))
+    inc frameCount
+    ds.writeBatchFiles(segs, frames)
+    ds.walSegBytes += uint64(frames.len)
+    ds.walEndOffset = ds.walSegBytes
+    ds.walFramesSinceSnapshot += frameCount
+
+  ds.applyBatch(batch, records, segs)
+  ds.deltaCandidates = candidates
+  if segs.len > 1:
+    ds.ridxSealPending()
+  ds.syncOrdered() # touches of objects that were stored already
+  if ds.snapshotEveryWalFrames > 0 and ds.walFramesSinceSnapshot >= ds.snapshotEveryWalFrames:
+    ds.writeIndexSnapshot()
+
+proc commitWriteBatch*(ds: RoCaosDiskStore): tuple[status: WriteBatchStatus, err: string] =
+  ## Ends the batch. Anything but `wbsOk` means that nothing of it is stored. On `wbsOk` it is
+  ## durable, also with `syncEveryCommit = false`. I/O errors raise, after the same rollback.
+  checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  if ds.batch == nil:
+    return (wbsNoBatch, "no write batch is active")
+  let batch = ds.batch
+  ds.batch = nil
+  if batch.failStatus != wbsOk:
+    return (batch.failStatus, batch.failErr)
+  if batch.objects.len == 0:
+    return (wbsOk, "")
+  var err = ds.validateBatchClosure(batch)
+  if err.len > 0:
+    return (wbsClosure, err)
+  err = ds.persistBatch(batch)
+  if err.len > 0:
+    return (wbsInvalid, err)
+  (wbsOk, "")

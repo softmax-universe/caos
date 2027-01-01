@@ -140,6 +140,15 @@ pub struct TreeLeaf<'a, I> {
     pub oid: I,
 }
 
+/// What `Store::ingest_pack_sha1` / `ingest_pack_sha256` stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackIngest {
+    /// Entries of the pack.
+    pub object_count: u32,
+    /// Annotated tags among them; their bodies are stored as blobs.
+    pub tag_count: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactionStats {
     pub segments_evaluated: u32,

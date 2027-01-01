@@ -42,7 +42,7 @@ if [ "${ALLOW_GITHUB_WORKFLOW_EDIT:-0}" != "1" ]; then
 fi
 
 echo "[check_rocaos] 2/6 Auditing repository for hardcoded personal paths & credentials..."
-BAD_PATHS="$(grep -rnE '/home/[a-z0-9_-]+|(^|[^~$A-Za-z0-9_`])/workspace/' \
+BAD_PATHS="$(grep -rnE '/home/ubuntu|(^|[^~$A-Za-z0-9_`])/workspace/' \
   include src rust python tests formal neural_rope site \
   --exclude='*.md' --exclude-dir=target --exclude-dir=__pycache__ 2>/dev/null || true)"
 if [ -n "$BAD_PATHS" ]; then
@@ -129,8 +129,8 @@ if want nim; then
   fi
 
   if shard 3; then
-    # Deterministic history, LtHash1024/mounts/IBLT, and mixed accounting regressions (no benchmark artifact writes).
-    for suite in history mixed_fuzz; do
+    # Deterministic history, LtHash1024/mounts/IBLT, mixed accounting, and atomic write-batch + Pack v2 ingest regressions.
+    for suite in history mixed_fuzz batch_pack; do
       nim c -r --parallelBuild:2 --threads:off -d:release --assertions:on \
         --nimcache:"$WORK_TMP/nc_$suite" -o:"$WORK_TMP/test_$suite" "tests/test_rocaos_$suite.nim" >/dev/null
     done

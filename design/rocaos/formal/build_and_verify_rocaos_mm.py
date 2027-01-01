@@ -902,6 +902,19 @@ CORE_THEOREM_LABELS: tuple[str, ...] = (
     "thm-repl-prefix-closed",
     "thm-repl-cas-all-or-nothing",
     "thm-repl-cas-crash-cut-closed",
+    # Wave 6.4 (P18-P20)
+    "thm-grep-blob-memo",
+    "thm-grep-barren-prune",
+    "thm-grep-walk-step",
+    "thm-grep-nfa-work-step",
+    "thm-pin-delta-step",
+    "thm-pin-move-closed",
+    "thm-pin-replay-readable",
+    "thm-spine-subtree-equal",
+    "thm-spine-modifies-iff",
+    "thm-spine-walk-descends",
+    "thm-blame-line-carried",
+    "thm-blame-floor-attributes",
 )
 
 
@@ -913,7 +926,8 @@ def build_rocaos_mm() -> str:
         "RoCAOS 64-Byte P=83 Rotary Cells, Unrotatable c-Prefix Mode Guards,\n"
         "F_83[i] 84-Angle Unit Rotors, Odd (2x+b) Steps, Two-Gear Ring Seals,\n"
         "the Wave 2 WAL, horizon GC, SACK and IBLT-cache guards (P11-P14),\n"
-        "and the Wave 3/4 cold-tier, snapshot and replication guards (P15-P17)\n"
+        "the Wave 3/4 cold-tier, snapshot and replication guards (P15-P17),\n"
+        "and the Wave 6.4 search, delta-pin and path-history guards (P18-P20)\n"
         "========================================================================"
     )
     b.blank()
@@ -3494,6 +3508,281 @@ def build_rocaos_mm() -> str:
         "new values; each ref still names a closed object.",
     )
 
+    # -----------------------------------------------------------------------
+    # 20. Wave 6.4 (P18-P20).  The `$e` hypotheses are again a hand-written model.
+    # -----------------------------------------------------------------------
+    b.comment("--- 20. P18: OID-Deduplicated, Barren-Subtree-Cached NFA Search ---")
+    b.add_c("plus")
+    b.add_syntax("syn-nplus", "nat", "( nj plus nw )")
+
+    def Plus(x: Expr, y: Expr) -> Expr:
+        return b.syn("syn-nplus", nj=x, nw=y)
+
+    # The one new axiom: addition of naturals is monotone (`x <= y` is `~ y lt x`).
+    b.add_axiom(
+        "ax-nplus-mono",
+        E(Imp(Not(Lt(nn, nj)), Imp(Not(Lt(nm, nw)), Not(Lt(Plus(nn, nm), Plus(nj, nw)))))),
+    )
+    b.blank()
+
+    def rec_cong(x1: Expr, x2: Expr, y1: Expr, y2: Expr) -> P:
+        """|- (x1 = x2 -> (y1 = y2 -> rec(x1, y1) = rec(x2, y2)))"""
+        return rule("ax-neq-rec-cong",
+                    Imp(Eqn(x1, x2), Imp(Eqn(y1, y2), Eqn(Rec(x1, y1), Rec(x2, y2)))),
+                    nj=x1, nm=x2, nw=y1, ne=y2)
+
+    def tr_f(x: Expr, y: Expr, z: Expr) -> P:
+        """|- (x = y -> (y = z -> x = z))"""
+        return rule("ax-neq-trans", Imp(Eqn(x, y), Imp(Eqn(y, z), Eqn(x, z))), nj=x, nw=y, ns=z)
+
+    def sym_f(x: Expr, y: Expr) -> P:
+        return rule("ax-neq-sym", Imp(Eqn(x, y), Eqn(y, x)), nj=x, nw=y)
+
+    def nrefl(x: Expr) -> P:
+        return rule("ax-neq-refl", Eqn(x, x), nj=x)
+
+    def TR(p1: P, p2: P, x: Expr, y: Expr, z: Expr) -> P:
+        """(g -> x = y), (g -> y = z)  =>  (g -> x = z)"""
+        return MPD(p2, SYL(p1, tr_f(x, y, z)))
+
+    def RC(p1: P, p2: P, x1: Expr, x2: Expr, y1: Expr, y2: Expr) -> P:
+        """(g -> x1 = x2), (g -> y1 = y2)  =>  (g -> rec(x1, y1) = rec(x2, y2))"""
+        return MPD(p2, SYL(p1, rec_cong(x1, x2, y1, y2)))
+
+    # na uncached result of a file, nd deduplicated result, nj its blob id, nm the cache key,
+    # nw the matcher and options.  q0 the cache was hit.
+    hit = q[0]
+
+    def p18_memo(spec, same_key, stored, fresh):
+        g = hit
+        key = RC(same_key, A1(nrefl(nw), g), nm, nj, nw, nw)
+        to_spec = TR(stored, key, nd, Rec(nm, nw), Rec(nj, nw))
+        flip = MP(spec, sym_f(na, Rec(nj, nw)))  # rec(nj, nw) = na
+        yes = TR(to_spec, A1(flip, g), nd, Rec(nj, nw), na)
+        no = TR(fresh, A1(flip, Not(g)), nd, Rec(nj, nw), na)
+        return CASES(yes, no)
+
+    theorem(
+        "thm-grep-blob-memo",
+        [Eqn(na, Rec(nj, nw)), Imp(hit, Eqn(nm, nj)), Imp(hit, Eqn(nd, Rec(nm, nw))),
+         Imp(Not(hit), Eqn(nd, Rec(nj, nw)))],
+        p18_memo,
+        "P18a: scanning each distinct blob id once gives every path the lines that scanning it\n"
+        "again would. Guards: the matcher is a function of the bytes and the options; equal ids\n"
+        "name equal bytes (no collision); the cache holds the result of its key.",
+    )
+
+    # q0 the subtree is pruned.  nm the tree recorded barren, nj the tree met now, nw the
+    # prefix class at recording ("wholly inside"), ne the class now.
+    pruned_ = q[0]
+
+    def p18_barren(same_tree, same_class, recorded):
+        key = RC(same_tree, same_class, nm, nj, nw, ne)
+        flip = SYL(key, sym_f(Rec(nm, nw), Rec(nj, ne)))
+        return TR(flip, recorded, Rec(nj, ne), Rec(nm, nw), n0)
+
+    theorem(
+        "thm-grep-barren-prune",
+        [Imp(pruned_, Eqn(nm, nj)), Imp(pruned_, Eqn(nw, ne)), Imp(pruned_, Eqn(Rec(nm, nw), n0))],
+        p18_barren,
+        "P18b: a pruned subtree has no match. Guards: the tree id and the prefix class are those\n"
+        "under which it was searched as a whole and found without a match (`0n`).",
+    )
+
+    # One entry of the ordered walk.  nm, ne outputs so far (deduplicated, uncached); nj, nw
+    # what the entry appends; rec(out, x) is append, not assumed commutative.  q0 pruned.
+    def p18_walk(so_far, visited, skip_c, skip_u):
+        g = pruned_
+        flip = SYL(skip_u, sym_f(nw, n0))
+        yes = TR(skip_c, flip, nj, n0, nw)
+        entry = CASES(yes, visited)  # nj = nw
+        return MP(entry, MP(so_far, rec_cong(nm, ne, nj, nw)))
+
+    theorem(
+        "thm-grep-walk-step",
+        [Eqn(nm, ne), Imp(Not(pruned_), Eqn(nj, nw)), Imp(pruned_, Eqn(nj, n0)),
+         Imp(pruned_, Eqn(nw, n0))],
+        p18_walk,
+        "P18c induction step: if the outputs agree before an entry they agree after it, in the\n"
+        "same order. Guards: both walks take entries in one order; a visited entry appends the\n"
+        "same matches; a pruned one appends none here and none uncached (P18b).",
+    )
+
+    # na work of k positions, nj its bound, nd work of the next position, nw the program size,
+    # nn the bound after k + 1 positions.
+    def p18_work(so_far, per_pos, next_bound):
+        mono = rule("ax-nplus-mono",
+                    Imp(Not(Lt(nj, na)), Imp(Not(Lt(nw, nd)), Not(Lt(Plus(nj, nw), Plus(na, nd))))),
+                    nn=nj, nj=na, nm=nw, nw=nd)
+        below = MP(per_pos, MP(so_far, mono))  # ~ (nj + nw) lt (na + nd)
+        g = Lt(nn, Plus(na, nd))
+        cong = rule("ax-lt-cong-l", Imp(Eqn(nn, Plus(nj, nw)), Imp(g, Lt(Plus(nj, nw), Plus(na, nd)))),
+                    nj=nn, nw=Plus(nj, nw), ns=Plus(na, nd))
+        return MP(below, CON(MP(next_bound, cong)))
+
+    theorem(
+        "thm-grep-nfa-work-step",
+        [Not(Lt(nj, na)), Not(Lt(nw, nd)), Eqn(nn, Plus(nj, nw))],
+        p18_work,
+        "P18d induction step: work stays <= positions * |program|. Guard: the `seen` generation\n"
+        "mark admits each instruction at most once per position (nd <= nw).",
+    )
+
+    b.comment("--- 21. P19: Delta-Base Segment Pinning Under Compaction ---")
+    # nm / ne base bytes before / after, na / nd delta bytes before / after, nh the object.
+    def p19_delta(base_same, delta_same, built):
+        after = MP(delta_same, MP(base_same, rec_cong(ne, nm, nd, na)))
+        tr = tr_f(Rec(ne, nd), Rec(nm, na), nh)
+        flip = MP(built, sym_f(nh, Rec(nm, na)))
+        return MP(flip, MP(after, tr))
+
+    theorem(
+        "thm-pin-delta-step",
+        [Eqn(ne, nm), Eqn(nd, na), Eqn(nh, Rec(nm, na))],
+        p19_delta,
+        "P19a induction step along a delta chain: if the base reads the same after compaction and\n"
+        "the delta record was copied verbatim, the object is reconstructed unchanged.",
+    )
+
+    # q0 replay reads this segment for an ancestor, q1 it was recorded before the step,
+    # q2 the step moved the ancestor here, q3 it is recorded after the step.
+    needs, was, moved_, now = q[0], q[1], q[2], q[3]
+
+    def p19_move(old_inv, dest, kept):
+        g = needs
+        case_moved = SYL(dest, rule("ax-1", Imp(now, Imp(g, now)), ph=now, ps=g))
+        z = And(Not(moved_), g)
+        nm_, nd_ = parts(z)
+        held = SYL(nd_, old_inv)
+        got = MPD(held, SYL(nm_, kept))
+        case_kept = EXPORT(Not(moved_), g, got)
+        return CASES(case_moved, case_kept)
+
+    theorem(
+        "thm-pin-move-closed",
+        [Imp(needs, was), Imp(moved_, now), Imp(Not(moved_), Imp(was, now))],
+        p19_move,
+        "P19b: the recorded set stays closed over ancestor segments across a compaction step.\n"
+        "Guard `moved -> recorded(destination)` is NOT in the engine: `compactSparseSegments` does\n"
+        "not add it (docs/FORMAL_WAVE5_6_PROOFS.md, finding 1).",
+    )
+
+    # q0 needed, q1 recorded, q2 its segment is gone, q3 a durable superseding snapshot names
+    # the new place, q4 replay can read it.
+    def p19_read(inv, before_unlink, there, remapped):
+        g = needs
+        case_gone = SYL(inv, before_unlink)  # needs -> (gone -> superseded)
+        z = And(g, q[2])
+        g_, gone_ = parts(z)
+        yes = EXPORT(g, q[2], SYL(MPD(gone_, SYL(g_, case_gone)), remapped))
+        both = And(Not(q[2]), g)
+        no = EXPORT(Not(q[2]), g, SYL(parts(both)[0], there))
+        swap = rule("lem-com12", Imp(q[2], Imp(g, q[4])), [yes], ph=g, ps=q[2], ch=q[4])
+        return CASES(swap, no)
+
+    theorem(
+        "thm-pin-replay-readable",
+        [Imp(needs, was), Imp(was, Imp(q[2], q[3])), Imp(Not(q[2]), q[4]), Imp(q[3], q[4])],
+        p19_read,
+        "P19c: replay can read every ancestor of an omitted live or tombstoned record. Guards:\n"
+        "the segment is recorded; a recorded segment is unlinked only after a durable snapshot\n"
+        "that supersedes its location.",
+    )
+
+    b.comment("--- 22. P20: Path-Spine Log Filtering and Horizon-Floor Blame ---")
+    # nm, ne subtree ids, nw the remaining path, na, nd the entries found below them.
+    def p20_subtree(same, left, right):
+        down = MP(nrefl(nw), MP(same, rec_cong(nm, ne, nw, nw)))
+        a = MP(down, MP(left, tr_f(na, Rec(nm, nw), Rec(ne, nw))))
+        flip = MP(right, sym_f(nd, Rec(ne, nw)))
+        return MP(flip, MP(a, tr_f(na, Rec(ne, nw), nd)))
+
+    theorem(
+        "thm-spine-subtree-equal",
+        [Eqn(nm, ne), Eqn(na, Rec(nm, nw)), Eqn(nd, Rec(ne, nw))],
+        p20_subtree,
+        "P20a: equal subtree ids on the spine give equal entries at the path, so the walk may stop\n"
+        "there. Sibling subtrees occur in no hypothesis: they are not read.",
+    )
+
+    # na, nd spine entries of commit and first parent; nm, ne those of a full expansion.
+    listed_ = q[0]
+
+    def p20_iff(at_c, at_p, only_if, if_):
+        full, spine = Eqn(nm, ne), Eqn(na, nd)
+        # spine -> full
+        s1 = MP(at_c, sym_f(na, nm))  # nm = na
+        x = A1(s1, spine)
+        y = rule("lem-id", Imp(spine, spine), ph=spine)
+        xy = TR(x, y, nm, na, nd)
+        s2f = TR(xy, A1(at_p, spine), nm, nd, ne)
+        # full -> spine
+        u = rule("lem-id", Imp(full, full), ph=full)
+        au = TR(A1(at_c, full), u, na, nm, ne)
+        flip = MP(at_p, sym_f(nd, ne))
+        f2s = TR(au, A1(flip, full), na, ne, nd)
+        fwd = SYL(only_if, CON(f2s))
+        back = SYL(CON(s2f), if_)
+        return BOTH(fwd, back)
+
+    theorem(
+        "thm-spine-modifies-iff",
+        [Eqn(na, nm), Eqn(nd, ne), Imp(listed_, Not(Eqn(na, nd))), Imp(Not(Eqn(na, nd)), listed_)],
+        p20_iff,
+        "P20b: a commit is listed iff the path's (mode, id), absent included, differs from its\n"
+        "first parent's in the fully expanded trees. Guard: the spine lookup equals that lookup.",
+    )
+
+    # q0 a step to the first parent is taken, q1 the commit is a root, q2 the parent is present,
+    # q3 the commit is at the horizon floor.  nn child height, nm parent height, nh start bound.
+    step_, root_, present_, floor_ = q[0], q[1], q[2], q[3]
+
+    def p20_walk(bounded, down, not_root, need_parent, floor_absent):
+        tr = rule("ax-lt-trans", Imp(Lt(nm, nn), Imp(Lt(nn, nh), Lt(nm, nh))), nj=nm, nw=nn, ns=nh)
+        keep = MPD(A1(bounded, step_), SYL(down, tr))
+        no_root = MP(not_root, CON2(step_, root_))
+        nofloor = SYL(floor_absent, CON(need_parent))
+        stops = JAO(no_root, nofloor)
+        return BOTH(keep, stops)
+
+    theorem(
+        "thm-spine-walk-descends",
+        [Lt(nn, nh), Imp(step_, Lt(nm, nn)), Imp(step_, Not(root_)), Imp(step_, present_),
+         Imp(floor_, Not(present_))],
+        p20_walk,
+        "P20c: each first-parent step strictly lowers the height, staying below the start bound,\n"
+        "and no step leaves a root or a horizon floor. Guard: commit graphs are acyclic.",
+    )
+
+    # nh the blamed line, nj the line held at the current commit, nw at the parent.  q0 carried.
+    def p20_carry(holds, same):
+        g = q[0]
+        return TR(same, A1(holds, g), nw, nj, nh)
+
+    theorem(
+        "thm-blame-line-carried",
+        [Eqn(nj, nh), Imp(q[0], Eqn(nw, nj))],
+        p20_carry,
+        "P20d induction step: a line passed to the parent is byte-equal to the blamed line.\n"
+        "Guard: the line diff maps only equal lines.",
+    )
+
+    # q0 carried, q1 root, q2 parent present, q3 floor, q4 attributed here, q5 marked boundary.
+    def p20_floor(need_parent, root_stops, floor_absent, here, mark):
+        nofloor = SYL(floor_absent, CON(need_parent))
+        stops = JAO(root_stops, nofloor)  # (root \/ floor) -> ~carried
+        attributed = SYL(stops, here)
+        return BOTH(attributed, mark)
+
+    theorem(
+        "thm-blame-floor-attributes",
+        [Imp(q[0], q[2]), Imp(q[1], Not(q[0])), Imp(q[3], Not(q[2])), Imp(Not(q[0]), q[4]),
+         Imp(q[3], q[5])],
+        p20_floor,
+        "P20e: at a root or horizon floor the line is attributed to that commit, and a floor is\n"
+        "marked `boundary` (attribution is a bound, not the introducing commit).",
+    )
+
     out = "\n".join(b.lines) + "\n"
     for ch_code in out.encode("utf-8"):
         assert ch_code in (0x0A, 0x20) or (0x21 <= ch_code <= 0x7E), f"Non-ASCII byte {ch_code:#x}"
@@ -4599,6 +4888,222 @@ def _p17_model() -> dict[str, int]:
     }
 
 
+# P18: a tree is a tuple of (name, child); a blob is bytes.  Equal values stand for equal ids.
+def _p18_walk(tree, prefix, match, barren, blobs, out, path=(), depth=0, limit=99, keyed=True):
+    """`search` in `rust/rocaos-cli/src/grep.rs`; `barren is None` is the uncached walk."""
+    for name, child in tree:
+        here = path + (name,)
+        inside = here[: len(prefix)] == prefix
+        if isinstance(child, bytes):
+            if not inside:
+                continue
+            if barren is None:
+                lines = match(child)
+            else:
+                if child not in blobs:
+                    blobs[child] = match(child)
+                lines = blobs[child]
+            out += [(here, n) for n in lines]
+            continue
+        above = prefix[: len(here)] == here
+        if not (inside or above) or (barren is not None and inside and child in barren):
+            continue
+        if depth + 1 > limit:
+            raise RecursionError("tree is nested too deeply")
+        before = len(out)
+        _p18_walk(child, prefix, match, barren, blobs, out, here, depth + 1, limit, keyed)
+        whole = here[: len(prefix)] == prefix
+        if barren is not None and (whole or not keyed) and len(out) == before:
+            barren.add(child)
+
+
+def _p18_model() -> dict[str, int]:
+    rnd = random.Random(0x503138)
+    match = lambda body: [i for i, line in enumerate(body.split(b"\n")) if b"x" in line]
+    walks = unkeyed_wrong = 0
+    for _ in range(400):
+        pool: list = [b"", b"a", b"x", b"a\nx", b"a\nb"]
+        for _ in range(6):
+            names = sorted(rnd.sample("abc", rnd.randint(1, 3)))
+            pool.append(tuple((n, rnd.choice(pool)) for n in names))
+        root = tuple((n, rnd.choice(pool)) for n in "abc")
+        for prefix in ((), ("a",), ("b", "a"), ("c", "c", "a")):
+            plain: list = []
+            _p18_walk(root, prefix, match, None, {}, plain)
+            cached: list = []
+            _p18_walk(root, prefix, match, set(), {}, cached)
+            assert cached == plain == sorted(plain), "P18: cached search differs"
+            walks += 1
+            # Within one search the `whole` test is redundant: a directory above the prefix is
+            # finished only after everything inside it.  A set kept across searches needs it.
+            for keyed in (True, False):
+                shared: set = set()
+                _p18_walk(root, prefix, match, shared, {}, [], keyed=keyed)
+                again: list = []
+                _p18_walk(root, (), match, shared, {}, again)
+                full: list = []
+                _p18_walk(root, (), match, None, {}, full)
+                if keyed:
+                    assert again == full, "P18: a shared keyed barren set changed a result"
+                else:
+                    unkeyed_wrong += again != full
+    assert unkeyed_wrong > 0, "the prefix class must matter across searches"
+    # A barren tree met again beyond the depth limit: only the uncached walk refuses it.
+    deep = (("d", (("f", b"a"),)),)
+    root = (("a", deep), ("b", (("c", deep),)))
+    _p18_walk(root, (), match, set(), {}, [], limit=2)
+    try:
+        _p18_walk(root, (), match, None, {}, [], limit=2)
+        depth_gap = 0
+    except RecursionError:
+        depth_gap = 1
+    assert depth_gap == 1
+
+    # Pike VM for `(a|a)*b`-like programs: at most one visit per instruction per position.
+    program = [("split", 1, 6), ("split", 2, 4), ("byte", "a"), ("jmp", 0), ("byte", "a"),
+               ("jmp", 0), ("byte", "b"), ("match",)]
+    vm_runs = 0
+    for n in range(9):
+        for code in range(1 << n):
+            line = "".join("ab"[code >> i & 1] for i in range(n))
+            now, work = [], 0
+            for at in range(n + 1):
+                seen: set[int] = set()
+                stack = [0] + now[::-1]
+                waiting = []
+                while stack:
+                    pc = stack.pop()
+                    if pc in seen:
+                        continue
+                    seen.add(pc)
+                    op = program[pc]
+                    if op[0] == "split":
+                        stack += [op[2], op[1]]
+                    elif op[0] == "jmp":
+                        stack.append(op[1])
+                    else:
+                        waiting.append(pc)
+                work += len(seen)
+                assert work <= (at + 1) * len(program), "P18: NFA bound"
+                now = [pc + 1 for pc in waiting
+                       if program[pc][0] == "byte" and at < n and line[at] == program[pc][1]]
+            vm_runs += 1
+    return {"p18_walks": walks, "p18_unkeyed_barren_wrong": unkeyed_wrong,
+            "p18_depth_limit_divergences": depth_gap, "p18_nfa_lines": vm_runs}
+
+
+# P19: one delta base of a tree that `index.snap` omits.  State: (segment of the base,
+# recorded segments, segment named by the snapshot, WAL frames after it).
+def _p19_replays(state) -> bool:
+    """Opening: replay the frames over the snapshot; a GC frame parses the omitted tree."""
+    seg, _, at, wal = state
+    for frame in wal:
+        if frame[0] == "evac":
+            at = frame[2] if at == frame[1] else at
+        elif at != seg:  # every other location the base had is unlinked
+            return False
+    return at == seg
+
+
+def _p19_model(steps: int = 6) -> dict[str, int]:
+    def search(record_destination: bool):
+        start = (1, frozenset({1}), 1, ())
+        level, states, first_bad = [(start, ())], 1, None
+        for _ in range(steps):
+            nxt = []
+            for (seg, recorded, at, wal), ops in level:
+                for op in ("gc", "snapshot", "compact"):
+                    if op == "gc":
+                        new = (seg, recorded, at, wal + (("gc",),))
+                    elif op == "snapshot":
+                        new = (seg, frozenset({seg}), seg, ())
+                    else:
+                        if seg in recorded:  # `releaseColdSegment`: snapshot, then move
+                            recorded, at, wal = frozenset({seg}), seg, ()
+                        dst = seg + 1
+                        if record_destination:
+                            recorded = recorded | {dst}
+                        new = (dst, recorded, at, wal + (("evac", seg, dst),))
+                    states += 1
+                    if not _p19_replays(new):
+                        first_bad = first_bad or ops + (op,)
+                        continue
+                    nxt.append((new, ops + (op,)))
+            level = nxt
+        return states, first_bad
+
+    _, engine = search(False)
+    states, fixed = search(True)
+    assert engine == ("compact", "gc", "compact"), engine
+    assert fixed is None, fixed
+    return {"p19_states_with_destination_recorded": states,
+            "p19_engine_shortest_failure_steps": len(engine)}
+
+
+# P20: a flat commit is {path: (mode, id)}; its trees are built bottom up and compared by value.
+def _p20_tree(files: dict):
+    names: dict = {}
+    for path, leaf in files.items():
+        names.setdefault(path[0], {})[path[1:]] = leaf
+    return tuple(sorted(
+        (n, below[()] if () in below else _p20_tree(below)) for n, below in names.items()))
+
+
+def _p20_at(tree, path, read: list):
+    for name in path:
+        if not tree or isinstance(tree[0], int):
+            return None
+        read.append(tree)
+        tree = dict(tree).get(name)
+    return tree
+
+
+def _p20_model() -> dict[str, int]:
+    rnd = random.Random(0x503230)
+    paths = [("a",), ("d", "a"), ("d", "e", "a"), ("s", "a")]
+    queries = paths + [("d",), ("d", "e"), ("none",)]
+    compared = mode_only = 0
+    for _ in range(300):
+        files: dict = {}
+        history = []
+        for _ in range(rnd.randint(1, 8)):
+            path = rnd.choice(paths)
+            if rnd.random() < 0.25:
+                files.pop(path, None)
+            else:
+                files[path] = (rnd.choice((0o100644, 0o100755)), rnd.randint(0, 2))
+            history.append(dict(files))
+        for floor in range(len(history)):  # commits below `floor` are pruned
+            for query in queries:
+                for i in range(len(history) - 1, floor - 1, -1):
+                    root = i == 0
+                    if not root and i == floor:
+                        break  # horizon floor: a boundary, not an introduction
+                    read: list = []
+                    new = _p20_at(_p20_tree(history[i]), query, read)
+                    old = None if root else _p20_at(_p20_tree(history[i - 1]), query, read)
+                    assert len(read) <= 2 * len(query), "P20: more than the path spine was read"
+
+                    def full(state):
+                        sub = {p[len(query):]: v for p, v in state.items()
+                               if p[: len(query)] == query}
+                        return sub[()] if () in sub else _p20_tree(sub) if sub else None
+
+                    expect = full(history[i]) != (None if root else full(history[i - 1]))
+                    assert (new != old) == expect, "P20: spine differs from full expansion"
+                    compared += 1
+                    if new != old and new and old and isinstance(new[0], int):
+                        mode_only += new[1] == old[1]
+    assert mode_only > 0, "a chmod must be a modification"
+    return {"p20_commit_path_comparisons": compared, "p20_mode_only_changes": mode_only}
+
+
+def verify_wave64_finite_models() -> dict[str, int]:
+    """Small executable models of P18-P20.  P19 also models the engine as it is (no
+    destination recording) and must find its failure; P20 models no engine code."""
+    return {**_p18_model(), **_p19_model(), **_p20_model()}
+
+
 # ---------------------------------------------------------------------------
 # 6. `/usr/local/bin/forematics` Runner & `rocaos_theorem_cards.json` Export
 # ---------------------------------------------------------------------------
@@ -4694,6 +5199,7 @@ def main() -> None:
         finite_report = verify_finite_models()
         assert saved["wave2_finite_model_checks"] == verify_wave2_finite_models(), "wave2 model report"
         assert saved["wave34_finite_model_checks"] == verify_wave34_finite_models(), "wave3/4 model report"
+        assert saved["wave64_finite_model_checks"] == verify_wave64_finite_models(), "wave6.4 model report"
         fbin = shutil.which("forematics") or (
             "/usr/local/bin/forematics" if Path("/usr/local/bin/forematics").is_file() else None
         )
@@ -4727,6 +5233,7 @@ def main() -> None:
     finite_report = verify_finite_models()
     wave2_report = verify_wave2_finite_models()
     wave34_report = verify_wave34_finite_models()
+    wave64_report = verify_wave64_finite_models()
 
     mm_bytes = mm_src.encode("ascii")
     mm_sha256 = hashlib.sha256(mm_bytes).hexdigest()
@@ -4752,6 +5259,7 @@ def main() -> None:
         "finite_model_checks": finite_report,
         "wave2_finite_model_checks": wave2_report,
         "wave34_finite_model_checks": wave34_report,
+        "wave64_finite_model_checks": wave64_report,
         "theorem_cards": [
             {
                 "label": c.label,
@@ -4780,7 +5288,8 @@ def main() -> None:
         f"[OK] Independent Python RPN verifier: {py_verify_ms:.3f} ms | "
         f"forematics full DB (median): {forematics_total_ms or 'not installed'} | "
         f"Finite models (F_83, F_83[i], F_65537): {finite_report['finite_model_verify_ms']} ms | "
-        f"Wave 2 models: {wave2_report} | Wave 3/4 models: {wave34_report}"
+        f"Wave 2 models: {wave2_report} | Wave 3/4 models: {wave34_report} | "
+        f"Wave 6.4 models: {wave64_report}"
     )
     for c in cards:
         if c.category == "core_theorem":

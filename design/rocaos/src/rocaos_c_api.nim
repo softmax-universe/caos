@@ -50,7 +50,12 @@ type
     active_segment_count*: int32
     wal_records_replayed*: int32
 
+type CRocaosPackIngestInfo* {.bycopy.} = object
+  object_count*: int32
+  tag_count*: int32
+
 static:
+  doAssert sizeof(CRocaosPackIngestInfo) == 8
   doAssert sizeof(CRocaosCompactionStats) == 32
   doAssert sizeof(CRocaosRecoveryInfo) == 24
 
@@ -251,6 +256,86 @@ proc rocaos_post_object_sha256*(storePtr: pointer,
   except Defect as e:
     setLastError(e.msg)
     return ROCAOS_ERR_IO
+
+# ---------------------------------------------------------------------------
+# Atomic write batches & Git Pack v2 ingestion
+# ---------------------------------------------------------------------------
+
+func batchStatusCode(status: WriteBatchStatus): int32 =
+  case status
+  of wbsOk: ROCAOS_OK
+  of wbsNoBatch, wbsInvalid: ROCAOS_ERR_INVALID_ARG
+  of wbsClosure: ROCAOS_ERR_CLOSURE
+  of wbsCorruption: ROCAOS_ERR_CORRUPTION
+
+template onStore(storePtr: pointer, ds, body: untyped): int32 =
+  rocaosEnsureNimInit()
+  clearLastError()
+  if storePtr == nil or not isLive(storePtr):
+    setLastError("NULL or closed store handle")
+    ROCAOS_ERR_INVALID_ARG
+  else:
+    try:
+      let ds {.inject.} = cast[RoCaosDiskStore](storePtr)
+      body
+    except RoCaosCorruptionError as e:
+      setLastError(e.msg)
+      ROCAOS_ERR_CORRUPTION
+    except CatchableError as e:
+      setLastError(e.msg)
+      ROCAOS_ERR_IO
+    except Defect as e:
+      setLastError(e.msg)
+      ROCAOS_ERR_IO
+
+proc rocaos_begin_batch*(storePtr: pointer): int32 {.exportc: "rocaos_begin_batch", cdecl, dynlib.} =
+  onStore(storePtr, ds):
+    if ds.beginWriteBatch(): ROCAOS_OK
+    else:
+      setLastError("a write batch is already active")
+      ROCAOS_ERR_INVALID_ARG
+
+proc rocaos_commit_batch*(storePtr: pointer): int32 {.exportc: "rocaos_commit_batch", cdecl, dynlib.} =
+  onStore(storePtr, ds):
+    let res = ds.commitWriteBatch()
+    if res.status != wbsOk: setLastError(res.err)
+    batchStatusCode(res.status)
+
+proc rocaos_abort_batch*(storePtr: pointer): int32 {.exportc: "rocaos_abort_batch", cdecl, dynlib.} =
+  onStore(storePtr, ds):
+    if ds.abortWriteBatch(): ROCAOS_OK
+    else:
+      setLastError("no write batch is active")
+      ROCAOS_ERR_INVALID_ARG
+
+proc ingestPack(storePtr: pointer, pack: ptr uint8, packLen: csize_t,
+                outInfo: ptr CRocaosPackIngestInfo, sha1: bool): int32 =
+  if outInfo != nil: outInfo[] = CRocaosPackIngestInfo()
+  onStore(storePtr, ds):
+    if pack == nil or packLen == 0 or uint64(packLen) > uint64(MaxWriteBatchBytes):
+      setLastError("pack must be non-empty and at most MaxWriteBatchBytes")
+      ROCAOS_ERR_INVALID_ARG
+    else:
+      let bytes = cast[ptr UncheckedArray[byte]](pack)
+      let res =
+        if sha1: ds.ingestGitPackSha1(bytes.toOpenArray(0, int(packLen) - 1))
+        else: ds.ingestGitPackSha256(bytes.toOpenArray(0, int(packLen) - 1))
+      if res.status != wbsOk:
+        setLastError(res.err)
+      elif outInfo != nil:
+        outInfo[] = CRocaosPackIngestInfo(object_count: int32(res.objectCount),
+                                          tag_count: int32(res.tagCount))
+      batchStatusCode(res.status)
+
+proc rocaos_ingest_pack_sha1*(storePtr: pointer, pack: ptr uint8, pack_len: csize_t,
+                              out_info: ptr CRocaosPackIngestInfo): int32 {.
+    exportc: "rocaos_ingest_pack_sha1", cdecl, dynlib.} =
+  ingestPack(storePtr, pack, pack_len, out_info, sha1 = true)
+
+proc rocaos_ingest_pack_sha256*(storePtr: pointer, pack: ptr uint8, pack_len: csize_t,
+                                out_info: ptr CRocaosPackIngestInfo): int32 {.
+    exportc: "rocaos_ingest_pack_sha256", cdecl, dynlib.} =
+  ingestPack(storePtr, pack, pack_len, out_info, sha1 = false)
 
 proc rocaos_head_object_sha256*(storePtr: pointer,
                                 hex64: cstring,

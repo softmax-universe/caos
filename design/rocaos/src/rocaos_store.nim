@@ -1892,52 +1892,55 @@ proc validateParsedGitGraphClosureP2*(store: RoCaosStore, kind: GitObjectKind,
                                       treeEntries: openArray[GitTreeEntry],
                                       commitTreeOid: Digest256,
                                       commitParents: openArray[Digest256],
-                                      outErr: var string): bool =
+                                      outErr: var string,
+                                      staged: Table[Digest256, GitObjectKind] =
+                                        initTable[Digest256, GitObjectKind]()): bool =
+  ## `staged` names the objects of a write batch: they count as present, like stored ones.
   outErr = ""
+  proc present(oid: Digest256): bool =
+    oid in staged or (oid in store.gitObjects256 and
+                      store.gitObjects256.peek(oid).lifecycle != olcReclaimed)
+  proc kindOf(oid: Digest256): GitObjectKind =
+    if oid in staged: staged.getOrDefault(oid) else: store.gitObjects256.peek(oid).kind
   case kind
   of gokBlob:
     return true
   of gokTree:
     for te in treeEntries:
       if te.mode == "160000":
-        if te.childOid in store.gitObjects256 and
-           store.gitObjects256.peek(te.childOid).lifecycle != olcReclaimed:
-          if store.gitObjects256.peek(te.childOid).kind != gokCommit:
+        if present(te.childOid):
+          if kindOf(te.childOid) != gokCommit:
             outErr = "P2 closure violation: 160000 gitlink '" & te.name & "' targets non-commit object"
             return false
       elif te.mode == "40000":
-        if te.childOid notin store.gitObjects256 or
-           store.gitObjects256.peek(te.childOid).lifecycle == olcReclaimed:
+        if not present(te.childOid):
           outErr = "P2 closure violation: missing subtree " & oidHex(te.childOid) &
                    " for '" & te.name & "'"
           return false
-        if store.gitObjects256.peek(te.childOid).kind != gokTree:
+        if kindOf(te.childOid) != gokTree:
           outErr = "P2 closure violation: directory entry '" & te.name & "' targets non-tree object"
           return false
       else:
-        if te.childOid notin store.gitObjects256 or
-           store.gitObjects256.peek(te.childOid).lifecycle == olcReclaimed:
+        if not present(te.childOid):
           outErr = "P2 closure violation: missing blob " & oidHex(te.childOid) &
                    " for '" & te.name & "'"
           return false
-        if store.gitObjects256.peek(te.childOid).kind != gokBlob:
+        if kindOf(te.childOid) != gokBlob:
           outErr = "P2 closure violation: file entry '" & te.name & "' targets non-blob object"
           return false
     return true
   of gokCommit:
-    if commitTreeOid notin store.gitObjects256 or
-       store.gitObjects256.peek(commitTreeOid).lifecycle == olcReclaimed:
+    if not present(commitTreeOid):
       outErr = "P2 closure violation: commit references missing root tree " & oidHex(commitTreeOid)
       return false
-    if store.gitObjects256.peek(commitTreeOid).kind != gokTree:
+    if kindOf(commitTreeOid) != gokTree:
       outErr = "P2 closure violation: commit 'tree' header targets non-tree object"
       return false
     for pOid in commitParents:
-      if pOid notin store.gitObjects256 or
-         store.gitObjects256.peek(pOid).lifecycle == olcReclaimed:
+      if not present(pOid):
         outErr = "P2 closure violation: commit references missing parent commit " & oidHex(pOid)
         return false
-      if store.gitObjects256.peek(pOid).kind != gokCommit:
+      if kindOf(pOid) != gokCommit:
         outErr = "P2 closure violation: commit 'parent' header targets non-commit object"
         return false
     return true

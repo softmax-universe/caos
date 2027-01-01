@@ -28,6 +28,8 @@ proc syncOrdered*(ds: RoCaosDiskStore) =
   ##   2. Write & `posix.fsync` `cells.slab` SECOND,
   ##   3. Write & `posix.fsync` `handles.wal` THIRD (LAST, including queued `P3` touch epochs).
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
+  checkDiskInvariant(not ds.writePoisoned,
+                     "An earlier write batch could not be rolled back on disk; reopen the store")
   ds.flushDirtyTouchesToWal()
   var dirtySegIds: seq[uint32]
   for segId, seg in ds.segments:

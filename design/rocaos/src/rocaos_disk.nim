@@ -145,6 +145,9 @@ type
     walWorkspaceBatchApply = 21'u8
     walSegmentHeader       = 22'u8 ## First frame of a rolled segment; chains it to its predecessor
     walSetCommitHorizon    = 23'u8
+    walPostGitBatch        = 24'u8
+      ## A whole write batch in one frame: `u32` count, then per object a `u32` length and a
+      ## `walPostGitObject256` body. One frame tag makes the batch all-or-nothing on replay.
 
   WalPutSubKind = enum
     wpskApplyCellCommit = 0'u8
@@ -231,8 +234,38 @@ type
 
   DeltaCandidate = tuple[oid: Digest256, len: int, sketch: DeltaSketch]
 
+  DeltaCandidateTable = array[6, array[DeltaSizeBuckets, seq[DeltaCandidate]]]
+
+  PlannedBase = object ## A record of the batch being committed, usable as a delta base
+    body: seq[byte]
+    depth: int
+
+  StagedGitObject = object
+    kind: GitObjectKind
+    oid: Digest256
+    body: seq[byte]
+    treeEntries: seq[GitTreeEntry]
+    commitTree: Digest256
+    commitParents: seq[Digest256]
+
+  WriteBatchStatus* = enum
+    wbsOk
+    wbsNoBatch   ## No batch is active, or one already is
+    wbsInvalid   ## A malformed object, or a batch over a size limit
+    wbsClosure   ## `P2`: a referenced object or delta base is missing or of the wrong kind
+    wbsCorruption ## A damaged pack stream or stored delta base
+
+  WriteBatchState = ref object
+    objects: seq[StagedGitObject]
+    index: Table[Digest256, int]
+    bytes: int64
+    failStatus: WriteBatchStatus ## Not `wbsOk`: rolled back, waiting for commit or abort
+    failErr: string
+
   RoCaosDiskStore* = ref object
-    deltaCandidates: array[6, array[DeltaSizeBuckets, seq[DeltaCandidate]]]
+    batch: WriteBatchState ## `nil`: no active write batch
+    writePoisoned: bool    ## A failed batch could not be undone on disk: no further writes
+    deltaCandidates: DeltaCandidateTable
       ## Recent `/object` writes per (kind, hash namespace, log2(size)); in memory only.
     lastRecipeByDir: Table[string, Digest256]
       ## Delta-base hint for the next checkpoint, per (namespace, directory); in memory only.
@@ -1518,6 +1551,126 @@ proc openRoCaosDiskStore*(dir: string,
   var replayedUnlinks = initHashSet[uint32]()
 
   var wOff = 0
+  var pos = 0
+  var replayOk = false
+  var reqActiveSegId: uint32
+  var reqPackEnd, reqCellsEnd: uint64
+
+  template replayGitPost(subBodyEnd: int) =
+    ## One `walPostGitObject256` body at `walBuf[pos ..< subBodyEnd]`; sets `replayOk`.
+    if pos + 2 <= subBodyEnd:
+      let gkByte = walBuf[pos]; inc pos
+      let pflags = walBuf[pos]; inc pos
+      var oid: Digest256
+      var pSegId, uncompU32: uint32
+      var pOff: uint64
+      if gkByte <= uint8(ord(high(GitObjectKind))) and
+         readBytesFixed[32](walBuf, pos, oid) and
+         readU32BE(walBuf, pos, pSegId) and
+         readU64BE(walBuf, pos, pOff) and
+         readU32BE(walBuf, pos, uncompU32):
+        let gk = GitObjectKind(gkByte)
+        let reviveOnly = (pflags and 0x01'u8) != 0'u8
+        if reviveOnly:
+          if pos == subBodyEnd and oid in memStore.gitObjects256 and
+             memStore.gitObjects256[oid].lifecycle != olcReclaimed:
+            discard memStore.reviveGitObjectClosure(oid)
+            replayOk = true
+        else:
+          var walTreeEnts: seq[GitTreeEntry]
+          var walCommitTree: Digest256
+          var walCommitParents: seq[Digest256]
+          var edgesParsedOk = true
+          # Flag `0x02`: the record is compressed and/or delta framed.
+          var recMeta = PackRecordMeta(
+            segId: pSegId, offset: pOff, recBytes: PackMinRecordBytes + int(uncompU32),
+            rpkKind: rpkKindFor(gk, isSha1Key(oid)), uncompressedLen: int(uncompU32))
+          var recDepth = 0
+          if (pflags and 0x02'u8) != 0'u8:
+            var recBytesU32: uint32
+            if pos + 6 + 32 > subBodyEnd:
+              edgesParsedOk = false
+            else:
+              recMeta.rpkKind = walBuf[pos]; inc pos
+              discard readU32BE(walBuf, pos, recBytesU32)
+              recMeta.recBytes = int(recBytesU32)
+              recDepth = int(walBuf[pos]); inc pos
+              discard readBytesFixed[32](walBuf, pos, recMeta.baseOid)
+              if recMeta.rpkKind notin PackKinds or
+                 fullKindOf(recMeta.rpkKind) != rpkKindFor(gk, isSha1Key(oid)):
+                edgesParsedOk = false
+          if edgesParsedOk and pos < subBodyEnd:
+            case gk
+            of gokBlob:
+              edgesParsedOk = false
+            of gokTree:
+              var teCnt: uint32
+              if (not readU32BE(walBuf, pos, teCnt)) or
+                 (not hasRemainingRecords(uint64(teCnt), 36, pos, subBodyEnd)):
+                edgesParsedOk = false
+              else:
+                walTreeEnts = newSeq[GitTreeEntry](int(teCnt))
+                for k in 0 ..< int(teCnt):
+                  if (not readString16(walBuf, pos, walTreeEnts[k].mode)) or
+                     (not readString16(walBuf, pos, walTreeEnts[k].name)) or
+                     (not readBytesFixed[32](walBuf, pos, walTreeEnts[k].childOid)):
+                    edgesParsedOk = false
+                    break
+            of gokCommit:
+              var pCnt: uint32
+              if (not readBytesFixed[32](walBuf, pos, walCommitTree)) or
+                 (not readU32BE(walBuf, pos, pCnt)) or
+                 (not hasRemainingRecords(uint64(pCnt), 32, pos, subBodyEnd)):
+                edgesParsedOk = false
+              else:
+                walCommitParents = newSeq[Digest256](int(pCnt))
+                for k in 0 ..< int(pCnt):
+                  if not readBytesFixed[32](walBuf, pos, walCommitParents[k]):
+                    edgesParsedOk = false
+                    break
+
+          if edgesParsedOk and pos == subBodyEnd:
+            let loc = (pSegId, pOff)
+            let segUnlinkedLater = (pSegId in futureUnlinkedSegs) and (pSegId notin openSegFds)
+            let segBoundOk =
+              (pSegId < reqActiveSegId) or (pSegId == reqActiveSegId and pOff < reqPackEnd)
+            if segBoundOk:
+              var bodyBytes: seq[byte]
+              var haveBody = false
+              let haveRecord = loc in packByLoc and packByLoc[loc].gitBlobOid == oid
+              if oid in resolvedPackBytes and (haveRecord or segUnlinkedLater):
+                bodyBytes = resolvedPackBytes[oid]
+                haveBody = true
+
+              if haveBody:
+                var tEnts: seq[GitTreeEntry]
+                var cTree: Digest256
+                var cParents: seq[Digest256]
+                var verr: string
+                if memStore.validateGitObjectClosureP2(gk, bodyBytes, tEnts, cTree, cParents, verr,
+                                                       sha1 = isSha1Key(oid)):
+                  discard memStore.registerDirectGitObject256(
+                    gk, oid, bodyBytes, tEnts, cTree, cParents,
+                    hasDiskLoc = true, diskSegId = pSegId, diskRecOffset = pOff
+                  )
+                  attachPackRecord(segments, packObjectLocs, packBlobLocs, oid, recMeta)
+                  result.segments = segments
+                  if gk == gokBlob:
+                    memStore.packBlobs.edit(oid).chainDepth = recDepth
+                  replayOk = true
+              elif segUnlinkedLater or haveRecord:
+                var verr: string
+                if memStore.validateParsedGitGraphClosureP2(
+                     gk, walTreeEnts, walCommitTree, walCommitParents, verr):
+                  memStore.registerGhostHistoricalGitPostForUnlinkedSeg(
+                    gk, oid, int(uncompU32), walTreeEnts, walCommitTree, walCommitParents
+                  )
+                  attachPackRecord(segments, packObjectLocs, packBlobLocs, oid, recMeta)
+                  result.segments = segments
+                  if gk == gokBlob:
+                    memStore.packBlobs.edit(oid).chainDepth = recDepth
+                  replayOk = true
+
   var stoppedOnSlabShortage = false
   var stoppedOnCorruptOnDiskSlab = false
   var stoppedFrameWasTagValid = false
@@ -1549,7 +1702,7 @@ proc openRoCaosDiskStore*(dir: string,
     stoppedFrameWasTagValid = true
     stoppedFrameRecTotal = recTotal
 
-    var pos = wOff + WalHeaderBytes
+    pos = wOff + WalHeaderBytes
     let bodyEnd = pos + bodyLen
     let opByte = walBuf[pos]; inc pos
     if opByte > uint8(ord(high(WalOpKind))): break
@@ -1566,8 +1719,6 @@ proc openRoCaosDiskStore*(dir: string,
     var recGraceU16: uint16
     if not readU16BE(walBuf, pos, recGraceU16) or recGraceU16 == 0'u16: break
 
-    var reqActiveSegId: uint32
-    var reqPackEnd, reqCellsEnd: uint64
     if not readU32BE(walBuf, pos, reqActiveSegId) or reqActiveSegId == 0'u32: break
     if not readU64BE(walBuf, pos, reqPackEnd): break
     if not readU64BE(walBuf, pos, reqCellsEnd): break
@@ -1612,7 +1763,7 @@ proc openRoCaosDiskStore*(dir: string,
         result.segments[reqActiveSegId].committedBytes = reqPackEnd
         result.segments[reqActiveSegId].queuedEndOffset = reqPackEnd
 
-    var replayOk = false
+    replayOk = false
     case op
     of walSegmentHeader:
       discard # skipped above
@@ -2122,118 +2273,26 @@ proc openRoCaosDiskStore*(dir: string,
         replayOk = true
 
     of walPostGitObject256:
-      if pos + 2 <= bodyEnd:
-        let gkByte = walBuf[pos]; inc pos
-        let pflags = walBuf[pos]; inc pos
-        var oid: Digest256
-        var pSegId, uncompU32: uint32
-        var pOff: uint64
-        if gkByte <= uint8(ord(high(GitObjectKind))) and
-           readBytesFixed[32](walBuf, pos, oid) and
-           readU32BE(walBuf, pos, pSegId) and
-           readU64BE(walBuf, pos, pOff) and
-           readU32BE(walBuf, pos, uncompU32):
-          let gk = GitObjectKind(gkByte)
-          let reviveOnly = (pflags and 0x01'u8) != 0'u8
-          if reviveOnly:
-            if pos == bodyEnd and oid in memStore.gitObjects256 and
-               memStore.gitObjects256[oid].lifecycle != olcReclaimed:
-              discard memStore.reviveGitObjectClosure(oid)
-              replayOk = true
-          else:
-            var walTreeEnts: seq[GitTreeEntry]
-            var walCommitTree: Digest256
-            var walCommitParents: seq[Digest256]
-            var edgesParsedOk = true
-            # Flag `0x02`: the record is compressed and/or delta framed.
-            var recMeta = PackRecordMeta(
-              segId: pSegId, offset: pOff, recBytes: PackMinRecordBytes + int(uncompU32),
-              rpkKind: rpkKindFor(gk, isSha1Key(oid)), uncompressedLen: int(uncompU32))
-            var recDepth = 0
-            if (pflags and 0x02'u8) != 0'u8:
-              var recBytesU32: uint32
-              if pos + 6 + 32 > bodyEnd:
-                edgesParsedOk = false
-              else:
-                recMeta.rpkKind = walBuf[pos]; inc pos
-                discard readU32BE(walBuf, pos, recBytesU32)
-                recMeta.recBytes = int(recBytesU32)
-                recDepth = int(walBuf[pos]); inc pos
-                discard readBytesFixed[32](walBuf, pos, recMeta.baseOid)
-                if recMeta.rpkKind notin PackKinds or
-                   fullKindOf(recMeta.rpkKind) != rpkKindFor(gk, isSha1Key(oid)):
-                  edgesParsedOk = false
-            if edgesParsedOk and pos < bodyEnd:
-              case gk
-              of gokBlob:
-                edgesParsedOk = false
-              of gokTree:
-                var teCnt: uint32
-                if (not readU32BE(walBuf, pos, teCnt)) or
-                   (not hasRemainingRecords(uint64(teCnt), 36, pos, bodyEnd)):
-                  edgesParsedOk = false
-                else:
-                  walTreeEnts = newSeq[GitTreeEntry](int(teCnt))
-                  for k in 0 ..< int(teCnt):
-                    if (not readString16(walBuf, pos, walTreeEnts[k].mode)) or
-                       (not readString16(walBuf, pos, walTreeEnts[k].name)) or
-                       (not readBytesFixed[32](walBuf, pos, walTreeEnts[k].childOid)):
-                      edgesParsedOk = false
-                      break
-              of gokCommit:
-                var pCnt: uint32
-                if (not readBytesFixed[32](walBuf, pos, walCommitTree)) or
-                   (not readU32BE(walBuf, pos, pCnt)) or
-                   (not hasRemainingRecords(uint64(pCnt), 32, pos, bodyEnd)):
-                  edgesParsedOk = false
-                else:
-                  walCommitParents = newSeq[Digest256](int(pCnt))
-                  for k in 0 ..< int(pCnt):
-                    if not readBytesFixed[32](walBuf, pos, walCommitParents[k]):
-                      edgesParsedOk = false
-                      break
+      replayGitPost(bodyEnd)
 
-            if edgesParsedOk and pos == bodyEnd:
-              let loc = (pSegId, pOff)
-              let segUnlinkedLater = (pSegId in futureUnlinkedSegs) and (pSegId notin openSegFds)
-              let segBoundOk =
-                (pSegId < reqActiveSegId) or (pSegId == reqActiveSegId and pOff < reqPackEnd)
-              if segBoundOk:
-                var bodyBytes: seq[byte]
-                var haveBody = false
-                let haveRecord = loc in packByLoc and packByLoc[loc].gitBlobOid == oid
-                if oid in resolvedPackBytes and (haveRecord or segUnlinkedLater):
-                  bodyBytes = resolvedPackBytes[oid]
-                  haveBody = true
-
-                if haveBody:
-                  var tEnts: seq[GitTreeEntry]
-                  var cTree: Digest256
-                  var cParents: seq[Digest256]
-                  var verr: string
-                  if memStore.validateGitObjectClosureP2(gk, bodyBytes, tEnts, cTree, cParents, verr,
-                                                         sha1 = isSha1Key(oid)):
-                    discard memStore.registerDirectGitObject256(
-                      gk, oid, bodyBytes, tEnts, cTree, cParents,
-                      hasDiskLoc = true, diskSegId = pSegId, diskRecOffset = pOff
-                    )
-                    attachPackRecord(segments, packObjectLocs, packBlobLocs, oid, recMeta)
-                    result.segments = segments
-                    if gk == gokBlob:
-                      memStore.packBlobs.edit(oid).chainDepth = recDepth
-                    replayOk = true
-                elif segUnlinkedLater or haveRecord:
-                  var verr: string
-                  if memStore.validateParsedGitGraphClosureP2(
-                       gk, walTreeEnts, walCommitTree, walCommitParents, verr):
-                    memStore.registerGhostHistoricalGitPostForUnlinkedSeg(
-                      gk, oid, int(uncompU32), walTreeEnts, walCommitTree, walCommitParents
-                    )
-                    attachPackRecord(segments, packObjectLocs, packBlobLocs, oid, recMeta)
-                    result.segments = segments
-                    if gk == gokBlob:
-                      memStore.packBlobs.edit(oid).chainDepth = recDepth
-                    replayOk = true
+    of walPostGitBatch:
+      # The tag covers every object of the batch; a member that does not replay is refused as
+      # corruption below, so a part of a batch is never opened.
+      var cnt: uint32
+      if readU32BE(walBuf, pos, cnt) and hasRemainingRecords(uint64(cnt), 46, pos, bodyEnd):
+        replayOk = cnt > 0'u32
+        for _ in 0'u32 ..< cnt:
+          var len: uint32
+          if not readU32BE(walBuf, pos, len) or int(len) > bodyEnd - pos:
+            replayOk = false
+            break
+          let subEnd = pos + int(len)
+          let before = replayOk
+          replayOk = false
+          replayGitPost(subEnd)
+          replayOk = replayOk and before
+          if not replayOk: break
+        replayOk = replayOk and pos == bodyEnd
 
     of walPublishTreeRecipes:
       # A checkpoint is one tagged WAL frame, with no slab prerequisites for interiors.
@@ -2446,8 +2505,8 @@ proc openRoCaosDiskStore*(dir: string,
     if not replayOk:
       if op in [walPublishTreeRecipes, walCreateWorkspace, walWorkspacePutLeaf,
                 walWorkspaceDeleteLeaf, walWorkspaceMount, walWorkspaceUnmount,
-                walWorkspaceMoveMount, walWorkspaceBatchApply]:
-        # A complete authenticated recipe/workspace frame is never an EOF tear. Inconsistent graph,
+                walWorkspaceMoveMount, walWorkspaceBatchApply, walPostGitBatch]:
+        # A complete authenticated recipe/workspace/batch frame is never an EOF tear. Inconsistent graph,
         # canonical encoding, closure failure, or tampered LtHash1024 step commitment is corruption!
         raiseDiskCorruption("Invalid committed " & $op & " frame at WAL offset " &
                             $(startWalOffset + uint64(wOff)))
@@ -2714,6 +2773,7 @@ proc close*(ds: RoCaosDiskStore, writeSnapshot: bool = false) =
         discard posix.close(ds.lockFd)
         ds.lockFd = -1
       ds.clearDeltaBaseCache()
+      ds.batch = nil ## an uncommitted write batch is dropped
       ds.ridxSealed.clear()
       # The loaders capture `ds`: drop the cycle so ARC builds free the store.
       ds.store.packPayloadLoader = nil
@@ -3164,7 +3224,139 @@ include ./rocaos_disk_backup
 # 9. Direct `caosd` `/object` `256-Bit` Git Object & CAS Ref Operations
 # ---------------------------------------------------------------------------
 
-proc postGitObjectKeyed(ds: RoCaosDiskStore,
+func encodeGitPostBody(kind: GitObjectKind, oid: Digest256, loc: PackSlabLoc, bodyLen: int,
+                       rpkKind: uint8, payloadLen, depth: int, baseOid: Digest256,
+                       treeEntries: seq[GitTreeEntry], commitTree: Digest256,
+                       commitParents: seq[Digest256]): seq[byte] =
+  ## The `walPostGitObject256` body of a newly written record.
+  result.add(uint8(ord(kind)))
+  result.add(if isFramedKind(rpkKind): 0x02'u8 else: 0x00'u8)
+  result.putBytes32(oid)
+  result.putU32BE(loc.segId)
+  result.putU64BE(loc.offset)
+  result.putU32BE(uint32(bodyLen))
+  if isFramedKind(rpkKind):
+    result.add(rpkKind)
+    result.putU32BE(uint32(PackMinRecordBytes + payloadLen))
+    result.add(uint8(depth))
+    result.putBytes32(baseOid)
+  case kind
+  of gokBlob:
+    discard
+  of gokTree:
+    result.putU32BE(uint32(treeEntries.len))
+    for te in treeEntries:
+      result.putString16(te.mode)
+      result.putString16(te.name)
+      result.putBytes32(te.childOid)
+  of gokCommit:
+    result.putBytes32(commitTree)
+    result.putU32BE(uint32(commitParents.len))
+    for p in commitParents:
+      result.putBytes32(p)
+
+func encodeGitReviveBody(kind: GitObjectKind, oid: Digest256, bodyLen: int): seq[byte] =
+  result.add(uint8(ord(kind)))
+  result.add(0x01'u8) ## reviveOnly flag
+  result.putBytes32(oid)
+  result.putU32BE(0'u32)
+  result.putU64BE(0'u64)
+  result.putU32BE(uint32(bodyLen))
+
+proc frameGitRecord(ds: RoCaosDiskStore, kind: GitObjectKind, sha1: bool, oid256: Digest256,
+                    bodyCopy: seq[byte], candidateTable: var DeltaCandidateTable,
+                    planned: Table[Digest256, PlannedBase]): tuple[
+                      rpkKind: uint8, payload: seq[byte], baseOid: Digest256, depth: int] =
+  ## Picks how a new object is stored: zlib, or a delta against a recent similar object. Notes
+  ## the object as a later candidate. `planned` holds the not yet written records of a batch.
+  var rpkKind = rpkKindFor(kind, sha1)
+  var payload = bodyCopy
+  var baseOid: Digest256
+  var depth = 0
+  let packed = zlibCompress(bodyCopy)
+  if packed.len < payload.len:
+    payload = packed
+    rpkKind = rpkKind or PackFlagZlib
+
+  # Delta against a recent similar object. An id that still has a record (a retained delta base)
+  # is rewritten in full, so physical chains can never form a cycle.
+  let cls = ord(kind) + (if sha1: 3 else: 0)
+  var sketch: DeltaSketch
+  if bodyCopy.len >= MinDeltaObjectBytes and bodyCopy.len <= MaxDeltaObjectBytes:
+    sketch = deltaSketch(bodyCopy)
+    let bucket = deltaSizeBucket(bodyCopy.len)
+    if oid256 notin ds.packObjectLocs:
+      var candidates: seq[DeltaCandidate]
+      for b in max(0, bucket - 2) .. min(DeltaSizeBuckets - 1, bucket + 2):
+        for cand in candidateTable[cls][b]:
+          if cand.len <= bodyCopy.len * 4 and bodyCopy.len <= cand.len * 4:
+            candidates.add(cand)
+      var best: array[2, tuple[score, idx: int]]
+      for i, cand in candidates:
+        # Skip expired candidates before ranking; otherwise a dead recent match can displace
+        # live matches from both bounded encoder probes.
+        if cand.oid notin planned and
+           (cand.oid notin ds.packObjectLocs or cand.oid notin ds.store.gitObjects256 or
+            ds.store.gitObjects256[cand.oid].lifecycle != olcLive):
+          continue
+        let d = if cand.oid in planned: planned[cand.oid].depth
+                else: physicalDeltaDepth(ds.packObjectLocs, cand.oid)
+        if d < 0 or d >= MaxGitDeltaChainDepth:
+          continue
+        let score = sketchOverlap(sketch, cand.sketch)
+        if score > 0 and score >= best[0].score:
+          best[1] = best[0]
+          best[0] = (score, i)
+        elif score > 0 and score >= best[1].score:
+          best[1] = (score, i)
+      for choice in best:
+        if choice.score == 0:
+          continue
+        let candOid = candidates[choice.idx].oid
+        var candDepth: int
+        var baseBytes: seq[byte]
+        if candOid in planned:
+          candDepth = planned[candOid].depth
+          if candDepth >= MaxGitDeltaChainDepth: continue
+          baseBytes = planned[candOid].body
+        else:
+          if candOid notin ds.packObjectLocs or candOid notin ds.store.gitObjects256 or
+             ds.store.gitObjects256[candOid].lifecycle != olcLive:
+            continue
+          candDepth = physicalDeltaDepth(ds.packObjectLocs, candOid)
+          if kind == gokBlob and candOid in ds.store.packBlobs:
+            candDepth = if candDepth < 0: -1
+                        else: max(candDepth, ds.store.packBlobs[candOid].chainDepth)
+          if candDepth < 0 or candDepth >= MaxGitDeltaChainDepth:
+            continue
+          let meta = ds.packObjectLocs[candOid]
+          if kind == gokBlob:
+            if not ds.store.resolveGitBlobBytes(candOid, baseBytes): continue
+          elif ds.store.gitObjects256[candOid].contentLoaded:
+            baseBytes = ds.store.gitObjects256[candOid].rawContent
+          elif not ds.readPackContent(meta.segId, meta.offset, candOid, baseBytes):
+            continue
+        let delta = createGitDelta(baseBytes, bodyCopy)
+        if delta.len >= bodyCopy.len:
+          continue
+        var framed = delta
+        var framedKind = rpkKindFor(kind, sha1) or PackFlagDelta
+        let packedDelta = zlibCompress(delta)
+        if packedDelta.len < framed.len:
+          framed = packedDelta
+          framedKind = framedKind or PackFlagZlib
+        if framed.len < payload.len:
+          payload = framed
+          rpkKind = framedKind
+          baseOid = candOid
+          depth = candDepth + 1
+    candidateTable[cls][bucket].add((oid256, bodyCopy.len, sketch))
+    if candidateTable[cls][bucket].len > DeltaCandidatesPerBucket:
+      candidateTable[cls][bucket].delete(0)
+
+  (rpkKind, payload, baseOid, depth)
+
+proc postGitObjectNow(ds: RoCaosDiskStore,
                         kind: GitObjectKind,
                         content: openArray[byte],
                         sha1: bool): tuple[
@@ -3198,13 +3390,7 @@ proc postGitObjectKeyed(ds: RoCaosDiskStore,
     if touchAdv:
       ds.dirtyTouchedInEpoch.incl(oid256)
     if wasTombstoned or revivedClosure:
-      var body: seq[byte]
-      body.add(uint8(ord(kind)))
-      body.add(0x01'u8) ## reviveOnly flag
-      body.putBytes32(oid256)
-      body.putU32BE(0'u32)
-      body.putU64BE(0'u64)
-      body.putU32BE(uint32(content.len))
+      let body = encodeGitReviveBody(kind, oid256, content.len)
       ds.queueWalFrame(walPostGitObject256, body)
       ds.maybeAutoSync()
     elif touchAdv:
@@ -3215,83 +3401,9 @@ proc postGitObjectKeyed(ds: RoCaosDiskStore,
   for i in 0 ..< content.len:
     bodyCopy[i] = content[i]
 
-  var rpkKind = rpkKindFor(kind, sha1)
-  var payload = bodyCopy
-  var baseOid: Digest256
-  var depth = 0
-  let packed = zlibCompress(bodyCopy)
-  if packed.len < payload.len:
-    payload = packed
-    rpkKind = rpkKind or PackFlagZlib
-
-  # Delta against a recent similar object. An id that still has a record (a retained delta base)
-  # is rewritten in full, so physical chains can never form a cycle.
-  let cls = ord(kind) + (if sha1: 3 else: 0)
-  var sketch: DeltaSketch
-  if bodyCopy.len >= MinDeltaObjectBytes and bodyCopy.len <= MaxDeltaObjectBytes:
-    sketch = deltaSketch(bodyCopy)
-    let bucket = deltaSizeBucket(bodyCopy.len)
-    if oid256 notin ds.packObjectLocs:
-      var candidates: seq[DeltaCandidate]
-      for b in max(0, bucket - 2) .. min(DeltaSizeBuckets - 1, bucket + 2):
-        for cand in ds.deltaCandidates[cls][b]:
-          if cand.len <= bodyCopy.len * 4 and bodyCopy.len <= cand.len * 4:
-            candidates.add(cand)
-      var best: array[2, tuple[score, idx: int]]
-      for i, cand in candidates:
-        # Skip expired candidates before ranking; otherwise a dead recent match can displace
-        # live matches from both bounded encoder probes.
-        if cand.oid notin ds.packObjectLocs or cand.oid notin ds.store.gitObjects256 or
-           ds.store.gitObjects256[cand.oid].lifecycle != olcLive:
-          continue
-        let d = physicalDeltaDepth(ds.packObjectLocs, cand.oid)
-        if d < 0 or d >= MaxGitDeltaChainDepth:
-          continue
-        let score = sketchOverlap(sketch, cand.sketch)
-        if score > 0 and score >= best[0].score:
-          best[1] = best[0]
-          best[0] = (score, i)
-        elif score > 0 and score >= best[1].score:
-          best[1] = (score, i)
-      for choice in best:
-        if choice.score == 0:
-          continue
-        let candOid = candidates[choice.idx].oid
-        if candOid notin ds.packObjectLocs or candOid notin ds.store.gitObjects256 or
-           ds.store.gitObjects256[candOid].lifecycle != olcLive:
-          continue
-        var candDepth = physicalDeltaDepth(ds.packObjectLocs, candOid)
-        if kind == gokBlob and candOid in ds.store.packBlobs:
-          candDepth = if candDepth < 0: -1
-                      else: max(candDepth, ds.store.packBlobs[candOid].chainDepth)
-        if candDepth < 0 or candDepth >= MaxGitDeltaChainDepth:
-          continue
-        var baseBytes: seq[byte]
-        let meta = ds.packObjectLocs[candOid]
-        if kind == gokBlob:
-          if not ds.store.resolveGitBlobBytes(candOid, baseBytes): continue
-        elif ds.store.gitObjects256[candOid].contentLoaded:
-          baseBytes = ds.store.gitObjects256[candOid].rawContent
-        elif not ds.readPackContent(meta.segId, meta.offset, candOid, baseBytes):
-          continue
-        let delta = createGitDelta(baseBytes, bodyCopy)
-        if delta.len >= bodyCopy.len:
-          continue
-        var framed = delta
-        var framedKind = rpkKindFor(kind, sha1) or PackFlagDelta
-        let packedDelta = zlibCompress(delta)
-        if packedDelta.len < framed.len:
-          framed = packedDelta
-          framedKind = framedKind or PackFlagZlib
-        if framed.len < payload.len:
-          payload = framed
-          rpkKind = framedKind
-          baseOid = candOid
-          depth = candDepth + 1
-    ds.deltaCandidates[cls][bucket].add((oid256, bodyCopy.len, sketch))
-    if ds.deltaCandidates[cls][bucket].len > DeltaCandidatesPerBucket:
-      ds.deltaCandidates[cls][bucket].delete(0)
-
+  let (rpkKind, payload, baseOid, depth) =
+    ds.frameGitRecord(kind, sha1, oid256, bodyCopy, ds.deltaCandidates,
+                      initTable[Digest256, PlannedBase]())
   let loc = ds.queuePackRecord(rpkKind, bodyCopy.len, oid256, baseOid, payload)
   discard ds.store.registerDirectGitObject256(
     kind = kind,
@@ -3308,35 +3420,13 @@ proc postGitObjectKeyed(ds: RoCaosDiskStore,
   if kind == gokBlob:
     ds.store.packBlobs.edit(oid256).chainDepth = depth
 
-  var walBody: seq[byte]
-  walBody.add(uint8(ord(kind)))
-  walBody.add(if isFramedKind(rpkKind): 0x02'u8 else: 0x00'u8)
-  walBody.putBytes32(oid256)
-  walBody.putU32BE(loc.segId)
-  walBody.putU64BE(loc.offset)
-  walBody.putU32BE(uint32(bodyCopy.len))
-  if isFramedKind(rpkKind):
-    walBody.add(rpkKind)
-    walBody.putU32BE(uint32(PackMinRecordBytes + payload.len))
-    walBody.add(uint8(depth))
-    walBody.putBytes32(baseOid)
-  case kind
-  of gokBlob:
-    discard
-  of gokTree:
-    walBody.putU32BE(uint32(treeEntries.len))
-    for te in treeEntries:
-      walBody.putString16(te.mode)
-      walBody.putString16(te.name)
-      walBody.putBytes32(te.childOid)
-  of gokCommit:
-    walBody.putBytes32(commitTree)
-    walBody.putU32BE(uint32(commitParents.len))
-    for p in commitParents:
-      walBody.putBytes32(p)
+  let walBody = encodeGitPostBody(kind, oid256, loc, bodyCopy.len, rpkKind, payload.len,
+                                  depth, baseOid, treeEntries, commitTree, commitParents)
   ds.queueWalFrame(walPostGitObject256, walBody)
   ds.maybeAutoSync()
   (true, oid256, hex64, "")
+
+include ./rocaos_disk_batch
 
 proc publishTreeCheckpoint*(ds: RoCaosDiskStore, leaves: openArray[GitTreeLeaf],
                             sha1: bool = false): tuple[ok: bool, root: Digest256, err: string] =
@@ -3426,7 +3516,7 @@ proc checkpointHandleTree*(ds: RoCaosDiskStore, handleId: string,
          [GitTreeEntry(mode: leaf.mode, name: "leaf", childOid: leaf.oid)],
          default(Digest256), @[], err): return (false, default(Digest256), err)
   for bytes in payloads:
-    let posted = ds.postGitObjectKeyed(gokBlob, bytes, true)
+    let posted = ds.postGitObjectNow(gokBlob, bytes, true) # part of the checkpoint, not of a batch
     checkDiskInvariant(posted.ok, "Failed to persist checkpoint leaf: " & posted.err)
   ds.publishTreeCheckpoint(leaves, sha1)
 
@@ -3439,8 +3529,10 @@ proc postRawGitObjectKeyed(ds: RoCaosDiskStore,
     return (false, default(Digest256), "", "Raw Git object exceeds MaxSlabPayloadBytes")
   let parsed = parseRawGitObjectHeader(rawGitObject)
   if not parsed.ok:
+    if ds.batch != nil: ds.failWriteBatch(wbsInvalid, parsed.err)
     return (false, default(Digest256), "", parsed.err)
   if int64(parsed.bodyLen) > MaxSlabPayloadBytes:
+    if ds.batch != nil: ds.failWriteBatch(wbsInvalid, "Git object payload exceeds MaxSlabPayloadBytes")
     return (false, default(Digest256), "", "Git object payload exceeds MaxSlabPayloadBytes")
   if parsed.bodyLen == 0:
     let empty: array[0, byte] = []
@@ -3662,6 +3754,8 @@ proc getGitRef160*(ds: RoCaosDiskStore, refName: string): tuple[ok: bool, oid160
     return (false, default(Digest160), "")
   let oid = narrowOid160(ds.store.gitRefs256[key])
   (true, oid, digest160ToHex(oid))
+
+include ./rocaos_disk_pack
 
 include ./rocaos_disk_udp
 

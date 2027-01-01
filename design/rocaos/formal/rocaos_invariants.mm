@@ -3,7 +3,8 @@ $( rocaos_invariants.mm -- Zero-Placeholder Metamath Formalization of       $)
 $( RoCAOS 64-Byte P=83 Rotary Cells, Unrotatable c-Prefix Mode Guards,      $)
 $( F_83[i] 84-Angle Unit Rotors, Odd (2x+b) Steps, Two-Gear Ring Seals,     $)
 $( the Wave 2 WAL, horizon GC, SACK and IBLT-cache guards (P11-P14),        $)
-$( and the Wave 3/4 cold-tier, snapshot and replication guards (P15-P17)    $)
+$( the Wave 3/4 cold-tier, snapshot and replication guards (P15-P17),       $)
+$( and the Wave 6.4 search, delta-pin and path-history guards (P18-P20)     $)
 $( ======================================================================== $)
 
 $c |- wff ring pair solid fn $.
@@ -4368,5 +4369,299 @@ ${
     f-q2 f-q0 ax-1 ax-mp thm-repl-cas-crash-cut-closed.4 lem-mpd f-q1 f-q3
     f-q4 f-q3 f-q1 f-q3 syn-wi thm-repl-cas-crash-cut-closed.3 f-q3 f-q1
     ax-1 ax-mp thm-repl-cas-crash-cut-closed.5 lem-mpd lem-jao ax-mp $.
+$}
+
+$( --- 20. P18: OID-Deduplicated, Barren-Subtree-Cached NFA Search ---      $)
+$c plus $.
+syn-nplus        $a nat ( nj plus nw ) $.
+ax-nplus-mono            $a |- ( ~ ( nn lt nj ) -> ( ~ ( nm lt nw ) -> ~ ( ( nn plus nm ) lt ( nj plus nw ) ) ) ) $.
+
+$( P18a: scanning each distinct blob id once gives every path the lines that scanning it $)
+$( again would. Guards: the matcher is a function of the bytes and the options; equal ids $)
+$( name equal bytes (no collision); the cache holds the result of its key.  $)
+${
+  thm-grep-blob-memo.1   $e |- ( na =n rec ( nj , nw ) ) $.
+  thm-grep-blob-memo.2   $e |- ( q0 -> ( nm =n nj ) ) $.
+  thm-grep-blob-memo.3   $e |- ( q0 -> ( nd =n rec ( nm , nw ) ) ) $.
+  thm-grep-blob-memo.4   $e |- ( ~ q0 -> ( nd =n rec ( nj , nw ) ) ) $.
+  thm-grep-blob-memo $p |- ( nd =n na ) $=
+    f-q0 f-nd f-na syn-neqw f-q0 f-nj f-nw syn-rec f-na syn-neqw f-nd f-na
+    syn-neqw f-nj f-nw syn-rec f-na syn-neqw f-q0 f-nj f-nw syn-rec f-na
+    syn-neqw syn-wi f-na f-nj f-nw syn-rec syn-neqw f-nj f-nw syn-rec f-na
+    syn-neqw thm-grep-blob-memo.1 f-na f-nj f-nw syn-rec ax-neq-sym ax-mp
+    f-nj f-nw syn-rec f-na syn-neqw f-q0 ax-1 ax-mp f-q0 f-nd f-nj f-nw
+    syn-rec syn-neqw f-nj f-nw syn-rec f-na syn-neqw f-nd f-na syn-neqw
+    syn-wi f-q0 f-nm f-nw syn-rec f-nj f-nw syn-rec syn-neqw f-nd f-nj
+    f-nw syn-rec syn-neqw f-q0 f-nw f-nw syn-neqw f-nm f-nw syn-rec f-nj
+    f-nw syn-rec syn-neqw f-nw f-nw syn-neqw f-q0 f-nw f-nw syn-neqw
+    syn-wi f-nw ax-neq-refl f-nw f-nw syn-neqw f-q0 ax-1 ax-mp f-q0 f-nm
+    f-nj syn-neqw f-nw f-nw syn-neqw f-nm f-nw syn-rec f-nj f-nw syn-rec
+    syn-neqw syn-wi thm-grep-blob-memo.2 f-nm f-nw f-nj f-nw
+    ax-neq-rec-cong lem-syl lem-mpd f-q0 f-nd f-nm f-nw syn-rec syn-neqw
+    f-nm f-nw syn-rec f-nj f-nw syn-rec syn-neqw f-nd f-nj f-nw syn-rec
+    syn-neqw syn-wi thm-grep-blob-memo.3 f-nd f-nm f-nw syn-rec f-nj f-nw
+    syn-rec ax-neq-trans lem-syl lem-mpd f-nd f-nj f-nw syn-rec f-na
+    ax-neq-trans lem-syl lem-mpd f-q0 syn-wn f-nj f-nw syn-rec f-na
+    syn-neqw f-nd f-na syn-neqw f-nj f-nw syn-rec f-na syn-neqw f-q0
+    syn-wn f-nj f-nw syn-rec f-na syn-neqw syn-wi f-na f-nj f-nw syn-rec
+    syn-neqw f-nj f-nw syn-rec f-na syn-neqw thm-grep-blob-memo.1 f-na
+    f-nj f-nw syn-rec ax-neq-sym ax-mp f-nj f-nw syn-rec f-na syn-neqw
+    f-q0 syn-wn ax-1 ax-mp f-q0 syn-wn f-nd f-nj f-nw syn-rec syn-neqw
+    f-nj f-nw syn-rec f-na syn-neqw f-nd f-na syn-neqw syn-wi
+    thm-grep-blob-memo.4 f-nd f-nj f-nw syn-rec f-na ax-neq-trans lem-syl
+    lem-mpd lem-cases $.
+$}
+
+$( P18b: a pruned subtree has no match. Guards: the tree id and the prefix class are those $)
+$( under which it was searched as a whole and found without a match (`0n`). $)
+${
+  thm-grep-barren-prune.1 $e |- ( q0 -> ( nm =n nj ) ) $.
+  thm-grep-barren-prune.2 $e |- ( q0 -> ( nw =n ne ) ) $.
+  thm-grep-barren-prune.3 $e |- ( q0 -> ( rec ( nm , nw ) =n 0n ) ) $.
+  thm-grep-barren-prune $p |- ( q0 -> ( rec ( nj , ne ) =n 0n ) ) $=
+    f-q0 f-nm f-nw syn-rec syn-n0 syn-neqw f-nj f-ne syn-rec syn-n0
+    syn-neqw thm-grep-barren-prune.3 f-q0 f-nj f-ne syn-rec f-nm f-nw
+    syn-rec syn-neqw f-nm f-nw syn-rec syn-n0 syn-neqw f-nj f-ne syn-rec
+    syn-n0 syn-neqw syn-wi f-q0 f-nm f-nw syn-rec f-nj f-ne syn-rec
+    syn-neqw f-nj f-ne syn-rec f-nm f-nw syn-rec syn-neqw f-q0 f-nw f-ne
+    syn-neqw f-nm f-nw syn-rec f-nj f-ne syn-rec syn-neqw
+    thm-grep-barren-prune.2 f-q0 f-nm f-nj syn-neqw f-nw f-ne syn-neqw
+    f-nm f-nw syn-rec f-nj f-ne syn-rec syn-neqw syn-wi
+    thm-grep-barren-prune.1 f-nm f-nw f-nj f-ne ax-neq-rec-cong lem-syl
+    lem-mpd f-nm f-nw syn-rec f-nj f-ne syn-rec ax-neq-sym lem-syl f-nj
+    f-ne syn-rec f-nm f-nw syn-rec syn-n0 ax-neq-trans lem-syl lem-mpd $.
+$}
+
+$( P18c induction step: if the outputs agree before an entry they agree after it, in the $)
+$( same order. Guards: both walks take entries in one order; a visited entry appends the $)
+$( same matches; a pruned one appends none here and none uncached (P18b).   $)
+${
+  thm-grep-walk-step.1   $e |- ( nm =n ne ) $.
+  thm-grep-walk-step.2   $e |- ( ~ q0 -> ( nj =n nw ) ) $.
+  thm-grep-walk-step.3   $e |- ( q0 -> ( nj =n 0n ) ) $.
+  thm-grep-walk-step.4   $e |- ( q0 -> ( nw =n 0n ) ) $.
+  thm-grep-walk-step $p |- ( rec ( nm , nj ) =n rec ( ne , nw ) ) $=
+    f-nj f-nw syn-neqw f-nm f-nj syn-rec f-ne f-nw syn-rec syn-neqw f-q0
+    f-nj f-nw syn-neqw f-q0 syn-n0 f-nw syn-neqw f-nj f-nw syn-neqw f-q0
+    f-nw syn-n0 syn-neqw syn-n0 f-nw syn-neqw thm-grep-walk-step.4 f-nw
+    syn-n0 ax-neq-sym lem-syl f-q0 f-nj syn-n0 syn-neqw syn-n0 f-nw
+    syn-neqw f-nj f-nw syn-neqw syn-wi thm-grep-walk-step.3 f-nj syn-n0
+    f-nw ax-neq-trans lem-syl lem-mpd thm-grep-walk-step.2 lem-cases f-nm
+    f-ne syn-neqw f-nj f-nw syn-neqw f-nm f-nj syn-rec f-ne f-nw syn-rec
+    syn-neqw syn-wi thm-grep-walk-step.1 f-nm f-nj f-ne f-nw
+    ax-neq-rec-cong ax-mp ax-mp $.
+$}
+
+$( P18d induction step: work stays <= positions * |program|. Guard: the `seen` generation $)
+$( mark admits each instruction at most once per position (nd <= nw).       $)
+${
+  thm-grep-nfa-work-step.1 $e |- ~ ( nj lt na ) $.
+  thm-grep-nfa-work-step.2 $e |- ~ ( nw lt nd ) $.
+  thm-grep-nfa-work-step.3 $e |- ( nn =n ( nj plus nw ) ) $.
+  thm-grep-nfa-work-step $p |- ~ ( nn lt ( na plus nd ) ) $=
+    f-nj f-nw syn-nplus f-na f-nd syn-nplus syn-wlt syn-wn f-nn f-na f-nd
+    syn-nplus syn-wlt syn-wn f-nw f-nd syn-wlt syn-wn f-nj f-nw syn-nplus
+    f-na f-nd syn-nplus syn-wlt syn-wn thm-grep-nfa-work-step.2 f-nj f-na
+    syn-wlt syn-wn f-nw f-nd syn-wlt syn-wn f-nj f-nw syn-nplus f-na f-nd
+    syn-nplus syn-wlt syn-wn syn-wi thm-grep-nfa-work-step.1 f-na f-nd
+    f-nj f-nw ax-nplus-mono ax-mp ax-mp f-nn f-na f-nd syn-nplus syn-wlt
+    f-nj f-nw syn-nplus f-na f-nd syn-nplus syn-wlt f-nn f-nj f-nw
+    syn-nplus syn-neqw f-nn f-na f-nd syn-nplus syn-wlt f-nj f-nw
+    syn-nplus f-na f-nd syn-nplus syn-wlt syn-wi thm-grep-nfa-work-step.3
+    f-nn f-nj f-nw syn-nplus f-na f-nd syn-nplus ax-lt-cong-l ax-mp
+    lem-con3 ax-mp $.
+$}
+
+$( --- 21. P19: Delta-Base Segment Pinning Under Compaction ---             $)
+$( P19a induction step along a delta chain: if the base reads the same after compaction and $)
+$( the delta record was copied verbatim, the object is reconstructed unchanged. $)
+${
+  thm-pin-delta-step.1   $e |- ( ne =n nm ) $.
+  thm-pin-delta-step.2   $e |- ( nd =n na ) $.
+  thm-pin-delta-step.3   $e |- ( nh =n rec ( nm , na ) ) $.
+  thm-pin-delta-step $p |- ( rec ( ne , nd ) =n nh ) $=
+    f-nm f-na syn-rec f-nh syn-neqw f-ne f-nd syn-rec f-nh syn-neqw f-nh
+    f-nm f-na syn-rec syn-neqw f-nm f-na syn-rec f-nh syn-neqw
+    thm-pin-delta-step.3 f-nh f-nm f-na syn-rec ax-neq-sym ax-mp f-ne f-nd
+    syn-rec f-nm f-na syn-rec syn-neqw f-nm f-na syn-rec f-nh syn-neqw
+    f-ne f-nd syn-rec f-nh syn-neqw syn-wi f-nd f-na syn-neqw f-ne f-nd
+    syn-rec f-nm f-na syn-rec syn-neqw thm-pin-delta-step.2 f-ne f-nm
+    syn-neqw f-nd f-na syn-neqw f-ne f-nd syn-rec f-nm f-na syn-rec
+    syn-neqw syn-wi thm-pin-delta-step.1 f-ne f-nd f-nm f-na
+    ax-neq-rec-cong ax-mp ax-mp f-ne f-nd syn-rec f-nm f-na syn-rec f-nh
+    ax-neq-trans ax-mp ax-mp $.
+$}
+
+$( P19b: the recorded set stays closed over ancestor segments across a compaction step. $)
+$( Guard `moved -> recorded(destination)` is NOT in the engine: `compactSparseSegments` does $)
+$( not add it (docs/FORMAL_WAVE5_6_PROOFS.md, finding 1).                   $)
+${
+  thm-pin-move-closed.1  $e |- ( q0 -> q1 ) $.
+  thm-pin-move-closed.2  $e |- ( q2 -> q3 ) $.
+  thm-pin-move-closed.3  $e |- ( ~ q2 -> ( q1 -> q3 ) ) $.
+  thm-pin-move-closed $p |- ( q0 -> q3 ) $=
+    f-q2 f-q0 f-q3 syn-wi f-q2 f-q3 f-q0 f-q3 syn-wi thm-pin-move-closed.2
+    f-q3 f-q0 ax-1 lem-syl f-q2 syn-wn f-q2 syn-wn f-q0 syn-wa f-q3 f-q0
+    f-q2 syn-wn f-q0 ax-and-pr f-q2 syn-wn f-q0 syn-wa f-q3 syn-wi f-q2
+    syn-wn f-q2 syn-wn f-q0 syn-wa f-q3 syn-wi syn-wi f-q2 syn-wn f-q0
+    syn-wa f-q1 f-q3 f-q2 syn-wn f-q0 syn-wa f-q0 f-q1 f-q2 syn-wn f-q0
+    syn-wa f-q2 syn-wn f-q0 syn-wa f-q0 f-q2 syn-wn f-q0 syn-wa lem-id
+    f-q2 syn-wn f-q0 ax-and-er lem-syl thm-pin-move-closed.1 lem-syl f-q2
+    syn-wn f-q0 syn-wa f-q2 syn-wn f-q1 f-q3 syn-wi f-q2 syn-wn f-q0
+    syn-wa f-q2 syn-wn f-q0 syn-wa f-q2 syn-wn f-q2 syn-wn f-q0 syn-wa
+    lem-id f-q2 syn-wn f-q0 ax-and-el lem-syl thm-pin-move-closed.3
+    lem-syl lem-mpd f-q2 syn-wn f-q0 syn-wa f-q3 syn-wi f-q2 syn-wn ax-1
+    ax-mp lem-syld lem-cases $.
+$}
+
+$( P19c: replay can read every ancestor of an omitted live or tombstoned record. Guards: $)
+$( the segment is recorded; a recorded segment is unlinked only after a durable snapshot $)
+$( that supersedes its location.                                            $)
+${
+  thm-pin-replay-readable.1 $e |- ( q0 -> q1 ) $.
+  thm-pin-replay-readable.2 $e |- ( q1 -> ( q2 -> q3 ) ) $.
+  thm-pin-replay-readable.3 $e |- ( ~ q2 -> q4 ) $.
+  thm-pin-replay-readable.4 $e |- ( q3 -> q4 ) $.
+  thm-pin-replay-readable $p |- ( q0 -> q4 ) $=
+    f-q2 f-q0 f-q4 syn-wi f-q0 f-q2 f-q4 f-q0 f-q0 f-q2 syn-wa f-q4 f-q2
+    f-q0 f-q2 ax-and-pr f-q0 f-q2 syn-wa f-q4 syn-wi f-q0 f-q0 f-q2 syn-wa
+    f-q4 syn-wi syn-wi f-q0 f-q2 syn-wa f-q3 f-q4 f-q0 f-q2 syn-wa f-q2
+    f-q3 f-q0 f-q2 syn-wa f-q0 f-q2 syn-wa f-q2 f-q0 f-q2 syn-wa lem-id
+    f-q0 f-q2 ax-and-er lem-syl f-q0 f-q2 syn-wa f-q0 f-q2 f-q3 syn-wi
+    f-q0 f-q2 syn-wa f-q0 f-q2 syn-wa f-q0 f-q0 f-q2 syn-wa lem-id f-q0
+    f-q2 ax-and-el lem-syl f-q0 f-q1 f-q2 f-q3 syn-wi
+    thm-pin-replay-readable.1 thm-pin-replay-readable.2 lem-syl lem-syl
+    lem-mpd thm-pin-replay-readable.4 lem-syl f-q0 f-q2 syn-wa f-q4 syn-wi
+    f-q0 ax-1 ax-mp lem-syld lem-com12 f-q2 syn-wn f-q2 syn-wn f-q0 syn-wa
+    f-q4 f-q0 f-q2 syn-wn f-q0 ax-and-pr f-q2 syn-wn f-q0 syn-wa f-q4
+    syn-wi f-q2 syn-wn f-q2 syn-wn f-q0 syn-wa f-q4 syn-wi syn-wi f-q2
+    syn-wn f-q0 syn-wa f-q2 syn-wn f-q4 f-q2 syn-wn f-q0 syn-wa f-q2
+    syn-wn f-q0 syn-wa f-q2 syn-wn f-q2 syn-wn f-q0 syn-wa lem-id f-q2
+    syn-wn f-q0 ax-and-el lem-syl thm-pin-replay-readable.3 lem-syl f-q2
+    syn-wn f-q0 syn-wa f-q4 syn-wi f-q2 syn-wn ax-1 ax-mp lem-syld
+    lem-cases $.
+$}
+
+$( --- 22. P20: Path-Spine Log Filtering and Horizon-Floor Blame ---        $)
+$( P20a: equal subtree ids on the spine give equal entries at the path, so the walk may stop $)
+$( there. Sibling subtrees occur in no hypothesis: they are not read.       $)
+${
+  thm-spine-subtree-equal.1 $e |- ( nm =n ne ) $.
+  thm-spine-subtree-equal.2 $e |- ( na =n rec ( nm , nw ) ) $.
+  thm-spine-subtree-equal.3 $e |- ( nd =n rec ( ne , nw ) ) $.
+  thm-spine-subtree-equal $p |- ( na =n nd ) $=
+    f-ne f-nw syn-rec f-nd syn-neqw f-na f-nd syn-neqw f-nd f-ne f-nw
+    syn-rec syn-neqw f-ne f-nw syn-rec f-nd syn-neqw
+    thm-spine-subtree-equal.3 f-nd f-ne f-nw syn-rec ax-neq-sym ax-mp f-na
+    f-ne f-nw syn-rec syn-neqw f-ne f-nw syn-rec f-nd syn-neqw f-na f-nd
+    syn-neqw syn-wi f-nm f-nw syn-rec f-ne f-nw syn-rec syn-neqw f-na f-ne
+    f-nw syn-rec syn-neqw f-nw f-nw syn-neqw f-nm f-nw syn-rec f-ne f-nw
+    syn-rec syn-neqw f-nw ax-neq-refl f-nm f-ne syn-neqw f-nw f-nw
+    syn-neqw f-nm f-nw syn-rec f-ne f-nw syn-rec syn-neqw syn-wi
+    thm-spine-subtree-equal.1 f-nm f-nw f-ne f-nw ax-neq-rec-cong ax-mp
+    ax-mp f-na f-nm f-nw syn-rec syn-neqw f-nm f-nw syn-rec f-ne f-nw
+    syn-rec syn-neqw f-na f-ne f-nw syn-rec syn-neqw syn-wi
+    thm-spine-subtree-equal.2 f-na f-nm f-nw syn-rec f-ne f-nw syn-rec
+    ax-neq-trans ax-mp ax-mp f-na f-ne f-nw syn-rec f-nd ax-neq-trans
+    ax-mp ax-mp $.
+$}
+
+$( P20b: a commit is listed iff the path's (mode, id), absent included, differs from its $)
+$( first parent's in the fully expanded trees. Guard: the spine lookup equals that lookup. $)
+${
+  thm-spine-modifies-iff.1 $e |- ( na =n nm ) $.
+  thm-spine-modifies-iff.2 $e |- ( nd =n ne ) $.
+  thm-spine-modifies-iff.3 $e |- ( q0 -> ~ ( na =n nd ) ) $.
+  thm-spine-modifies-iff.4 $e |- ( ~ ( na =n nd ) -> q0 ) $.
+  thm-spine-modifies-iff $p |- ( ( q0 -> ~ ( nm =n ne ) ) /\ ( ~ ( nm =n ne ) -> q0 ) ) $=
+    f-nm f-ne syn-neqw syn-wn f-q0 syn-wi f-q0 f-nm f-ne syn-neqw syn-wn
+    syn-wi f-nm f-ne syn-neqw syn-wn f-q0 syn-wi syn-wa f-nm f-ne syn-neqw
+    syn-wn f-na f-nd syn-neqw syn-wn f-q0 f-na f-nd syn-neqw f-nm f-ne
+    syn-neqw f-na f-nd syn-neqw f-nd f-ne syn-neqw f-nm f-ne syn-neqw f-nd
+    f-ne syn-neqw f-na f-nd syn-neqw f-nd f-ne syn-neqw syn-wi
+    thm-spine-modifies-iff.2 f-nd f-ne syn-neqw f-na f-nd syn-neqw ax-1
+    ax-mp f-na f-nd syn-neqw f-nm f-nd syn-neqw f-nd f-ne syn-neqw f-nm
+    f-ne syn-neqw syn-wi f-na f-nd syn-neqw f-na f-nd syn-neqw f-nm f-nd
+    syn-neqw f-na f-nd syn-neqw lem-id f-na f-nd syn-neqw f-nm f-na
+    syn-neqw f-na f-nd syn-neqw f-nm f-nd syn-neqw syn-wi f-nm f-na
+    syn-neqw f-na f-nd syn-neqw f-nm f-na syn-neqw syn-wi f-na f-nm
+    syn-neqw f-nm f-na syn-neqw thm-spine-modifies-iff.1 f-na f-nm
+    ax-neq-sym ax-mp f-nm f-na syn-neqw f-na f-nd syn-neqw ax-1 ax-mp f-nm
+    f-na f-nd ax-neq-trans lem-syl lem-mpd f-nm f-nd f-ne ax-neq-trans
+    lem-syl lem-mpd lem-con3 thm-spine-modifies-iff.4 lem-syl f-q0 f-nm
+    f-ne syn-neqw syn-wn syn-wi f-nm f-ne syn-neqw syn-wn f-q0 syn-wi f-q0
+    f-nm f-ne syn-neqw syn-wn syn-wi f-nm f-ne syn-neqw syn-wn f-q0 syn-wi
+    syn-wa syn-wi f-q0 f-na f-nd syn-neqw syn-wn f-nm f-ne syn-neqw syn-wn
+    thm-spine-modifies-iff.3 f-nm f-ne syn-neqw f-na f-nd syn-neqw f-nm
+    f-ne syn-neqw f-ne f-nd syn-neqw f-na f-nd syn-neqw f-ne f-nd syn-neqw
+    f-nm f-ne syn-neqw f-ne f-nd syn-neqw syn-wi f-nd f-ne syn-neqw f-ne
+    f-nd syn-neqw thm-spine-modifies-iff.2 f-nd f-ne ax-neq-sym ax-mp f-ne
+    f-nd syn-neqw f-nm f-ne syn-neqw ax-1 ax-mp f-nm f-ne syn-neqw f-na
+    f-ne syn-neqw f-ne f-nd syn-neqw f-na f-nd syn-neqw syn-wi f-nm f-ne
+    syn-neqw f-nm f-ne syn-neqw f-na f-ne syn-neqw f-nm f-ne syn-neqw
+    lem-id f-nm f-ne syn-neqw f-na f-nm syn-neqw f-nm f-ne syn-neqw f-na
+    f-ne syn-neqw syn-wi f-na f-nm syn-neqw f-nm f-ne syn-neqw f-na f-nm
+    syn-neqw syn-wi thm-spine-modifies-iff.1 f-na f-nm syn-neqw f-nm f-ne
+    syn-neqw ax-1 ax-mp f-na f-nm f-ne ax-neq-trans lem-syl lem-mpd f-na
+    f-ne f-nd ax-neq-trans lem-syl lem-mpd lem-con3 lem-syl f-q0 f-nm f-ne
+    syn-neqw syn-wn syn-wi f-nm f-ne syn-neqw syn-wn f-q0 syn-wi ax-and-pr
+    ax-mp ax-mp $.
+$}
+
+$( P20c: each first-parent step strictly lowers the height, staying below the start bound, $)
+$( and no step leaves a root or a horizon floor. Guard: commit graphs are acyclic. $)
+${
+  thm-spine-walk-descends.1 $e |- ( nn lt nh ) $.
+  thm-spine-walk-descends.2 $e |- ( q0 -> ( nm lt nn ) ) $.
+  thm-spine-walk-descends.3 $e |- ( q0 -> ~ q1 ) $.
+  thm-spine-walk-descends.4 $e |- ( q0 -> q2 ) $.
+  thm-spine-walk-descends.5 $e |- ( q3 -> ~ q2 ) $.
+  thm-spine-walk-descends $p |- ( ( q0 -> ( nm lt nh ) ) /\ ( ( q1 \/ q3 ) -> ~ q0 ) ) $=
+    f-q1 f-q3 syn-wo f-q0 syn-wn syn-wi f-q0 f-nm f-nh syn-wlt syn-wi f-q1
+    f-q3 syn-wo f-q0 syn-wn syn-wi syn-wa f-q1 f-q3 f-q0 syn-wn f-q0 f-q1
+    syn-wn syn-wi f-q1 f-q0 syn-wn syn-wi thm-spine-walk-descends.3 f-q0
+    f-q1 lem-con2t ax-mp f-q3 f-q2 syn-wn f-q0 syn-wn
+    thm-spine-walk-descends.5 f-q0 f-q2 thm-spine-walk-descends.4 lem-con3
+    lem-syl lem-jao f-q0 f-nm f-nh syn-wlt syn-wi f-q1 f-q3 syn-wo f-q0
+    syn-wn syn-wi f-q0 f-nm f-nh syn-wlt syn-wi f-q1 f-q3 syn-wo f-q0
+    syn-wn syn-wi syn-wa syn-wi f-q0 f-nn f-nh syn-wlt f-nm f-nh syn-wlt
+    f-nn f-nh syn-wlt f-q0 f-nn f-nh syn-wlt syn-wi
+    thm-spine-walk-descends.1 f-nn f-nh syn-wlt f-q0 ax-1 ax-mp f-q0 f-nm
+    f-nn syn-wlt f-nn f-nh syn-wlt f-nm f-nh syn-wlt syn-wi
+    thm-spine-walk-descends.2 f-nm f-nn f-nh ax-lt-trans lem-syl lem-mpd
+    f-q0 f-nm f-nh syn-wlt syn-wi f-q1 f-q3 syn-wo f-q0 syn-wn syn-wi
+    ax-and-pr ax-mp ax-mp $.
+$}
+
+$( P20d induction step: a line passed to the parent is byte-equal to the blamed line. $)
+$( Guard: the line diff maps only equal lines.                              $)
+${
+  thm-blame-line-carried.1 $e |- ( nj =n nh ) $.
+  thm-blame-line-carried.2 $e |- ( q0 -> ( nw =n nj ) ) $.
+  thm-blame-line-carried $p |- ( q0 -> ( nw =n nh ) ) $=
+    f-q0 f-nj f-nh syn-neqw f-nw f-nh syn-neqw f-nj f-nh syn-neqw f-q0
+    f-nj f-nh syn-neqw syn-wi thm-blame-line-carried.1 f-nj f-nh syn-neqw
+    f-q0 ax-1 ax-mp f-q0 f-nw f-nj syn-neqw f-nj f-nh syn-neqw f-nw f-nh
+    syn-neqw syn-wi thm-blame-line-carried.2 f-nw f-nj f-nh ax-neq-trans
+    lem-syl lem-mpd $.
+$}
+
+$( P20e: at a root or horizon floor the line is attributed to that commit, and a floor is $)
+$( marked `boundary` (attribution is a bound, not the introducing commit).  $)
+${
+  thm-blame-floor-attributes.1 $e |- ( q0 -> q2 ) $.
+  thm-blame-floor-attributes.2 $e |- ( q1 -> ~ q0 ) $.
+  thm-blame-floor-attributes.3 $e |- ( q3 -> ~ q2 ) $.
+  thm-blame-floor-attributes.4 $e |- ( ~ q0 -> q4 ) $.
+  thm-blame-floor-attributes.5 $e |- ( q3 -> q5 ) $.
+  thm-blame-floor-attributes $p |- ( ( ( q1 \/ q3 ) -> q4 ) /\ ( q3 -> q5 ) ) $=
+    f-q3 f-q5 syn-wi f-q1 f-q3 syn-wo f-q4 syn-wi f-q3 f-q5 syn-wi syn-wa
+    thm-blame-floor-attributes.5 f-q1 f-q3 syn-wo f-q4 syn-wi f-q3 f-q5
+    syn-wi f-q1 f-q3 syn-wo f-q4 syn-wi f-q3 f-q5 syn-wi syn-wa syn-wi
+    f-q1 f-q3 syn-wo f-q0 syn-wn f-q4 f-q1 f-q3 f-q0 syn-wn
+    thm-blame-floor-attributes.2 f-q3 f-q2 syn-wn f-q0 syn-wn
+    thm-blame-floor-attributes.3 f-q0 f-q2 thm-blame-floor-attributes.1
+    lem-con3 lem-syl lem-jao thm-blame-floor-attributes.4 lem-syl f-q1
+    f-q3 syn-wo f-q4 syn-wi f-q3 f-q5 syn-wi ax-and-pr ax-mp ax-mp $.
 $}
 

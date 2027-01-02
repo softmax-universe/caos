@@ -8,7 +8,7 @@ use super::proto::{encode_items, encode_oids, Item, Leaf, Request, State, Update
 use crate::{
     object::{self, Algo, Kind, Oid},
     pack,
-    repo::{check_ref_name, Host, Objects, Repo, Snapshot},
+    repo::{check_ref_name, Host, Incoming, Objects, RefUpdate, Repo, Snapshot},
     sync::tree::check_path,
     Error, Result, EXIT_CLOSURE, EXIT_CONFLICT, EXIT_NOT_FOUND,
 };
@@ -283,6 +283,21 @@ fn update<H: Host>(
             }
         }
     }
+    // Every ref and HEAD in one write batch.
+    let changes: Vec<RefUpdate> = updates
+        .iter()
+        .filter_map(|u| {
+            let algo = u.new.or(u.old)?.algo();
+            let (name, new) = (u.name.clone(), u.new);
+            Some(RefUpdate { algo, name, new, expect: Some(u.old) })
+        })
+        .collect();
+    match repo.apply_atomic(Incoming::None, &changes, heads, false) {
+        Ok(_) => return Ok(()),
+        Err(refused) if refused.is_too_large() => {}
+        Err(refused) => return Err(refused.error),
+    }
+    // More refs than one batch holds.
     repo.deferred(|repo| {
         // Deletions first: a ref may turn into a directory.
         for u in updates.iter().filter(|u| u.new.is_none()) {
@@ -343,7 +358,10 @@ pub fn handle<H: Host>(repo: &mut Repo<H>, request: &Request) -> Result<Vec<u8>>
             return Ok(state(repo, *workspaces, extra)?.encode())
         }
         Request::Store { algo, pack } => import(repo, *algo, pack)?,
-        Request::Update { updates, heads } => update(repo, updates, heads)?,
+        // Durable when it returns; no flush may turn that into a refusal.
+        Request::Update { updates, heads } => {
+            return update(repo, updates, heads).map(|()| Vec::new())
+        }
         Request::Workspace { handle, deletes, puts } => workspace(repo, handle, deletes, puts)?,
         Request::Plan { .. } | Request::Missing { .. } | Request::Fetch { .. } => {}
     }

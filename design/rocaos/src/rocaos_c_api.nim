@@ -1150,6 +1150,35 @@ proc rocaos_reader_open*(storePtr: pointer, out_reader: ptr pointer): int32 {.ex
     setLastError(e.msg)
     return ROCAOS_ERR_IO
 
+proc rocaos_reader_open_dir*(dirPath: cstring, out_reader: ptr pointer,
+                             out_torn_tail: ptr int32): int32 {.exportc, cdecl, dynlib.} =
+  ## A reader without a store handle: no lock, no write (`openLockFreeReader`).
+  rocaosEnsureNimInit()
+  clearLastError()
+  if out_reader != nil:
+    out_reader[] = nil
+  if out_torn_tail != nil:
+    out_torn_tail[] = 0
+  if dirPath == nil or out_reader == nil or ($dirPath).len == 0:
+    setLastError("NULL or empty argument to rocaos_reader_open_dir")
+    return ROCAOS_ERR_INVALID_ARG
+  try:
+    let reader = openLockFreeReader($dirPath)
+    GC_ref(reader)
+    out_reader[] = cast[pointer](reader)
+    if out_torn_tail != nil:
+      out_torn_tail[] = int32(reader.tornTail)
+    return ROCAOS_OK
+  except RoCaosCorruptionError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_CORRUPTION
+  except CatchableError as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+  except Defect as e:
+    setLastError(e.msg)
+    return ROCAOS_ERR_IO
+
 proc rocaos_reader_close*(readerPtr: pointer) {.exportc, cdecl, dynlib.} =
   if readerPtr == nil:
     return

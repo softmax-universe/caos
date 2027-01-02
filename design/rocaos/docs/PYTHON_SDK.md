@@ -298,3 +298,16 @@ OMP_NUM_THREADS=2 PYTHONPATH=python python3 -B -m unittest discover -s python/te
 
 Set `ROCAOS_BIN` to a built `rocaos` CLI to also test `RemoteClient` against `rocaos serve` and
 to compare patches with the CLI's.
+
+## Atomic ref updates, reader refs and the doctor
+
+Inside `with store.write_batch() as batch:` (the batch is the store),
+`batch.cas_ref_sha1` / `cas_ref_sha256`, `batch.delete_ref_sha1` / `delete_ref_sha256` and
+`batch.ingest_pack_sha1` / `ingest_pack_sha256` stage into the same atomic WAL commit as the
+posted objects. One stale expected value rejects everything. `cas_ref`, `delete_ref` and
+`ingest_pack` keep their earlier meaning. `RocaosPostCommitError` and `RocaosPoisonedError` from
+the commit mean that objects and refs **are** stored.
+
+`store.reader()` has `get_ref` / `get_ref_sha1` / `get_ref_sha256`, `list_refs()` (engine refs
+as of the open) and `doctor(full_scrub=True)`, a `DoctorReport` computed without a lock
+([`READER_DOCTOR.md`](READER_DOCTOR.md)).

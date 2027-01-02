@@ -25,6 +25,13 @@ use crate::{
     pack, Error, Result, EXIT_CLOSURE, EXIT_CONFLICT,
 };
 
+mod atomic;
+mod check;
+mod plan;
+mod push;
+mod stage;
+pub use atomic::{committed, Committed, Incoming, RefUpdate, Rejected};
+
 const CATALOG_REF: &str = "refs/rocaos/catalog";
 /// Pins the blob listing the workspaces this crate made (the C ABI cannot enumerate them). It is
 /// apart from the catalog, so that earlier builds still read the store.
@@ -188,6 +195,11 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// The engine snapshot behind this view.
+    pub fn reader(&self) -> &Reader {
+        &self.reader
+    }
+
     pub fn open(dir: &Path) -> Result<Snapshot> {
         Repo::open(dir)?.snapshot()
     }
@@ -324,6 +336,8 @@ pub struct Repo<H: Host = Store> {
     bulk: bool,
     /// Set inside [`Repo::deferred`]: ref and catalog writes wait for its one flush.
     deferred: bool,
+    /// Set when [`Repo::apply_atomic`] committed but the maintenance after it failed.
+    post_commit: bool,
     // Declared after `host`, so that the lock outlives the store.
     _lock: Option<File>,
 }
@@ -355,9 +369,18 @@ impl Repo {
 
     /// Flushes and closes, optionally writing `index.snap` for a fast reopen.
     pub fn close(mut self, write_snapshot: bool) -> Result<()> {
-        self.flush()?;
-        self.host.close(write_snapshot)?;
-        Ok(())
+        let post_commit = self.take_post_commit();
+        let closed = self
+            .flush()
+            .and_then(|()| self.host.close(write_snapshot).map_err(Error::from));
+        match closed {
+            // What was committed stays so: this is no failure of the update.
+            Err(e) if post_commit => {
+                eprintln!("rocaos: warning: committed, but closing failed: {e}");
+                Ok(())
+            }
+            other => other,
+        }
     }
 }
 
@@ -396,6 +419,7 @@ impl<H: Host> Repo<H> {
             unsynced: 0,
             bulk: false,
             deferred: false,
+            post_commit: false,
             _lock: lock,
         };
         for algo in Algo::ALL {
@@ -405,6 +429,12 @@ impl<H: Host> Repo<H> {
             }
         }
         Ok(repo)
+    }
+
+    /// Whether the last atomic update committed with failed maintenance, so that a failing
+    /// flush afterwards must not be reported as a refused update. Clears the mark.
+    pub fn take_post_commit(&mut self) -> bool {
+        std::mem::take(&mut self.post_commit)
     }
 
     pub fn host(&mut self) -> &mut H {
@@ -465,7 +495,8 @@ impl<H: Host> Repo<H> {
         };
         match ingested {
             Ok(info) if info.tag_count == 0 => Ok(()),
-            Ok(_) => {
+            // Committed after `PostCommit` too; only the tag count is then unknown.
+            Ok(_) | Err(RocaosError::PostCommit(_)) => {
                 let pack = pack::read(algo, data, |id| self.get(id).ok())?;
                 let tags = pack.order.iter().filter_map(|oid| {
                     let (kind, body) = &pack.objects[oid];
@@ -505,6 +536,24 @@ impl<H: Host> Repo<H> {
         roots: &[Oid],
         mut source: impl FnMut(&Oid) -> Result<(Kind, Vec<u8>)>,
     ) -> Result<usize> {
+        // Too much for one batch: store as it comes.
+        let Some(objects) = self.missing_objects(roots, &mut source)? else {
+            return self.import(roots, source);
+        };
+        let stored = objects.len();
+        if let Some(algo) = roots.first().map(Oid::algo) {
+            self.write_batch(algo, objects)?;
+        }
+        Ok(stored)
+    }
+
+    /// The closure of `roots` that the store lacks, dependencies first; `None` if it is too
+    /// large to hold for one write batch.
+    pub fn missing_objects(
+        &self,
+        roots: &[Oid],
+        mut source: impl FnMut(&Oid) -> Result<(Kind, Vec<u8>)>,
+    ) -> Result<Option<Vec<(Oid, Kind, Vec<u8>)>>> {
         enum Step {
             Visit(Oid),
             Take(Oid, Kind, Vec<u8>),
@@ -525,9 +574,8 @@ impl<H: Host> Repo<H> {
                     }
                     let deps = object::references(oid.algo(), kind, &body)?;
                     bytes += body.len();
-                    // Too much for one batch: store as it comes.
                     if bytes > ATOMIC_IMPORT_BYTES {
-                        return self.import(roots, source);
+                        return Ok(None);
                     }
                     stack.push(Step::Take(oid, kind, body));
                     stack.extend(deps.into_iter().map(Step::Visit));
@@ -535,11 +583,7 @@ impl<H: Host> Repo<H> {
                 Step::Take(oid, kind, body) => objects.push((oid, kind, body)),
             }
         }
-        let stored = objects.len();
-        if let Some(algo) = roots.first().map(Oid::algo) {
-            self.write_batch(algo, objects)?;
-        }
-        Ok(stored)
+        Ok(Some(objects))
     }
 
     /// Commits objects of one namespace in one engine write batch; the engine checks closure.
@@ -573,7 +617,7 @@ impl<H: Host> Repo<H> {
                 tags.push((oid, body));
             }
         }
-        batch.commit()?;
+        committed(batch.commit())?;
         self.record_tags(algo, tags)
     }
 

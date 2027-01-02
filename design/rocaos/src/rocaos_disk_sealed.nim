@@ -201,14 +201,17 @@ proc ridxAttach(ds: RoCaosDiskStore) =
       ds.unsealedOids[segId] = bySeg.getOrDefault(segId)
     else:
       if file == nil and fileExists(path): inc ds.ridxFilesRejected
-      if not ds.ridxBuild(segId):
+      if ds.readOnly:
+        checkDiskInvariant(cold == nil, "Missing or stale .ridx of a cold segment " & $segId)
+        ds.unsealedOids[segId] = bySeg.getOrDefault(segId)
+      elif not ds.ridxBuild(segId):
         ds.unsealedOids[segId] = bySeg.getOrDefault(segId)
       elif cold != nil:
         cold.file = ds.ridxSealed[segId].file
 
   for kind, path in walkDir(ds.dir):
     let name = extractFilename(path)
-    if kind == pcFile and name.startsWith(RidxPrefix) and
+    if not ds.readOnly and kind == pcFile and name.startsWith(RidxPrefix) and
        (name.endsWith(RidxTmpSuffix) or (name.endsWith(".ridx") and name notin wanted)):
       discard unlinkIdempotent(path)
   ds.evictCold()

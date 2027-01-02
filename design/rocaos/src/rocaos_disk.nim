@@ -313,6 +313,7 @@ type
     maxSegmentBytes*: int64
     snapshotEveryWalFrames*: int
     walFramesSinceSnapshot*: int
+    readOnly*: bool ## Opened without the writer lock; nothing is ever written through it
     snapshotWriteSeq: uint64
     activeSegId*: uint32
     segments*: Table[uint32, PackSegmentInfo]
@@ -1130,8 +1131,8 @@ proc physicalDeltaDepth(locs: TierTable[PackRecordMeta], oid: Digest256): int =
     cur = meta.baseOid
   -1
 
-proc openExistingRdWrOrMinusOne(path: string): cint =
-  let fd = posix.open(path.cstring, O_RDWR)
+proc openExistingOrMinusOne(path: string, readOnly: bool): cint =
+  let fd = posix.open(path.cstring, if readOnly: O_RDONLY else: O_RDWR)
   if fd >= 0:
     return fd
   if errno == ENOENT:
@@ -1242,7 +1243,8 @@ proc openRoCaosDiskStore*(dir: string,
                           syncEveryCommit: bool = true,
                           maxSegmentBytes: int64 = DefaultMaxSegmentBytes,
                           snapshotEveryWalFrames: int = 0,
-                          maxWalSegmentBytes: int64 = DefaultMaxWalSegmentBytes): RoCaosDiskStore =
+                          maxWalSegmentBytes: int64 = DefaultMaxWalSegmentBytes,
+                          readOnly: bool = false): RoCaosDiskStore =
   ## Opens (or creates) a rolling-segment `RoCaosDiskStore` in `dir`:
   ##   - Fast path (`index.snap` present & valid): restores in-memory index directly from `RIS1`
   ##     snapshot without reading or re-hashing historical slab bytes, scanning & replaying ONLY
@@ -1250,15 +1252,23 @@ proc openRoCaosDiskStore*(dir: string,
   ##   - Fallback / Cold path: scans `pack_delta.<seg>.slab`, `cells.slab`, and `handles.wal` from
   ##     byte `0`, truncating any power-cut torn tails, completing any WAL-committed unlinks,
   ##     removing uncommitted orphan future segments, and auditing 100% dependency closure.
+  ##
+  ## `readOnly` takes no lock and writes, truncates, creates and unlinks nothing: what the
+  ## recovery would cut off is only left out of the in-memory view. The handle serves one
+  ## snapshot reader and `close` (`openLockFreeReader`, which retries past a live writer).
   let clampedMaxSeg = max(MinMaxSegmentBytes, maxSegmentBytes)
   if not dirExists(dir):
+    if readOnly:
+      raise newException(IOError, "not a RoCAOS store: " & dir)
     createDir(dir)
 
   # Before anything is read or changed. Released by `close`, or here when the open fails.
-  let lock = acquireWriterLock(dir)
+  var lock: tuple[fd: cint, created: bool] = (cint(-1), false)
+  if not readOnly:
+    lock = acquireWriterLock(dir)
   var openSucceeded = false
   defer:
-    if not openSucceeded:
+    if not openSucceeded and lock.fd >= 0:
       if lock.created: ## a refused open leaves the directory as it found it
         discard posix.unlink((dir / WriterLockFileName).cstring)
       discard c_flock(lock.fd, LOCK_UN)
@@ -1268,21 +1278,29 @@ proc openRoCaosDiskStore*(dir: string,
   # anything on disk prior to Phase 4 (so mid-file corruption refusal leaves 0 unlinks / 0 truncates).
   var staleTmpPaths: seq[string]
   var diskSegSizes = initTable[uint32, int64]()
-  for kind, childPath in walkDir(dir):
-    if kind == pcFile:
-      let fname = extractFilename(childPath)
-      if fname.startsWith(IndexSnapshotTmpPrefix) or fname.startsWith(CellsSlabTmpPrefix):
-        staleTmpPaths.add(childPath)
-      else:
-        var sid: uint32
-        if parsePackSegmentIdFromFileName(fname, sid):
-          diskSegSizes[sid] = getFileSize(childPath)
+  proc listSegments() =
+    var found: seq[tuple[sid: uint32, path: string]]
+    for kind, childPath in walkDir(dir):
+      if kind == pcFile:
+        let fname = extractFilename(childPath)
+        if fname.startsWith(IndexSnapshotTmpPrefix) or fname.startsWith(CellsSlabTmpPrefix):
+          staleTmpPaths.add(childPath)
+        else:
+          var sid: uint32
+          if parsePackSegmentIdFromFileName(fname, sid):
+            found.add((sid, childPath))
+    # Newest first: a segment is complete before its successor has bytes.
+    found.sort(proc(a, b: auto): int = cmp(b.sid, a.sid))
+    for f in found:
+      diskSegSizes[f.sid] = getFileSize(f.path)
+  if not readOnly:
+    listSegments()
 
   let cellsPath = dir / CellsSlabFileName
   let snapPath  = dir / IndexSnapshotFileName
 
   let createFlags = O_RDWR or O_CREAT
-  var cellsFd = openExistingRdWrOrMinusOne(cellsPath)
+  var cellsFd = openExistingOrMinusOne(cellsPath, readOnly)
   var wal: WalFiles
   var openSegFds = initTable[uint32, cint]()
   defer:
@@ -1294,14 +1312,22 @@ proc openRoCaosDiskStore*(dir: string,
       if cellsFd >= 0: discard posix.close(cellsFd)
 
   var origWalBytes = 0'i64
+  var walListed: seq[tuple[id: uint32, path: string]]
   for kind, childPath in walkDir(dir):
     var id: uint32
     if kind == pcFile and parseWalSegmentIdFromFileName(extractFilename(childPath), id):
-      let wfd = openExistingRdWrOrMinusOne(childPath)
-      if wfd >= 0:
-        wal.fds[id] = wfd
-        wal.sizes[id] = fdSizeChecked(wfd)
-        origWalBytes += wal.sizes[id]
+      walListed.add((id, childPath))
+  walListed.sort(proc(a, b: auto): int = cmp(b.id, a.id))
+  for (id, childPath) in walListed:
+    let wfd = openExistingOrMinusOne(childPath, readOnly)
+    if wfd >= 0:
+      wal.fds[id] = wfd
+      wal.sizes[id] = fdSizeChecked(wfd)
+      origWalBytes += wal.sizes[id]
+  if readOnly:
+    if wal.fds.len == 0 or cellsFd < 0:
+      raise newException(IOError, "not a RoCAOS store (no WAL or cells.slab): " & dir)
+    listSegments()
 
   let origCellsBytes = if cellsFd >= 0: fdSizeChecked(cellsFd) else: 0'i64
   let hadSnapOnEntry = fileExists(snapPath)
@@ -1357,7 +1383,7 @@ proc openRoCaosDiskStore*(dir: string,
   for sid in existingSegIds:
     if sid notin openSegFds:
       let sPath = packSegmentPath(dir, sid)
-      let sfd = posix.open(sPath.cstring, O_RDWR)
+      let sfd = posix.open(sPath.cstring, if readOnly: O_RDONLY else: O_RDWR)
       if sfd < 0:
         raiseOSError(osLastError(), "Failed to open segment " & sPath)
       openSegFds[sid] = sfd
@@ -1370,6 +1396,8 @@ proc openRoCaosDiskStore*(dir: string,
   result.cellsFd = cellsFd
   result.walFd = -1
   result.lockFd = -1
+  result.readOnly = readOnly
+  result.ridxHold = readOnly ## no `.ridx` is ever sealed by a read-only handle
   result.maxWalSegmentBytes = max(MinMaxWalSegmentBytes, maxWalSegmentBytes)
   result.isOpen = true
   result.syncEveryCommit = syncEveryCommit
@@ -2673,122 +2701,156 @@ proc openRoCaosDiskStore*(dir: string,
       raiseDiskCorruption("Invalid recovered store closure: " & e.msg)
 
   # --- Phase 4: Deferred Empty-Store Creations, Truncate Torn Tails & Complete Unlinks (`wal` -> `cells` -> `segments`) ---
-  var dirMutated = false
-  for tmpPath in staleTmpPaths:
-    if unlinkIdempotent(tmpPath):
-      dirMutated = true
-  if unlinkInvalidSnapInPhase4:
-    if unlinkIdempotent(snapPath):
-      dirMutated = true
-
-  if cellsFd < 0:
-    cellsFd = posix.open(cellsPath.cstring, createFlags, 0o644)
-    if cellsFd < 0:
-      raiseOSError(osLastError(), "Failed to create " & cellsPath)
-    result.cellsFd = cellsFd
-    dirMutated = true
-  if wal.fds.len == 0:
-    let path = walSegmentPath(dir, 1'u32)
-    let wfd = posix.open(path.cstring, createFlags, 0o644)
-    if wfd < 0:
-      raiseOSError(osLastError(), "Failed to create " & path)
-    wal.fds[1'u32] = wfd
-    wal.sizes[1'u32] = 0'i64
-    walChunks = @[WalChunk(segId: 1'u32)]
-    dirMutated = true
-  if (not usedSnapshot) and diskSegSizes.len == 0 and origWalBytes == 0'i64 and origCellsBytes == 0'i64 and
-     (1'u32 notin openSegFds):
-    let seg1Path = packSegmentPath(dir, 1'u32)
-    let fd1 = posix.open(seg1Path.cstring, createFlags, 0o644)
-    if fd1 < 0:
-      raiseOSError(osLastError(), "Failed to create " & seg1Path)
-    openSegFds[1'u32] = fd1
-    diskSegSizes[1'u32] = 0'i64
-    existingSegIds.add(1'u32)
-    if 1'u32 in segments:
-      var s1 = segments[1'u32]
-      s1.fd = fd1
-      segments[1'u32] = s1
-    dirMutated = true
-
-  # The segment holding the last replayed frame stays active; anything after it is rolled back
-  # (newest first, so that a second power cut leaves a gapless prefix).
-  var last = 0
-  for k in 1 ..< walChunks.len:
-    if walChunks[k].bufStart < wOff: last = k
-  for k in countdown(walChunks.high, last + 1):
-    if unlinkIdempotent(walSegmentPath(dir, walChunks[k].segId)):
-      dirMutated = true
-      if walChunks[k].size > 0:
-        report.walBytesTruncated += walChunks[k].size
-        report.hadTruncation = true
-  if last < walChunks.high:
-    fsyncDirectory(dir)
-  let activeWalId = walChunks[last].segId
-  let activeWalBytes = walChunks[last].fileStart + int64(wOff - walChunks[last].bufStart)
-  if activeWalBytes != walChunks[last].size:
-    ftruncateChecked(wal.fds[activeWalId], activeWalBytes)
-    fsyncChecked(wal.fds[activeWalId])
-    report.walBytesTruncated += walChunks[last].size - activeWalBytes
-    report.hadTruncation = true
-  # Finish a reclamation that a power cut interrupted after `index.snap` was committed.
-  for id in wal.sizes.keys:
-    if id < walChunks[0].segId and unlinkIdempotent(walSegmentPath(dir, id)):
-      dirMutated = true
-
-  if origCellsBytes != targetCellsBytes:
-    ftruncateChecked(cellsFd, targetCellsBytes)
-    fsyncChecked(cellsFd)
-    report.cellsBytesTruncated = origCellsBytes - targetCellsBytes
-    report.hadTruncation = true
-
-  for sid in existingSegIds:
-    let sfd = openSegFds[sid]
-    let origSegLen = diskSegSizes[sid]
-    if sid > committedActiveSegId:
-      # Uncommitted orphan future segment from a mid-rollover power cut before WAL fsync!
-      discard posix.close(sfd)
-      openSegFds.del(sid)
-      if unlinkIdempotent(packSegmentPath(dir, sid)):
-        dirMutated = true
-        inc report.orphanSegmentsUnlinked
-        report.packBytesTruncated += origSegLen
-        report.hadTruncation = true
-      if sid in segments:
-        segments.del(sid)
-    elif sid in segments and segments[sid].unlinked:
-      # WAL committed unlink/evacuation before power cut -> complete `posix.unlink` idempotently!
-      discard posix.close(sfd)
-      openSegFds.del(sid)
-      var seg = segments[sid]
-      seg.fd = -1
-      segments[sid] = seg
-      if unlinkIdempotent(packSegmentPath(dir, sid)):
-        dirMutated = true
-        inc report.pendingUnlinksCompleted
-    else:
-      let targetSegBytes =
-        if sid == committedActiveSegId: int64(committedActivePackOffset)
-        elif sid in segments: int64(segments[sid].committedBytes)
-        else: 0'i64
-      if origSegLen != targetSegBytes:
-        ftruncateChecked(sfd, targetSegBytes)
-        fsyncChecked(sfd)
-        report.packBytesTruncated += (origSegLen - targetSegBytes)
-        report.hadTruncation = true
-      discard seekEndChecked(sfd)
-      if sid in segments:
+  var activeWalId: uint32
+  var activeWalBytes: int64
+  if readOnly:
+    # The same view as below, without touching a file: uncommitted bytes are only left out.
+    var last = 0
+    for k in 1 ..< walChunks.len:
+      if walChunks[k].bufStart < wOff: last = k
+    activeWalId = walChunks[last].segId
+    activeWalBytes = walChunks[last].fileStart + int64(wOff - walChunks[last].bufStart)
+    report.hadTruncation = activeWalBytes != walChunks[last].size or last < walChunks.high or
+                           origCellsBytes != targetCellsBytes
+    for sid in existingSegIds:
+      let sfd = openSegFds[sid]
+      if sid > committedActiveSegId or (sid in segments and segments[sid].unlinked):
+        discard posix.close(sfd)
+        openSegFds.del(sid)
+        if sid > committedActiveSegId:
+          report.hadTruncation = true
+          segments.del(sid)
+        else:
+          var seg = segments[sid]
+          seg.fd = -1
+          segments[sid] = seg
+      elif sid in segments:
+        let committed =
+          if sid == committedActiveSegId: committedActivePackOffset
+          else: segments[sid].committedBytes
+        if int64(committed) != diskSegSizes[sid]: report.hadTruncation = true
         var seg = segments[sid]
         seg.fd = sfd
-        seg.committedBytes = uint64(targetSegBytes)
-        seg.queuedEndOffset = uint64(targetSegBytes)
+        seg.committedBytes = committed
+        seg.queuedEndOffset = committed
         segments[sid] = seg
+  else:
+    var dirMutated = false
+    for tmpPath in staleTmpPaths:
+      if unlinkIdempotent(tmpPath):
+        dirMutated = true
+    if unlinkInvalidSnapInPhase4:
+      if unlinkIdempotent(snapPath):
+        dirMutated = true
 
-  if dirMutated:
-    fsyncDirectory(dir)
+    if cellsFd < 0:
+      cellsFd = posix.open(cellsPath.cstring, createFlags, 0o644)
+      if cellsFd < 0:
+        raiseOSError(osLastError(), "Failed to create " & cellsPath)
+      result.cellsFd = cellsFd
+      dirMutated = true
+    if wal.fds.len == 0:
+      let path = walSegmentPath(dir, 1'u32)
+      let wfd = posix.open(path.cstring, createFlags, 0o644)
+      if wfd < 0:
+        raiseOSError(osLastError(), "Failed to create " & path)
+      wal.fds[1'u32] = wfd
+      wal.sizes[1'u32] = 0'i64
+      walChunks = @[WalChunk(segId: 1'u32)]
+      dirMutated = true
+    if (not usedSnapshot) and diskSegSizes.len == 0 and origWalBytes == 0'i64 and origCellsBytes == 0'i64 and
+       (1'u32 notin openSegFds):
+      let seg1Path = packSegmentPath(dir, 1'u32)
+      let fd1 = posix.open(seg1Path.cstring, createFlags, 0o644)
+      if fd1 < 0:
+        raiseOSError(osLastError(), "Failed to create " & seg1Path)
+      openSegFds[1'u32] = fd1
+      diskSegSizes[1'u32] = 0'i64
+      existingSegIds.add(1'u32)
+      if 1'u32 in segments:
+        var s1 = segments[1'u32]
+        s1.fd = fd1
+        segments[1'u32] = s1
+      dirMutated = true
 
-  discard seekEndChecked(cellsFd)
-  discard seekEndChecked(wal.fds[activeWalId])
+    # The segment holding the last replayed frame stays active; anything after it is rolled back
+    # (newest first, so that a second power cut leaves a gapless prefix).
+    var last = 0
+    for k in 1 ..< walChunks.len:
+      if walChunks[k].bufStart < wOff: last = k
+    for k in countdown(walChunks.high, last + 1):
+      if unlinkIdempotent(walSegmentPath(dir, walChunks[k].segId)):
+        dirMutated = true
+        if walChunks[k].size > 0:
+          report.walBytesTruncated += walChunks[k].size
+          report.hadTruncation = true
+    if last < walChunks.high:
+      fsyncDirectory(dir)
+    activeWalId = walChunks[last].segId
+    activeWalBytes = walChunks[last].fileStart + int64(wOff - walChunks[last].bufStart)
+    if activeWalBytes != walChunks[last].size:
+      ftruncateChecked(wal.fds[activeWalId], activeWalBytes)
+      fsyncChecked(wal.fds[activeWalId])
+      report.walBytesTruncated += walChunks[last].size - activeWalBytes
+      report.hadTruncation = true
+    # Finish a reclamation that a power cut interrupted after `index.snap` was committed.
+    for id in wal.sizes.keys:
+      if id < walChunks[0].segId and unlinkIdempotent(walSegmentPath(dir, id)):
+        dirMutated = true
+
+    if origCellsBytes != targetCellsBytes:
+      ftruncateChecked(cellsFd, targetCellsBytes)
+      fsyncChecked(cellsFd)
+      report.cellsBytesTruncated = origCellsBytes - targetCellsBytes
+      report.hadTruncation = true
+
+    for sid in existingSegIds:
+      let sfd = openSegFds[sid]
+      let origSegLen = diskSegSizes[sid]
+      if sid > committedActiveSegId:
+        # Uncommitted orphan future segment from a mid-rollover power cut before WAL fsync!
+        discard posix.close(sfd)
+        openSegFds.del(sid)
+        if unlinkIdempotent(packSegmentPath(dir, sid)):
+          dirMutated = true
+          inc report.orphanSegmentsUnlinked
+          report.packBytesTruncated += origSegLen
+          report.hadTruncation = true
+        if sid in segments:
+          segments.del(sid)
+      elif sid in segments and segments[sid].unlinked:
+        # WAL committed unlink/evacuation before power cut -> complete `posix.unlink` idempotently!
+        discard posix.close(sfd)
+        openSegFds.del(sid)
+        var seg = segments[sid]
+        seg.fd = -1
+        segments[sid] = seg
+        if unlinkIdempotent(packSegmentPath(dir, sid)):
+          dirMutated = true
+          inc report.pendingUnlinksCompleted
+      else:
+        let targetSegBytes =
+          if sid == committedActiveSegId: int64(committedActivePackOffset)
+          elif sid in segments: int64(segments[sid].committedBytes)
+          else: 0'i64
+        if origSegLen != targetSegBytes:
+          ftruncateChecked(sfd, targetSegBytes)
+          fsyncChecked(sfd)
+          report.packBytesTruncated += (origSegLen - targetSegBytes)
+          report.hadTruncation = true
+        discard seekEndChecked(sfd)
+        if sid in segments:
+          var seg = segments[sid]
+          seg.fd = sfd
+          seg.committedBytes = uint64(targetSegBytes)
+          seg.queuedEndOffset = uint64(targetSegBytes)
+          segments[sid] = seg
+
+    if dirMutated:
+      fsyncDirectory(dir)
+
+    discard seekEndChecked(cellsFd)
+    discard seekEndChecked(wal.fds[activeWalId])
 
   checkDiskInvariant(committedActiveSegId in segments, "Missing active pack segment entry")
   let activeFd = segments[committedActiveSegId].fd
@@ -2814,6 +2876,7 @@ proc openRoCaosDiskStore*(dir: string,
   result.lastRecovery = report
   result.attachLazyLoaders()
 
+  result.walFramesSinceSnapshot = if readOnly: report.walRecordsReplayed else: 0
   if cleanSnapshot: ## otherwise the full closure was audited before Phase 4
     result.verifyCleanSnapshotFastClosure()
   result.walFd = wal.fds[activeWalId]
@@ -2827,7 +2890,7 @@ proc openRoCaosDiskStore*(dir: string,
 proc close*(ds: RoCaosDiskStore, writeSnapshot: bool = false) =
   if ds != nil and ds.isOpen:
     try:
-      if ds.poisoned:
+      if ds.poisoned or ds.readOnly:
         discard ## the index may lack part of the WAL: write neither `index.snap` nor frames
       elif writeSnapshot:
         ds.writeIndexSnapshot()

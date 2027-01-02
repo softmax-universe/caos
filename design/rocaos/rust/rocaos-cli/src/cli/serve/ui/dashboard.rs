@@ -2,7 +2,7 @@
 
 use std::{fmt::Write as _, fs};
 
-use rocaos_cli::{repo::Usage, Error, Result};
+use rocaos_cli::{doctor, repo::Usage, Error, Result};
 
 use super::{encode, escape, Daemon, Response};
 
@@ -48,30 +48,34 @@ fn host_of(header: Option<&str>) -> &str {
         .unwrap_or("HOST:PORT")
 }
 
-/// What is cheap to know now, and what the last `GET /admin/doctor` found: a page load does
-/// not run the doctor, which copies the store.
+/// `Reader::doctor` of the current view without a scrub, so no lock is held, and the verdict of
+/// the last `GET /admin/doctor`, which did scrub.
 fn health(out: &mut String, d: &Daemon) -> Result<()> {
-    let horizon = {
-        let repo = d.repo.lock().map_err(|_| Error::io("writer lock"))?;
-        repo.store().commit_horizon()?.0
-    };
+    let report = doctor::examine(d.view()?.snapshot.reader(), false)?;
+    let o = &report.objects;
     let mut rows = vec![
         ("last scrub", d.admin.scrub_status().to_string()),
-        ("commit horizon", if horizon == 0 { "unlimited".into() } else { horizon.to_string() }),
+        (
+            "commit horizon",
+            match report.commit_horizon {
+                0 => "unlimited".into(),
+                n => n.to_string(),
+            },
+        ),
+        ("index check", if report.healthy() { "ok" } else { "DAMAGED" }.to_string()),
+        ("live objects", o.live.to_string()),
+        ("tombstoned objects", o.tombstoned.to_string()),
+        ("cold-tier objects", o.cold_tier.to_string()),
+        ("segment utilization", format!("{:.1}%", 100.0 * report.segment_utilization())),
+        ("dead bytes", report.dead_bytes().to_string()),
+        ("reclaimable by compaction", report.gc.reclaimable_bytes.to_string()),
+        ("WAL frames to replay", report.wal.tail_frames.to_string()),
     ];
     let last = d.admin.last_doctor();
-    if let Some((timestamp, report)) = &last {
-        let o = &report.objects;
+    if let Some((timestamp, full)) = &last {
         rows.extend([
-            ("doctor", if report.healthy() { "ok" } else { "DAMAGED" }.to_string()),
+            ("doctor", if full.healthy() { "ok" } else { "DAMAGED" }.to_string()),
             ("doctor run at (Unix time)", timestamp.to_string()),
-            ("live objects", o.live.to_string()),
-            ("tombstoned objects", o.tombstoned.to_string()),
-            ("cold-tier objects", o.cold_tier.to_string()),
-            ("segment utilization", format!("{:.1}%", 100.0 * report.segment_utilization())),
-            ("dead bytes", report.dead_bytes().to_string()),
-            ("reclaimable by compaction", report.gc.reclaimable_bytes.to_string()),
-            ("WAL frames to replay", report.wal.tail_frames.to_string()),
         ]);
     }
     out.push_str("<h2>Health</h2><table>");
@@ -80,7 +84,7 @@ fn health(out: &mut String, d: &Daemon) -> Result<()> {
     }
     out.push_str("</table>");
     if last.is_none() {
-        out.push_str("<p>For a full report, request <code>GET /admin/doctor</code>.</p>");
+        out.push_str("<p>For a full report with a scrub, request <code>GET /admin/doctor</code>.</p>");
     }
     Ok(())
 }

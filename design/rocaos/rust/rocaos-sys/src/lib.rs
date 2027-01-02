@@ -221,6 +221,7 @@ extern "C" {
     pub fn rocaos_reader_get_ref_sha256(reader: *const rocaos_reader_t, ref_name: *const c_char, out_hex64: *mut c_char) -> i32;
     pub fn rocaos_reader_list_refs(reader: *const rocaos_reader_t, out_list: *mut rocaos_ref_list_t) -> i32;
     pub fn rocaos_ref_list_free(list: *mut rocaos_ref_list_t);
+    pub fn rocaos_reader_open_dir(dir_path: *const c_char, out_reader: *mut *mut rocaos_reader_t, out_torn_tail: *mut i32) -> i32;
     pub fn rocaos_reader_doctor(reader: *const rocaos_reader_t, full_scrub: i32, out_report: *mut rocaos_doctor_report_t) -> i32;
     pub fn rocaos_doctor_report_free(report: *mut rocaos_doctor_report_t);
     pub fn rocaos_workspace_create(store: *mut rocaos_store_t, workspace_id: *const c_char, sha1: i32) -> i32;

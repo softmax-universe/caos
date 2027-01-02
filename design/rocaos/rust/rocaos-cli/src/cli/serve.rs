@@ -68,13 +68,23 @@ impl Daemon {
         let mut repo = self.repo.lock().map_err(|_| Error::io("writer lock"))?;
         let result = f(&mut repo);
         // Even a partially failed import may have written valid objects. Publish a fresh view.
+        let published = self.publish(&mut repo);
+        // After a commit whose maintenance failed, what fails next must not refuse the update.
+        let committed = repo.take_post_commit();
+        match published {
+            Err(e) if committed => eprintln!("rocaos serve: warning: committed, but: {e}"),
+            other => other?,
+        }
+        result
+    }
+    fn publish(&self, repo: &mut Hosted) -> Result<()> {
         repo.flush()?;
         // An index snapshot lets the engine unlink the WAL segments it supersedes.
         if self.writes.fetch_add(1, Ordering::Relaxed) % SNAPSHOT_EVERY == SNAPSHOT_EVERY - 1 {
             repo.store().write_snapshot()?;
         }
-        *self.current.write().map_err(|_| Error::io("snapshot lock"))? = Self::capture(&repo)?;
-        result
+        *self.current.write().map_err(|_| Error::io("snapshot lock"))? = Self::capture(repo)?;
+        Ok(())
     }
     fn update_ref(
         &self,

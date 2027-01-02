@@ -11,7 +11,7 @@ use std::{
 use rocaos_cli::{
     object::{self, Algo, Kind, Oid},
     pack,
-    repo::{self, Objects, Repo, Snapshot},
+    repo::{self, Incoming, Objects, RefUpdate, Repo, Snapshot},
     Error, Result, EXIT_CONFLICT, EXIT_NOT_FOUND,
 };
 
@@ -47,6 +47,8 @@ fn store_dir(url: &str) -> Result<PathBuf> {
 struct Options {
     object_format: bool,
     dry_run: bool,
+    /// `git push --atomic`: every ref and object in one write batch, or none.
+    atomic: bool,
     /// `--force-with-lease`: ref and the value it has to have (`None`: absent).
     leases: Vec<(String, Option<Oid>)>,
 }
@@ -57,6 +59,7 @@ impl Options {
             "verbosity" | "progress" | "followtags" | "cloning" => {}
             "object-format" => self.object_format = true,
             "dry-run" => self.dry_run = value == "true",
+            "atomic" => self.atomic = value == "true",
             "cas" => {
                 let (name, old) = value
                     .rsplit_once(':')
@@ -187,16 +190,16 @@ fn push_one(
     repo.set_ref(dst, new, Some(old))
 }
 
-/// Stores what the store lacks of all pushed tips as one pack in one write batch. The tips of
-/// the store's refs that the local repository has bound the pack.
-fn push_pack(repo: &mut Repo, algo: Algo, specs: &[String]) -> Result<()> {
+/// A pack of what the store lacks of all pushed tips; the tips of the store's refs that the
+/// local repository has bound it. `None` if nothing is lacking.
+fn pushed_pack(repo: &Repo, algo: Algo, specs: &[String]) -> Result<Option<Vec<u8>>> {
     let mut wants = Vec::new();
     for spec in specs {
         let src = spec.trim_start_matches('+').split_once(':').map_or("", |s| s.0);
         if src.is_empty() {
             continue;
         }
-        // An unresolvable source is reported for its ref by `push_one`.
+        // An unresolvable source is reported for its ref.
         let args = ["rev-parse", "--verify", "--quiet", "--end-of-options", src];
         if let Some(hex) = git::output(&args)? {
             let oid = Oid::parse(&hex)?;
@@ -206,7 +209,7 @@ fn push_pack(repo: &mut Repo, algo: Algo, specs: &[String]) -> Result<()> {
         }
     }
     if wants.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let mut local = git::CatFile::new(false)?;
     for (_, have) in repo.refs(algo)? {
@@ -214,12 +217,120 @@ fn push_pack(repo: &mut Repo, algo: Algo, specs: &[String]) -> Result<()> {
             wants.push(format!("^{have}"));
         }
     }
-    let pack = git::pack_objects(&wants)?;
+    Ok(Some(git::pack_objects(&wants)?))
+}
+
+/// Stores the pushed pack in one write batch.
+fn push_pack(repo: &mut Repo, algo: Algo, specs: &[String]) -> Result<()> {
     // Else `push_one` stores it from `git cat-file`, in little memory.
-    if pack.len() <= repo::BATCH_PACK_BYTES {
-        repo.ingest_pack(algo, &pack)?;
+    match pushed_pack(repo, algo, specs)? {
+        Some(pack) if pack.len() <= repo::BATCH_PACK_BYTES => repo.ingest_pack(algo, &pack),
+        _ => Ok(()),
     }
-    Ok(())
+}
+
+/// `[+]<src>:<dst>` as `(forced, src, dst)`.
+fn refspec(spec: &str) -> Result<(bool, &str, &str)> {
+    let (force, spec) = match spec.strip_prefix('+') {
+        Some(rest) => (true, rest),
+        None => (false, spec),
+    };
+    let (src, dst) =
+        spec.split_once(':').ok_or_else(|| Error::usage(format!("bad refspec {spec:?}")))?;
+    Ok((force, src, dst))
+}
+
+/// The update one refspec of an atomic push asks for. Ancestry is asked of the local
+/// repository, as the store does not hold the new commits yet.
+fn planned(
+    repo: &Repo,
+    options: &Options,
+    algo: Algo,
+    (force, src, dst): (bool, &str, &str),
+) -> Result<RefUpdate> {
+    let old = repo.get_ref(algo, dst)?;
+    let lease = options.leases.iter().find(|(name, _)| name == dst);
+    if lease.is_some_and(|(_, expected)| *expected != old) {
+        return Err(Error::new(EXIT_CONFLICT, "stale info"));
+    }
+    let new = match src {
+        "" => None,
+        src => {
+            let args = ["rev-parse", "--verify", "--quiet", "--end-of-options", src];
+            let hex = git::output(&args)?
+                .ok_or_else(|| Error::not_found(format!("cannot resolve {src}")))?;
+            Some(Oid::parse(&hex)?)
+        }
+    };
+    let moved = old.zip(new).filter(|(old, new)| old != new && !force && lease.is_none());
+    if let Some((old, new)) = moved {
+        if dst.starts_with("refs/tags/") {
+            return Err(Error::new(EXIT_CONFLICT, "already exists"));
+        }
+        let args = ["merge-base", "--is-ancestor", &old.to_string(), &new.to_string()];
+        if git::output(&args)?.is_none() {
+            return Err(Error::new(EXIT_CONFLICT, "non-fast-forward"));
+        }
+    }
+    Ok(RefUpdate { algo, name: dst.into(), new, expect: Some(old) })
+}
+
+/// `git push --atomic`: all refs and objects in one write batch, or nothing. Returns the
+/// status lines.
+fn push_atomic(
+    repo: &mut Repo,
+    options: &Options,
+    algo: Algo,
+    specs: &[String],
+    fresh: bool,
+) -> Result<Vec<u8>> {
+    let specs = specs.iter().map(|s| refspec(s)).collect::<Result<Vec<_>>>()?;
+    let full: Vec<String> = specs.iter().map(|(_, src, dst)| format!("{src}:{dst}")).collect();
+    let mut updates = Vec::new();
+    // The ref that cannot be updated (`None`: the whole push) and why.
+    let mut refused: Option<(Option<String>, Error)> = None;
+    for &spec in &specs {
+        match planned(repo, options, algo, spec) {
+            Ok(update) => updates.push(update),
+            Err(e) => {
+                refused = Some((Some(spec.2.to_string()), e));
+                break;
+            }
+        }
+    }
+    if refused.is_none() && !options.dry_run {
+        let mut heads = Vec::new();
+        // The first push of a repository makes its checked-out branch the default.
+        if fresh && repo.recorded_head(algo).is_none() {
+            if let Some(head) = git::output(&["symbolic-ref", "--quiet", "HEAD"])? {
+                if updates.iter().any(|u| u.name == head && u.new.is_some()) {
+                    heads.push((algo, head));
+                }
+            }
+        }
+        refused = match pushed_pack(repo, algo, &full) {
+            Ok(pack) => {
+                let incoming = match &pack {
+                    Some(pack) => Incoming::Pack(algo, pack),
+                    None => Incoming::None,
+                };
+                let applied = repo.apply_atomic(incoming, &updates, &heads, true);
+                applied.err().map(|r| (r.name, r.error))
+            }
+            Err(e) => Some((None, e)),
+        };
+    }
+    let mut report = Vec::new();
+    for (_, _, dst) in specs {
+        match &refused {
+            None => writeln!(report, "ok {dst}")?,
+            Some((name, e)) if name.as_ref().is_none_or(|n| n == dst) => {
+                writeln!(report, "error {dst} {}", e.message.replace('\n', " "))?
+            }
+            Some(_) => writeln!(report, "error {dst} atomic push failed")?,
+        }
+    }
+    Ok(report)
 }
 
 fn push(dir: &Path, specs: &[String], options: &Options, out: &mut impl Write) -> Result<()> {
@@ -227,6 +338,16 @@ fn push(dir: &Path, specs: &[String], options: &Options, out: &mut impl Write) -
     let algo = git::object_format()?;
     let mut local = git::CatFile::new(true)?;
     let fresh = !repo.refs(algo)?.iter().any(|(name, _)| name.starts_with("refs/heads/"));
+    if options.atomic {
+        let report = push_atomic(&mut repo, options, algo, specs, fresh)?;
+        out.write_all(&report)?;
+        // The push is decided and reported; closing cannot take it back.
+        if let Err(e) = repo.close(true) {
+            eprintln!("git-remote-rocaos: warning: closing the store failed: {e}");
+        }
+        writeln!(out)?;
+        return Ok(());
+    }
     if !options.dry_run {
         // `push_one` stores whatever is still missing and reports what cannot be stored.
         if let Err(e) = push_pack(&mut repo, algo, specs) {
@@ -237,13 +358,7 @@ fn push(dir: &Path, specs: &[String], options: &Options, out: &mut impl Write) -
     let mut report = Vec::new();
     repo.deferred(|repo| {
         for spec in specs {
-            let (force, spec) = match spec.strip_prefix('+') {
-                Some(rest) => (true, rest),
-                None => (false, spec.as_str()),
-            };
-            let (src, dst) = spec
-                .split_once(':')
-                .ok_or_else(|| Error::usage(format!("bad refspec {spec:?}")))?;
+            let (force, src, dst) = refspec(spec)?;
             match push_one(repo, &mut local, options, algo, force, src, dst) {
                 Ok(()) => writeln!(report, "ok {dst}")?,
                 Err(e) => {

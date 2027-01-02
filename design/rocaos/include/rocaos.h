@@ -456,6 +456,13 @@ typedef struct {
     char** errors; /* why part of the report is missing, or a broken reference */
 } rocaos_doctor_report_t;
 
+/* A snapshot reader of the store directory `dir_path`, without a store handle. It takes no lock
+ * and writes nothing, so it opens while another process holds `rocaos.lock` and never stalls
+ * that writer. It sees the committed prefix of the log as found on disk. `out_torn_tail`
+ * (optional) is set to 1 if uncommitted trailing bytes were left out (an append in progress, or
+ * a torn tail). Close it with rocaos_reader_close. */
+int32_t rocaos_reader_open_dir(const char* dir_path, rocaos_reader_t** out_reader,
+                               int32_t* out_torn_tail);
 int32_t rocaos_reader_doctor(const rocaos_reader_t* reader, int32_t full_scrub,
                              rocaos_doctor_report_t* out_report);
 void rocaos_doctor_report_free(rocaos_doctor_report_t* report);

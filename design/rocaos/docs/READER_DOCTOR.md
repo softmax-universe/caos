@@ -8,6 +8,19 @@ both or neither, and keeps that view while the writer goes on. `rocaos_reader_ge
 `rocaos_reader_get_ref_sha256` and `rocaos_reader_list_refs` read it without a lock (Rust:
 `Reader::get_ref`, `Reader::list_refs`).
 
+## Lock-free open: `rocaos_reader_open_dir` (`Reader::open_dir`)
+
+A reader of a store directory without a store handle. It takes no `rocaos.lock`, creates,
+truncates and unlinks nothing and copies no file, so it opens while another process writes. It
+runs the engine's recovery in memory only: it sees the committed prefix of the log as found on
+disk, and what a recovering writer would cut off is left out and reported as a torn tail (which
+may simply be an append in progress). It measures the WAL before the slabs and cells, which a
+writer makes durable first. An attempt that a reclaiming writer (compaction, index snapshot)
+overtook is repeated, up to 200 times.
+
+Writes that a writer still queues in memory are not in the view. A batch whose WAL frame is
+written but not yet `fsync`ed may be. A store too damaged to index fails to open.
+
 ## `rocaos_reader_doctor` (`Reader::doctor`)
 
 Diagnoses the store from one snapshot reader, while a writer holds `rocaos.lock`. It takes no
@@ -33,12 +46,15 @@ it):
 * The dry run does not predict how many bytes compaction would write; `reclaimable_bytes` is the
   dead bytes of the compactable segments now.
 * The WAL is listed as it is on disk during the call; everything else is as of the reader's open.
-* There is no torn-tail flag: the writer that hands out the reader has recovered the log.
-* The CLI, `/admin/doctor` and the web UI still use the scratch-copy doctor.
+* The report has no torn-tail flag; a lock-free reader has one beside it
+  (`Reader::torn_tail`).
 
 The cost of the call is linear in the number of indexed records, plus reading every reachable
 tree and commit, plus the scrub. The call itself does not stall the writer. Only
 `rocaos_reader_open` is a store call.
+
+`rocaos doctor`, `GET /admin/doctor` and the web UI are built on this call
+([`FAST_PACK_PUSH_AND_DOCTOR.md`](FAST_PACK_PUSH_AND_DOCTOR.md)).
 
 ## Descriptors and `ext4` scaling
 

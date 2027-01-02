@@ -31,6 +31,8 @@ proc syncOrdered*(ds: RoCaosDiskStore) =
   checkDiskInvariant(ds != nil and ds.isOpen, "RoCaosDiskStore is closed")
   checkDiskInvariant(not ds.writePoisoned,
                      "An earlier write batch could not be rolled back on disk; reopen the store")
+  if ds.readOnly:
+    return
   ds.flushDirtyTouchesToWal()
   var dirtySegIds: seq[uint32]
   for segId, seg in ds.segments:

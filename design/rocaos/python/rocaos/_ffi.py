@@ -175,6 +175,43 @@ class ScrubReportStruct(ctypes.Structure):
     ]
 
 
+class RefStruct(ctypes.Structure):
+    _fields_ = [("name", c_char_p), ("target_hex", ctypes.c_char * 65), ("is_sha1", c_int32)]
+
+
+class RefListStruct(ctypes.Structure):
+    _fields_ = [("count", ctypes.c_uint64), ("refs", POINTER(RefStruct))]
+
+
+class DoctorSegmentStruct(ctypes.Structure):
+    _fields_ = [("seg_id", ctypes.c_uint32), ("cold", c_int32)] + [
+        (name, ctypes.c_uint64)
+        for name in ("bytes", "live_bytes", "tombstoned_bytes", "dead_bytes")
+    ]
+
+
+DOCTOR_COUNTS = (
+    "live_objects", "tombstoned_objects", "reclaimed_objects", "cold_tier_objects",
+    "wal_segments", "wal_tail_frames", "wal_bytes", "cells_bytes", "cells_allocated_bytes",
+    "cells_reclaimable_bytes", "commit_horizon", "would_tombstone", "tombstoned_unreachable",
+    "segments_compactable", "reclaimable_bytes",
+)
+
+
+class DoctorReportStruct(ctypes.Structure):
+    _fields_ = (
+        [(name, ctypes.c_uint64) for name in DOCTOR_COUNTS]
+        + [(name, c_int32) for name in ("index_snapshot", "shallow", "scrubbed", "healthy")]
+        + [
+            ("segment_count", ctypes.c_uint64),
+            ("segments", POINTER(DoctorSegmentStruct)),
+            ("scrub", ScrubReportStruct),
+            ("error_count", ctypes.c_uint64),
+            ("errors", POINTER(c_char_p)),
+        ]
+    )
+
+
 class BackupStatsStruct(ctypes.Structure):
     _fields_ = [
         ("files_linked", c_uint32),
@@ -226,6 +263,10 @@ def _prototypes() -> dict[str, tuple[object, list[object]]]:
         "rocaos_reader_apply_touches": (i32, [_H, _H]),
         "rocaos_reader_scrub": (i32, [_H, POINTER(ScrubReportStruct)]),
         "rocaos_scrub_dir": (i32, [_S, POINTER(ScrubReportStruct)]),
+        "rocaos_reader_list_refs": (i32, [_H, POINTER(RefListStruct)]),
+        "rocaos_ref_list_free": (None, [POINTER(RefListStruct)]),
+        "rocaos_reader_doctor": (i32, [_H, i32, POINTER(DoctorReportStruct)]),
+        "rocaos_doctor_report_free": (None, [POINTER(DoctorReportStruct)]),
         "rocaos_scrub_report_free": (None, [POINTER(ScrubReportStruct)]),
         "rocaos_hot_backup": (i32, [_H, _S, POINTER(BackupStatsStruct)]),
         "rocaos_workspace_create": (i32, [_H, _S, i32]),
@@ -250,6 +291,12 @@ def _prototypes() -> dict[str, tuple[object, list[object]]]:
             f"rocaos_cas_ref_{algo}": (i32, [_H, _S, _S, _S]),
             f"rocaos_delete_ref_{algo}": (i32, [_H, _S, _S]),
             f"rocaos_get_ref_{algo}": (i32, [_H, _S, _S]),
+            f"rocaos_batch_cas_ref_{algo}": (i32, [_H, _S, _S, _S]),
+            f"rocaos_batch_delete_ref_{algo}": (i32, [_H, _S, _S]),
+            f"rocaos_batch_ingest_pack_{algo}": (
+                i32, [_H, _S, c_size_t, POINTER(PackIngestInfoStruct)]
+            ),
+            f"rocaos_reader_get_ref_{algo}": (i32, [_H, _S, _S]),
             f"rocaos_reader_head_object_{algo}": (i32, [_H, _S]),
             f"rocaos_reader_get_object_{algo}": (i32, [_H, _S, _OUT_BUF, _OUT_LEN, _OUT_I32]),
         }

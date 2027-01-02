@@ -1,4 +1,4 @@
-# Fast pack push and `rocaos doctor` (Wave 7.1)
+# Fast pack push, atomic push and `rocaos doctor` (Waves 7.1 and 8.2)
 
 ## Pushes and imports as one write batch
 
@@ -19,11 +19,36 @@ or `WriteBatch`; see [`BATCH_COMMIT_AND_PACK_INGEST.md`](BATCH_COMMIT_AND_PACK_I
   pack or a missing object stores nothing.
 - Annotated tags: the engine stores their bodies as blobs; the CLI then records them in its ref
   catalog, with one flush for all of them.
-- Refs: a write batch holds objects only (`rocaos.h`), so ref updates come after it. All refs of
-  one push, import or replication update share **one** more flush, and success is reported after
-  it. They are not one atomic step: after a crash in between, some of the refs may have moved.
+- Refs of a push without `--atomic`: they follow the objects, share **one** more flush, and
+  success is reported after it. Git lets each ref stand alone here: one may be refused while
+  others move, and after a crash in between some may have moved.
 
 So the `fsync`s of a push grow with the slab segments it touches, not with its objects or refs.
+
+### All-or-nothing updates
+
+`Repo::apply_atomic` puts the objects, the tag pins, the ref catalog and every ref update
+(compare-and-swap or delete) into one engine `WriteBatch`: one atomic WAL commit with amortized
+durability costs. Either all of it is stored or nothing, not even an object.
+
+| Path | Atomic |
+|---|---|
+| `git push --atomic` over Smart-HTTP (`receive-pack` advertises `atomic`) | objects and refs |
+| `git push --atomic` to `rocaos://` (the helper accepts `option atomic`) | objects and refs |
+| `rocaos import-git` | objects, refs and `HEAD` |
+| `POST /replicate`, `rocaos replicate` | all refs and `HEAD`s of the update; the objects were sent by earlier requests, each pack as its own batch |
+
+A refused ref gives its reason; the others report `atomic push failed`. A branch of a push must
+point to a commit, and no ref name may be a directory of another. Pins of tags that the update
+stopped naming are removed after the commit, as separate writes; losing that only keeps them.
+
+An `--atomic` push beyond the batch limits below is **refused**, never split. `import-git` and
+replication then fall back to their non-atomic paths.
+
+**Failures after the commit.** `PostCommit` and `Poisoned` mean that the batch, refs included,
+is durable. The update is reported as done and a warning is logged; a failing flush or close
+after it does not turn it into a refusal. After `Poisoned` the store has to be reopened (restart
+`rocaos serve`); further writes are refused until then.
 
 ### Beyond the batch
 
@@ -32,7 +57,7 @@ every 32 MiB as before, and is then **not** atomic:
 
 | Path | Limit |
 |---|---|
-| helper push, `import-git` | a pack over 256 MiB |
+| helper push (`--atomic`: refused), `import-git` | a pack over 256 MiB |
 | an incremental `import-git` or per-ref helper push | over 256 MiB of new object bytes |
 | `git-receive-pack`, `/replicate` | the engine's limits: 2 GiB of object bytes, 128 MiB WAL frame |
 
@@ -68,7 +93,7 @@ cargo test --release --manifest-path rust/Cargo.toml -p rocaos-cli \
 ## `rocaos doctor`
 
 ```sh
-rocaos doctor <store> [--json]                      # a store no server holds
+rocaos doctor <store> [--json]                      # also while a server holds it
 curl -H "Authorization: Bearer $TOKEN" http://host:port/admin/doctor
 ```
 
@@ -76,32 +101,38 @@ curl -H "Authorization: Bearer $TOKEN" http://host:port/admin/doctor
 |---|---|
 | `objects` | `live`, `tombstoned` and `reclaimed` objects with a pack record; `cold_tier`: live or tombstoned ones in a segment with a `.ridx` |
 | `segments`, `segment_utilization`, `dead_bytes` | record bytes per segment: live, tombstoned and dead |
-| `wal` | segments, bytes, `tail_frames` to replay after `index.snap`, torn tail |
+| `wal` | segments, bytes, `tail_frames` to replay after `index.snap`, torn tail (or an append in progress) |
 | `cells` | `cells.slab` size and the dead space an index snapshot would reclaim |
 | `commit_horizon`, `shallow` | the persisted history bound |
-| `gc_preview` | what GC stages 1 and 2 and `compact 0.5` would do now, without advancing the epoch |
-| `scrub` | every checksum of the store (`scrub_dir`), with findings |
+| `gc_preview` | what GC stages 1 and 2 and `compact 0.5` would do, computed from the snapshot |
+| `scrub` | every checksum of the snapshot, with findings |
 | `errors` | parts that could not be examined, for example a store that cannot be opened |
 
-Exit code: `0` healthy, `3` damage or an incomplete report, `7` a server holds the store.
+Exit code: `0` healthy, `3` damage or an incomplete report.
 
-### It changes nothing, and what that costs
+### It changes nothing and holds nothing up
 
-Opening a store recovers it, and a GC preview has to run GC. Both happen on a **scratch copy** of
-the store directory under `TMPDIR` (mode `0700`, holes kept, removed afterwards). The store is only
-read. Therefore:
+The report is `Reader::doctor` ([`READER_DOCTOR.md`](READER_DOCTOR.md)). No file is copied or
+written, nothing goes to `TMPDIR`.
 
-- `TMPDIR` needs room for the store's data, and the run takes time linear in its size.
-- CLI writers wait while the files are copied; so do the writes of a server during
-  `/admin/doctor`. Neither waits while the copy is examined.
-- A process that uses the library directly, without the CLI lock, is refused (`7`) if it holds the
-  engine lock; one started during the copy gets `ROCAOS_ERR_LOCKED`.
+- `rocaos doctor` reads the directory through `Reader::open_dir`. It takes no lock, so it also
+  works while `rocaos serve`, a CLI command or a program using the library writes the store.
+  Memory grows with the number of objects.
+- `GET /admin/doctor` holds the server's writer lock only to pin a snapshot; the examination and
+  the scrub run beside the writes.
+- A store too damaged to be opened is reported with the open error and the findings of the
+  scrub of its files.
+
+Both scrub everything. The GC preview is computed, not run: `would_reclaim` counts tombstoned
+objects that stage 2 reclaims once their grace is over, and `reclaimable_bytes` is the dead
+bytes of the segments below half live (see the limits in `READER_DOCTOR.md`).
 
 ### Web UI
 
 `/admin/doctor` needs `--bearer-token-file`, like every `/admin` route. With a token, the `/ui`
-home page has a **Health** table: last scrub, commit horizon and the figures of the last
-`/admin/doctor` since the server started. A page load does not run the doctor.
+home page has a **Health** table: the doctor of the current view **without** a scrub, the last
+scrub and the verdict of the last `/admin/doctor` since the server started. Its cost grows with
+the number of objects and reachable trees.
 
 ## `grep` and the depth limit
 

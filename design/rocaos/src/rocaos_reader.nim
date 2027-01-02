@@ -57,6 +57,8 @@ type
     horizon: int
     shallow: bool
     tailFrames: int ## WAL frames since `index.snap`
+    snapshotDamaged: bool ## A lock-free open found `index.snap` unusable
+    tornTail*: bool ## A lock-free open left uncommitted bytes out (or a writer was appending)
     cellsFd: cint
     dir: string
     extents: seq[tuple[segId: uint32, bytes: uint64, sealed: bool]] ## Ascending, for `scrub`
@@ -200,6 +202,54 @@ proc scrub*(r: RoCaosSnapshotReader): ScrubReport =
       seg.ridxMapped = mapped[e.segId]
     src.segments.add(seg)
   runScrub(src, result)
+  if r.snapshotDamaged:
+    result.findings.add(ScrubFinding(kind: sfSnapshot))
+
+proc storeGeneration(dir: string): tuple[pinned: seq[(string, uint64)], sizes: seq[(string, int64)]] =
+  ## `pinned`: what appending never changes. A writer replaces `index.snap` and `cells.slab` by
+  ## rename and unlinks segments only when it reclaims space. `sizes` shows that it wrote at all.
+  try:
+    for kind, path in walkDir(dir):
+      let name = extractFilename(path)
+      var st: Stat
+      if posix.stat(path.cstring, st) != 0: continue
+      if name == "index.snap" or name == "cells.slab" or name.endsWith(".slab") or
+         (name.startsWith("handles.") and name.endsWith(".wal")):
+        result.pinned.add((name, uint64(st.st_ino)))
+        result.sizes.add((name, int64(st.st_size)))
+  except OSError:
+    discard
+  result.pinned.sort()
+  result.sizes.sort()
+
+proc openLockFreeReader*(dir: string): RoCaosSnapshotReader =
+  ## A snapshot reader of the store in `dir` that takes no lock and writes nothing, so it works
+  ## while another process holds `rocaos.lock` and never makes that writer wait. The view is
+  ## the committed prefix of the log as found; queued, unflushed writes are not in it. An
+  ## attempt that a reclaiming writer overtook is repeated.
+  const Attempts = 200
+  for attempt in 1 .. Attempts:
+    let before = storeGeneration(dir)
+    var ds: RoCaosDiskStore
+    try:
+      ds = openRoCaosDiskStore(dir, readOnly = true)
+      result = openSnapshotReader(ds)
+      result.tornTail = ds.lastRecovery.hadTruncation
+      result.snapshotDamaged = ds.lastRecovery.snapshotFallbackUsed
+      ds.close()
+      let after = storeGeneration(dir)
+      var replaced = false
+      for entry in before.pinned:
+        if entry notin after.pinned: replaced = true
+      if not replaced or attempt == Attempts:
+        return
+      result.close()
+    except CatchableError:
+      if ds != nil: ds.close()
+      # Nothing changed meanwhile: the failure is the store's, not a race.
+      if attempt == Attempts or storeGeneration(dir) == before:
+        raise
+    sleep(min(attempt, 20))
 
 proc findSealed(r: RoCaosSnapshotReader, oid: Digest256,
                 states: set[uint8]): tuple[view, entry: int] =

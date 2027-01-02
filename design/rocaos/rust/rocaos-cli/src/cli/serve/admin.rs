@@ -273,14 +273,10 @@ impl Stats {
     }
 }
 
-/// `GET /admin/doctor`: writers wait while the store is copied, not while the copy is examined.
+/// `GET /admin/doctor`. The writer lock is only held to pin the snapshot.
 fn examine(d: &Daemon) -> Result<Response> {
-    let copy = {
-        let mut repo = d.repo.lock().map_err(|_| Error::io("writer lock"))?;
-        repo.flush()?;
-        doctor::Scratch::copy(repo.dir())?
-    };
-    let report = doctor::examine(copy)?;
+    let reader = d.repo.lock().map_err(|_| Error::io("writer lock"))?.store().reader()?;
+    let report = doctor::examine(&reader, true)?;
     let response = Response::json(report.json());
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs());
     *d.admin.last_doctor.lock().map_err(|_| Error::io("doctor lock"))? = Some((timestamp, report));

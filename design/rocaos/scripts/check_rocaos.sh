@@ -186,6 +186,14 @@ if want rust; then
   if command -v cargo >/dev/null 2>&1; then
     ROCAOS_LIB_DIR="$WORK_TMP" CARGO_TARGET_DIR="$WORK_TMP/cargo" RUST_TEST_THREADS=2 \
       cargo test --manifest-path rust/Cargo.toml --jobs 2
+    # A push whose commit succeeded and whose maintenance failed, from a library that can
+    # inject that.
+    nim c --parallelBuild:2 --app:staticLib --noMain --mm:atomicArc --threads:on -d:useMalloc -d:release \
+      --passC:-fPIC -d:rocaosFaultInjection --nimcache:"$WORK_TMP/nc_fault_rust" \
+      -o:"$WORK_TMP/fault/librocaos.a" src/rocaos_c_api.nim >/dev/null
+    ROCAOS_LIB_DIR="$WORK_TMP/fault" CARGO_TARGET_DIR="$WORK_TMP/cargo" RUST_TEST_THREADS=2 \
+      cargo test --manifest-path rust/Cargo.toml --jobs 2 -p rocaos-cli --features fault-injection \
+      --test fast_pack_push_and_doctor post_commit
   else
     echo "[check_rocaos] cargo not on PATH: skipping rust/ tests."
   fi

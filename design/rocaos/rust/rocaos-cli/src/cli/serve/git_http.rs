@@ -6,15 +6,15 @@ use rocaos::HeadStatus;
 use rocaos_cli::{
     object::{self, Algo, Kind, Oid},
     pack,
-    repo::{self, Objects},
+    repo::{self, Incoming, Objects, RefUpdate},
     Error, Result, EXIT_CLOSURE,
 };
 
-use super::{http::Response, Daemon, View};
+use super::{http::Response, Daemon, Hosted, View};
 
 const AGENT: &str = concat!("agent=rocaos/", env!("CARGO_PKG_VERSION"), " object-format=sha1");
 const UPLOAD_CAPS: &str = "multi_ack_detailed side-band-64k ofs-delta";
-const RECEIVE_CAPS: &str = "report-status delete-refs side-band-64k ofs-delta";
+const RECEIVE_CAPS: &str = "report-status delete-refs side-band-64k ofs-delta atomic";
 /// Payload of one side-band packet: 65520 minus the length and the band.
 const BAND: usize = 65515;
 
@@ -336,6 +336,53 @@ fn one_line(e: &Error) -> String {
     e.message.replace(['\n', '\0'], " ")
 }
 
+/// Only what is advertised can be pushed.
+fn pushable(name: &str) -> bool {
+    name.starts_with("refs/heads/") || name.starts_with("refs/tags/")
+}
+
+/// An `--atomic` push: the pack and every ref in one write batch, all or nothing. Returns the
+/// status report.
+fn atomic_push(repo: &mut Hosted, commands: &[Command], data: &[u8]) -> Vec<u8> {
+    let updates: Vec<RefUpdate> = commands
+        .iter()
+        .map(|c| RefUpdate {
+            algo: Algo::Sha1,
+            name: c.name.clone(),
+            new: c.new,
+            expect: Some(c.old),
+        })
+        .collect();
+    let refused = match commands.iter().find(|c| !pushable(&c.name)) {
+        Some(c) => Some((Some(c.name.clone()), "only heads and tags may be pushed".to_string())),
+        None => {
+            let incoming = match data {
+                [] => Incoming::None,
+                data => Incoming::Pack(Algo::Sha1, data),
+            };
+            let applied = repo.apply_atomic(incoming, &updates, &[], true);
+            applied.err().map(|r| (r.name, one_line(&r.error)))
+        }
+    };
+    let mut report = Vec::new();
+    match &refused {
+        Some((None, why)) => pkt(&mut report, format!("unpack {why}\n")),
+        _ => pkt(&mut report, "unpack ok\n"),
+    }
+    for c in commands {
+        let line = match &refused {
+            None => format!("ok {}\n", c.name),
+            Some((name, why)) if name.as_ref().is_none_or(|n| *n == c.name) => {
+                format!("ng {} {why}\n", c.name)
+            }
+            Some(_) => format!("ng {} atomic push failed\n", c.name),
+        };
+        pkt(&mut report, line);
+    }
+    flush(&mut report);
+    report
+}
+
 /// `POST /git-receive-pack`
 pub fn receive_pack(daemon: &Daemon, mut data: &[u8]) -> Result<Response> {
     const SERVICE: &str = "git-receive-pack";
@@ -366,7 +413,11 @@ pub fn receive_pack(daemon: &Daemon, mut data: &[u8]) -> Result<Response> {
         return Ok(result(SERVICE, Vec::new()));
     }
 
+    let atomic = caps.split(' ').any(|c| c == "atomic");
     let statuses = daemon.write(|repo| {
+        if atomic {
+            return Ok(atomic_push(repo, &commands, data));
+        }
         // One write batch: the whole pack is stored, or none of it.
         let unpacked = if data.is_empty() { Ok(()) } else { repo.ingest_pack(Algo::Sha1, data) };
         let unpacked = unpacked.map_err(|e| match e.code {
@@ -394,10 +445,7 @@ pub fn receive_pack(daemon: &Daemon, mut data: &[u8]) -> Result<Response> {
             for c in &commands {
                 let outcome = match &unpacked {
                     // Only what is advertised can be pushed.
-                    Ok(_)
-                        if !(c.name.starts_with("refs/heads/")
-                            || c.name.starts_with("refs/tags/")) =>
-                    {
+                    Ok(_) if !pushable(&c.name) => {
                         Err(Error::usage("only heads and tags may be pushed"))
                     }
                     Ok(_) => daemon.update_ref(repo, &c.name, c.new, Some(c.old)),

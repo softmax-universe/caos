@@ -998,6 +998,18 @@ static void test_batch_and_pack(const char* base_dir) {
     assert(rocaos_reader_doctor(after, 0, NULL) == ROCAOS_ERR_INVALID_ARG);
     rocaos_reader_close(after);
 
+    /* A lock-free reader of the directory, while `dst` holds `rocaos.lock`. */
+    rocaos_reader_t* unlocked = NULL;
+    int32_t torn = -1;
+    assert(rocaos_reader_open_dir(dst_dir, &unlocked, &torn) == ROCAOS_OK && torn == 0);
+    assert(rocaos_reader_doctor(unlocked, 1, &doctor) == ROCAOS_OK);
+    assert(doctor.healthy && doctor.live_objects == 3 && doctor.scrub.records_verified == 3);
+    rocaos_doctor_report_free(&doctor);
+    rocaos_reader_close(unlocked);
+    assert(rocaos_reader_open_dir(NULL, &unlocked, NULL) == ROCAOS_ERR_INVALID_ARG);
+    assert(rocaos_reader_open_dir("does-not-exist", &unlocked, NULL) == ROCAOS_ERR_IO);
+    assert(unlocked == NULL);
+
     /* Closing drops an open batch. */
     assert(rocaos_begin_batch(dst) == ROCAOS_OK);
     assert(rocaos_close(dst, 0) == ROCAOS_OK);
@@ -1517,6 +1529,6 @@ int main(int argc, char** argv) {
     test_scrub_and_backup(dir_buf);
     test_batch_and_pack(dir_buf);
 
-    printf("  -> C FFI test_rocaos_c_ffi PASS (74-fn ABI: atomic write batches with multi-ref CAS, reader ref snapshots and doctor, Pack v2 ingestion, online scrub, hot backup, writer flock, rolling WAL, SHA-1/SHA-256, LtHash1024 workspaces/mounts/IBLT, Phase 5 rotary cells/deltas/Pack v2, rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 v6 index.snap reopen, commit horizon GC under reader threads, ROCAOS_ERR_CORRUPTION zero-mutation refusal).\n");
+    printf("  -> C FFI test_rocaos_c_ffi PASS (75-fn ABI: atomic write batches with multi-ref CAS, reader ref snapshots and doctor, Pack v2 ingestion, online scrub, hot backup, writer flock, rolling WAL, SHA-1/SHA-256, LtHash1024 workspaces/mounts/IBLT, Phase 5 rotary cells/deltas/Pack v2, rolling 4 KiB slabs, P1 gitlink GC, P2 closure, P5 revival, P8 CAS refs, RIS1 v6 index.snap reopen, commit horizon GC under reader threads, ROCAOS_ERR_CORRUPTION zero-mutation refusal).\n");
     return 0;
 }

@@ -5,5 +5,9 @@ edition = "2021"
 publish = false
 description = "Safe wrapper over librocaos: Git object store with concurrent snapshot readers"
 
+[features]
+# Tests only: needs a librocaos built with `-d:rocaosFaultInjection`.
+fault-injection = []
+
 [dependencies]
 rocaos-sys = { path = "../rocaos-sys" }

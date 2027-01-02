@@ -11,7 +11,7 @@ use std::{
 use rocaos_cli::{
     object::{self, Algo, Kind, Oid},
     pack,
-    repo::{self, Objects, Repo, Usage},
+    repo::{self, Incoming, Objects, RefUpdate, Repo, Usage},
     Error, Result, EXIT_CLOSURE, EXIT_CONFLICT, EXIT_CORRUPTION,
 };
 
@@ -133,37 +133,62 @@ pub fn import_git(args: &Args) -> Result<()> {
             Err(Error::new(EXIT_CLOSURE, what))
         })
     };
-    let stored = match batched {
-        Some(data) => {
-            let mut missing = 0;
-            for oid in &order {
-                missing += usize::from(!repo.contains(oid)?);
-            }
-            if missing == order.len() {
-                // Nothing is there yet: the pack goes to the engine as it is.
-                repo.ingest_pack(algo, &data)?;
-                missing
-            } else {
-                // Only what is new, still as one batch.
-                repo.import_atomic(&roots, &mut source_of)?
-            }
-        }
-        None => repo.import_bulk(&roots, &mut source_of)?,
+    let mut missing = 0;
+    for oid in &order {
+        missing += usize::from(!repo.contains(oid)?);
+    }
+    let head = head.filter(|h| refs.iter().any(|r| r.0 == *h));
+    // The objects, every ref and HEAD in one write batch, unless that is too large.
+    let incoming = match &batched {
+        // Nothing is there yet: the pack goes to the engine as it is.
+        Some(data) if missing == objects => Some(Incoming::Pack(algo, data)),
+        Some(_) => repo
+            .missing_objects(&roots, &mut source_of)?
+            .map(|new| Incoming::Objects(algo, new)),
+        None => None,
     };
-    // One flush for all the refs.
-    repo.deferred(|repo| {
-        repo.reserve_names(algo, refs.iter().map(|r| r.0.as_str()))?;
+    let mut atomic = None;
+    if let Some(incoming) = incoming {
+        let mut updates = Vec::new();
         for (name, oid) in &refs {
             let old = repo.get_ref(algo, name)?;
             if old != Some(*oid) {
-                repo.set_ref(name, *oid, Some(old))?;
+                let (name, new) = (name.clone(), Some(*oid));
+                updates.push(RefUpdate { algo, name, new, expect: Some(old) });
             }
         }
-        if let Some(head) = head.filter(|h| refs.iter().any(|r| r.0 == *h)) {
-            repo.set_head(algo, &head)?;
+        let heads: Vec<_> = head.iter().map(|h| (algo, h.clone())).collect();
+        let count = match &incoming {
+            Incoming::Objects(_, new) => new.len(),
+            _ => missing,
+        };
+        match repo.apply_atomic(incoming, &updates, &heads, false) {
+            Ok(_) => atomic = Some(count),
+            Err(refused) if refused.is_too_large() => {}
+            Err(refused) => return Err(refused.error),
         }
-        Ok(())
-    })?;
+    }
+    let stored = match atomic {
+        Some(stored) => stored,
+        // Too large: object by object, then one flush for all the refs.
+        None => {
+            let stored = repo.import_bulk(&roots, &mut source_of)?;
+            repo.deferred(|repo| {
+                repo.reserve_names(algo, refs.iter().map(|r| r.0.as_str()))?;
+                for (name, oid) in &refs {
+                    let old = repo.get_ref(algo, name)?;
+                    if old != Some(*oid) {
+                        repo.set_ref(name, *oid, Some(old))?;
+                    }
+                }
+                if let Some(head) = &head {
+                    repo.set_head(algo, head)?;
+                }
+                Ok(())
+            })?;
+            stored
+        }
+    };
     repo.close(true)?;
 
     if args.has("--verify") {

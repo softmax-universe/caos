@@ -125,6 +125,50 @@ class BackupStats:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True)
+class RefEntry:
+    name: str
+    algo: str
+    target: str
+
+
+@dataclass(frozen=True, slots=True)
+class DoctorSegment:
+    id: int
+    bytes: int
+    live_bytes: int
+    tombstoned_bytes: int
+    dead_bytes: int
+    cold: bool
+
+
+@dataclass(frozen=True, slots=True)
+class DoctorReport:
+    """:meth:`Reader.doctor`: health and space use as of the reader's open."""
+
+    healthy: bool
+    live_objects: int
+    tombstoned_objects: int
+    reclaimed_objects: int
+    cold_tier_objects: int
+    wal_segments: int
+    wal_tail_frames: int
+    wal_bytes: int
+    cells_bytes: int
+    cells_allocated_bytes: int
+    cells_reclaimable_bytes: int
+    commit_horizon: int
+    would_tombstone: int
+    tombstoned_unreachable: int
+    segments_compactable: int
+    reclaimable_bytes: int
+    index_snapshot: bool
+    shallow: bool
+    segments: tuple[DoctorSegment, ...]
+    scrub: ScrubReport | None
+    errors: tuple[str, ...]
+
+
 def _cstr(value: str | bytes, what: str) -> bytes:
     if isinstance(value, str):
         value = value.encode("utf-8", "surrogateescape")
@@ -181,34 +225,40 @@ def _take_buffer(lib: ctypes.CDLL, function, *args, extra=()) -> tuple[int, byte
             lib.rocaos_free_buffer(buf)
 
 
-def _run_scrub(lib: ctypes.CDLL, fn_name: str, arg: object) -> tuple[int, ScrubReport]:
-    raw = _ffi.ScrubReportStruct()
-    try:
-        rc = getattr(lib, fn_name)(arg, ctypes.byref(raw))
-        items: list[ScrubFinding] = []
-        if raw.findings and raw.finding_count:
-            for i in range(raw.finding_count):
-                entry = raw.findings[i]
-                oid = entry.oid_hex.decode("utf-8", "replace")
-                items.append(
-                    ScrubFinding(
-                        segment_id=entry.seg_id,
-                        offset=entry.offset,
-                        oid_hex=oid or None,
-                        failure_kind=entry.failure_kind.decode("utf-8", "replace"),
-                    )
+def _scrub_report(raw: _ffi.ScrubReportStruct) -> ScrubReport:
+    """Copies a C scrub report, which the caller still owns."""
+    items: list[ScrubFinding] = []
+    if raw.findings and raw.finding_count:
+        for i in range(raw.finding_count):
+            entry = raw.findings[i]
+            oid = entry.oid_hex.decode("utf-8", "replace")
+            items.append(
+                ScrubFinding(
+                    segment_id=entry.seg_id,
+                    offset=entry.offset,
+                    oid_hex=oid or None,
+                    failure_kind=entry.failure_kind.decode("utf-8", "replace"),
                 )
-    finally:
-        lib.rocaos_scrub_report_free(ctypes.byref(raw))
-    if rc < 0 and (not items or rc != RocaosCorruptionError.code):
-        raise _ffi.error_for(rc, lib.rocaos_last_error(), fn_name)
-    return rc, ScrubReport(
+            )
+    return ScrubReport(
         segments_checked=raw.segments_checked,
         ridx_checked=raw.ridx_checked,
         records_verified=raw.records_verified,
         cells_verified=raw.cells_verified,
         findings=tuple(items),
     )
+
+
+def _run_scrub(lib: ctypes.CDLL, fn_name: str, arg: object) -> tuple[int, ScrubReport]:
+    raw = _ffi.ScrubReportStruct()
+    try:
+        rc = getattr(lib, fn_name)(arg, ctypes.byref(raw))
+        report = _scrub_report(raw)
+    finally:
+        lib.rocaos_scrub_report_free(ctypes.byref(raw))
+    if rc < 0 and (not report.findings or rc != RocaosCorruptionError.code):
+        raise _ffi.error_for(rc, lib.rocaos_last_error(), fn_name)
+    return rc, report
 
 
 def scrub_dir(path: StrPath) -> ScrubReport:
@@ -364,10 +414,14 @@ class Store(LocalQueries):
 
     @contextlib.contextmanager
     def write_batch(self) -> Iterator[Store]:
-        """An atomic batch of object posts. Inside ``with``, :meth:`post_object` and
+        """An atomic batch of object posts and ref updates: one atomic WAL commit. The yielded
+        batch is this store. Inside ``with``, :meth:`post_object` and
         :meth:`post_blob` only stage: ids are returned, but nothing can read or name the objects
         before the batch is committed. A clean exit commits them all at once and durably, also
-        with ``sync_every_commit=False``; an exception aborts. Every other write is immediate.
+        with ``sync_every_commit=False``; an exception aborts. 
+        :meth:`cas_ref_sha1`, :meth:`delete_ref_sha1` (and ``_sha256``) and
+        :meth:`ingest_pack_sha1` stage too; every other write, :meth:`cas_ref`,
+        :meth:`delete_ref` and :meth:`ingest_pack` included, keeps its immediate meaning.
         :class:`RocaosPostCommitError` and :class:`RocaosPoisonedError` from the commit mean that
         the batch is stored (after the latter, close and reopen the store).
 
@@ -402,11 +456,52 @@ class Store(LocalQueries):
         self._call(name, data, len(data), ctypes.byref(info))
         return PackIngestInfo(info.object_count, info.tag_count)
 
+    def _batch_cas(self, algo: str, name: str, target: str, expected_old: str | None) -> None:
+        old = None if expected_old is None else _cstr(expected_old, "expected_old")
+        if old:
+            old = _oid(expected_old, algo)
+        ref = _cstr(name, "ref name")
+        self._call(f"rocaos_batch_cas_ref_{algo}", ref, _oid(target, algo), old)
+
+    def cas_ref_sha1(self, name: str, target: str, expected_old: str | None = None) -> None:
+        """Stages a compare-and-swap in the open :meth:`write_batch`, reading ``expected_old``
+        as :meth:`cas_ref` does. It is compared at commit; a stale one rejects the whole batch,
+        objects included. Refused outside a batch."""
+        self._batch_cas("sha1", name, target, expected_old)
+
+    def cas_ref_sha256(self, name: str, target: str, expected_old: str | None = None) -> None:
+        self._batch_cas("sha256", name, target, expected_old)
+
+    def _batch_delete(self, algo: str, name: str, expected_old: str | None) -> None:
+        old = None if expected_old is None else _oid(expected_old, algo)
+        self._call(f"rocaos_batch_delete_ref_{algo}", _cstr(name, "ref name"), old)
+
+    def delete_ref_sha1(self, name: str, expected_old: str | None = None) -> None:
+        """Stages a ref deletion in the open :meth:`write_batch`."""
+        self._batch_delete("sha1", name, expected_old)
+
+    def delete_ref_sha256(self, name: str, expected_old: str | None = None) -> None:
+        self._batch_delete("sha256", name, expected_old)
+
+    def _ingest_pack_here(
+        self, pack: bytes | bytearray | memoryview, algo: str
+    ) -> PackIngestInfo:
+        """Stages the pack in this thread's open batch; else a batch of its own."""
+        with self._lock:  # a batch holds the lock, so the flag is this thread's
+            if not self._in_batch:
+                return self.ingest_pack(pack, algo=algo)
+            data = _buffer(pack)
+            info = _ffi.PackIngestInfoStruct()
+            name = f"rocaos_batch_ingest_pack_{algo}"
+            self._call(name, data, len(data), ctypes.byref(info))
+            return PackIngestInfo(info.object_count, info.tag_count)
+
     def ingest_pack_sha1(self, pack: bytes | bytearray | memoryview) -> PackIngestInfo:
-        return self.ingest_pack(pack, algo="sha1")
+        """:meth:`ingest_pack`; inside :meth:`write_batch` it stages in that batch instead."""
+        return self._ingest_pack_here(pack, "sha1")
 
     def ingest_pack_sha256(self, pack: bytes | bytearray | memoryview) -> PackIngestInfo:
-        return self.ingest_pack(pack, algo="sha256")
+        return self._ingest_pack_here(pack, "sha256")
 
     def head_object(self, oid: str, *, count_touch: bool = False) -> HeadStatus:
         algo = _algo_of(oid)
@@ -684,6 +779,84 @@ class Reader(LocalQueries):
             if rc < 0:
                 self._raise(rc, handle, name)
         return GitObject(oid, _KINDS[kind.value], raw)
+
+    def _get_ref(self, algo: str, name: str) -> str:
+        function = f"rocaos_reader_get_ref_{algo}"
+        ref = _cstr(name, "ref name")
+        out = _hex_out()
+        with self._borrow() as handle:
+            rc = getattr(self._lib, function)(handle, ref, out)
+            if rc < 0:
+                self._raise(rc, handle, function)
+        return out.value.decode("ascii")
+
+    def get_ref(self, name: str, *, algo: str = "sha1") -> str:
+        """The engine ref as it was at open, consistent with the objects this reader sees."""
+        return self._get_ref(_check_algo(algo), name)
+
+    def get_ref_sha1(self, name: str) -> str:
+        return self._get_ref("sha1", name)
+
+    def get_ref_sha256(self, name: str) -> str:
+        return self._get_ref("sha256", name)
+
+    def list_refs(self) -> tuple[RefEntry, ...]:
+        """Every ref as it was at open: SHA-1 first, each namespace sorted by name."""
+        raw = _ffi.RefListStruct()
+        with self._borrow() as handle:
+            try:
+                rc = self._lib.rocaos_reader_list_refs(handle, ctypes.byref(raw))
+                if rc < 0:
+                    self._raise(rc, handle, "rocaos_reader_list_refs")
+                return tuple(
+                    RefEntry(
+                        name=entry.name.decode("utf-8", "surrogateescape"),
+                        algo="sha1" if entry.is_sha1 else "sha256",
+                        target=entry.target_hex.decode("ascii"),
+                    )
+                    for entry in (raw.refs[i] for i in range(raw.count))
+                )
+            finally:
+                self._lib.rocaos_ref_list_free(ctypes.byref(raw))
+
+    def doctor(self, *, full_scrub: bool = True) -> DoctorReport:
+        """Space use, a GC and compaction dry run and, with ``full_scrub``, a scrub of this
+        snapshot. Takes no lock and writes nothing, so the writer goes on. Damage is reported
+        in ``healthy``, not raised."""
+        raw = _ffi.DoctorReportStruct()
+        with self._borrow() as handle:
+            try:
+                rc = self._lib.rocaos_reader_doctor(handle, int(full_scrub), ctypes.byref(raw))
+                if rc < 0 and rc != RocaosCorruptionError.code:
+                    message = self._lib.rocaos_last_error()
+                    raise _ffi.error_for(rc, message, "rocaos_reader_doctor")
+                segments = (raw.segments[i] for i in range(raw.segment_count))
+                report = DoctorReport(
+                    healthy=bool(raw.healthy),
+                    index_snapshot=bool(raw.index_snapshot),
+                    shallow=bool(raw.shallow),
+                    segments=tuple(
+                        DoctorSegment(
+                            id=s.seg_id,
+                            bytes=s.bytes,
+                            live_bytes=s.live_bytes,
+                            tombstoned_bytes=s.tombstoned_bytes,
+                            dead_bytes=s.dead_bytes,
+                            cold=bool(s.cold),
+                        )
+                        for s in segments
+                    ),
+                    scrub=_scrub_report(raw.scrub) if raw.scrubbed else None,
+                    errors=tuple(
+                        raw.errors[i].decode("utf-8", "replace") for i in range(raw.error_count)
+                    ),
+                    **{name: getattr(raw, name) for name in _ffi.DOCTOR_COUNTS},
+                )
+            finally:
+                self._lib.rocaos_doctor_report_free(ctypes.byref(raw))
+        if rc == RocaosCorruptionError.code:
+            self._store._saw_corruption = True
+        return report
 
     def apply_touches(self) -> None:
         """Records this reader's traffic for GC retention. A writer call: it takes the store

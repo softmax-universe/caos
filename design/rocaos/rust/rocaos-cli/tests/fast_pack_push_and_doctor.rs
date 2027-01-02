@@ -9,11 +9,12 @@ use std::{
     ops::ControlFlow,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Instant, SystemTime},
 };
 
-use rocaos::{ObjectKind, OpenOptions, Sha1Oid};
+use rocaos::{Expect, ObjectKind, OpenOptions, Sha1Oid};
 use rocaos_cli::{
     grep,
     json::Json,
@@ -145,13 +146,19 @@ impl Drop for Server {
 
 impl Server {
     fn start(t: &Sandbox, store: &str, args: &[&str]) -> Server {
-        let mut child = Command::new(ROCAOS)
-            .args(["serve", store, "--http", "127.0.0.1:0"])
+        Self::start_with_env(t, store, args, &[])
+    }
+
+    fn start_with_env(t: &Sandbox, store: &str, args: &[&str], envs: &[(&str, &str)]) -> Server {
+        let mut cmd = Command::new(ROCAOS);
+        cmd.args(["serve", store, "--http", "127.0.0.1:0"])
             .args(args)
             .current_dir(&t.0)
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
         let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
         let line = lines.next().expect("server exited").unwrap();
         let http = line.strip_prefix("rocaos serve HTTP ").expect(&line).to_string();
@@ -387,9 +394,10 @@ fn admin_doctor_and_ui_health_need_the_token() {
     assert!(number(&report, &["objects", "live"]) > 10);
     assert!(server.request("GET", "/ui", &bearer).1.contains("segment utilization"));
 
-    // The CLI does not copy a store that a server is writing.
-    let out = t.run(ROCAOS, "", &["doctor", "store"]);
-    assert_eq!(out.status.code(), Some(7), "{}", String::from_utf8_lossy(&out.stderr));
+    // The CLI examines the store while the server holds `rocaos.lock`.
+    let out = t.run(ROCAOS, "", &["doctor", "store", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(json(&String::from_utf8_lossy(&out.stdout)).get("ok"), Some(&Json::Bool(true)));
     drop(server);
 
     let open = Server::start(&t, "store", &[]);
@@ -500,4 +508,271 @@ fn bulk_push_and_import_throughput() {
 
     t.ok(ROCAOS, "", &["fsck", "pushed"]);
     t.ok(ROCAOS, "", &["fsck", "imported"]);
+}
+
+/// Every file of the store and its size: what a refused push must leave alone.
+fn sizes(dir: &Path) -> Vec<(String, u64)> {
+    fingerprint(dir).into_iter().map(|(name, data, _)| (name, data.len() as u64)).collect()
+}
+
+/// `git push --atomic` of a good new branch, an update of `main` and a blob as a branch.
+fn refused_atomic_push(t: &Sandbox, url: &str) {
+    let blob = t.git("work", &["rev-parse", "HEAD:first"]);
+    let bad = format!("{blob}:refs/heads/bad");
+    let out = t.run("git", "work", &["push", "--atomic", url, "main", "main:refs/heads/new", &bad]);
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{errors}");
+    assert!(errors.contains("atomic push failed"), "{errors}");
+    assert!(errors.contains("branch has to point to a commit"), "{errors}");
+}
+
+#[test]
+fn an_atomic_push_moves_every_ref_or_none() {
+    let t = Sandbox::new("atomicpush");
+    t.work("work", "sha1", 20);
+    t.ok(ROCAOS, "", &["init", "local"]);
+    t.ok(ROCAOS, "", &["init", "served"]);
+    let server = Server::start(&t, "served", &["--bearer-token-file", "token"]);
+    let bearer = format!("Authorization: Bearer {TOKEN}\r\n");
+    let local = format!("rocaos://{}", t.path("local").display());
+    let http = format!("http://x:{TOKEN}@{}/", server.http);
+    let tail = || {
+        let reply = server.request("GET", "/admin/doctor", &bearer).1;
+        let report = json(reply.split_once("\r\n\r\n").unwrap().1);
+        (number(&report, &["wal", "tail_frames"]), number(&report, &["objects", "live"]))
+    };
+
+    // Into empty stores: not a ref, not an object.
+    let empty = tail();
+    for url in [&local, &http] {
+        refused_atomic_push(&t, url);
+        assert_eq!(t.git("", &["ls-remote", url]), "");
+    }
+    assert_eq!(tail(), empty);
+    let report = json(&t.ok(ROCAOS, "", &["doctor", "local", "--json"]));
+    assert_eq!(number(&report, &["objects", "live"]), 0);
+
+    // Branches and tags arrive together, over HTTP as one WAL frame.
+    for url in [&local, &http] {
+        t.git("work", &["push", "-q", "--atomic", url, "main", "side", "inner", "outer"]);
+    }
+    assert_eq!(tail().0, empty.0 + 1);
+    t.clone_matches("work", &local, "c1");
+    t.clone_matches("work", &http, "c2");
+
+    // With history: the refs and objects of a refused push do not appear either.
+    t.commit("work", "third", "three\n");
+    let before = (t.git("", &["ls-remote", &local]), t.git("", &["ls-remote", &http]), tail());
+    let files = sizes(&t.path("served"));
+    for url in [&local, &http] {
+        refused_atomic_push(&t, url);
+    }
+    assert_eq!(before, (t.git("", &["ls-remote", &local]), t.git("", &["ls-remote", &http]), tail()));
+    assert_eq!(files, sizes(&t.path("served")));
+
+    // Without `--atomic` the good refs of the same push move.
+    let blob = t.git("work", &["rev-parse", "HEAD:first"]);
+    let bad = format!("{blob}:refs/heads/bad");
+    assert!(!t.run("git", "work", &["push", &http, "main", &bad]).status.success());
+    assert!(t.git("", &["ls-remote", &http, "refs/heads/main"]).starts_with(
+        &t.git("work", &["rev-parse", "main"])
+    ));
+
+    // A stale compare-and-swap of one of two refs, as a racing pusher sends it.
+    let main = t.git("work", &["rev-parse", "main"]);
+    let side = t.git("work", &["rev-parse", "side"]);
+    let zero = "0".repeat(40);
+    let pkt = |line: String| format!("{:04x}{line}", line.len() + 4);
+    let body = pkt(format!("{zero} {side} refs/heads/fresh\0report-status atomic\n"))
+        + &pkt(format!("{side} {side} refs/heads/main\n"))
+        + "0000";
+    let mut stream = TcpStream::connect(&server.http).unwrap();
+    write!(
+        stream,
+        "POST /git-receive-pack HTTP/1.1\r\nHost: {}\r\n{bearer}Content-Type: \
+         application/x-git-receive-pack-request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        server.http,
+        body.len()
+    )
+    .unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    assert!(reply.contains("ng refs/heads/fresh atomic push failed"), "{reply}");
+    assert!(reply.contains("ng refs/heads/main compare-and-swap conflict"), "{reply}");
+    assert_eq!(t.git("", &["ls-remote", &http, "refs/heads/fresh"]), "");
+    assert!(t.git("", &["ls-remote", &http, "refs/heads/main"]).starts_with(&main));
+
+    // Real `git push --atomic --force-with-lease` with a stale expected ref rolls back every ref.
+    let current_local_main = t
+        .git("", &["ls-remote", &local, "refs/heads/main"])
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    let stale_lease = format!("--force-with-lease=refs/heads/main:{side}");
+    let out_local = t.run(
+        "git",
+        "work",
+        &["push", "--atomic", &stale_lease, &local, "main", "side:refs/heads/fresh_local"],
+    );
+    assert!(!out_local.status.success(), "{}", String::from_utf8_lossy(&out_local.stderr));
+    assert_eq!(t.git("", &["ls-remote", &local, "refs/heads/fresh_local"]), "");
+    let reopened_local = Repo::open(&t.path("local")).unwrap();
+    assert_eq!(
+        reopened_local.get_ref(Algo::Sha1, "refs/heads/main").unwrap().map(|o| o.to_string()),
+        Some(current_local_main)
+    );
+    assert_eq!(reopened_local.get_ref(Algo::Sha1, "refs/heads/fresh_local").unwrap(), None);
+    drop(reopened_local);
+
+    // Deletions and updates together.
+    for url in [&local, &http] {
+        t.git("work", &["push", "-q", "--atomic", url, "main", ":refs/heads/side", ":refs/tags/outer"]);
+        assert_eq!(t.git("", &["ls-remote", url, "refs/heads/side", "refs/tags/outer"]), "");
+    }
+    t.ok(ROCAOS, "", &["fsck", "local"]);
+    drop(server);
+    t.ok(ROCAOS, "", &["fsck", "served"]);
+}
+
+#[test]
+fn doctor_runs_beside_a_writer_and_needs_no_tmpdir() {
+    let t = Sandbox::new("beside");
+    let dir = t.path("store");
+    let options = OpenOptions { max_segment_bytes: 1 << 20, grace_epochs: 1, ..Default::default() };
+    let mut store = options.open(&dir).unwrap();
+    let done = AtomicBool::new(false);
+    let post = |store: &rocaos::Store, i: u32| -> Sha1Oid {
+        let body = format!("blob {i} ").repeat(2000);
+        rocaos::ObjectStore::post(store, ObjectKind::Blob, body.as_bytes()).unwrap()
+    };
+    let first = post(&store, 0);
+    store.cas_ref("refs/tags/first", &first, Expect::Absent).unwrap();
+    let runs = thread::scope(|scope| {
+        let doctor = scope.spawn(|| {
+            let mut runs = 0;
+            while !done.load(Ordering::Relaxed) || runs == 0 {
+                // `TMPDIR` does not exist: a scratch copy would fail.
+                let out = t
+                    .command(ROCAOS, "", &["doctor", "store", "--json"])
+                    .env("TMPDIR", t.path("no-such-tmp"))
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+                runs += 1;
+            }
+            runs
+        });
+        // Rollovers, write batches, GC, compaction and index snapshots under the doctor.
+        for i in 1..600 {
+            let oid = post(&store, i);
+            if i % 3 == 0 {
+                let mut batch = store.begin_batch().unwrap();
+                batch.cas_ref(&format!("refs/tags/t{i}"), &oid, Expect::Any).unwrap();
+                batch.commit().unwrap();
+            }
+            if i % 50 == 0 {
+                store.advance_epoch().unwrap();
+                store.gc_stage1().unwrap();
+                store.gc_stage2().unwrap();
+                store.compact_segments(0.9).unwrap();
+            }
+            if i % 80 == 0 {
+                store.write_snapshot().unwrap();
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        doctor.join().unwrap()
+    });
+    println!("{runs} doctor runs beside the writer");
+    assert!(!t.path("no-such-tmp").exists());
+    // The writer still holds the lock, and the last view is of all of it.
+    let report = json(&t.ok(ROCAOS, "", &["doctor", "store", "--json"]));
+    assert_eq!(report.get("ok"), Some(&Json::Bool(true)));
+    drop(store);
+}
+
+/// The engine's failures after a batch's WAL commit, through the atomic push.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn post_commit_failures_are_committed_pushes() {
+    use rocaos_cli::repo::{Incoming, RefUpdate};
+
+    // `FaultPoint`: applying the batch (poisons the handle), the sync after the commit.
+    for point in [1, 3] {
+        let t = Sandbox::new(&format!("postcommit{point}"));
+        let dir = t.path("store");
+        let mut repo = Repo::open_or_create(&dir).unwrap();
+        let objects = chain(Algo::Sha1);
+        let commit = object::hash(Algo::Sha1, Kind::Commit, &objects[2].1);
+        let update = RefUpdate {
+            algo: Algo::Sha1,
+            name: "refs/heads/main".into(),
+            new: Some(commit),
+            expect: Some(None),
+        };
+        let pack = pack::write(Algo::Sha1, &objects);
+        repo.store().inject_fault(point).unwrap();
+        let done = repo
+            .apply_atomic(Incoming::Pack(Algo::Sha1, &pack), &[update], &[], true)
+            .unwrap_or_else(|r| panic!("refused a committed push: {}", r.error));
+        assert!(done.warning.is_some(), "the fault did not fire");
+        repo.close(true).unwrap();
+        let repo = Repo::open(&dir).unwrap();
+        assert_eq!(repo.get_ref(Algo::Sha1, "refs/heads/main").unwrap(), Some(commit));
+        assert!(repo.contains(&commit).unwrap());
+    }
+
+    // Real `git push --atomic` subprocesses over both `rocaos://` (`git-remote-rocaos`) and
+    // Smart-HTTP (`rocaos serve`) across post-WAL-commit faults (including `1` = mid-`applyBatch`
+    // handle poisoning): verify client success exit status AND refs/objects after reopen.
+    for point in [1, 2, 3, 4] {
+        let point_str = point.to_string();
+        let t = Sandbox::new(&format!("gitpush_postcommit{point}"));
+        t.work("work", "sha1", 12);
+        let expected_main = Oid::parse(&t.git("work", &["rev-parse", "main"])).unwrap();
+        let expected_side = Oid::parse(&t.git("work", &["rev-parse", "side"])).unwrap();
+
+        // 1. `git push --atomic` -> `git-remote-rocaos` (`rocaos://`)
+        t.ok(ROCAOS, "", &["init", "local"]);
+        let local_url = format!("rocaos://{}", t.path("local").display());
+        let out = t
+            .command("git", "work", &["push", "--atomic", &local_url, "main", "side"])
+            .env("ROCAOS_TEST_INJECT_FAULT", &point_str)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "helper point {point} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let reopened = Repo::open(&t.path("local")).unwrap();
+        assert_eq!(reopened.get_ref(Algo::Sha1, "refs/heads/main").unwrap(), Some(expected_main));
+        assert_eq!(reopened.get_ref(Algo::Sha1, "refs/heads/side").unwrap(), Some(expected_side));
+        assert!(reopened.contains(&expected_main).unwrap());
+        assert!(reopened.contains(&expected_side).unwrap());
+        drop(reopened);
+        t.ok(ROCAOS, "", &["fsck", "local"]);
+
+        // 2. `git push --atomic` -> Smart-HTTP (`rocaos serve`)
+        t.ok(ROCAOS, "", &["init", "served"]);
+        let server =
+            Server::start_with_env(&t, "served", &[], &[("ROCAOS_TEST_INJECT_FAULT", &point_str)]);
+        let http_url = format!("http://{}/", server.http);
+        let out = t.run("git", "work", &["push", "--atomic", &http_url, "main", "side"]);
+        assert!(
+            out.status.success(),
+            "http point {point} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        drop(server);
+        let reopened = Repo::open(&t.path("served")).unwrap();
+        assert_eq!(reopened.get_ref(Algo::Sha1, "refs/heads/main").unwrap(), Some(expected_main));
+        assert_eq!(reopened.get_ref(Algo::Sha1, "refs/heads/side").unwrap(), Some(expected_side));
+        assert!(reopened.contains(&expected_main).unwrap());
+        assert!(reopened.contains(&expected_side).unwrap());
+        drop(reopened);
+        t.ok(ROCAOS, "", &["fsck", "served"]);
+    }
 }

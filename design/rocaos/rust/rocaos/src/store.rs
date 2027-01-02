@@ -204,13 +204,22 @@ impl Store {
         parse_hex(&hex)
     }
 
+    /// Arms one post-commit failure point of the next batch commit (`FaultPoint` of the engine).
+    #[cfg(feature = "fault-injection")]
+    pub fn inject_fault(&self, point: i32) -> Result<()> {
+        extern "C" {
+            fn rocaos_test_inject_fault(store: *mut sys::rocaos_store_t, point: i32) -> i32;
+        }
+        self.call(|s| unsafe { rocaos_test_inject_fault(s, point) }).map(drop)
+    }
+
     /// Pins a snapshot for lock-free reads. It syncs pending writes and copies the object index
     /// (linear in the object count): share one reader rather than opening one per request.
     pub fn reader(&self) -> Result<Arc<Reader>> {
         let mut out = ptr::null_mut();
         self.call(|s| unsafe { sys::rocaos_reader_open(s, &mut out) })?;
         let raw = NonNull::new(out).ok_or_else(|| RocaosError::Io("no reader handle".into()))?;
-        Ok(Arc::new(Reader { raw }))
+        Ok(Arc::new(Reader { raw, torn_tail: false }))
     }
 
     /// Verifies everything committed so far without blocking the writer: only pinning the
@@ -595,6 +604,7 @@ impl<I: ObjectId> ObjectStore<I> for Store {
 /// later GC, compaction and even after the store is closed.
 pub struct Reader {
     raw: NonNull<sys::rocaos_reader_t>,
+    torn_tail: bool,
 }
 
 // SAFETY: a C reader is immutable apart from atomic touch flags, `head`/`get` may run on any
@@ -603,6 +613,26 @@ unsafe impl Send for Reader {}
 unsafe impl Sync for Reader {}
 
 impl Reader {
+    /// A reader of the store directory `dir`, without a [`Store`]: it takes no lock and writes
+    /// nothing, so it opens while another process holds `rocaos.lock` and never stalls that
+    /// writer. It sees the committed prefix of the log as found on disk.
+    pub fn open_dir(dir: impl AsRef<Path>) -> Result<Arc<Reader>> {
+        let dir = cstring(dir.as_ref().as_os_str().as_bytes())?;
+        let mut out = ptr::null_mut();
+        let mut torn = 0;
+        // SAFETY: a NUL-terminated path and two out-pointers.
+        let rc = unsafe { sys::rocaos_reader_open_dir(dir.as_ptr(), &mut out, &mut torn) };
+        check(rc, last_error)?;
+        let raw = NonNull::new(out).ok_or_else(|| RocaosError::Io("no reader handle".into()))?;
+        Ok(Arc::new(Reader { raw, torn_tail: torn != 0 }))
+    }
+
+    /// Whether [`Reader::open_dir`] left uncommitted trailing bytes out (an append in progress,
+    /// or a torn tail). Always `false` for a reader of a [`Store`].
+    pub fn torn_tail(&self) -> bool {
+        self.torn_tail
+    }
+
     /// The ref as it was at open, consistent with the objects this reader sees.
     pub fn get_ref<I: ObjectId>(&self, name: &str) -> Result<Option<I>> {
         let name = cstring(name.as_bytes())?;
@@ -928,7 +958,7 @@ impl WriteBatch<'_> {
         let mut out = ptr::null_mut();
         self.call(|s| unsafe { sys::rocaos_reader_open(s, &mut out) })?;
         let raw = NonNull::new(out).ok_or_else(|| RocaosError::Io("no reader handle".into()))?;
-        Ok(Arc::new(Reader { raw }))
+        Ok(Arc::new(Reader { raw, torn_tail: false }))
     }
 
     /// Checks `P2` closure and makes the whole batch durable and visible: one atomic WAL commit

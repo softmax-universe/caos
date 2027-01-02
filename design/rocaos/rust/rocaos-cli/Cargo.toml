@@ -13,6 +13,10 @@ path = "src/main.rs"
 name = "git-remote-rocaos"
 path = "src/git_remote.rs"
 
+[features]
+# Tests only: needs a librocaos built with `-d:rocaosFaultInjection`.
+fault-injection = ["rocaos/fault-injection"]
+
 [dependencies]
 rocaos = { path = "../rocaos" }
 rocaos-packet = { path = "../rocaos-packet" }

@@ -50,8 +50,18 @@ it):
   (`Reader::torn_tail`).
 
 The cost of the call is linear in the number of indexed records, plus reading every reachable
-tree and commit, plus the scrub. The call itself does not stall the writer. Only
-`rocaos_reader_open` is a store call.
+tree and commit, plus the scrub. The examination and scrub run without holding `storeLock` or
+`rocaos.lock` (only `rocaos_reader_open` acquires `storeLock` briefly to duplicate slab descriptors,
+while `rocaos_reader_open_dir` takes no writer lock at all). On physical `ext4` (`20,000` preloaded
+objects, `1 MiB` slabs, `150` durable `syncEveryCommit = true` 4-object + 2-ref `WriteBatch` commits
+in [`src/bench_reader_doctor_ext4.nim`](../src/bench_reader_doctor_ext4.nim), recorded in
+[`results/rocaos_wave8_ext4_reader_doctor.json`](../results/rocaos_wave8_ext4_reader_doctor.json)):
+
+| Concurrent diagnostic arm | Full-scrub runs | Writer `WriteBatch` commit `p50 / p95 / p99` | Writer `storeLock` wait `p99` |
+|---|---:|---:|---:|
+| Writer alone | `0` | `6,836.2 / 7,732.7 / 8,127.5 µs` | `0.6 µs` |
+| Beside `openLockFreeReader` + `doctor(fullScrub=true)` (`rocaos doctor`) | `3` (`3` healthy) | `7,129.2 / 8,016.5 / 8,453.2 µs` | `0.5 µs` |
+| Beside `openSnapshotReader` + `doctor(fullScrub=true)` (`GET /admin/doctor`) | `3` (`3` healthy) | `7,046.0 / 8,035.9 / 8,715.4 µs` | `0.4 µs` |
 
 `rocaos doctor`, `GET /admin/doctor` and the web UI are built on this call
 ([`FAST_PACK_PUSH_AND_DOCTOR.md`](FAST_PACK_PUSH_AND_DOCTOR.md)).
@@ -65,9 +75,25 @@ only while it checks that segment (one extra descriptor per running scrub) and, 
 been unlinked, reads the mapping instead. Only a sealed segment without a mapped index (a damaged
 slab, or a failed index write) still has its `.ridx` descriptor taken at open.
 
-With `R` readers open on a store of `N` sealed segments, the process holds about `R * (N + 2)`
-descriptors (before: `R * (2N + 2)`), and `rocaos_reader_open` makes `N` fewer path lookups on
-`ext4`. Descriptors of an unlinked slab keep its blocks allocated until the last reader closes,
-so long-lived readers delay the space that compaction gives back. The mappings add address space
-and page cache, not descriptors. `rocaos_reader_open` also copies the refs and the handle and
-workspace roots, so its cost grows linearly with their number.
+With `R` readers open on a store of `N` sealed segments, the process holds `R * (N + 2)` reader
+descriptors (before Wave 8.1 at `e671720`: `R * (2N + 2)`), and `rocaos_reader_open` makes `N`
+fewer path lookups on `ext4`. Measured on physical Linux `ext4` (`100,000` cold-tiered objects,
+`overlay = 0`, `300` opens/arm, `/proc/self/fd` inspection; `RLIMIT_NOFILE` raised above default
+`1024` for the `175+`-segment `8`-reader stress arm):
+
+| Arm (`100k` objects, `ext4`) | Version | Segs (`Total / Sealed`) | Writer FDs | `+1` Reader FDs (`+8` Readers, post-close leak) | `rocaos_reader_open` `p50 / p95 / p99` |
+|---|---|---:|---:|---:|---:|
+| `16 MiB` slabs | Pre-Wave 8.1 (`e671720`) | `2 / 1` | `+5` | `+4` (`+32`, leak `0`) | `4.50 / 4.70 / 8.38 µs` |
+| `16 MiB` slabs | Wave 8.1+ (shared `.ridx` `mmap`) | `2 / 1` | `+5` | `+3` (`+24`, leak `0`) | `3.41 / 3.84 / 9.80 µs` |
+| `1 MiB` slabs | Pre-Wave 8.1 (`e671720`) | `13 / 12` | `+16` | `+26` (`+208`, leak `0`) | `23.66 / 31.70 / 40.29 µs` |
+| `1 MiB` slabs | Wave 8.1+ (shared `.ridx` `mmap`) | `12 / 11` | `+15` | `+13` (`+104`, leak `0`) | `7.39 / 10.58 / 16.08 µs` |
+| `64 KiB` slabs | Pre-Wave 8.1 (`e671720`) | `183 / 182` | `+186` | `+366` (`+2,928`, leak `0`) | `332.01 / 356.50 / 366.62 µs` |
+| `64 KiB` slabs | Wave 8.1+ (shared `.ridx` `mmap`) | `176 / 175` | `+179` | `+177` (`+1,416`, leak `0`) | `65.00 / 80.91 / 88.19 µs` |
+
+Eliminating per-segment `ext4` pathname `.ridx` `open` syscalls drops per-sealed-segment open cost
+from `~1.82 µs` and `+2` FDs to `~0.37 µs` (`dup` only) and `+1` FD (`5.1x` faster `p50` and `4.2x`
+faster `p99` on the high-segment-count arm, `50%` fewer descriptors per reader). Descriptors of an
+unlinked slab keep its blocks allocated until the last reader closes, so long-lived readers delay
+the space that compaction gives back. The mappings add address space and page cache, not
+descriptors. `rocaos_reader_open` also copies the refs and the handle and workspace roots, so its
+cost grows linearly with their number.

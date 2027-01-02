@@ -2493,4 +2493,6 @@ when defined(rocaosFaultInjection):
         ds.injectFault = FaultPoint(point)
         if ds.injectFault == fpSnapshotWrite:
           ds.snapshotEveryWalFrames = 1 ## the C ABI has no setter for the periodic snapshot
+        elif ds.injectFault == fpRidxSeal and ds.maxSegmentBytes > 64:
+          ds.maxSegmentBytes = 64 ## force multi-object batch rollover so `ridxSealPending` runs
         ROCAOS_OK

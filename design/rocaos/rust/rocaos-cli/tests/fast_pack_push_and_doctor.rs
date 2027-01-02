@@ -9,8 +9,11 @@ use std::{
     ops::ControlFlow,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
-    thread,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread::{self, JoinHandle},
     time::{Instant, SystemTime},
 };
 
@@ -135,12 +138,17 @@ impl Sandbox {
 struct Server {
     child: Child,
     http: String,
+    stderr_lines: Arc<Mutex<Vec<String>>>,
+    stderr_thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -162,8 +170,25 @@ impl Server {
         let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
         let line = lines.next().expect("server exited").unwrap();
         let http = line.strip_prefix("rocaos serve HTTP ").expect(&line).to_string();
-        thread::spawn(move || lines.for_each(|l| eprintln!("server: {}", l.unwrap_or_default())));
-        Server { child, http }
+        let stderr_lines = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&stderr_lines);
+        let stderr_thread = Some(thread::spawn(move || {
+            for l in lines {
+                let text = l.unwrap_or_default();
+                eprintln!("server: {text}");
+                captured.lock().unwrap().push(text);
+            }
+        }));
+        Server { child, http, stderr_lines, stderr_thread }
+    }
+
+    fn stop_and_stderr(mut self) -> String {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+        self.stderr_lines.lock().unwrap().join("\n")
     }
 
     fn request(&self, method: &str, path: &str, headers: &str) -> (u16, String) {
@@ -620,10 +645,42 @@ fn an_atomic_push_moves_every_ref_or_none() {
     let reopened_local = Repo::open(&t.path("local")).unwrap();
     assert_eq!(
         reopened_local.get_ref(Algo::Sha1, "refs/heads/main").unwrap().map(|o| o.to_string()),
-        Some(current_local_main)
+        Some(current_local_main.clone())
     );
     assert_eq!(reopened_local.get_ref(Algo::Sha1, "refs/heads/fresh_local").unwrap(), None);
     drop(reopened_local);
+
+    // Direct `git-remote-rocaos` protocol CAS conflict (bypassing any client-side Git pre-check)
+    // proves server/helper-side atomic rollback across all pushed refs.
+    let mut helper_cmd = t.command(HELPER, "work", &["origin", &local]);
+    helper_cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut helper_child = helper_cmd.spawn().unwrap();
+    helper_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            format!(
+                "capabilities\noption atomic true\noption cas refs/heads/main:{side}\n\
+                 push refs/heads/main:refs/heads/main\npush refs/heads/side:refs/heads/fresh_helper\n\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let helper_out = helper_child.wait_with_output().unwrap();
+    let helper_stdout = String::from_utf8_lossy(&helper_out.stdout);
+    assert!(helper_stdout.contains("error refs/heads/main stale info"), "{helper_stdout}");
+    assert!(
+        helper_stdout.contains("error refs/heads/fresh_helper atomic push failed"),
+        "{helper_stdout}"
+    );
+    let reopened_helper = Repo::open(&t.path("local")).unwrap();
+    assert_eq!(
+        reopened_helper.get_ref(Algo::Sha1, "refs/heads/main").unwrap().map(|o| o.to_string()),
+        Some(current_local_main)
+    );
+    assert_eq!(reopened_helper.get_ref(Algo::Sha1, "refs/heads/fresh_helper").unwrap(), None);
+    drop(reopened_helper);
 
     // Deletions and updates together.
     for url in [&local, &http] {
@@ -699,8 +756,15 @@ fn doctor_runs_beside_a_writer_and_needs_no_tmpdir() {
 fn post_commit_failures_are_committed_pushes() {
     use rocaos_cli::repo::{Incoming, RefUpdate};
 
-    // `FaultPoint`: applying the batch (poisons the handle), the sync after the commit.
-    for point in [1, 3] {
+    const FAULT_POINTS: [(i32, &str); 4] = [
+        (1, "injected fault: fpApplyBatch"),
+        (2, "injected fault: fpRidxSeal"),
+        (3, "injected fault: fpPostCommitSync"),
+        (4, "injected fault: fpSnapshotWrite"),
+    ];
+
+    // Direct `Repo::apply_atomic` across all four post-WAL-commit `FaultPoint`s.
+    for (point, expected_fault) in FAULT_POINTS {
         let t = Sandbox::new(&format!("postcommit{point}"));
         let dir = t.path("store");
         let mut repo = Repo::open_or_create(&dir).unwrap();
@@ -716,18 +780,49 @@ fn post_commit_failures_are_committed_pushes() {
         repo.store().inject_fault(point).unwrap();
         let done = repo
             .apply_atomic(Incoming::Pack(Algo::Sha1, &pack), &[update], &[], true)
-            .unwrap_or_else(|r| panic!("refused a committed push: {}", r.error));
-        assert!(done.warning.is_some(), "the fault did not fire");
+            .unwrap_or_else(|r| panic!("refused a committed push at point {point}: {}", r.error));
+        let warning = done.warning.as_deref().expect("the fault did not fire");
+        assert!(
+            warning.contains(expected_fault),
+            "point {point} warning {warning:?} missing {expected_fault:?}"
+        );
         repo.close(true).unwrap();
         let repo = Repo::open(&dir).unwrap();
         assert_eq!(repo.get_ref(Algo::Sha1, "refs/heads/main").unwrap(), Some(commit));
         assert!(repo.contains(&commit).unwrap());
     }
 
+    // Negative control without `ROCAOS_TEST_INJECT_FAULT`: zero injected-fault warnings.
+    {
+        let t = Sandbox::new("gitpush_nofault");
+        t.work("work", "sha1", 6);
+        t.ok(ROCAOS, "", &["init", "local"]);
+        let local_url = format!("rocaos://{}", t.path("local").display());
+        let out = t.run("git", "work", &["push", "--atomic", &local_url, "main", "side"]);
+        assert!(out.status.success());
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("injected fault:"),
+            "unexpected fault warning without injection: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        t.ok(ROCAOS, "", &["init", "served"]);
+        let server = Server::start(&t, "served", &[]);
+        let http_url = format!("http://{}/", server.http);
+        let out = t.run("git", "work", &["push", "--atomic", &http_url, "main", "side"]);
+        assert!(out.status.success());
+        let server_stderr = server.stop_and_stderr();
+        assert!(
+            !server_stderr.contains("injected fault:"),
+            "unexpected server fault warning without injection: {server_stderr}"
+        );
+    }
+
     // Real `git push --atomic` subprocesses over both `rocaos://` (`git-remote-rocaos`) and
-    // Smart-HTTP (`rocaos serve`) across post-WAL-commit faults (including `1` = mid-`applyBatch`
-    // handle poisoning): verify client success exit status AND refs/objects after reopen.
-    for point in [1, 2, 3, 4] {
+    // Smart-HTTP (`rocaos serve`) across all four post-WAL-commit faults (including `1` =
+    // mid-`applyBatch` handle poisoning and `2` = `.ridx` seal rollover): verify client success,
+    // observable fault-fired stderr marker for the exact requested `FaultPoint`, AND refs/objects
+    // + `fsck` after reopen.
+    for (point, expected_fault) in FAULT_POINTS {
         let point_str = point.to_string();
         let t = Sandbox::new(&format!("gitpush_postcommit{point}"));
         t.work("work", "sha1", 12);
@@ -742,10 +837,11 @@ fn post_commit_failures_are_committed_pushes() {
             .env("ROCAOS_TEST_INJECT_FAULT", &point_str)
             .output()
             .unwrap();
+        let helper_stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "helper point {point} failed: {helper_stderr}");
         assert!(
-            out.status.success(),
-            "helper point {point} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            helper_stderr.contains(expected_fault),
+            "helper point {point} did not observe {expected_fault:?} in stderr: {helper_stderr}"
         );
         let reopened = Repo::open(&t.path("local")).unwrap();
         assert_eq!(reopened.get_ref(Algo::Sha1, "refs/heads/main").unwrap(), Some(expected_main));
@@ -761,12 +857,13 @@ fn post_commit_failures_are_committed_pushes() {
             Server::start_with_env(&t, "served", &[], &[("ROCAOS_TEST_INJECT_FAULT", &point_str)]);
         let http_url = format!("http://{}/", server.http);
         let out = t.run("git", "work", &["push", "--atomic", &http_url, "main", "side"]);
+        let client_stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "http point {point} failed: {client_stderr}");
+        let server_stderr = server.stop_and_stderr();
         assert!(
-            out.status.success(),
-            "http point {point} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            server_stderr.contains(expected_fault),
+            "http point {point} did not observe {expected_fault:?} in server stderr: {server_stderr}"
         );
-        drop(server);
         let reopened = Repo::open(&t.path("served")).unwrap();
         assert_eq!(reopened.get_ref(Algo::Sha1, "refs/heads/main").unwrap(), Some(expected_main));
         assert_eq!(reopened.get_ref(Algo::Sha1, "refs/heads/side").unwrap(), Some(expected_side));

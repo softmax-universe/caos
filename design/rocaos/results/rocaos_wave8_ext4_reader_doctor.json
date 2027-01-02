@@ -1,0 +1,121 @@
+{
+  "benchmark": "rocaos_ext4_reader_and_doctor_wave8",
+  "reader_open_100k": [
+    {
+      "arm": "16 MiB slabs",
+      "max_segment_bytes": 16777216,
+      "objects": 100000,
+      "overlay_objects": 0,
+      "total_segments": 2,
+      "sealed_segments": 1,
+      "is_ext4": true,
+      "fs_magic_hex": "0xef53",
+      "writer_fd_delta": 5,
+      "single_reader_fd_delta": 3,
+      "eight_readers_fd_delta": 24,
+      "post_close_fd_leak": 0,
+      "opens": 300,
+      "reader_open_us": {
+        "p50": 3.414,
+        "p95": 3.838,
+        "p99": 9.804
+      }
+    },
+    {
+      "arm": "1 MiB slabs",
+      "max_segment_bytes": 1048576,
+      "objects": 100000,
+      "overlay_objects": 0,
+      "total_segments": 12,
+      "sealed_segments": 11,
+      "is_ext4": true,
+      "fs_magic_hex": "0xef53",
+      "writer_fd_delta": 15,
+      "single_reader_fd_delta": 13,
+      "eight_readers_fd_delta": 104,
+      "post_close_fd_leak": 0,
+      "opens": 300,
+      "reader_open_us": {
+        "p50": 7.395,
+        "p95": 10.58,
+        "p99": 16.077
+      }
+    },
+    {
+      "arm": "64 KiB slabs",
+      "max_segment_bytes": 65536,
+      "objects": 100000,
+      "overlay_objects": 0,
+      "total_segments": 176,
+      "sealed_segments": 175,
+      "is_ext4": true,
+      "fs_magic_hex": "0xef53",
+      "writer_fd_delta": 179,
+      "single_reader_fd_delta": 177,
+      "eight_readers_fd_delta": 1416,
+      "post_close_fd_leak": 0,
+      "opens": 300,
+      "reader_open_us": {
+        "p50": 65.001,
+        "p95": 80.914,
+        "p99": 88.193
+      }
+    }
+  ],
+  "writer_commit_beside_doctor": [
+    {
+      "arm": "writer_alone",
+      "mode": "dmNone",
+      "preload_objects": 20000,
+      "batches": 150,
+      "concurrent_doctor_runs": 0,
+      "concurrent_doctor_healthy": 0,
+      "batch_commit_us": {
+        "p50": 6836.155,
+        "p95": 7732.732,
+        "p99": 8127.485
+      },
+      "store_lock_wait_us": {
+        "p50": 0.301,
+        "p95": 0.479,
+        "p99": 0.586
+      }
+    },
+    {
+      "arm": "beside_open_dir_doctor_scrub",
+      "mode": "dmLockFreeDir",
+      "preload_objects": 20000,
+      "batches": 150,
+      "concurrent_doctor_runs": 3,
+      "concurrent_doctor_healthy": 3,
+      "batch_commit_us": {
+        "p50": 7129.159,
+        "p95": 8016.511,
+        "p99": 8453.226
+      },
+      "store_lock_wait_us": {
+        "p50": 0.243,
+        "p95": 0.363,
+        "p99": 0.501
+      }
+    },
+    {
+      "arm": "beside_shared_reader_doctor_scrub",
+      "mode": "dmSharedSnapshot",
+      "preload_objects": 20000,
+      "batches": 150,
+      "concurrent_doctor_runs": 3,
+      "concurrent_doctor_healthy": 3,
+      "batch_commit_us": {
+        "p50": 7045.986,
+        "p95": 8035.863,
+        "p99": 8715.364
+      },
+      "store_lock_wait_us": {
+        "p50": 0.295,
+        "p95": 0.376,
+        "p99": 0.436
+      }
+    }
+  ]
+}

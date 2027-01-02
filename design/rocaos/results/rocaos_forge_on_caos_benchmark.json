@@ -1,0 +1,259 @@
+{
+  "benchmark": "vulcan_forge_end_to_end_on_rocaos_slabs_and_phase5_packet_plane",
+  "date": "2026-12-31",
+  "stack": "Unmodified Cogora (cogorad) + 5 shipped Wasm coglets (forges, group, desk, session-worker, gate) + unmodified forge-adapter (page, setup, agent, pull) on RoCAOS-backed caosd + bwrap caos-runnerd + [::1] Phase 5 <= 1,280 B rotary UDP packet plane",
+  "trial_a_vulcan_service_e2e_16_checks": {
+    "verdict": "PASS (16/16 checks incl. mid-flight SIGKILL crash & restart of cogorad + 4 forge-adapters)",
+    "metrics": {
+      "git_objects_dir": {
+        "apparent_bytes": 0,
+        "inodes": 3,
+        "physical_ext4_bytes": 12288
+      },
+      "http_object": {
+        "bytes_in": 100605,
+        "bytes_out": 110590,
+        "gets": 175,
+        "heads": 0,
+        "posts": 79
+      },
+      "loose_object_files": 0,
+      "packet_plane_udp": "[::1]:18560",
+      "phase5_packet_plane": {
+        "cornet_fenced_or_rejected": 2,
+        "max_udp_datagram_bytes": 1216,
+        "udp_datagrams_rx": 1069,
+        "udp_wire_bytes_rx": 1220992,
+        "udp_wire_bytes_tx": 4717,
+        "uv_delete_applied": 0,
+        "uv_delta_put_applied": 0,
+        "uv_mount_trees": 11,
+        "uv_put_applied": 44,
+        "uv_raw_objects": 22,
+        "uv_seal_checkpoints": 11
+      },
+      "rocaos_slabs_dir": {
+        "apparent_bytes": 77242,
+        "inodes": 4,
+        "physical_ext4_bytes": 94208
+      },
+      "storage_backend": "rocaos"
+    }
+  },
+  "trial_b_live_llm_forge_pr_job": {
+    "wall_clock_seconds": 42.54,
+    "pr_number": 1,
+    "pr_title": "Implement iterative fib(n) with unit tests",
+    "pr_branch": "cogora/alice_fib/add-fib",
+    "caos_jobs_dispatched": 3,
+    "session_state": "done",
+    "session_entries_count": 10,
+    "unittest_stderr": "test_negative (test_fib.TestFib.test_negative) ... ok\ntest_one (test_fib.TestFib.test_one) ... ok\ntest_ten (test_fib.TestFib.test_ten) ... ok\ntest_twenty (test_fib.TestFib.test_twenty) ... ok\ntest_two (test_fib.TestFib.test_two) ... ok\ntest_zero (test_fib.TestFib.test_zero) ... ok\n\n----------------------------------------------------------------------\nRan 6 tests in 0.000s\n\nOK",
+    "rocaos_metrics": {
+      "git_objects_dir": {
+        "apparent_bytes": 0,
+        "inodes": 3,
+        "physical_ext4_bytes": 12288
+      },
+      "http_object": {
+        "bytes_in": 24644,
+        "bytes_out": 173606,
+        "gets": 49,
+        "heads": 0,
+        "posts": 19
+      },
+      "loose_object_files": 0,
+      "packet_plane_udp": "[::1]:18560",
+      "phase5_packet_plane": {
+        "cornet_fenced_or_rejected": 0,
+        "max_udp_datagram_bytes": 1216,
+        "udp_datagrams_rx": 121,
+        "udp_wire_bytes_rx": 129536,
+        "udp_wire_bytes_tx": 1081,
+        "uv_delete_applied": 0,
+        "uv_delta_put_applied": 3,
+        "uv_mount_trees": 3,
+        "uv_put_applied": 9,
+        "uv_raw_objects": 6,
+        "uv_seal_checkpoints": 3
+      },
+      "rocaos_slabs_dir": {
+        "apparent_bytes": 40063,
+        "inodes": 4,
+        "physical_ext4_bytes": 49152
+      },
+      "storage_backend": "rocaos"
+    },
+    "git_fsck": {
+      "exported_pack_bytes": 0,
+      "fsck_returncode": 0,
+      "fsck_stderr": "notice: HEAD points to an unborn branch (master)\nnotice: No default references"
+    }
+  },
+  "head_to_head_6_prs_30_caos_jobs": {
+    "loose_http": {
+      "backend": "loose",
+      "packet_plane_enabled": false,
+      "forge_prs_opened": 6,
+      "caos_jobs_executed": 30,
+      "wall_clock_seconds": 36.531,
+      "before_metrics": {
+        "git_objects_dir": {
+          "apparent_bytes": 839,
+          "inodes": 13,
+          "physical_ext4_bytes": 53248
+        },
+        "http_object": {
+          "bytes_in": 1280,
+          "bytes_out": 0,
+          "gets": 0,
+          "heads": 0,
+          "posts": 5
+        },
+        "loose_object_files": 5,
+        "packet_plane_udp": null,
+        "phase5_packet_plane": {
+          "cornet_fenced_or_rejected": 0,
+          "max_udp_datagram_bytes": 0,
+          "udp_datagrams_rx": 0,
+          "udp_wire_bytes_rx": 0,
+          "udp_wire_bytes_tx": 0,
+          "uv_delete_applied": 0,
+          "uv_delta_put_applied": 0,
+          "uv_mount_trees": 0,
+          "uv_put_applied": 0,
+          "uv_raw_objects": 0,
+          "uv_seal_checkpoints": 0
+        },
+        "rocaos_slabs_dir": {
+          "apparent_bytes": 0,
+          "inodes": 0,
+          "physical_ext4_bytes": 0
+        },
+        "storage_backend": "loose"
+      },
+      "after_metrics": {
+        "git_objects_dir": {
+          "apparent_bytes": 417407,
+          "inodes": 535,
+          "physical_ext4_bytes": 2510848
+        },
+        "http_object": {
+          "bytes_in": 1770755,
+          "bytes_out": 3013267,
+          "gets": 876,
+          "heads": 530,
+          "posts": 331
+        },
+        "loose_object_files": 339,
+        "packet_plane_udp": null,
+        "phase5_packet_plane": {
+          "cornet_fenced_or_rejected": 0,
+          "max_udp_datagram_bytes": 0,
+          "udp_datagrams_rx": 0,
+          "udp_wire_bytes_rx": 0,
+          "udp_wire_bytes_tx": 0,
+          "uv_delete_applied": 0,
+          "uv_delta_put_applied": 0,
+          "uv_mount_trees": 0,
+          "uv_put_applied": 0,
+          "uv_raw_objects": 0,
+          "uv_seal_checkpoints": 0
+        },
+        "rocaos_slabs_dir": {
+          "apparent_bytes": 0,
+          "inodes": 0,
+          "physical_ext4_bytes": 0
+        },
+        "storage_backend": "loose"
+      },
+      "git_fsck": {
+        "exported_pack_bytes": 0,
+        "fsck_returncode": 0,
+        "fsck_stderr": "notice: HEAD points to an unborn branch (master)"
+      }
+    },
+    "rocaos_phase5": {
+      "backend": "rocaos",
+      "packet_plane_enabled": true,
+      "forge_prs_opened": 6,
+      "caos_jobs_executed": 30,
+      "wall_clock_seconds": 37.961,
+      "before_metrics": {
+        "git_objects_dir": {
+          "apparent_bytes": 0,
+          "inodes": 3,
+          "physical_ext4_bytes": 12288
+        },
+        "http_object": {
+          "bytes_in": 1280,
+          "bytes_out": 0,
+          "gets": 0,
+          "heads": 0,
+          "posts": 5
+        },
+        "loose_object_files": 0,
+        "packet_plane_udp": "[::1]:18560",
+        "phase5_packet_plane": {
+          "cornet_fenced_or_rejected": 0,
+          "max_udp_datagram_bytes": 0,
+          "udp_datagrams_rx": 0,
+          "udp_wire_bytes_rx": 0,
+          "udp_wire_bytes_tx": 0,
+          "uv_delete_applied": 0,
+          "uv_delta_put_applied": 0,
+          "uv_mount_trees": 0,
+          "uv_put_applied": 0,
+          "uv_raw_objects": 0,
+          "uv_seal_checkpoints": 0
+        },
+        "rocaos_slabs_dir": {
+          "apparent_bytes": 2157,
+          "inodes": 4,
+          "physical_ext4_bytes": 12288
+        },
+        "storage_backend": "rocaos"
+      },
+      "after_metrics": {
+        "git_objects_dir": {
+          "apparent_bytes": 0,
+          "inodes": 3,
+          "physical_ext4_bytes": 12288
+        },
+        "http_object": {
+          "bytes_in": 227522,
+          "bytes_out": 3007612,
+          "gets": 816,
+          "heads": 0,
+          "posts": 137
+        },
+        "loose_object_files": 0,
+        "packet_plane_udp": "[::1]:18560",
+        "phase5_packet_plane": {
+          "cornet_fenced_or_rejected": 0,
+          "max_udp_datagram_bytes": 1216,
+          "udp_datagrams_rx": 1220,
+          "udp_wire_bytes_rx": 1241152,
+          "udp_wire_bytes_tx": 12260,
+          "uv_delete_applied": 0,
+          "uv_delta_put_applied": 30,
+          "uv_mount_trees": 30,
+          "uv_put_applied": 126,
+          "uv_raw_objects": 60,
+          "uv_seal_checkpoints": 30
+        },
+        "rocaos_slabs_dir": {
+          "apparent_bytes": 246045,
+          "inodes": 4,
+          "physical_ext4_bytes": 262144
+        },
+        "storage_backend": "rocaos"
+      },
+      "git_fsck": {
+        "exported_pack_bytes": 673224,
+        "fsck_returncode": 0,
+        "fsck_stderr": "notice: HEAD points to an unborn branch (master)\nnotice: No default references"
+      }
+    }
+  }
+}

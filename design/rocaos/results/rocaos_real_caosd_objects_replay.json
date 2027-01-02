@@ -1,0 +1,133 @@
+{
+  "dataset": {
+    "source": "captured caosd runtime server-repo.git from softmax-universe/caos (d2fab2c1:.caos-data/server-repo.git)",
+    "batch_size_objects": 32,
+    "refs_caos_count": 16,
+    "git_objects": 5197,
+    "blobs": 4181,
+    "trees": 1016,
+    "commits": 0,
+    "pinned_live_objects": 5013,
+    "unpinned_historical_objects": 184,
+    "tree_fraction_of_objects": 0.19549740234750818,
+    "object_fraction_le_2kib": 0.7408120069270733,
+    "blob_fraction_le_2kib": 0.6861994738100933,
+    "uncompressed_object_body_bytes": 74192741
+  },
+  "arms": {
+    "a_loose_objects": {
+      "disk_before_gc": {
+        "physical_bytes": 47603712,
+        "apparent_bytes": 30140742,
+        "inodes": 5456,
+        "regular_files": 5197
+      },
+      "disk_after_gc": {
+        "physical_bytes": 46456832,
+        "apparent_bytes": 29728959,
+        "inodes": 5272,
+        "regular_files": 5013
+      },
+      "write_batched_32": {
+        "ms": 36708.431709,
+        "git_objects": 5197,
+        "fsyncs": 6717,
+        "objects_per_s": 141.57510299536509
+      },
+      "get_pinned_live_objects": {
+        "samples": 5014,
+        "p50_us": 26.663,
+        "p95_us": 433.592,
+        "p99_us": 2281.7850000000003
+      },
+      "get_unpinned_historical_objects": {
+        "samples": 5000,
+        "p50_us": 8.857000000000001,
+        "p95_us": 11.785,
+        "p99_us": 24.262
+      },
+      "get_all_objects_once": {
+        "samples": 5197,
+        "p50_us": 24.034,
+        "p95_us": 440.15,
+        "p99_us": 2652.041
+      },
+      "reopen": {
+        "full_directory_scan_ms": 12.457068
+      },
+      "gc": {
+        "total_ms": 547.484007,
+        "reclaimed_objects": 184
+      },
+      "git_fsck": "ok"
+    },
+    "b_layer1_slabs_no_rings": {
+      "disk_before_gc": {
+        "physical_bytes": 27377664,
+        "apparent_bytes": 27353183,
+        "inodes": 6,
+        "regular_files": 5
+      },
+      "disk_after_gc": {
+        "physical_bytes": 27336704,
+        "apparent_bytes": 27312905,
+        "inodes": 6,
+        "regular_files": 5
+      },
+      "write_batched_32": {
+        "ms": 29782.415268,
+        "git_objects": 5197,
+        "fsyncs": 328,
+        "objects_per_s": 174.49894352873275
+      },
+      "get_pinned_live_objects": {
+        "samples": 5014,
+        "p50_us": 17.457,
+        "p95_us": 555.964,
+        "p99_us": 3042.427
+      },
+      "get_unpinned_historical_objects": {
+        "samples": 5000,
+        "p50_us": 2.776,
+        "p95_us": 5.0520000000000005,
+        "p99_us": 12.402
+      },
+      "get_all_objects_once": {
+        "samples": 5197,
+        "p50_us": 13.078,
+        "p95_us": 481.631,
+        "p99_us": 3120.653
+      },
+      "reopen": {
+        "index_snap_ms": 13.573305,
+        "cold_wal_replay_ms": 4665.40063,
+        "index_snap_bytes": 1389084
+      },
+      "gc": {
+        "total_ms": 495.610448,
+        "stage1_tombstoned": 184,
+        "stage2_reclaimed": 184,
+        "segments_compacted": 0,
+        "records_evacuated": 0
+      },
+      "pack_v2_export": {
+        "bytes": 73439891,
+        "export_ms": 1111.581537,
+        "git_index_pack_and_fsck": "ok"
+      }
+    }
+  },
+  "ratios_loose_over_layer1_slabs": {
+    "physical_disk_x": 1.7387791741472172,
+    "apparent_bytes_x": 1.1019098581689744,
+    "inodes_x": 909.3333333333334,
+    "write_throughput_x": 1.2325538872074528,
+    "gc_speedup_x": 1.1046659916257455
+  },
+  "mode": "full",
+  "filesystem": {
+    "name": "ext4",
+    "statfs_f_type": "0xef53"
+  },
+  "total_runtime_s": 92.17681252000001
+}

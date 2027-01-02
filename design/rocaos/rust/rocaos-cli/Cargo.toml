@@ -1,0 +1,22 @@
+[package]
+name = "rocaos-cli"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Standalone rocaos CLI and git-remote-rocaos transport helper"
+
+[[bin]]
+name = "rocaos"
+path = "src/main.rs"
+
+[[bin]]
+name = "git-remote-rocaos"
+path = "src/git_remote.rs"
+
+[features]
+# Tests only: needs a librocaos built with `-d:rocaosFaultInjection`.
+fault-injection = ["rocaos/fault-injection"]
+
+[dependencies]
+rocaos = { path = "../rocaos" }
+rocaos-packet = { path = "../rocaos-packet" }

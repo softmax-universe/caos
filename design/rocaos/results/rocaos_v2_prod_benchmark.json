@@ -1,0 +1,48 @@
+{
+  "study": "rocaos-v2-production-extensions",
+  "filesystem": {
+    "statfs_magic_hex": "0xef53",
+    "is_ext4": true,
+    "block_size_bytes": 4096
+  },
+  "rolling_segments_and_compaction": {
+    "configured_max_segment_bytes": 8192,
+    "peak_rolled_segments": 10,
+    "zero_live_sealed_segments_unlinked": 3,
+    "sparse_segments_compacted": 5,
+    "records_evacuated": 5,
+    "net_bytes_reclaimed_by_compaction": 29895,
+    "segment_power_cut_campaigns_passed": "4/4",
+    "upstream_git_fsck_clean": true
+  },
+  "index_snapshot_startup_benchmark": {
+    "git_objects_indexed": 5000,
+    "rolling_segments_spanned": 5,
+    "index_snap_bytes": 1496470,
+    "write_index_snapshot_ms": 27.655,
+    "cold_reopen_without_snapshot_ms": 3752.547,
+    "fast_reopen_with_index_snap_zero_tail_ms": 17.804,
+    "fast_reopen_with_50_post_snap_wal_frames_ms": 98.321,
+    "startup_speedup_x": 210.76988317232085,
+    "corrupted_snapshot_fallback_reopen_ms": 3884.359,
+    "under_50ms_target": true
+  },
+  "full_256bit_git_objects_and_gc": {
+    "inline_28b_cell_sha256_lookup": true,
+    "delta_16k_blob_sha256_lookup": true,
+    "p1_160000_gitlink_gc_survival": true,
+    "p2_write_barrier_closure_enforced": true,
+    "p3_head_get_touch_epoch_retention": true,
+    "p5_transitive_tombstone_revival": true,
+    "p8_cas_ref_updates": true,
+    "upstream_git_sha256_fsck_clean": true
+  },
+  "c_abi_static_library_ffi": {
+    "header": "include/rocaos.h",
+    "static_archive_bytes": 2021314,
+    "nim_static_build_ms": 14852.925,
+    "gcc_compile_and_link_ms": 482.15,
+    "c_ffi_end_to_end_exec_ms": 2668.584,
+    "warnings_under_Wall_Wextra_Werror": 0
+  }
+}

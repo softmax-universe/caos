@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rocaos"
+version = "0.1.0"
+description = "Zero-dependency Python SDK for the RoCAOS content-addressed store (librocaos.so via ctypes)"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.setuptools]
+packages = ["rocaos"]
+
+[tool.setuptools.package-data]
+rocaos = ["librocaos.so"]

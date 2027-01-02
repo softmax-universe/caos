@@ -63,6 +63,10 @@ in [`src/bench_reader_doctor_ext4.nim`](../src/bench_reader_doctor_ext4.nim), re
 | Beside `openLockFreeReader` + `doctor(fullScrub=true)` (`rocaos doctor`) | `3` (`3` healthy) | `7,129.2 / 8,016.5 / 8,453.2 µs` | `0.5 µs` |
 | Beside `openSnapshotReader` + `doctor(fullScrub=true)` (`GET /admin/doctor`) | `3` (`3` healthy) | `7,046.0 / 8,035.9 / 8,715.4 µs` | `0.4 µs` |
 
+Writer lock wait stays sub-microsecond at `p99` (`0.4–0.6 µs`), demonstrating near-zero lock
+contention while background full-scrub disk reads add modest storage I/O tail latency (`8.13 ms`
+alone vs `8.45 ms` with directory doctor and `8.72 ms` with shared-reader doctor).
+
 `rocaos doctor`, `GET /admin/doctor` and the web UI are built on this call
 ([`FAST_PACK_PUSH_AND_DOCTOR.md`](FAST_PACK_PUSH_AND_DOCTOR.md)).
 
@@ -92,7 +96,17 @@ fewer path lookups on `ext4`. Measured on physical Linux `ext4` (`100,000` cold-
 
 Eliminating per-segment `ext4` pathname `.ridx` `open` syscalls drops per-sealed-segment open cost
 from `~1.82 µs` and `+2` FDs to `~0.37 µs` (`dup` only) and `+1` FD (`5.1x` faster `p50` and `4.2x`
-faster `p99` on the high-segment-count arm, `50%` fewer descriptors per reader). Descriptors of an
+faster `p99` on the `64 KiB` high-segment-count arm, and `3.2x` faster `p50` on the `1 MiB` arm; at
+`16 MiB` with `1` sealed segment `p50` drops from `4.50` to `3.41 µs` while `p99` single-syscall
+jitter is `8.38` vs `9.80 µs`).
+
+**`RLIMIT_NOFILE` sizing requirement:** Although descriptor usage per reader is halved from
+`2N_sealed + 2` to `N_sealed + 2`, a process holding one writer (`3 + N_total` FDs) and `R`
+concurrent snapshot readers still requires `3 + N_total + R * (N_sealed + 2)` file descriptors
+(e.g., `+1,416` reader FDs across `8` concurrent readers at `175` sealed segments, exceeding a
+default `1024` soft `ulimit -n`). Size `RLIMIT_NOFILE` to at least
+`3 + N_total + R_max * (N_sealed + 2) + 256` (or keep production `segment_mb >= 16..64` so
+`N_sealed` stays small). Descriptors of an
 unlinked slab keep its blocks allocated until the last reader closes, so long-lived readers delay
 the space that compaction gives back. The mappings add address space and page cache, not
 descriptors. `rocaos_reader_open` also copies the refs and the handle and workspace roots, so its

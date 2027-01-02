@@ -110,18 +110,19 @@ curl -H "Authorization: Bearer $TOKEN" http://host:port/admin/doctor
 
 Exit code: `0` healthy, `3` damage or an incomplete report.
 
-### It changes nothing and holds nothing up
+### Non-mutating diagnostics with sub-microsecond writer-lock contention
 
 The report is `Reader::doctor` ([`READER_DOCTOR.md`](READER_DOCTOR.md)). No file is copied or
 written, nothing goes to `TMPDIR`.
 
-- `rocaos doctor` reads the directory through `Reader::open_dir`. It takes no lock, so it also
-  works while `rocaos serve`, a CLI command or a program using the library writes the store
-  (`+4.3%` `p50` / `+4.0%` `p99` background I/O delta on durable `ext4` `WriteBatch` commits during
-  continuous full-scrub `doctor`; see [`READER_DOCTOR.md`](READER_DOCTOR.md)).
+- `rocaos doctor` reads the directory through `Reader::open_dir`. It takes no writer lock, so it
+  also works while `rocaos serve`, a CLI command or a program using the library writes the store
+  (`8.13 ms` -> `8.45 ms` writer `WriteBatch` commit `p99` on `ext4` under continuous full-scrub
+  `doctor`, with `0.5 µs` `p99` lock wait; see [`READER_DOCTOR.md`](READER_DOCTOR.md)).
   Memory grows with the number of objects.
-- `GET /admin/doctor` holds the server's writer lock only to pin a snapshot (`< 1 µs` `p99` lock
-  wait on `ext4`); the examination and the scrub run beside the writes.
+- `GET /admin/doctor` holds the server's writer lock only to pin a snapshot (`0.4 µs` `p99` lock
+  wait on `ext4`, `8.72 ms` writer commit `p99` during background scrub); the examination and the
+  scrub run beside the writes.
 - A store too damaged to be opened is reported with the open error and the findings of the
   scrub of its files.
 
